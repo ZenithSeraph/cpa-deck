@@ -1,7 +1,6 @@
 """Migrate a consistent copy in a network-isolated CPA. Never mount the live ledger in CPA."""
 
 import hashlib
-import http.client
 import json
 import os
 import re
@@ -9,23 +8,82 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
-import time
 from pathlib import Path
+from zipfile import ZipFile
 
+import bcrypt
 import yaml
 
-from ..cpa_api import BILLING_CONFIG, PLUGINS, active_billing
+from .ledger_worker import NAME, POLICIES, PORT, require
 
-NAME = "cpa-key-billing"
 DB = "key-billing-v1.db"
-PORT = 17899
+SYSTEM_PYTHON = "/usr/bin/python3"
+ISOLATION = ("-I", "-S", "-B")
 
 
-def require(value, phase):
-    if not value:
-        raise RuntimeError(phase)
+def check_interpreter():
+    from .settings import trusted
+
+    executable = Path(SYSTEM_PYTHON)
+    info = trusted(executable.resolve(strict=True))
+    require(
+        info.st_mode & 0o001 and os.access(executable, os.X_OK), "probe interpreter unavailable"
+    )
+    test = subprocess.run(
+        [
+            SYSTEM_PYTHON,
+            *ISOLATION,
+            "-c",
+            "import hashlib, http.client, json, subprocess, sys, zipimport\n"
+            "sys.exit(sys.version_info < (3, 11))",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+    )
+    require(test.returncode == 0, "ledger checks require system Python 3.11+")
+
+
+def worker_archive(destination):
+    """Package just the child and the shared API contract, without site packages."""
+    package = Path(__file__).resolve().parents[1]
+    with ZipFile(destination, "x") as bundle:
+        bundle.writestr(
+            "__main__.py",
+            "from cpa_deck.managed.ledger_worker import main\nraise SystemExit(main())\n",
+        )
+        bundle.writestr("cpa_deck/__init__.py", "")
+        bundle.writestr("cpa_deck/managed/__init__.py", "")
+        for name in ("cpa_api.py", "managed/ledger_worker.py"):
+            bundle.writestr("cpa_deck/" + name, (package / name).read_bytes())
+
+
+def prepare(folder, settings):
+    # Only the privileged parent needs bcrypt and PyYAML. The ephemeral
+    # management credential goes to the child through systemd-run --pipe.
+    key = secrets.token_urlsafe(32)
+    plugin = dict(settings)
+    plugin["state_file"] = str(folder / DB)
+    # Freeze the rolling cleanup window for the migration comparison only.
+    plugin["request_event_retention_days"] = 3650
+    cfg = {
+        "config-version": 8,
+        "server": {"host": "127.0.0.1", "port": PORT},
+        "access": {"api-keys": [secrets.token_hex(24)]},
+        "oauth": {"auth-dir": str(folder / "auth")},
+        "management": {
+            "allow-remote": False,
+            "disable-control-panel": True,
+            "secret-key": bcrypt.hashpw(key.encode(), bcrypt.gensalt()).decode(),
+        },
+        "plugins": {"enabled": True, "dir": str(folder / "plugins"), "configs": {NAME: plugin}},
+    }
+    (folder / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    policy = {opt: plugin.get(opt, False) for opt in POLICIES}
+    require(all(type(v) is bool for v in policy.values()), "policy")
+    return json.dumps({"key": key, "policy": policy})
 
 
 def fingerprint(file):
@@ -50,91 +108,14 @@ def fingerprint(file):
     return version, result
 
 
-def get(path, key):
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)
-    try:
-        c.request("GET", path, headers={"Authorization": "Bearer " + key})
-        res = c.getresponse()
-        require(res.status == 200, "management")
-        return json.loads(res.read())
-    finally:
-        c.close()
-
-
-def sandbox(version):
-    import bcrypt
-
-    folder = Path.cwd()
-    key = secrets.token_urlsafe(32)
-    plugin = json.loads(Path("settings").read_text())
-    plugin["state_file"] = str(folder / DB)
-    # Freeze the rolling cleanup window for the migration comparison only.
-    plugin["request_event_retention_days"] = 3650
-    cfg = {
-        "config-version": 8,
-        "server": {"host": "127.0.0.1", "port": PORT},
-        "access": {"api-keys": [secrets.token_hex(24)]},
-        "oauth": {"auth-dir": str(folder / "auth")},
-        "management": {
-            "allow-remote": False,
-            "disable-control-panel": True,
-            "secret-key": bcrypt.hashpw(key.encode(), bcrypt.gensalt()).decode(),
-        },
-        "plugins": {"enabled": True, "dir": str(folder / "plugins"), "configs": {NAME: plugin}},
-    }
-    Path("config.yaml").write_text(yaml.safe_dump(cfg))
-    proc = subprocess.Popen(
-        [str(folder / "cliproxy"), "-config", str(folder / "config.yaml")],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(80):
-            require(proc.poll() is None, "process")
-            try:
-                active = active_billing(get(PLUGINS, key))
-                if active:
-                    break
-            except (ConnectionError, TimeoutError):
-                pass
-            time.sleep(0.25)
-        else:
-            raise RuntimeError("startup")
-        actual = active["metadata"]["version"].lstrip("v")
-        require(
-            (
-                actual == version
-                or (version == "installed" and re.fullmatch(r"\d+\.\d+\.\d+", actual))
-            )
-            and active["registered"]
-            and not active["fused"]
-            and active["artifact_sha256"]
-            == hashlib.sha256(Path("plugins", NAME + ".so").read_bytes()).hexdigest(),
-            "version",
-        )
-        settings = get(BILLING_CONFIG, key)
-        require(isinstance(settings, dict), "plugin-config")
-        for opt in ("allow_unpriced_models", "codex_fast_mode_billing"):
-            require(settings.get(opt) is plugin.get(opt, False), "policy-" + opt)
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(12)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                raise RuntimeError("shutdown")
-
-
 def probe(pool, candidate, version):
     require(
-        re.fullmatch("[a-z][a-z0-9]{1,19}", pool)
-        and (version == "installed" or re.fullmatch(r"\d+\.\d+\.\d+", version)),
+        re.fullmatch("[a-z][a-z0-9]{1,19}", pool) and version == "installed",
         "input",
     )
     from .settings import current
 
+    check_interpreter()
     cfg = current()
     paths = cfg.paths
     root = Path(paths.data_root, pool)
@@ -155,7 +136,13 @@ def probe(pool, candidate, version):
         "guard",
     )
     with tempfile.TemporaryDirectory(prefix="cpa-ledger-", dir="/var/cache") as work:
-        work = Path(work)
+        stage = Path(work)
+        archive = stage / "probe.pyz"
+        worker_archive(archive)
+        shutil.chown(archive, group="nogroup")
+        archive.chmod(0o440)
+        work = stage / "work"
+        work.mkdir(mode=0o700)
         file = work / DB
         with (
             sqlite3.connect(src.as_uri() + "?mode=ro", uri=True) as source,
@@ -169,10 +156,14 @@ def probe(pool, candidate, version):
         (work / "plugins").mkdir()
         (work / "auth").mkdir()
         shutil.copyfile(candidate, work / "plugins" / (NAME + ".so"))
-        (work / "settings").write_text(json.dumps(settings))
+        payload = prepare(work, settings)
         for path in list(work.rglob("*")) + [work]:
             path.chmod(0o700 if path.is_dir() or path.name == "cliproxy" else 0o600)
             shutil.chown(path, user="nobody", group="nogroup")
+        # Only the scratch directory is writable by the child. The parent
+        # stays root-owned and cannot be listed or modified by the child.
+        shutil.chown(stage, group="nogroup")
+        stage.chmod(0o710)
         command = [
             "systemd-run",
             "--quiet",
@@ -218,15 +209,8 @@ def probe(pool, candidate, version):
             "RestrictAddressFamilies=AF_INET AF_INET6",
         ):
             command += ["-p", rule]
-        command += [
-            sys.executable,
-            "-I",
-            "-B",
-            str(Path(__file__).resolve()),
-            "--isolated",
-            version,
-        ]
-        run = subprocess.run(command, capture_output=True, text=True, timeout=90)
+        command += [SYSTEM_PYTHON, *ISOLATION, str(archive), "--isolated", version]
+        run = subprocess.run(command, input=payload, capture_output=True, text=True, timeout=90)
         if run.returncode:
             phase = next(
                 (
@@ -242,13 +226,3 @@ def probe(pool, candidate, version):
         require(new_version >= old_version, "schema-downgrade")
         for table in before:
             require(before[table] == after[table], "changed-" + table)
-
-
-if __name__ == "__main__":
-    if os.geteuid() == 0 or sys.argv[1:] != ["--isolated", "installed"]:
-        sys.exit(2)
-    try:
-        sandbox("installed")
-    except Exception as exc:
-        print("probe-error", type(exc).__name__)
-        sys.exit(1)

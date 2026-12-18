@@ -207,6 +207,10 @@ def check(*, startup=False):
     print("Active pools OK", len(server.CLIPROXY_STACKS))
     if config.features.lifecycle:
         validate_gateway(registry)
+        if not startup:
+            from .ledger_probe import check_interpreter
+
+            check_interpreter()
 
 
 def initialize(address):

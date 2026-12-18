@@ -10,6 +10,7 @@ import os
 import re
 import base64
 import secrets
+import select
 import shutil
 import socket
 import sqlite3
@@ -7464,7 +7465,13 @@ class ManagedServer(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         if not self._capacity.acquire(blocking=False):
             try:
-                request.settimeout(1)
+                # Closing before the first request bytes arrive can turn the
+                # 503 into a TCP reset. Wait for a single chunk or the next
+                # connection, whichever comes first. Never tie up a worker.
+                ready, _, _ = select.select([request, self.socket], [], [], 0.075)
+                request.setblocking(False)
+                if request in ready:
+                    request.recv(16384)
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 2\r\nContent-Length: 0\r\n\r\n"
                 )

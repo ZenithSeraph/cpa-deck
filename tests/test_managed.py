@@ -467,26 +467,49 @@ class AccessTests(unittest.TestCase):
             )
 
     def test_worker_limit_is_released_after_a_slow_client_disconnects(self):
-        server1 = server.ManagedServer(("127.0.0.1", 0), server.Handler, max_workers=1)
-        t = Thread(target=server1.serve_forever, daemon=True)
+        from contextlib import closing
+        import socket
+        from threading import Event
+
+        busy, accepted, free = Event(), Event(), Event()
+
+        class TrackedServer(server.ManagedServer):
+            def process_request(self, request, address):
+                if busy.is_set():
+                    accepted.set()
+                super().process_request(request, address)
+
+            def process_request_thread(self, request, address):
+                busy.set()
+                try:
+                    super().process_request_thread(request, address)
+                finally:
+                    free.set()
+
+        server1 = TrackedServer(("127.0.0.1", 0), server.Handler, max_workers=1)
+        t = Thread(target=server1.serve_forever, args=(0.05,), daemon=True)
         t.start()
         try:
-            self.assertTrue(server1._capacity.acquire(blocking=False))
-            try:
-                conn = http.client.HTTPConnection("127.0.0.1", server1.server_port, timeout=2)
+            with socket.create_connection(server1.server_address, timeout=2):
+                # A real idle connection occupies the only request worker.
+                self.assertTrue(busy.wait(2))
+                with closing(
+                    http.client.HTTPConnection(*server1.server_address, timeout=2)
+                ) as conn:
+                    conn.connect()
+                    self.assertTrue(accepted.wait(2))
+                    conn.request("GET", "/healthz")
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 503)
+                        self.assertEqual(response.getheader("Retry-After"), "2")
+                        self.assertEqual(response.read(), b"")
+                self.assertFalse(free.is_set())
+            self.assertTrue(free.wait(2))
+            with closing(http.client.HTTPConnection(*server1.server_address, timeout=2)) as conn:
                 conn.request("GET", "/healthz")
-                response = conn.getresponse()
-                self.assertEqual(response.status, 503)
-                self.assertEqual(response.read(), b"")
-                conn.close()
-            finally:
-                server1._capacity.release()
-            conn = http.client.HTTPConnection("127.0.0.1", server1.server_port, timeout=2)
-            conn.request("GET", "/healthz")
-            with conn.getresponse() as res:
-                self.assertEqual(res.status, 200)
-                self.assertTrue(json.loads(res.read())["ok"])
-            conn.close()
+                with conn.getresponse() as res:
+                    self.assertEqual(res.status, 200)
+                    self.assertTrue(json.loads(res.read())["ok"])
         finally:
             server1.shutdown()
             server1.server_close()

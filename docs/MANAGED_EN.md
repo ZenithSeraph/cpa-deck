@@ -141,6 +141,12 @@ Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The l
 
 `minimum` defaults to 3. It applies independently to the two ranking periods, each model and each plan's weekly samples. It does not suppress totals, pool names or enabled model summaries. Small populations can reveal individual behavior.
 
+### Re-enabling a pool
+
+The `lifecycle` option requires `/usr/bin/python3` 3.11 or later, `nobody:nogroup` and a `/var/cache` mount that allows execution of a temporary CPA copy. The `check` command checks the system interpreter. Before re-enabling a pool, Deck copies the ledger into a private temporary directory and tests that copy with the installed plugin in an isolated network. Allow enough free disk space. If the check fails, the pool stays disabled.
+
+The probe starts a read-only bundle with `-I -S -B`. It uses only the standard library. Keep the release directory private. The system interpreter needs no third-party packages. For `probe-error`, check system Python, systemd isolation, mount options and plugin compatibility. Preserve the original ledger.
+
 ## Maintenance interfaces
 
 Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe entry point](../deploy/compat/management_check.py) in the existing protected directory. Place `deck-runtime.json` alongside them, owned by root with mode `0600`. Use absolute paths, pointing `venv` at the real version directory.

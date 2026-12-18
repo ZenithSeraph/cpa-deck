@@ -10,7 +10,7 @@
 
 ### Bilingual upgrade from 0.2.0
 
-The dependencies, 17 asset names and gateway paths stay the same. Standalone serves the translated scripts from the wheel. For managed installations, deploy the same release's wheel and both exported directories together. Restore them together on rollback. The raw `web` sources require assembly by the exporter.
+The Python package dependencies, 17 asset names and gateway paths stay the same. On managed hosts with `lifecycle` enabled, verify that `/usr/bin/python3` is 3.11 or later and run the [managed preflight](MANAGED_EN.md). Standalone serves the translated scripts from the wheel. For managed installations, deploy the same release's wheel and both exported directories together. Restore them together on rollback. The raw `web` sources require assembly by the exporter.
 
 Check the usual roles, then open `/ops/pools/?lang=en`. In a published pool, switch the period, model and language. Verify that unauthorized pools stay inaccessible and native panel authentication still works. Use `?lang=zh` to switch back to Chinese on that origin.
 

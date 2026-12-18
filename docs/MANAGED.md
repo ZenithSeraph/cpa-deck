@@ -143,6 +143,12 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 `minimum` 默认 3。排名在 24 小时、72 小时和各模型下分别检查参与者数，周额度按套餐检查有效样本数。门槛不隐藏总量、池名或已开启的模型汇总。人数很少时，即使只发布汇总也可能推断出个人活动。
 
+### 重新启用号池
+
+开启 `lifecycle` 需要 `/usr/bin/python3` 3.11 或更高版本、`nobody:nogroup`，以及允许执行临时 CPA 副本的 `/var/cache`。`check` 会检查系统解释器。重新启用前，Deck 将账本复制到私有临时目录，在隔离网络中用同版插件检查副本。请预留足够的磁盘空间。检查失败时池保持停用。
+
+探针用 `-I -S -B` 从临时只读包启动，系统 Python 只需标准库。无需为 `nobody` 开放版本目录或安装第三方模块。遇到 `probe-error`，请检查系统 Python、systemd 隔离策略、临时目录挂载选项和插件兼容性，保留原账本。
+
 ## 维护接口
 
 已有定时器可把 [目录脚本](../deploy/compat/pool_registry.py) 和 [检查脚本](../deploy/compat/management_check.py) 一起安装在原受保护目录。放置同目录的 `deck-runtime.json`，root 所有、0600，包含两个绝对路径。`venv` 指向真实的版本目录，不能用 `managed-current` 软链接。
