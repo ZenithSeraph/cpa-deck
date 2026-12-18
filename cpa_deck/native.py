@@ -12,11 +12,9 @@ from threading import RLock
 
 from .auth import unique
 from .config import check, strict
+from .cpa_api import BILLING, KEYS, PLUGINS, active_billing
 from .state import Problem, expect, version
 
-KEYS = "/v8/management/config/access/api-keys"
-PLUGINS = "/v0/management/plugins"
-BILLING = PLUGINS + "/cpa-key-billing"
 PERIODS = (86400, 604800, 2592000)
 HEX = re.compile("[0-9a-f]{64}")
 
@@ -190,11 +188,7 @@ class Native:
     def policies(self):
         check(self.pool.billing)
         status = self.call(PLUGINS)[0]
-        entry = index(status["plugins"], "id")["cpa-key-billing"]
-        check(
-            status["plugins_enabled"] is True
-            and all(entry.get(k) is True for k in ("registered", "enabled", "effective_enabled"))
-        )
+        check(active_billing(status) is not None)
         records = index(self.call(BILLING + "/keys")[0]["keys"], "scope")
         check(all(HEX.fullmatch(s) for s in records))
         return records, index(self.call(BILLING + "/plans")[0]["plans"], "id")

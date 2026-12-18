@@ -16,6 +16,8 @@ from pathlib import Path
 
 import yaml
 
+from ..cpa_api import BILLING_CONFIG, PLUGINS, active_billing
+
 NAME = "cpa-key-billing"
 DB = "key-billing-v1.db"
 PORT = 17899
@@ -90,9 +92,7 @@ def sandbox(version):
         for _ in range(80):
             require(proc.poll() is None, "process")
             try:
-                data = get("/v8/management/plugins", key)
-                rows = data["plugins"] if isinstance(data, dict) else data
-                active = next((r for r in rows if r["id"] == NAME and r["effective_enabled"]), None)
+                active = active_billing(get(PLUGINS, key))
                 if active:
                     break
             except (ConnectionError, TimeoutError):
@@ -112,9 +112,8 @@ def sandbox(version):
             == hashlib.sha256(Path("plugins", NAME + ".so").read_bytes()).hexdigest(),
             "version",
         )
-        settings = get("/v0/management/plugins/" + NAME + "/config", key)
-        if "config" in settings:
-            settings = settings["config"]
+        settings = get(BILLING_CONFIG, key)
+        require(isinstance(settings, dict), "plugin-config")
         for opt in ("allow_unpriced_models", "codex_fast_mode_billing"):
             require(settings.get(opt) is plugin.get(opt, False), "policy-" + opt)
     finally:

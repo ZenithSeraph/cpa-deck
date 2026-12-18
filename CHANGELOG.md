@@ -4,9 +4,10 @@
 
 - 管理、选池和公开用量页可切换简体中文和 English。首次使用默认中文，支持 `?lang=en` 与 `?lang=zh`，每个站点独立记忆。公开页切换时保留当前快照和筛选。
 - 增加 [英文安装与配置指引](docs/INSTALL_EN.md)、英文截图和双语浏览器测试。用户数据、服务配置、第三方面板不自动翻译。
+- 使用 [CPA v8](docs/COMPATIBILITY.md) 发现插件、读取 Billing 配置与刷新价格。修正托管模式下池管理员的余额查询，保留单独的额度校验。
 - 沿用 0.2.0 的依赖、权限、数据库与 17 个前端文件名。托管模式升级时请同时替换服务和同版导出的页面。见 [升级说明](docs/UPGRADE.md)。
 
-**English** — Switch between English and Simplified Chinese in the console, pool picker and public usage dashboard. Language settings stay local to each site. The public page retains the active model and period. [Upgrade](docs/UPGRADE_EN.md) with the existing settings and data. Managed installations should deploy the matching exported assets with the wheel.
+**English** — Switch between English and Simplified Chinese in the console, pool picker and public usage dashboard. Language settings stay local to each site. The public page retains the active model and period. Plugin discovery, Billing settings and price refresh use [CPA v8](docs/COMPATIBILITY_EN.md). The managed bridge now distinguishes provider balance requests from Codex quota checks. [Upgrade](docs/UPGRADE_EN.md) with the existing settings and data. Managed installations should deploy the matching exported assets with the wheel.
 
 ## 0.2.0
 

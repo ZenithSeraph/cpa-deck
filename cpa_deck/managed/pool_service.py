@@ -15,6 +15,7 @@ from pathlib import Path
 import bcrypt
 import yaml
 
+from ..cpa_api import BILLING, KEYS, PLUGINS, active_billing
 from .pool_registry import active_pools, validate_registry
 from .settings import current
 
@@ -469,7 +470,7 @@ def _check_keys(p, management):
     def read(path):
         return _request(p.port, path, key=management, read_json=True)
 
-    keys = read("/v8/management/config/access/api-keys")
+    keys = read(KEYS)
     _require(
         isinstance(keys, list) and keys and all(isinstance(k, str) and k for k in keys),
         "CPA 原生密钥不可用",
@@ -484,7 +485,7 @@ def _check_keys(p, management):
             and _scope(keys[0]) == pending["scope"],
             "新池初始化密钥回读不一致",
         )
-        path = "/v0/management/plugins/cpa-key-billing/keys"
+        path = BILLING + "/keys"
         rows = read(path)["keys"]
         if rows in ([], None):
             code = _request(
@@ -522,17 +523,12 @@ def health(pool):
     ]
     _require(len(keys) == 1 and keys[0], "管理密钥配置无效")
     try:
-        listing = _request(p.port, "/v8/management/plugins", key=keys[0], read_json=True)
+        listing = _request(p.port, PLUGINS, key=keys[0], read_json=True)
+        plugin = active_billing(listing)
         ok = (
-            isinstance(listing, dict)
-            and listing.get("plugins_enabled")
-            and any(
-                row.get("id") == PLUGIN
-                and row.get("path") == str(p.binary)
-                and not row.get("fused")
-                and all(row.get(k) for k in ("configured", "registered", "effective_enabled"))
-                for row in listing["plugins"]
-            )
+            plugin is not None
+            and plugin.get("path") == str(p.binary)
+            and plugin.get("configured") is True
         )
         if ok:
             _check_keys(p, keys[0])

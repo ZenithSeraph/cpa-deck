@@ -9,11 +9,17 @@
 | Deck 0.3.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
-| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under `/v0/management/plugins`. Optional read-only access to SQLite `request_events`. |
+| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Optional read-only access to SQLite `request_events`. |
 | [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | Reference version 2.2.3. Login, cache and logout, using active Codex OAuth identities from `usage_identities`. Password login only. Interactive second factors for Keeper are unsupported. |
 | Browser | Modern Chromium at desktop and mobile viewport sizes. Physical phones and Safari require separate testing. |
 
 The minimal deployment needs a CPA management endpoint and Cloudflare Access. Bind to loopback and keep one writer. Deck changes keys through the native CPA API. It does not forward model traffic. Revocation might leave existing connections running.
+
+## CPA v8 endpoints
+
+[Upstream plans](https://github.com/router-for-me/CLIProxyAPI/blob/main/README_CN.md) to retire built-in v0 management endpoints on January 1, 2027 at 00:00 UTC. Deck 0.3.0 checks running plugins at `/v8/management/plugins` and reads Billing settings at `/v8/management/config/plugins/configs/cpa-key-billing`. Price refresh reads the client key array from `/v8/management/config/access/api-keys`. The separate `/v8/management/config/api-keys` endpoint lists upstream provider groups.
+
+Keep the routes and resources registered by the plugin itself. Check external maintenance scripts and third-party panels during upgrades. The managed proxy translates only verified equivalents. Older clients that rely on other built-in v0 operations may fail.
 
 ## Statistics and quotas
 

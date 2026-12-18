@@ -11,6 +11,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from ..cpa_api import BILLING, BILLING_CONFIG, KEYS, PLUGINS, active_billing
 from .pool_registry import active_pools
 from .settings import current
 
@@ -23,7 +24,7 @@ MEDIA_RATES = tuple(
     for kind in ("image", "audio")
     for part in ("input", "cache_read", "output")
 )
-PRICES = "/v0/management/plugins/cpa-key-billing/prices"
+PRICES = BILLING + "/prices"
 BASE = PRICES + "/reference"
 SOURCE_URL = current().site.price_source
 LOCK_PATH = current().paths.price_lock
@@ -281,10 +282,10 @@ def price_request(port, method, route, secret, body=None):
             method == "GET"
             and route
             in (
-                "/v0/management/api-keys",
+                KEYS,
                 "/v1/models",
-                "/v8/management/plugins",
-                "/v0/management/plugins/cpa-key-billing/config",
+                PLUGINS,
+                BILLING_CONFIG,
             )
         )
         or (
@@ -339,21 +340,11 @@ def price_request(port, method, route, secret, body=None):
 
 def unpriced_guard(port, secret, requester):
     # Check the running plugin, not just the YAML defaults.
-    plugins = requester(port, "GET", "/v8/management/plugins", secret)
-    billing = [
-        p
-        for p in plugins.get("plugins", [])
-        if isinstance(p, dict) and p.get("id") == "cpa-key-billing"
-    ]
-    if (
-        plugins.get("plugins_enabled") is not True
-        or len(billing) != 1
-        or billing[0].get("registered") is not True
-        or billing[0].get("effective_enabled") is not True
-    ):
+    plugins = requester(port, "GET", PLUGINS, secret)
+    if active_billing(plugins) is None:
         return False
-    config = requester(port, "GET", "/v0/management/plugins/cpa-key-billing/config", secret)
-    return config.get("allow_unpriced_models") is False
+    config = requester(port, "GET", BILLING_CONFIG, secret)
+    return isinstance(config, dict) and config.get("allow_unpriced_models") is False
 
 
 def check_coverage(models, prices, result, guard):
@@ -436,9 +427,10 @@ def sync_usd_prices(port, *, catalog_ok, requester=price_request, read_credentia
         raise RefreshError("invalid_custom_price_list")
     custom = [row for row in custom_rows if isinstance(row, dict) and row.get("source") == "custom"]
     result["customPrices"] = len(custom)
-    caller_keys = requester(port, "GET", "/v0/management/api-keys", secret)
-    keys = caller_keys.get("api-keys") if isinstance(caller_keys, dict) else None
-    if not isinstance(keys, list) or any(not isinstance(key, str) or not key for key in keys):
+    keys = requester(port, "GET", KEYS, secret)
+    if not isinstance(keys, list) or any(
+        not isinstance(k, str) or not k.strip() or any(c in k for c in "\r\n\0") for k in keys
+    ):
         raise RefreshError("invalid_caller_key_list")
     if not keys:
         raise RefreshError("caller_key_unavailable")

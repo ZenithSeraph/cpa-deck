@@ -9,11 +9,17 @@
 | Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。离线演示可在其他支持的 Python 平台运行 |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | 以 8.1.31 验证 `/v8/management/config/access/api-keys`。写入要求强 ETag、If-Match 和写后回读。不自动降级到其他写协议 |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立模式为 HTTPS 链接，由目标面板鉴权。托管模式可选按池代理与服务端鉴权 |
-| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证 `/v0/management/plugins` 下的 keys、sync、concurrency、plans 和 unbind。另可选只读 SQLite `request_events` |
+| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证 插件自有路径 `/v0/management/plugins/cpa-key-billing/*` 下的 keys、sync、concurrency、plans 和 unbind。另可选只读 SQLite `request_events` |
 | [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | 以 2.2.3 验证登录、缓存、登出。按本地 `usage_identities` 中的有效 Codex OAuth 身份选择缓存。只使用登录密码，不支持需要交互式二次验证的 Keeper 登录 |
 | 浏览器 | 现代 Chromium 的桌面与移动视口。移动视口验证不等同于实体设备或 Safari 验证 |
 
 最小安装只依赖可用的 CPA 管理接口和 Cloudflare Access。生产服务单实例运行在回环地址，禁止用多个 worker 或多个 Deck 实例共写一套 CPA。API Key 的生成和撤销走原生 CPA 接口。服务不提供模型代理，不能保证撤销前已经开始的连接立即停止。
+
+## CPA v8 接口
+
+[上游公告](https://github.com/router-for-me/CLIProxyAPI/blob/main/README_CN.md)计划于 2027 年 1 月 1 日 00:00 UTC 停用内置 v0 管理接口。Deck 0.3.0 使用 `/v8/management/plugins` 识别运行中的插件，通过 `/v8/management/config/plugins/configs/cpa-key-billing` 读取 Billing 配置。价格刷新从 `/v8/management/config/access/api-keys` 取得客户端 Key 数组。`/v8/management/config/api-keys` 是上游供应商配置，不能用作客户端 Key 列表。
+
+保留插件自己注册的业务接口和资源路径。升级时请同时检查独立运行的维护脚本和第三方面板。托管代理只转换已核对的等价操作，不保证依赖旧内置接口的任意客户端可用。
 
 ## 统计口径
 

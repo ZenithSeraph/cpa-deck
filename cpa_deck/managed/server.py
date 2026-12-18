@@ -31,6 +31,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 from .. import __version__
+from ..cpa_api import BILLING as KEY_BILLING_BASE, BILLING_CONFIG, KEYS, PLUGINS, active_billing
 from ..plans import PLANS as QUOTA_PLAN_LABELS
 from ..plans import shared_windows, subscription
 from .upstream import gate
@@ -706,7 +707,7 @@ def cpa_management_request(cfg, method="GET", keys=None, *, etag=None):
     if method == "PUT":
         headers["If-Match"] = etag
     request = urllib.request.Request(
-        cfg["apiBase"] + "/v8/management/config/access/api-keys",
+        cfg["apiBase"] + KEYS,
         data=payload,
         headers=headers,
         method=method,
@@ -1189,7 +1190,6 @@ def delete_api_key(pool_id, kid, request_id=None):
 
 
 KEY_LIMIT_PERIODS = {"daily": 86400, "weekly": 604800, "monthly": 2592000}
-KEY_BILLING_BASE = "/v0/management/plugins/cpa-key-billing"
 
 
 def billing_scope(api_key):
@@ -1203,7 +1203,7 @@ def billing_plan_id(cfg, scope):
 def billing_request(cfg, method, path, body=None):
     """Only server-selected, pool-local billing operations are reachable."""
     allowed = {
-        ("GET", "/v0/management/plugins"),
+        ("GET", PLUGINS),
         ("GET", "/keys"),
         ("GET", "/plans"),
         ("GET", "/config"),
@@ -1220,7 +1220,7 @@ def billing_request(cfg, method, path, body=None):
     )
     if not secret:
         raise RuntimeError("billing management unavailable")
-    endpoint = path if path == "/v0/management/plugins" else KEY_BILLING_BASE + path
+    endpoint = {PLUGINS: PLUGINS, "/config": BILLING_CONFIG}.get(path, KEY_BILLING_BASE + path)
     request = urllib.request.Request(
         cfg["apiBase"] + endpoint,
         method=method,
@@ -1312,17 +1312,8 @@ def billing_key_records(cfg):
 
 
 def billing_snapshot(cfg):
-    status = billing_request(cfg, "GET", "/v0/management/plugins")
-    entries = status.get("plugins")
-    if status.get("plugins_enabled") is not True or not isinstance(entries, list):
-        raise RuntimeError("billing plugin unavailable")
-    matching = [
-        row for row in entries if isinstance(row, dict) and row.get("id") == "cpa-key-billing"
-    ]
-    if len(matching) != 1 or any(
-        matching[0].get(field) is not True
-        for field in ("registered", "enabled", "effective_enabled")
-    ):
+    status = billing_request(cfg, "GET", PLUGINS)
+    if active_billing(status) is None:
         raise RuntimeError("billing plugin unavailable")
     records = billing_key_records(cfg)
     plans = billing_request(cfg, "GET", "/plans").get("plans")
@@ -7021,10 +7012,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         )
                     checked_body = body
                     target_path = urlparse(target).path
-                    if method != "GET" and (
-                        "/management/plugins/cpa-key-billing/" in target_path
-                        or target_path.endswith("/management/api-call")
-                    ):
+                    if method != "GET" and "/management/plugins/cpa-key-billing/" in target_path:
 
                         def provider_source():
                             status, _, raw = native_management._forward(

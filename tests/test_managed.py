@@ -748,3 +748,272 @@ class RecoveryTests(unittest.TestCase):
             pass
         self.assertEqual(retry_delay(None), 60)
         self.assertEqual(retry_delay("bogus"), 60)
+
+
+class ManagementContractTests(unittest.TestCase):
+    inventory = "/v8/management/plugins"
+    config = "/v8/management/config/plugins/configs/cpa-key-billing"
+    billing = "/v0/management/plugins/cpa-key-billing"
+    clients = "/v8/management/config/access/api-keys"
+    call = "/v8/management/requests/api-call"
+    providers = "/v8/management/config/api-keys"
+    entry = dict(
+        id="cpa-key-billing", registered=True, enabled=True, effective_enabled=True, fused=False
+    )
+
+    def test_managed_billing_uses_only_v8_builtins_and_preserves_plugin_routes(self):
+        from io import BytesIO
+
+        pool = dict(port=8317, apiBase="http://127.0.0.1:8317", keeperDataDir="/example/keeper")
+        replies = {
+            self.inventory: dict(plugins_enabled=True, plugins=[self.entry]),
+            self.billing + "/keys": dict(keys=[]),
+            self.billing + "/plans": dict(plans=[]),
+            self.config: dict(request_event_retention_days=10),
+        }
+        seen = []
+
+        def serve(request, timeout):
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.host, "127.0.0.1:8317")
+            seen.append(request.selector)
+            return BytesIO(json.dumps(replies[request.selector]).encode())
+
+        with (
+            patch.object(server, "read_env_value", return_value="example"),
+            patch.object(server.urllib.request, "build_opener") as opener,
+        ):
+            opener.return_value.open.side_effect = serve
+            self.assertEqual(server.billing_snapshot(pool), {"records": {}, "plans": {}})
+            self.assertEqual(server.billing_request(pool, "GET", "/config"), replies[self.config])
+            self.assertEqual(seen, list(replies))
+            for forbidden in ("/v0/management/plugins", self.providers, self.clients, self.config):
+                with self.assertRaises(ValueError):
+                    server.billing_request(pool, "GET", forbidden)
+            self.assertEqual(seen, list(replies))
+
+    def test_disabled_fused_duplicate_or_incomplete_inventory_stops_before_billing(self):
+        from cpa_deck.managed import prices
+
+        for rows in (
+            [],
+            [self.entry] * 2,
+            [dict(self.entry, enabled=False)],
+            [dict(self.entry, fused=True)],
+            [dict(self.entry, effective_enabled=1)],
+            [None, self.entry],
+            None,
+        ):
+            status = dict(plugins_enabled=True, plugins=rows)
+            with (
+                self.subTest(rows=rows),
+                patch.object(server, "billing_request", return_value=status) as api,
+            ):
+                with self.assertRaises(RuntimeError):
+                    server.billing_snapshot({})
+                api.assert_called_once_with({}, "GET", self.inventory)
+                api.reset_mock()
+                self.assertFalse(prices.unpriced_guard(8317, "example", api))
+                api.assert_called_once_with(8317, "GET", self.inventory, "example")
+
+    def test_price_refresh_uses_a_caller_for_models_and_management_for_policy(self):
+        from cpa_deck.managed import prices
+
+        responses = {
+            self.billing + "/prices?include_custom=true": [],
+            self.clients: ["sample-client"],
+            "/v1/models": {"data": []},
+            self.inventory: dict(plugins_enabled=True, plugins=[self.entry]),
+            self.config: dict(allow_unpriced_models=False),
+        }
+        seen = []
+
+        def serve(port, method, path, credential):
+            self.assertEqual((port, method), (8317, "GET"))
+            self.assertEqual(credential, "sample-client" if path == "/v1/models" else "example")
+            seen.append(path)
+            return responses[path]
+
+        def sync():
+            return prices.sync_usd_prices(
+                8317, catalog_ok=True, requester=serve, read_credential=lambda _: "example"
+            )
+
+        sync()
+        self.assertTrue(prices.unpriced_guard(8317, "example", serve))
+        self.assertEqual(seen, list(responses))
+        for invalid in (
+            {"api-keys": ["old"]},
+            {"upstream": []},
+            [],
+            [""],
+            [False],
+            ["bad\r\nvalue"],
+        ):
+            responses[self.clients] = invalid
+            seen.clear()
+            with self.assertRaises(prices.RefreshError):
+                sync()
+            self.assertEqual(seen, [self.billing + "/prices?include_custom=true", self.clients])
+        for invalid in (None, [], {"allow_unpriced_models": 0}, {"config": responses[self.config]}):
+            responses[self.config] = invalid
+            self.assertFalse(prices.unpriced_guard(8317, "example", serve))
+        blocked = self.enterContext(
+            patch.object(prices.http.client, "HTTPConnection", side_effect=AssertionError)
+        )
+        for path in (self.providers, "/v0/management/api-keys", self.billing + "/config"):
+            with self.assertRaisesRegex(prices.RefreshError, "invalid_price_request_scope"):
+                prices.price_request(8317, "GET", path, "example")
+        blocked.assert_not_called()
+
+    def bridge(self, path, body, transport, authorized=True):
+        from email.message import Message
+        from io import BytesIO
+        from unittest.mock import Mock
+        from cpa_deck.managed import native_management as native
+
+        raw = b"" if body is None else json.dumps(body).encode()
+        handler = Mock(
+            path=path,
+            headers=Message(),
+            command="POST" if raw else "GET",
+            client_address=("127.0.0.1", 1234),
+            _native_portal=True,
+            rfile=BytesIO(raw),
+            wfile=BytesIO(),
+        )
+        handler.headers["Content-Length"] = str(len(raw))
+        handler.headers["X-Real-IP"] = "192.0.2.3"
+        handler.headers["Host"] = "deck.example.com"
+        handler.headers["X-Forwarded-Proto"] = "https"
+        handler.headers["Origin"] = "https://deck.example.com"
+        handler._native_context.return_value = dict(
+            peerId="demo", slug="spruce", managementUrl="https://deck.example.com/"
+        )
+        handler._can_admin_pool.side_effect = lambda slug: authorized and slug == "spruce"
+        handler._access_role.return_value = "pool-admin"
+        self.assertTrue(native.proxy_request(handler, "sample-management", transport=transport))
+        return json.loads(handler.wfile.getvalue())
+
+    def test_native_plugin_list_is_filtered_and_legacy_translation_is_exact(self):
+        from cpa_deck.managed import native_management as native
+
+        def serve(verb, path, *args):
+            self.assertEqual((verb, path), ("GET", self.inventory))
+            listing = [
+                dict(self.entry, management_routes=["hidden"], path="hidden"),
+                dict(id="hidden"),
+            ]
+            return 200, {}, json.dumps(dict(plugins_enabled=True, plugins=listing)).encode()
+
+        for path in ("/v0/management/plugins", self.inventory):
+            result = self.bridge(path, None, serve)
+            self.assertTrue(result["plugins_enabled"])
+            self.assertNotIn("hidden", json.dumps(result))
+        old = "/v0/management/auth-files/status"
+        self.assertEqual(native._v8_target("PATCH", old), "/v8/management/credentials/status")
+        self.assertEqual(native._v8_target("GET", old), old)
+        self.assertEqual(native._v8_target("GET", self.billing + "/config"), self.config)
+        self.assertEqual(native._v8_target("GET", self.billing + "/keys"), self.billing + "/keys")
+        self.assertEqual(
+            native._v8_target("GET", self.billing + "/config/unknown"),
+            self.billing + "/config/unknown",
+        )
+
+    def test_v8_quota_lookup_still_checks_local_oauth_and_filters_the_reply(self):
+        from cpa_deck.managed import native_management as native
+
+        index = secrets.token_hex(8)
+        row = dict(provider="codex", auth_index=index, account_type="oauth")
+        body = dict(
+            authIndex=index,
+            method="GET",
+            url=native._CODEX_USAGE,
+            header={
+                "Authorization": "Bearer $TOKEN$",
+                "Content-Type": "application/json",
+                "User-Agent": "codex-tui/1.0",
+            },
+        )
+        calls = []
+
+        def serve(method, path, raw, *args):
+            calls.append(path)
+            if method == "GET":
+                self.assertEqual(path, "/v8/management/credentials?auth_index=" + index)
+                return 200, {}, json.dumps(dict(files=[row])).encode()
+            self.assertEqual((method, path, json.loads(raw)), ("POST", self.call, body))
+            return 200, {}, b'{"status_code":200,"body":{"plan_type":"plus","private":true}}'
+
+        self.assertEqual(self.bridge(self.call, body, serve)["body"], {"plan_type": "plus"})
+        row["auth_index"] = "0011223344556677"
+        with self.assertRaises(native.NativeError):
+            self.bridge(self.call, body, serve)
+        self.assertEqual(calls.count(self.call), 1)
+
+    def test_balance_and_quota_keep_separate_pool_and_url_checks(self):
+        from cpa_deck.managed import native_management as native
+
+        self.enterContext(
+            patch.dict(
+                native._BALANCE_PATHS, {"billing.example.com": {"/user/balance"}}, clear=True
+            )
+        )
+        provider = dict(
+            auth_index=secrets.token_hex(8), **{"base-url": "https://billing.example.com"}
+        )
+        body = dict(
+            auth_index=provider["auth_index"],
+            method="GET",
+            url="https://billing.example.com/user/balance",
+            header={"Authorization": "Bearer $TOKEN$", "Accept": "application/json"},
+        )
+        seen = []
+
+        def serve(method, path, raw, *args):
+            seen.append(path)
+            if method == "GET":
+                self.assertEqual(path, self.providers)
+                return 200, {}, json.dumps({"openai-compatibility": [provider]}).encode()
+            self.assertEqual((method, path, json.loads(raw)), ("POST", self.call, body))
+            reply = {"data": {"available_balance": "1.25", "email": "hidden"}, "private": "hidden"}
+            return (
+                200,
+                {},
+                json.dumps(
+                    dict(status_code=200, body=json.dumps(reply), header={"X-ID": "hidden"})
+                ).encode(),
+            )
+
+        for route in (self.call, "/v0/management/api-call"):
+            seen.clear()
+            result = self.bridge(route, body, serve)
+            self.assertEqual(result["status_code"], 200)
+            self.assertEqual(json.loads(result["body"]), {"data": {"available_balance": "1.25"}})
+            self.assertNotIn("hidden", json.dumps(result))
+            self.assertEqual(seen, [self.providers, self.call])
+        seen.clear()
+        for invalid in (
+            dict(body, auth_index="other"),
+            dict(body, auth_index=""),
+            dict(body, authIndex="other"),
+            dict(body, url="https://other.example.com/user/balance"),
+            dict(body, method="POST"),
+            dict(body, url=body["url"] + "?q=1"),
+            dict(body, header={}),
+            dict(body, pool="ocean"),
+        ):
+            with self.assertRaises(native.NativeError):
+                self.bridge(self.call, invalid, serve)
+        for invalid in (
+            dict(provider, disabled=True),
+            {"base-url": "https://["},
+            {"base-url": "https://other.example.com"},
+        ):
+            with patch.dict(provider, invalid), self.assertRaises(native.NativeError):
+                self.bridge(self.call, body, serve)
+        self.assertNotIn(self.call, seen)
+        seen.clear()
+        with self.assertRaises(native.NativeError):
+            self.bridge(self.call, body, serve, authorized=False)
+        self.assertEqual(seen, [])

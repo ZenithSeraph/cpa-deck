@@ -15,6 +15,7 @@ from email.policy import default as email_policy
 from functools import partial
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+from ..cpa_api import BILLING, BILLING_CONFIG, PLUGINS
 from . import codex_quota_guard, peer_policy
 from . import native_panel_config as panel_config
 
@@ -205,6 +206,15 @@ _AUTH_FIELDS = frozenset(
     )
 )
 BILLING_BASE = "/plugins/cpa-key-billing"
+API_CALL = "/v8/management/requests/api-call"
+# These exact method/path pairs use the same CPA handlers and payloads.
+# Do not rewrite other legacy requests or any plugin-defined business paths.
+_V8_TARGETS = {
+    ("GET", "/v0/management/plugins"): PLUGINS,
+    ("GET", BILLING + "/config"): BILLING_CONFIG,
+    ("POST", "/v0/management/api-call"): API_CALL,
+    ("PATCH", "/v0/management/auth-files/status"): "/v8/management/credentials/status",
+}
 BILLING_UI_PATH = "/v0/resource/plugins/cpa-key-billing/ui"
 _BILLING_READS = frozenset(
     (
@@ -905,6 +915,7 @@ def _billing_provider_sources(groups):
                         ),
                         "key_preview": preview,
                         "disabled": group.get("disabled") is True
+                        or entry.get("disabled") is True
                         or any(
                             isinstance(model, str) and model.strip() == "*" for model in excluded
                         ),
@@ -995,28 +1006,27 @@ def guarded_billing_body(method, target, raw, *, key_source, provider_source):
             != {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
         ):
             _deny("Only the fixed provider balance read is delegated")
-        try:
-            parsed = urlsplit(data.get("url", ""))
-            safe_url = (
-                parsed.scheme == "https"
-                and parsed.port in (None, 443)
-                and not parsed.username
-                and not parsed.password
-                and not parsed.query
-                and not parsed.fragment
-                and parsed.path in _BALANCE_PATHS.get(parsed.hostname, set())
-            )
-        except (TypeError, ValueError):
-            safe_url = False
-        if not safe_url:
+        if not isinstance(data["auth_index"], str) or not data["auth_index"].strip():
+            _deny("Missing balance credential")
+        destinations = {
+            "https://" + host + port + route: host
+            for host, routes in _BALANCE_PATHS.items()
+            for route in routes
+            for port in ("", ":443")
+        }
+        url = data["url"]
+        if not isinstance(url, str) or url not in destinations:
             _deny("Unreviewed provider balance endpoint")
-        sources = _billing_provider_sources(provider_source())
-        if not any(
-            source["auth_index"] == data["auth_index"]
-            and not source["disabled"]
-            and urlsplit(source["base_url"]).hostname == parsed.hostname
-            for source in sources
-        ):
+        matches = [
+            source
+            for source in _billing_provider_sources(provider_source())
+            if source["auth_index"] == data["auth_index"]
+        ]
+        try:
+            host = urlsplit(matches[0]["base_url"]).hostname if len(matches) == 1 else None
+        except ValueError:
+            host = None
+        if host != destinations[url] or matches[0]["disabled"]:
             _deny("The balance credential is not from the current pool provider")
     elif path.endswith(BILLING_BASE + "/ai-providers/balance"):
         if set(data) != {"auth_index", "balance"} or not any(
@@ -1183,6 +1193,51 @@ def _quota_fields(value, fields):
     return result
 
 
+# Billing expects a JSON *string* in body. Do not relay third-party headers,
+# identity fields or raw error pages to a delegated administrator.
+_BALANCE_FIELDS = {
+    "balance": None,
+    "type": None,
+    "is_available": None,
+    "balance_infos": [
+        dict.fromkeys(("currency", "total_balance", "granted_balance", "topped_up_balance"))
+    ],
+    "data": dict.fromkeys(
+        (
+            "total_credits",
+            "total_usage",
+            "limit",
+            "limit_remaining",
+            "available_balance",
+            "cash_balance",
+            "voucher_balance",
+            "balance",
+            "totalBalance",
+            "chargeBalance",
+        )
+    ),
+}
+
+
+def _balance_result(raw):
+    try:
+        envelope = _parse_json(raw)
+        status = envelope["status_code"]
+        if type(status) is not int or not 200 <= status < 600:
+            raise ValueError
+        fields = {}
+        if status < 300:
+            payload = envelope["body"]
+            if isinstance(payload, str):
+                payload = _parse_json(payload.encode())
+            if not isinstance(payload, dict):
+                raise ValueError
+            fields = _quota_fields(payload, _BALANCE_FIELDS)
+        return {"status_code": status, "header": {}, "body": json.dumps(fields, allow_nan=False)}
+    except (NativeError, TypeError, KeyError, ValueError):
+        raise NativeError(502, "Invalid provider balance response") from None
+
+
 def _codex_quota_result(raw, kind):
     try:
         envelope = _parse_json(raw)
@@ -1228,7 +1283,13 @@ def _config_view(document, version):
     return _sanitize({key: document[key] for key in allowed if key in document})
 
 
+def _v8_target(method, target):
+    path, delimiter, query = target.partition("?")
+    return _V8_TARGETS.get((method, path), path) + delimiter + query
+
+
 def _forward(method, target, body, content_type, upstream_secret, headers, *, upstream_port):
+    target = _v8_target(method, target)
     send = partial(
         _exchange,
         method,
@@ -1239,10 +1300,7 @@ def _forward(method, target, body, content_type, upstream_secret, headers, *, up
         headers,
         upstream_port=upstream_port,
     )
-    if method == "PATCH" and urlsplit(target).path in (
-        "/v8/management/credentials/status",
-        "/v0/management/auth-files/status",
-    ):
+    if method == "PATCH" and urlsplit(target).path == "/v8/management/credentials/status":
         return codex_quota_guard.manual_status(upstream_port, body, send)
     return send()
 
@@ -1592,7 +1650,36 @@ def proxy_request(handler, upstream_secret, *, transport=None):
         transport = partial(_forward, upstream_port=handler._native_context()["port"])
     quota_kind = None
     uploads = []
-    if kind == "codex-quota":
+    if kind == "codex-quota" and len(raw) <= 4096:
+        # Billing and CPAMC share the v8 endpoint, with distinct credential fields.
+        data = _parse_json(raw)
+        if isinstance(data, dict) and "auth_index" in data:
+            kind = "billing-balance"
+    if kind == "billing-balance":
+        if len(raw) > 4096:
+            raise NativeError(413, "Balance query too large")
+
+        def providers():
+            status, _, groups = transport(
+                "GET",
+                "/v8/management/config/api-keys",
+                b"",
+                "application/json",
+                upstream_secret,
+                handler.headers,
+            )
+            if status != 200:
+                raise NativeError(503, "Current pool provider metadata unavailable")
+            return _parse_json(groups)
+
+        body = guarded_billing_body(
+            method,
+            API_CALL,
+            _validated_body(raw, kind, content_type, uploads),
+            key_source=None,
+            provider_source=providers,
+        )
+    elif kind == "codex-quota":
 
         def pool_credentials(index):
             target = "/v8/management/credentials?" + urlencode({"auth_index": index})
@@ -1617,11 +1704,15 @@ def proxy_request(handler, upstream_secret, *, transport=None):
     if kind == "upload" and content_type.split(";", 1)[0].lower() != "multipart/form-data":
         if not query.get("name"):
             raise NativeError(400, "Credential file name required")
-    target_version = "v0" if kind in ("billing", "billing-list") else version
-    upstream_suffix = "/config" if kind == "panel-view" else suffix
-    target_path = (
-        "/v0/management" if target_version == "v0" else "/v8/management"
-    ) + upstream_suffix
+    if kind == "billing":
+        target_path = "/v0/management" + suffix
+    elif kind == "billing-list":
+        target_path = PLUGINS
+    elif kind == "billing-balance":
+        target_path = API_CALL
+    else:
+        upstream_suffix = "/config" if kind == "panel-view" else suffix
+        target_path = _v8_target(method, "/" + version + "/management" + upstream_suffix)
     target = target_path + (
         "?" + urlencode([(k, v) for k, values in query.items() for v in values]) if query else ""
     )
@@ -1672,6 +1763,8 @@ def proxy_request(handler, upstream_secret, *, transport=None):
             and _missing_config_field(response_body)
         ):
             result = {"error": "not_found"}
+    elif kind == "billing-balance":
+        result = _balance_result(response_body)
     elif kind == "codex-quota":
         result = _codex_quota_result(response_body, quota_kind)
     elif kind == "panel-view":

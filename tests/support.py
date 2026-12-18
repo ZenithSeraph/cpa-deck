@@ -16,8 +16,13 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from cpa_deck.config import Config, Pool
 from cpa_deck.http import application
-from cpa_deck.native import KEYS, PLUGINS, BILLING, scope
+from cpa_deck.native import scope
 from cpa_deck.state import State, version
+
+# The fixture models CPA independently of the paths chosen by the client.
+KEYS = "/v8/management/config/access/api-keys"
+PLUGINS = "/v8/management/plugins"
+BILLING = "/v0/management/plugins/cpa-key-billing"
 
 OWNER = "owner@example.com"
 MEMBER = "member@example.com"
