@@ -1,5 +1,5 @@
 /* Navigation follows the pool list returned by the verified Access session. */
-const workspaceNames = {pools:'号池概览',usage:'用量统计',members:'成员与密钥',host:'服务器状态',registry:'号池管理',admins:'管理员权限'};
+const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限")};
 const legacyViews = {overview:'pools',history:'pools',operations:'pools'};
 let workspaceView = 'pools';
 let workspacePool = scopedPoolId || readPreference('opsPool', '');
@@ -22,14 +22,14 @@ function prepareAdmins() {
       const style = document.createElement('link');
       style.id = 'adminStyle';
       style.rel = 'stylesheet';
-      style.href = '/ops/admins.css?v=0.2.0';
+      style.href = '/ops/admins.css?v=0.3.0';
       document.head.append(style);
     }
-    adminBundle = import('/ops/admins.js?v=0.2.0').catch(() => {
+    adminBundle = import('/ops/admins.js?v=0.3.0').catch(() => {
       adminBundle = null;
       const status = document.getElementById(workspaceView === 'registry' ? 'registry-status' : 'page-message');
       status.dataset.error = 'true';
-      status.textContent = '管理页面加载失败，请重试。';
+      status.textContent = deckT("管理页面加载失败，请重试。");
     });
   }
   return adminBundle;
@@ -91,7 +91,7 @@ function refreshPoolLinks() {
       const url = new URL(links[name],location.origin);
       if (url.username || url.password || url.search ||
           (url.protocol !== 'https:' && !(deckOptions.demo && name === 'Public' && url.origin === location.origin))) continue;
-      node.href = url.href;
+      node.href = name === 'Public' ? deckLocale.link(url.href) : url.href;
       node.hidden = false;
       count++;
     }
@@ -110,12 +110,12 @@ function refreshPoolLinks() {
     for (const [id, path] of Object.entries(paths)) {
       const link = document.getElementById(id);
       link.hidden = !path;
-      if (path) link.href = path;
+      if (path) link.href = id === 'publicConsole' ? deckLocale.link(path) : path;
       else link.removeAttribute('href');
     }
     tools.hidden = !Object.values(paths).some(Boolean);
   }
-  document.querySelector('#officialTools small').textContent = poolDefinitions[slug].name + ' · 快捷入口';
+  document.querySelector('#officialTools small').textContent = poolDefinitions[slug].name + ` ${deckT("· 快捷入口")}`;
   poolSelect.value = slug;
   const filter = document.getElementById('peerPoolFilter');
   if (filter.dataset.lastPool !== slug) {
@@ -164,7 +164,7 @@ function workspaceApplyView() {
   }
   els.syncStatus.hidden = window.isAdminView() || workspaceView === 'members';
   document.getElementById('peerStatus').hidden = workspaceView !== 'members';
-  const label = '刷新' + workspaceNames[workspaceView];
+  const label = deckT("刷新{0}", workspaceNames[workspaceView]);
   els.refreshBtn.title = label;
   els.refreshBtn.setAttribute('aria-label',label);
   updateRefreshButton();
@@ -196,7 +196,7 @@ function setMenu(open) {
   rail.classList.toggle('is-open', open);
   menuToggle.setAttribute('aria-expanded', String(open));
   if (open) rail.querySelector('[aria-current="page"]')?.focus({preventScroll:true});
-  menuToggle.textContent = open ? '收起' : '菜单';
+  menuToggle.textContent = open ? deckT("收起") : deckT("菜单");
 }
 window.isAdminView = (view = workspaceView) => view === 'admins' || view === 'registry';
 window.workspaceUpdate = workspaceApplyView;
@@ -256,7 +256,7 @@ poolSelect.addEventListener('change', () => {
   const slug = poolSelect.value;
   if (!Object.hasOwn(poolDefinitions,slug) || modalMutationPending) return refreshPoolLinks();
   if (scopedAdmin && slug !== scopedPoolSlug) {
-    location.assign(`/ops/pools/${slug}/#${workspaceView}`);
+    location.assign(deckLocale.link(`/ops/pools/${slug}/#${workspaceView}`));
     return;
   }
   window.workspaceNavigate(workspaceView === 'host' || window.isAdminView() ? 'pools' : workspaceView, slug);

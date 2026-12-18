@@ -193,3 +193,27 @@ progress::-moz-progress-bar { background: #f4f4f4; }
   .weekly-group-heading strong { font-size:22px; }
   .weekly-groups { gap:18px; }
 }
+
+.deck-language {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0 9px; min-width: 44px; height: 40px; flex: none;
+  border: 1px solid #38383a; border-radius: 9px; background: transparent;
+  color: #dedee0; font: inherit; font-size: 14px; font-weight: 600;
+  line-height: 1; cursor: pointer; touch-action: manipulation;
+}
+.deck-language:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+@media (hover: hover) { .deck-language:hover { background: #222; color: #fff; } }
+@media (prefers-reduced-motion: no-preference) {
+  .deck-language { transition: background-color .14s ease, color .14s ease; }
+}
+@media (pointer: coarse) { .deck-language { height: 44px; } }
+.public-controls { display: flex; flex: none; align-items: center; gap: 6px; }
+:lang(en) .weekly-heading { flex-wrap: wrap; row-gap: 4px; }
+:lang(en) .page-heading { overflow-wrap: anywhere; }
+
+@media (max-width: 600px) {
+  html:lang(en) .update-status { flex-direction: column; }
+  html:lang(en) #updatedAt::before { display: none; }
+  html:lang(en) .topbar { align-items: flex-start; }
+  html:lang(en) .public-controls { margin-top: 20px; }
+}

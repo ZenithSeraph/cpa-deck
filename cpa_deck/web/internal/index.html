@@ -14,10 +14,10 @@
       cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(8000)
     }).catch(() => null);
   </script>
-  <link rel="stylesheet" href="./styles.css?v=0.2.0" />
-  <link rel="stylesheet" href="./workspace.css?v=0.2.0" />
-  <link rel="stylesheet" href="./fullname-forms.css?v=0.2.0" />
-  <link rel="stylesheet" href="./portal-workspace.css?v=0.2.0" />
+  <link rel="stylesheet" href="./styles.css?v=0.3.0" />
+  <link rel="stylesheet" href="./workspace.css?v=0.3.0" />
+  <link rel="stylesheet" href="./fullname-forms.css?v=0.3.0" />
+  <link rel="stylesheet" href="./portal-workspace.css?v=0.3.0" />
 </head>
 <body class="portal-console">
   <div class="shell">
@@ -62,6 +62,7 @@
       <div class="overview-heading"><div><p class="eyebrow">管理控制台</p><h1 id="overviewTitle" tabindex="-1">号池概览</h1></div><p class="sync-status" id="syncStatus" role="status">正在读取状态…</p><p class="sync-status" id="peerStatus" role="status" hidden></p></div>
       <div class="top-controls">
         <div class="top-actions">
+          <button type="button" class="deck-language" data-deck-language lang="en" aria-label="Switch to English" title="Switch to English">EN</button>
           <button class="btn" type="button" id="refreshBtn" aria-label="刷新号池概览" title="刷新号池概览" aria-busy="false">
             <svg width="16" height="16" class="control-icon" data-icon="refresh-cw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>
@@ -119,7 +120,7 @@
     </header>
     <details class="admin-help">
       <summary>如何更新 Cloudflare 登录名单</summary>
-      <p>在 Cloudflare Zero Trust 中找到管理域名对应的应用，检查<strong>本应用的 Access 规则</strong>。</p>
+      <p>在 Cloudflare Zero Trust 中找到管理域名对应的应用，检查<strong data-access-rule>本应用的 Access 规则</strong>。</p>
       <p>如果使用邮箱名单，在关联的允许策略或规则组中更新 <strong>Include → Emails</strong>。CPA Deck 不会自动同步这份名单。</p>
       <p>如使用其他登录策略，请同步检查相应的允许规则。撤销权限后还应撤销 Access 会话。</p>
     </details>
@@ -277,8 +278,8 @@
     </div>
   </div>
 
-  <script defer src="./app.js?v=0.2.0"></script>
-  <script defer src="./members.js?v=0.2.0"></script>
-  <script defer src="./workspace.js?v=0.2.0"></script>
+  <script defer src="./app.js?v=0.3.0"></script>
+  <script defer src="./members.js?v=0.3.0"></script>
+  <script defer src="./workspace.js?v=0.3.0"></script>
 </body>
 </html>

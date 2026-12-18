@@ -1,0 +1,183 @@
+# Managed mode
+
+[简体中文](MANAGED.md) · [Overview](../README.en.md) · [Standalone install](INSTALL_EN.md) · [Shared UI](COMPATIBILITY_EN.md)
+
+Use this profile for an existing multi-pool CPA, Billing and Keeper host that needs system-level integration. **The managed service runs as root.** Prefer the standalone profile for basic key management and usage. Both profiles use the same wheel and UI. They have separate settings and state. Keep one writer per pool. Additional capabilities start disabled.
+
+## 1. Check the host
+
+Start with at least one working pool. You need Linux with systemd, glibc, Python 3.11–3.14, Nginx and a dedicated admin hostname protected by Cloudflare Access. The example gateway needs HTTP/2, SSL, `auth_request`, `sub_filter` and `gzip_static`. Operators manage ingress restrictions, certificates, backups, log rotation and third-party components. Back up an existing installation before continuing.
+
+Review [examples/managed.toml](../examples/managed.toml). Set absolute paths under `[paths]`. Preserve the unit name in `site.unit` and existing ports and credentials.
+
+| Area | Requirements |
+| --- | --- |
+| Hostnames | Use separate `portal_host`, `api_host` and optional `public_host`. Leave the public hostname empty for a private installation. |
+| Access | Use the team's HTTPS root for `issuer` and the app's 64-character lowercase hex AUD for `audience`. Require a user identity with email. Protect every path on the portal hostname. |
+| `paths.config_root/<slug>/config.yaml` | CPA v8, `config-version: 8`, `server.host` set to `127.0.0.1`, `server.port` matching the registry and a nonempty `access.api-keys` list. |
+| `paths.data_root/<slug>/` | Accounts under `auths/`, ledger at `billing/key-billing-v1.db` and installed plugin at `plugins/cpa-key-billing.so`. |
+| `paths.keeper_root/cpa-usage-keeper-<port>/` | Running Keeper with `.env`, `data/app.db` and `compose.yaml`. The protected environment file provides `CPA_MANAGEMENT_KEY` and `LOGIN_PASSWORD`. Base path is `/cpa-usage-<port>`. |
+| Native panels | Provide a trusted, compatible `paths.native_root/<slug>/management.html` before enabling `native`. |
+| Permissions | Protect configuration, secrets, proofs, rosters, member files and operation data as root. Use `0600` files and `0700` private directories. Keep checked files and parents free of symlinks and group or world writes. Web server logs may keep their normal ownership. |
+
+Keep `paths.cpa_binary` pointing to the stable executable maintained by your updater. A version symlink is supported for that entry. `paths.jobs` is created when the first pool job is submitted. Set `site.interface` if monitoring a specific network interface.
+
+### Registry
+
+```json
+{
+  "version": 1,
+  "pools": [
+    {
+      "slug": "spruce",
+      "name": "SPRUCE",
+      "enabled": true,
+      "port": 8317,
+      "externalPort": 8787,
+      "containerPort": 8327,
+      "relayPort": 18317,
+      "billingIntroducedAt": "2024-01-01T00:00:00Z",
+      "summary": "Example pool"
+    }
+  ]
+}
+```
+
+Use a stable 2–20 character lowercase alphanumeric slug starting with a letter. Check the [reserved names](../cpa_deck/managed/pool_registry.py). The display name is its uppercase form. For CPA port P, reserve P+470, P+10 and P+10000 without collisions with any pool or Deck. New CPA ports default to 8400–8499. Use `site.new_port_first` and `site.new_port_last` to change the range. The decimal port string identifies historical budgets, operations and pause records. Never renumber or reuse it.
+
+## 2. Stage and check
+
+Verify the publisher, version, source archive, wheel and checksum list from the same release. Work in an empty, trusted directory. Stop on the first failure.
+
+```bash
+sha256sum --check SHA256SUMS
+tar -xzf cpa-deck-0.3.0.tar.gz
+cd cpa-deck-0.3.0
+python3 -m venv .venv
+.venv/bin/python -m pip download --only-binary=:all: --require-hashes \
+  -r requirements-managed.txt -d wheelhouse
+sudo bash deploy/stage.sh ../cpa_deck-0.3.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.3.0
+CONFIG=/etc/cpa-deck/managed.toml
+deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
+```
+
+This stages the managed environment only. Keep the standalone `activate.sh` separate. For a custom configuration path, update `CONFIG`, the unit's `ConditionPathExists` and `ExecStart`, and the compatibility pointer.
+
+**Fresh installation only** — Create the unused directories `/etc/cpa-deck` and `/var/lib/cpa-deck-managed` with restricted permissions. Install your configuration and registry as root with mode `0600`. Check all paths, ports and Access settings. Only initialize if the roster, both proof files, operation database and member files are absent.
+
+```bash
+read -r -p 'Access owner email: ' DECK_OWNER
+deck_managed init "$DECK_OWNER"
+unset DECK_OWNER
+deck_managed render-includes /etc/cpa-deck/new-private-includes
+```
+
+`init` creates the initial owner and two independent random proofs. `render-includes` creates two Nginx snippets in a new private directory. Install them at `proxy_include` and `portal_include` as root with mode `0600`. The snippets overwrite `X-Ops-Proxy-Proof` and `X-Ops-Portal-Proof` respectively. Never send them to clients or log headers or expanded Nginx configurations. Reuse all existing proof and identity files during upgrades.
+
+```bash
+deck_managed pools
+deck_managed check
+```
+
+Expect `Managed checks passed 0.3.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+
+## 3. Export pages and review the gateway
+
+Export [the matching UI](COMPATIBILITY_EN.md#export-the-dashboards) as a regular user. Omit `--public-origin` for a private site. Install `internal/` and `public/` under `paths.internal_root` and `paths.public_root`, respectively. Give the Web server read access. Keep configuration, secrets and source archives outside static roots.
+
+```bash
+.venv/bin/python tools/export_ui.py --output ./exported \
+  --public-origin https://usage.example.com --timezone Etc/UTC --timezone-label UTC
+deck_managed render-gateway /etc/cpa-deck/new-gateway
+```
+
+1. Review the new gateway directory for the API, portal and optional public site. The default bind is loopback. Only `gateway.wildcard=true` permits wildcard API and public listeners. Configure TLS, origin restrictions and the firewall before enabling it.
+2. Point the admin Tunnel at the Nginx portal on `127.0.0.1:18742` with a fixed portal Host and [Access policy](INSTALL_EN.md#2-prepare-cloudflare-access). Keep `127.0.0.1:18741` private to the gateway and approved local maintenance. Overwrite incoming proof and identity headers. Disable admin caching.
+3. Check `paths.cert_root/<host>/fullchain.pem`, `privkey.pem`, `acme_root`, optional `origin_policy`, both private proof includes and `gzip_config`. The latter must be a valid location snippet and can contain only comments if unused. `gateway.extra_api_routes` accepts [allowlisted routes](../cpa_deck/managed/settings.py).
+4. Compare with existing files before installing `gateway_api`, `gateway_portal` and `gateway_public`. Use `deck_managed verify-gateway` for an exact comparison. With `lifecycle` enabled the strict preflight also compares them. Keep lifecycle disabled for a different custom gateway. Run `sudo nginx -t` and reload Nginx only for an approved change.
+
+## 4. Start and verify
+
+These commands assume the default paths and an unused service name. Existing operators should use [the upgrade procedure](#upgrades-and-rollback).
+
+```bash
+deck_managed check
+sudo ln -sT "$VENV" /opt/cpa-deck/managed-current
+sudo install -m 0644 "$VENV/cpa-deck-managed.service" /etc/systemd/system/cpa-deck-managed.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now cpa-deck-managed.service
+sudo systemctl is-active cpa-deck-managed.service
+curl -fsS http://127.0.0.1:18741/healthz
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
+```
+
+Wait for the loopback service to become ready. Expect `ok=true` from health and HTTP 403 from the anonymous admin check. From outside, a signed-out browser must hit Access. Test a global administrator and a single-pool administrator. Check both languages, roles, directory, panel links, denied cross-pool access and the next request after revocation. Inspect the public fields as an anonymous visitor. Test writes only in an isolated pool first.
+
+## 5. Enable only the features you need
+
+Recheck and restart Deck after changes under `[features]`. Review the gateway and exported UI when changing hosts, public scope, native entry points or static roots.
+
+| Feature | Effect |
+| --- | --- |
+| `members`, `administrators` | Edit member profiles or administer grants. Only global admins can manage other admins. Keep exactly one active owner. Other admins cannot replace or disable the owner. |
+| `monitor`, `billing_sync` | Periodic collection and Billing membership synchronization. Sync writes to Billing and needs monitoring. Verify historical memberships and plans first. |
+| `keys`, `billing` | Issue and revoke native keys, manage budgets and concurrency. Keys require synchronization. Preserve existing plan IDs, windows and anchors. Manage complex shared plans in their original system. |
+| `native`, `native_write` | Protected same-origin CPAMC, Billing and Keeper routes. Writes also require `native`, `keys` and `billing`. Only supported routes are proxied. Check the exact panel versions. |
+| `host`, `actions` | Host metrics and predefined global-admin operations. Actions require host metrics. Check Docker, unit names and systemd first. |
+| `diagnostics` | Allow authorized operators to run live model checks using `site.diagnostic_model`. **These may incur charges.** |
+| `quota_refresh`, `quota_guard` | Scheduled and manual refresh plus pausing and resuming accounts on confirmed general windows. Guard requires refresh. Existing policies remain in place. Unconfigured pools default to protection when the feature is enabled. Only global admins can change the policy. |
+| `maintenance_checks` | Limited local health endpoints, described below. |
+| `prices` | Enable `deck_managed prices` with a trusted HTTPS `site.price_source`. Review pricing and unpriced model policy. Schedule updates separately. |
+| `lifecycle` | Create, enable or disable pools. Requires `host`, `prices` and private Docker network `site.bridge`. Can change services, Docker, Nginx and local data. Test recovery first. |
+
+Pool administrators may manage one or more assigned, enabled pools. The server checks each action and prevents an edit to a shared profile from affecting an unauthorized pool.
+
+**Lifecycle prerequisites** include a verified reference pool, trusted plugin and panel files, and a JSON-formatted Keeper `compose.yaml` with `services.keeper.image` pinned to an installed `sha256` image ID. Check Docker Compose, `systemd-run`, `socat`, Nginx, ports, private work paths and names `<slug>.service`, `<slug>-relay.service` and `cpa-usage-keeper-<port>`. New pools receive independent secrets. `gateway.disable_fast` and `filter_image_tools` set new-pool defaults. Existing per-pool settings are retained. Operations check registry versions, gateway changes and concurrent jobs. Applying a change can reload Nginx. Leave this off without a full test host.
+
+### Publication
+
+Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The latter also publishes future enabled pools. `models` exposes model names and usage, `weekly` exposes weekly quotas and `ranking` enables rankings. `aliases` can reveal personal information. Enable it only after reviewing the names and obtaining consent.
+
+`minimum` defaults to 3. It applies independently to the two ranking periods, each model and each plan's weekly samples. It does not suppress totals, pool names or enabled model summaries. Small populations can reveal individual behavior.
+
+## Maintenance interfaces
+
+Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe entry point](../deploy/compat/management_check.py) in the existing protected directory. Place `deck-runtime.json` alongside them, owned by root with mode `0600`. Use absolute paths, pointing `venv` at the real version directory.
+
+```json
+{
+  "venv": "/opt/cpa-deck/managed-releases/0.3.0",
+  "config": "/etc/cpa-deck/managed.toml"
+}
+```
+
+- `/usr/bin/python3 -B pool_registry.py [path]` prints active `slug port` pairs in registry order. Exports include `REGISTRY_PATH`, `load_registry`, `validate_registry`, `runtime_registry`, `active_pools`, `plan_change` and `registry_version`. System Python 3.11+ works without activating a virtual environment.
+- `/usr/bin/python3 -B management_check.py cpa|billing|keeper [slug]` runs the pinned probe. Confirm credentials before contacting management endpoints. Alternatively use `deck_managed pools` and `deck_managed probe cpa spruce`.
+- Direct loopback checks require the correct Host and private `X-Ops-Proxy-Proof` for `GET /ops-api/status?refresh=1`, `GET /ops-api/keys/limits?pool=8317` and `GET /ops-public-api/pools`. Use `site.maintenance_host`, defaulting to the public then API host. Do not send cookies, forwarding headers or browser identities. Health replies omit key lists.
+- `POST /_ops/reload-pools` is for local lifecycle tasks with loopback Host including port, the same proof and `X-Ops-Registry-Version`. Keep these internal routes off external gateways.
+
+## Upgrades and rollback
+
+1. Record the release, commit, wheel digest, unit, drop-ins, current link, asset hashes and compatibility pointer. Freeze new writes and scheduled writers. Wait for diagnostics, lifecycle operations and refreshes to finish. Retain independent host access.
+2. Privately back up configuration, both proofs, gateway files, registry, admins, members, credentials and operation records. Use a consistent online SQLite backup or a stopped-service snapshot. Preserve pending operations and automatic pauses. Include the verified wheel, dependencies, wrappers and pointer in recovery materials.
+3. Stage the new release as in step 2. Preserve the unit name and paths. Skip `init`. Test in isolation, then validate existing state with `check`, `pools`, `verify-gateway` and the matching UI. Resolve missing fields, dangling grants, owner problems, pending writes and gateway drift before switching.
+4. Stop the management unit and confirm the process exited. Switch both static directories and the compatibility pointer. For the default link on one filesystem, use the following commands. Run `systemctl daemon-reload` only for unit changes. Keep custom service isolation.
+5. Start Deck and repeat step 4's checks. Compare pool order, limits, quotas, pauses, denied anonymous access and role boundaries. Observe a complete refresh before reopening writes and maintenance. A routine Deck upgrade leaves CPA, Keeper, databases and the host running.
+
+```bash
+ACTIVE=/opt/cpa-deck/managed-current
+OLD=$(sudo readlink -e "$ACTIVE")
+printf 'Previous release %s\n' "$OLD"
+# Record the old target, stop the unit and check the new release first.
+sudo ln -sT "$VENV" "$ACTIVE.next" && sudo mv -T "$ACTIVE.next" "$ACTIVE"
+```
+
+If verification fails, restrict writes and stop the new service. Confirm the previous version reads current state. Restore the recorded target, unit, matching UI and pointer, then start and verify again. For a first migration restore the original launch command and files. Avoid overwriting newer data. A program rollback cannot undo accepted upstream changes.
+
+### Troubleshooting
+
+- Outstanding diagnostics or key writes block deployment checks. After a crash, `serve` can mark interrupted diagnostics while preserving unresolved writes for review in the affected pool. Reconcile CPA, Billing, membership and operation records before resuming.
+- For 403, check Access policy, AUD, clock, both proofs, Host, grants and configured features. Keep authentication enabled.
+- On upstream 401 or 403, verify credentials before restarting Deck. A 429 uses `Retry-After` or a 60-second fallback. Wait on overload responses. Avoid blind write retries.
+- Inspect startup status and local logs privately. For a gateway mismatch, compare freshly rendered output with the managed paths. Check listener scope, routes and options before replacing anything.

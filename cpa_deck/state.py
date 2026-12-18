@@ -225,6 +225,7 @@ class State:
                     memberId=mid,
                     alias="key-" + kid[:6],
                     fullname="未命名",
+                    generatedName=True,
                     version=1,
                     canEditMember=True,
                 ),

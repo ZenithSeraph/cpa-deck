@@ -30,9 +30,10 @@ TOP = {
 }
 PATHS = re.compile(
     r"(?:\.github/workflows/ci\.yml|cpa_deck/(?:managed/)?[a-z_]+\.py|"
+    r"cpa_deck/locales/(?:en\.json|language\.js)|"
     r"cpa_deck/web/(?:internal|public)/[a-z-]+\.(?:html|css|js)|"
     r"deploy/(?:compat/(?:pool_registry|management_check)\.py|cpa-deck-managed\.service|managed-stage\.sh|activate\.sh|stage\.sh|credential\.py|cpa-deck\.service|tunnel\.example\.yml)|"
-    r"docs/[A-Z_]+\.md|docs/images/(?:coffee|members|console(?:-mobile)?|usage(?:-mobile)?)\.png|"
+    r"docs/[A-Z_]+\.md|docs/images/(?:coffee|members|console(?:-mobile|-en)?|usage(?:-mobile|-en-mobile)?)\.png|"
     r"examples/(?:deck|managed)\.toml|(?:tests|tools)/[a-z0-9_]+\.py)"
 )
 DANGERS = [

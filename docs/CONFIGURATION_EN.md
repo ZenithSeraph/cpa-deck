@@ -1,0 +1,100 @@
+# Standalone configuration
+
+[简体中文](CONFIGURATION.md) · [First install](INSTALL_EN.md) · [Managed profile](MANAGED_EN.md)
+
+Begin with [examples/deck.toml](../examples/deck.toml). The standalone systemd service reads `/etc/cpa-deck/deck.toml`. Use absolute paths. Store credentials, configuration and state outside the release and source trees. The managed service uses a different file.
+
+## Site
+
+| `[site]` field | Meaning |
+| --- | --- |
+| `admin_host` | Required lowercase DNS name. The only Host allowed on admin routes. |
+| `public_host` | Optional, distinct hostname for read-only anonymous routes. |
+| `team` | Short Access team name, such as `example-team`. The signing keys come from the team's `cloudflareaccess.com` hostname. |
+| `audience` | The 64 lowercase hexadecimal characters of the single admin application's AUD. |
+| `state` | Private directory owned by the service user, mode `0700`. Keep `/var/lib/cpa-deck` for the supplied unit. |
+| `port` | IPv4 loopback port, default `8740`. Update the ingress when changing it. |
+
+## Pool settings
+
+Add one `[[pools]]` table per pool. Configure 1–32 pools with at least one enabled. Use distinct ports from 1024 to 65535 and separate credentials, databases, IDs and links for each pool.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Required. Start with a lowercase letter. Use lowercase letters, digits and hyphens, up to 36 characters. Grants, profiles, operations and the default billing namespace depend on this stable identifier. |
+| `name` | Required admin display name, up to 48 characters. |
+| `port` | Required local CPA management port. Compatibility APIs use its decimal string as the pool number. |
+| `management_file` | Required file holding the existing plaintext management secret. |
+| `enabled` | Initial state at registration, default true. Subsequent state changes in Deck take precedence. |
+| `api_url` | Optional HTTPS API base shown with a newly issued key. The path must end in `/v1`. Omit user information, query and fragment. |
+| `keys_write` | Default false. Grants eligible admins permission to issue and revoke native keys. Editing a Deck member profile works independently. |
+| `billing` | Default false. Read plans and concurrency from the pool's CPA Key Billing plugin. |
+| `billing_write` | Default false, requires `billing`. Set a per-key budget of USD 0.01–1,000,000 with up to two decimals or an integer concurrency limit from 0 to 10,000. Key changes synchronize the confirmed nonempty key set and check retained policies. |
+| `billing_namespace` | Optional legacy namespace, for example `"8317"`. Defaults to `id`. Deck edits matching exclusive plans only and leaves other plans in place. |
+| `ledger` | Optional read-only Billing SQLite path. Usage reads work independently of plugin write permissions. |
+| `history_start`, `retention_days` | Set together with `ledger`. Use an RFC 3339 timestamp with offset and 1–3650 days. These describe coverage without deleting data. Omit both when coverage is unknown. |
+| `keeper_port`, `keeper_file`, `keeper_db` | Set all three to read the local Usage Keeper cache with an existing password file and a read-only SQLite database. Standalone mode does not request upstream refreshes. |
+
+**Disabling a pool** hides it and blocks access through Deck. Existing CPA clients, panels and plugins continue running. Grants resume when you enable it again. To retire a pool permanently, revoke its grants, reconcile pending changes and then remove its configuration. Do not reuse the ID.
+
+## Existing credentials
+
+Prefer separate random credentials. By default each file holds a single line with 16–4096 visible ASCII characters, no spaces and at least eight distinct characters. Use `sudo python3 -I deploy/credential.py spruce.keeper` to create a Keeper password file. The helper refuses to overwrite an existing file.
+
+Only when connecting a legacy service that cannot meet those rules, set `legacy_credentials = true` in its own pool table. This accepts a nonempty single line of printable ASCII up to 4096 bytes. It leaves upstream passwords, Access, file permission checks and role checks unchanged. Turn it off after rotation.
+
+## Native panels
+
+Add any subset of these links inside the matching pool before starting the next pool.
+
+```toml
+[pools.links]
+CPAMC = "https://panel.example.com/management.html"
+Billing = "https://panel.example.com/management.html#/plugin-pages/cpa-key-billing/0"
+Keeper = "https://keeper.example.com/"
+```
+
+Use HTTPS DNS addresses and simple paths. Credentials, queries, path traversal and arbitrary fragments are rejected. The Billing plugin route shown above is the allowed fragment. Each destination must enforce its own login and pool permissions. When revoking access, also check the panel sessions and Access policy.
+
+## Public usage
+
+Public access starts disabled. Configure `public_host = "usage.example.com"` under `[site]` and choose which pools to publish. Put the following in a pool table **before** `[pools.links]`.
+
+```toml
+ledger = "/var/lib/example-billing/ledger.db"
+public_slug = "demo"
+public_name = "Example"
+public_models = ["example-lite", "example-pro"]
+public_quota = false
+public_ranking = false
+```
+
+- Set both `public_slug` and `public_name`. The slug follows the pool ID rules and may differ from it. Provide a ledger or explicitly enable weekly quotas with Keeper.
+- A configured ledger publishes aggregate history across all models, including request and failure counts, tokens and billed amounts. `public_models` controls the named breakdowns. It cannot exclude a model from the totals.
+- `public_quota = true` publishes weekly averages and sample counts by subscription with at least three valid samples per group. Supported windows must still be current, with cache entries from the last hour.
+- `public_ranking = true` combines keys for each known Deck member and requires three active members per time window and per model. Ranks use temporary numbers. Unmatched historical records only affect totals. Several unrelated keys can still belong to one person. Small groups and changes over time may reveal usage patterns.
+- Member profiles, account identities, key identifiers, panel links and private diagnostics stay out of the public projection. Keep publication off if the remaining information is sensitive.
+
+Open `https://usage.example.com/demo/?lang=en` using your hostname. Visitors read periodic snapshots without starting upstream queries. Expect 503 until the first snapshot or when it is older than 120 seconds. Check that both `/ops/` and `/ops-access` return 404 on the public host.
+
+## Read-only databases
+
+Grant only directory traversal and read access to necessary files. For WAL databases, check the existing `-wal` and `-shm` files and review permissions after rotation. Avoid copying an active main file alone. If stable read access is impractical, use a restricted, consistent SQLite backup with a defined refresh interval. Assess the other sensitive columns in a Keeper database before granting file access.
+
+## Apply changes
+
+Back up working configuration and secrets first. Close affected ingress routes before changing hosts, policies or publication. Run each command only if the previous step succeeded.
+
+```bash
+sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck check
+sudo systemctl restart cpa-deck
+sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
+```
+
+systemd may report active before the socket accepts connections. If needed, confirm process status, wait briefly and rerun the local `verify`. Configure Cloudflare separately.
+
+## Upstream recovery
+
+A 429 triggers a temporary delay of about 60 seconds. A 401 or 403 stops further attempts by that client for the lifetime of the Deck process. Check credentials, lockout policy and remaining attempts before restarting Deck. Never loop over `probe`.
+
+CPA v8 writes require a strong ETag. Refresh after a version conflict. Avoid concurrent edits through multiple panels because CPA and Billing have separate transactions. If a write needs review, follow the [reconciliation steps](UPGRADE_EN.md#unconfirmed-operations) before retrying.

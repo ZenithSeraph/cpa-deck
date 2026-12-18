@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.3.0
+
+- 管理、选池和公开用量页可切换简体中文和 English。首次使用默认中文，支持 `?lang=en` 与 `?lang=zh`，每个站点独立记忆。公开页切换时保留当前快照和筛选。
+- 增加 [英文安装与配置指引](docs/INSTALL_EN.md)、英文截图和双语浏览器测试。用户数据、服务配置、第三方面板不自动翻译。
+- 沿用 0.2.0 的依赖、权限、数据库与 17 个前端文件名。托管模式升级时请同时替换服务和同版导出的页面。见 [升级说明](docs/UPGRADE.md)。
+
+**English** — Switch between English and Simplified Chinese in the console, pool picker and public usage dashboard. Language settings stay local to each site. The public page retains the active model and period. [Upgrade](docs/UPGRADE_EN.md) with the existing settings and data. Managed installations should deploy the matching exported assets with the wheel.
+
 ## 0.2.0
 
 - 同一安装包新增可选 [托管模式](docs/MANAGED.md)，支持按池代理原生面板、主机状态、服务维护、诊断、额度保护和池生命周期。特权能力默认关闭。

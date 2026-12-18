@@ -235,6 +235,30 @@ class AccessTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_language_stays_within_the_authorized_redirect(self):
+        for user, prefix in [
+            ("owner", "/ops/"),
+            ("multi", "/ops/pools/"),
+            ("single", "/ops/pools/spruce/"),
+        ]:
+            for query in [
+                "lang=en",
+                "lang=zh",
+                "lang=fr",
+                "lang=en&pool=ocean",
+                "lang=%2F",
+                "lang=zh&lang=en",
+            ]:
+                status, headers = self.request("/portal-entry?" + query, self.headers(user))
+                self.assertEqual(status, 302)
+                self.assertEqual(
+                    headers["Location"],
+                    prefix + ("?" + query if query in ("lang=en", "lang=zh") else ""),
+                )
+        viewer = self.headers("viewer")
+        self.assertEqual(self.request("/portal-entry", viewer)[0], 401)
+        self.assertEqual(self.request("/portal-entry?lang=en", viewer)[0], 401)
+
     def test_user_policy_and_immediate_revocation(self):
         for name, grants in [
             ("owner", ["spruce", "ocean"]),

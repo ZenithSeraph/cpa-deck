@@ -6659,7 +6659,7 @@ class Handler(RequestBoundary, LegacyHandler):
         self._native_portal = False
         self._response_scope = None
 
-    def _portal_dispatch(self, path):
+    def _portal_dispatch(self, path, query=""):
         if path not in ("/portal-entry", "/portal-authorize"):
             return False
         peer = self._principal()
@@ -6688,6 +6688,8 @@ class Handler(RequestBoundary, LegacyHandler):
             location = "/ops/" if peer["globalAdmin"] else "/ops/pools/"
             if not peer["globalAdmin"] and len(pools) == 1:
                 location += pools[0]["slug"] + "/"
+            if query in ("lang=en", "lang=zh"):
+                location += "?" + query
             self.send_response(302)
             self.send_header("Location", location)
             self.send_header("Cache-Control", "no-store")
@@ -7218,7 +7220,7 @@ class Handler(RequestBoundary, LegacyHandler):
         if self._native_management():
             return
         parsed = urlparse(self.path)
-        if self._keeper_page(parsed) or self._portal_dispatch(parsed.path):
+        if self._keeper_page(parsed) or self._portal_dispatch(parsed.path, parsed.query):
             return
         if parsed.path == "/ops-api/pools":
             self._portal_pools()

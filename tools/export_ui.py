@@ -4,9 +4,12 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+import sys
 from zoneinfo import ZoneInfo
 
-SOURCE = Path(__file__).resolve().parents[1] / "cpa_deck" / "web"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cpa_deck.assets import asset_bytes  # noqa: E402
+
 INTERNAL = (
     "admins.css admins.html admins.js app.js fullname-forms.css index.html members.js "
     "pool-select.html pool-select.js portal-native-scope.js portal-workspace.css "
@@ -36,16 +39,23 @@ def export(output, public_origin="", timezone="", timezone_label="", access_grou
     for area, names in (("internal", INTERNAL), ("public", PUBLIC)):
         for name in names:
             path = Path(area) / name
-            text = (SOURCE / path).read_text(encoding="utf-8")
+            text = asset_bytes(area, name).decode("utf-8")
             text = text.replace(
                 'name="deck-zone" content=""', f'name="deck-zone" content="{timezone}"'
             )
             text = text.replace(
                 'name="deck-public" content=""', f'name="deck-public" content="{public_origin}"'
             )
-            text = text.replace("浏览器本地时间", timezone_label or timezone or "浏览器本地时间")
-            if access_group:
-                text = text.replace("本应用的 Access 规则", access_group)
+            if name == "index.html":
+                text = text.replace(
+                    'data-timezone-footer=""',
+                    f'data-timezone-footer="{timezone_label or timezone}"',
+                )
+                if access_group:
+                    text = text.replace(
+                        "<strong data-access-rule>本应用的 Access 规则</strong>",
+                        f"<strong data-access-rule data-custom-label>{access_group}</strong>",
+                    )
             payload[path] = text
     digest = hashlib.sha256("".join(payload.values()).encode()).hexdigest()[:16]
     for path, text in payload.items():

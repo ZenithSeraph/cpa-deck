@@ -1,6 +1,8 @@
 # 安全说明
 
-使用最新已发布版本和受支持的上游组件。当前维护线为 0.2.x。发现可疑行为时，先限制入口和写操作，保留必要的本地审计信息。
+[English](#security)
+
+使用最新已发布版本和受支持的上游组件。当前维护线为 0.3.x。发现可疑行为时，先限制入口和写操作，保留必要的本地审计信息。
 
 ## 报告安全问题
 
@@ -32,3 +34,30 @@
 ## 发布
 
 只从审核过的标签或正式附件安装，核对 SHA-256 与依赖锁定文件。CI 仅运行测试与构建，不持有部署凭据。社区 PR、自动生成的构建产物和演示服务不能直接接入生产。源码审计和自动化测试均有覆盖边界，不能保证没有漏洞。
+
+## Security
+
+Use the latest reviewed release on the 0.3.x line. If something looks wrong, restrict ingress and writes and preserve the minimum necessary private audit evidence.
+
+**Report privately.** Use **Security → Report a vulnerability** on the repository if available. Otherwise open an issue asking for a private channel without disclosing exploit details. Include affected versions, prerequisites, impact and a minimal fictional reproduction. Omit real hostnames, email addresses, keys, tokens, data files, logs and identifying screenshots.
+
+### Identity and permissions
+
+Deck verifies the Cloudflare Access assertion using the configured team's signing keys over HTTPS. It checks the signature and key ID, issuer, audience, time bounds, token type and user identity. Forwarded email headers, a cookie alone and local passwords cannot grant access. Protect every admin route and asset, fix the origin Host header and disable shared caching. Close any direct path around Access.
+
+Grant the smallest necessary pool scope. In standalone, initialize one owner on an empty database. In managed mode the owner is protected, but other global admins can grant global access when administrator management is enabled. Revoke Deck grants first, then review Access, native panels and client keys. Open pages or in-flight requests may retain previously authorized data. Keep public statistics minimal. Even anonymous totals can reveal activity.
+
+### Data handling
+
+- Separate the runtime account, secrets, state, source and backups. Keep the standalone user away from sudo, container sockets and host service controls. A read-only UI cannot reduce the underlying management secret's privileges.
+- Use restricted files for credentials. Avoid leaking them in URLs, shell history, logs, screenshots or clipboard capture. Audit extensions on admin devices.
+- Newly issued keys appear once. Standalone state excludes plaintext keys. Upstream files and backups may contain secrets. Deck stores member and permission records. Browsers can retain request details for retries. Language selection stores a site preference and uses local translations.
+- Keep backups private and include any custom credential paths. Resolve [unconfirmed operations](docs/UPGRADE_EN.md#unconfirmed-operations) against upstream state before resuming writes. Stop on authentication failures and investigate before retrying.
+
+### Managed hosts
+
+[Managed mode](docs/MANAGED_EN.md) runs as root, even when writes are disabled. Restrict the runtime, every parent directory, assets, dependencies and native panels. The trusted gateway must overwrite incoming proof headers. Admin requests require Access and independent proofs. Keep maintenance routes on loopback. Native scripts have same-origin privileges, so verify and pin their versions. Use a single writer. Preserve interrupted jobs and unresolved writes for review.
+
+### Releases
+
+Verify the source, version, digests and dependency locks. CI tests and builds without deployment credentials. Review contributions and test isolated artifacts before deployment. Audits and tests have limited coverage.

@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager
 from functools import lru_cache
 import hashlib
 import base64
-from pathlib import Path
 import re
 from threading import Thread
 
@@ -13,13 +12,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response, RedirectResponse
 from starlette.routing import Route
 
+from .assets import asset_bytes
 from .auth import Access, parse
 from . import __version__
 from .config import check
 from .service import Service
 from .state import Problem
 
-WEB = Path(__file__).parent / "web"
 UI = "2.0.0-portal"
 NAME = r"[a-z][a-z0-9-]{0,35}"
 ASSETS = {
@@ -67,7 +66,7 @@ def error(problem):
 @lru_cache(maxsize=24)
 def asset(kind, name):
     # Both arguments must come from static allowlists.
-    data = (WEB / kind / name).read_bytes()
+    data = asset_bytes(kind, name)
     media = {"css": "text/css", "html": "text/html", "js": "text/javascript"}[name.split(".")[-1]]
     return data, media
 
@@ -141,11 +140,13 @@ def admin_read(path, service, actor, params):
     if path == "/ops-access":
         return answer(service.read(actor, None, "access", params))
     owner, allowed = service.authorized(actor)
+    language = params.get("lang")
+    suffix = "?lang=" + language if language in ("en", "zh") else ""
     if path in ("/", "/ops"):
-        return RedirectResponse("/ops/" if owner else "/ops/pools/", 303)
+        return RedirectResponse(("/ops/" if owner else "/ops/pools/") + suffix, 303)
     if path in ("/ops/", "/ops/index.html"):
         if not owner:
-            return RedirectResponse("/ops/pools/", 303)
+            return RedirectResponse("/ops/pools/" + suffix, 303)
         return page("internal", "index.html")
     if path == "/ops/pools/":
         return page("internal", "pool-select.html")

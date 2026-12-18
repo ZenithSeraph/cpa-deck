@@ -1,0 +1,70 @@
+# Compatibility and shared dashboards
+
+[简体中文](COMPATIBILITY.md) · [Standalone](INSTALL_EN.md) · [Managed](MANAGED_EN.md) · [Upgrades](UPGRADE_EN.md)
+
+## Supported integrations
+
+| Component | Integration and reference versions |
+| --- | --- |
+| Deck 0.3.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
+| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
+| [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
+| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under `/v0/management/plugins`. Optional read-only access to SQLite `request_events`. |
+| [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | Reference version 2.2.3. Login, cache and logout, using active Codex OAuth identities from `usage_identities`. Password login only. Interactive second factors for Keeper are unsupported. |
+| Browser | Modern Chromium at desktop and mobile viewport sizes. Physical phones and Safari require separate testing. |
+
+The minimal deployment needs a CPA management endpoint and Cloudflare Access. Bind to loopback and keep one writer. Deck changes keys through the native CPA API. It does not forward model traffic. Revocation might leave existing connections running.
+
+## Statistics and quotas
+
+- The ledger supplies currency, recorded cost and pricing source. The 24-hour and 72-hour intervals include their start and exclude the sampling instant, using nanosecond timestamps. Partial cost records are flagged. Unknown costs remain distinct from zero.
+- Group by `billing_model` with `upstream_model` as fallback. Missing tables or columns, timeouts, invalid records and grouping limits may make data unavailable. Configured history and retention indicate coverage but cannot prove uninterrupted collection.
+- General quota windows follow the cached plan and [shared usage rules](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits). Pro variants and Business Premium show the weekly general window. Plus and Business Standard can show both five-hour and weekly windows. A generic Business label alone does not identify Premium. Separate feature windows remain distinct. Deck groups accounts by plan and reports the available sample count.
+- Billing defines the budget window. A 30-day period is a fixed interval. Use the native plugin for complex or shared limits. A change to the amount in an existing window retains its ID and anchor. A concurrency limit of zero removes the cap.
+- Times use the browser's zone by default. Changing the display zone or language leaves the underlying time intervals unchanged.
+
+## Export the dashboards
+
+Standalone already serves the assembled assets. For an existing compatible backend or managed host, run the exporter from the matching release with Python 3.11+. A named time zone needs IANA time zone data. Windows users can install `tzdata` in the project environment if necessary.
+
+```bash
+python3 tools/export_ui.py --output ./exported \
+  --public-origin https://usage.example.com \
+  --timezone Etc/UTC --timezone-label UTC \
+  --access-group "Example Team"
+```
+
+`--public-origin` supplies the bare HTTPS public origin for links and previews. `--timezone` accepts an IANA zone. `--timezone-label` and `--access-group` only change display text. They cannot change Access policy. Keep credentials out of the arguments.
+
+Expect 14 files in `internal/` and three in `public/`. Asset version parameters derive from the combined content. The exporter prints each SHA-256 digest with its relative path. The same commit and settings produce the same export. Keep deployments with real settings private.
+
+Deploy both complete directories together. Retain the previous pair. Protect admin pages, assets, APIs and native proxy paths at both ingress and origin. Never expose the internal tree anonymously.
+
+[Asset assembly](../cpa_deck/assets.py) combines each entry point with a local language runtime and its phrases. The public entry uses common and visitor text only. An explicit `?lang=en` or `?lang=zh` takes precedence over `cpa-deck-language` in same-origin browser storage. The default is Simplified Chinese. No translation service or extra route is needed.
+
+## API contract
+
+The application version and `2.0.0-portal` UI revision are independent. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/metrics.py) and [synthetic fixtures](../cpa_deck/demo.py).
+
+| Route | Contract |
+| --- | --- |
+| `/ops/`, `/ops/pools/`, `/ops/pools/<slug>/` | Global dashboard, authorized pool selector and scoped dashboard. |
+| `GET /ops-access` | `role`, `sessionActor`, `accessMode`, `pools[]`, `canManagePools`. Each pool has a string ID, slug, name and role. |
+| `/ops-api/` and `/ops-pool-api/<slug>/` | Global and scoped API prefixes. The server verifies the active grant and target on every request. |
+| `GET status?compact=1` and `GET operations` | Authorized `cliproxyStacks`, sampling time and events. Scoped responses also identify `scope.pool`. |
+| `GET keys?pool=…` and `GET keys/limits?pool=…` | Authorized member and key identifiers, versions, budgets and concurrency. |
+| `POST members/update`, `keys/create`, `keys/delete`, `keys/limits` | Use request IDs and current versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
+| `GET/POST admins` and `GET/POST pools` | Global prefix only. Standalone supports delegated roles and previewing a change to an existing pool before applying it. |
+| `/<slug>/` and `/ops-public-api/<slug>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack. Optional `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
+
+Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits` and `writable`. Compatible older backends may omit capabilities. Managed features can add host metrics, events, pricing, protection, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
+
+`portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
+
+## Verification boundaries
+
+The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
+
+Earlier system tests on an isolated Debian 13 x86-64 host with Python 3.13 covered standalone installation, retries, initial failure recovery, upgrades from 0.1.0, rollback, restarts and a cold boot. Managed checks covered separate installation, preflight, compatibility scripts, startup and interrupted diagnostics. A full host cold boot was not repeated for 0.3.0.
+
+Previous component checks covered an empty ledger, disposable keys, synchronization, concurrency, budgets and Keeper cache access. Usage samples, plan combinations, signing keys and credentials used by automated tests are synthetic. Verify your own Access policy, tunnel and panel login. Paid inference, provider enforcement, other architectures and third-party versions require separate validation.

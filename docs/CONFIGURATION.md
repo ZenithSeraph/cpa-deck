@@ -1,5 +1,7 @@
 # 配置参考
 
+[English](CONFIGURATION_EN.md) · [中文首页](../README.md)
+
 本页适用于独立模式。托管模式有独立的 [配置和权限说明](MANAGED.md)，两种配置文件不可混用。
 
 从 [examples/deck.toml](../examples/deck.toml) 开始。正式服务默认读取 `/etc/cpa-deck/deck.toml`。所有路径使用绝对路径，配置、密码和状态文件都放在发布目录之外。不要将实际配置提交到 Git。

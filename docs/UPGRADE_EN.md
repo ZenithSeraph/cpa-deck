@@ -1,0 +1,101 @@
+# Upgrade, rollback and recovery
+
+[简体中文](UPGRADE.md) · [First install](INSTALL_EN.md) · [Managed upgrades](MANAGED_EN.md#upgrades-and-rollback)
+
+## Choose the right procedure
+
+**Standalone 0.1.0 and 0.2.0 can upgrade directly to 0.3.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+
+**Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
+
+### Bilingual upgrade from 0.2.0
+
+The dependencies, 17 asset names and gateway paths stay the same. Standalone serves the translated scripts from the wheel. For managed installations, deploy the same release's wheel and both exported directories together. Restore them together on rollback. The raw `web` sources require assembly by the exporter.
+
+Check the usual roles, then open `/ops/pools/?lang=en`. In a published pool, switch the period, model and language. Verify that unauthorized pools stay inaccessible and native panel authentication still works. Use `?lang=zh` to switch back to Chinese on that origin.
+
+### Connecting an existing CPA
+
+Preserve the endpoint, port, client keys and plugin data. Deck does not import sign-in sessions or administrator records from another console. Review Access policy and grants. Existing keys appear with short identifiers. Fill in profiles manually and choose an existing member when issuing another key. Matching display names never merge members automatically.
+
+For an existing `ops-key-<namespace>-<scope>` plan, set `billing_namespace` to its known namespace, for example `"8317"`. Check the plan, window and spending in read-only mode first. An amount change within a period preserves its window ID and anchor. Check reset behavior before changing periods or detaching a plan. External and shared budgets stay under the original manager. Separate per-key concurrency remains editable. Stop other writers and resolve outstanding changes first.
+
+## Before upgrading standalone
+
+Read the changelog. Record the active path, version, settings and dependencies. Check that authorized sign-in works and the origin rejects anonymous traffic. Pause writes during a maintenance window. Back up CPA, Billing and Keeper separately. Check for pending operations.
+
+Use a trusted shell. Keep the resulting configuration and state backups private. Check every command's exit status before continuing.
+
+```bash
+ROOT=/opt/cpa-deck
+OLD=$(sudo -u cpa-deck "$ROOT/current/bin/cpa-deck" --version)
+printf 'Current release %s\n' "$OLD"
+sudo readlink -e "$ROOT/current"
+sudo -u cpa-deck "$ROOT/current/bin/cpa-deck" verify
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+SAVE="/var/backups/cpa-deck/before-$STAMP"
+sudo mkdir -m 0700 "$SAVE"
+sudo cp -a /etc/cpa-deck "$SAVE/config"
+sudo -u cpa-deck "$ROOT/current/bin/cpa-deck" backup \
+  --output "/var/lib/cpa-deck/before-$STAMP.sqlite3"
+sudo install -m 0600 "/var/lib/cpa-deck/before-$STAMP.sqlite3" "$SAVE/deck.sqlite3"
+```
+
+The online SQLite backup includes an integrity check. Keep both copies according to your retention policy. Also back up custom credential locations, systemd drop-ins and ingress settings.
+
+## Switch releases
+
+Download the named source bundle, wheel and `SHA256SUMS` from one verified release into an empty directory. Stay in the same Bash session. Enter the numeric version without a leading v.
+
+```bash
+read -r -p "Release version (X.Y.Z): " NEW
+sha256sum --check SHA256SUMS
+tar -xzf "cpa-deck-$NEW.tar.gz"
+cd "cpa-deck-$NEW"
+python3 -m venv .venv
+.venv/bin/python -m pip download --only-binary=:all: --require-hashes \
+  -r requirements-linux.txt -d wheelhouse
+sudo bash deploy/stage.sh "../cpa_deck-$NEW-py3-none-any.whl" wheelhouse
+sudo -u cpa-deck "/opt/cpa-deck/releases/$NEW/bin/cpa-deck" check
+sudo bash deploy/activate.sh "$NEW"
+sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
+```
+
+**Do not rerun init.** Staging leaves the active release and configuration in place. The activator takes a lock, checks the unit and state, stops the old service and saves its target, settings and state under `/var/backups/cpa-deck/`. It switches the link and unit, then checks systemd and the unauthenticated response. On failure it attempts to restore the old target. Inspect the actual link, exit status and `verify` result.
+
+Before reopening writes, review authorized and unauthorized views, membership, usage, limits and public data. Use a disposable pool for any write checks. Record both versions, the commit, artifact digests and results.
+
+## Roll back a compatible release
+
+Ensure the old release can read the current configuration and database. Restore the recorded value of `OLD` if using a new terminal.
+
+```bash
+sudo -u cpa-deck "/opt/cpa-deck/releases/$OLD/bin/cpa-deck" check
+sudo bash deploy/activate.sh "$OLD"
+sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
+```
+
+A normal rollback keeps current state, including later revocations. Upstream writes remain in effect. Restoring an old database may reinstate revoked access.
+
+## Recover from a failure
+
+- **Interrupted staging** — Confirm the installer has stopped. Rerun the same staging command. An inactive `.incomplete` directory is retained under a hidden name. An already complete version can proceed to validation.
+- **First activation failed** — The activator attempts to stop the new service and remove only links and units it just created that still match. It keeps state, settings and the release. Check logs and port conflicts before retrying activation.
+- **Upgrade interrupted** — Check the backup's `previous` entry, active link, unit contents, status and old version verification. If they disagree, close ingress and writes, preserve current state and reconcile the files before restoring the prior version.
+- **Damaged or incompatible database** — Stop the unit and preserve the database with its WAL files. Run `PRAGMA integrity_check` on a backup copy. Review the version, backup time, grants, newer changes and upstream records. If a data rollback is justified, restore matching files to an empty private directory with correct ownership, directory mode `0700` and database mode `0600`. Recheck revocations and outstanding operations before reopening.
+- **Modified unit** — The installer refuses to overwrite an unexpected unit. Preserve local changes as reviewed drop-ins. Keep the unprivileged account.
+
+## Unconfirmed operations
+
+A write that could not be verified pauses further native mutations in that pool. Check the request ID, time and short key identifier.
+
+1. Compare the live CPA key list with Billing membership, plan bindings and per-key concurrency. Reconcile only the confirmed active set. Never synchronize an empty set to clear a discrepancy.
+2. A successfully issued key whose response was lost cannot be displayed again. Investigate before revoking any unknown key.
+3. Once the outcome is known and writers have stopped, enter the complete reviewed request ID without hyphens. This marks the operation reviewed. It cannot replay, undo or repair the upstream action or recover key material.
+
+```bash
+read -r -p "Reviewed request ID: " REQUEST
+sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck resolve --reviewed "$REQUEST"
+```
+
+Refresh the dashboard and verify permissions and upstream state again.

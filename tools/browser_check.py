@@ -1,6 +1,9 @@
 """Run the real UI against synthetic data only. No credentials or external origin needed."""
 
 import argparse
+from contextlib import redirect_stdout
+from io import StringIO
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
@@ -10,6 +13,7 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools.export_ui import export  # noqa: E402
 from cpa_deck.demo import demo  # noqa: E402
 from cpa_deck.native import scope  # noqa: E402
 from tests.support import (  # noqa: E402
@@ -222,6 +226,266 @@ def inspect_demo(browser, save):
             print("Layout and filters OK", width, flush=True)
 
 
+def english_ui(page):
+    expect(page.locator("html")).to_have_attribute("lang", "en-US")
+    expect(page.locator("[data-deck-language]")).to_have_text("中文")
+    # Synthetic fixtures only. Real names, model IDs and operator notes stay verbatim.
+    issues = page.evaluate(r"""() => {
+      const labels = [document.title];
+      const ignore = 'script,style,[data-deck-language]';
+      const tree = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let n=tree.nextNode(); n; n=tree.nextNode()) {
+        if (!n.parentElement.closest(ignore)) labels.push(n.data);
+      }
+      for (const item of document.querySelectorAll('[aria-label],[title],[placeholder],[alt],[aria-description]')) {
+        if (item.closest(ignore)) continue;
+        for (const key of ['aria-label','title','placeholder','alt','aria-description']) {
+          labels.push(item.getAttribute(key));
+        }
+      }
+      return labels.filter(s => s && /[\u3400-\u9fff]|\[s\]|\{\d+\}/.test(s)).map(s=>s.slice(0,50));
+    }""")
+    assert not issues, issues[:4]
+    fits(page)
+
+
+def inspect_language(browser, save):
+    errors = []
+    with local_server(demo, factory=True) as address:
+        for width in (320, 390, 1440):
+            page = browser.new_page(
+                viewport={"width": width, "height": 1000 if width > 768 else 844},
+                timezone_id="UTC",
+                locale="en-US",
+                service_workers="block",
+            )
+            watch(page, errors)
+            requests = []
+
+            def local_only(route):
+                req = route.request
+                if req.method != "GET" or not req.url.startswith(address + "/"):
+                    errors.append("unexpected request")
+                    route.abort()
+                    return
+                requests.append(urlsplit(req.url).path)
+                route.continue_()
+
+            page.route("**/*", local_only)
+            toggle = page.locator("[data-deck-language]")
+            page.goto(address + "/ops/")
+            expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+            expect(toggle).to_have_accessible_name("Switch to English")
+            toggle.press("Enter")
+            health = page.locator(".pool-health:visible").first
+            expect(page.locator("html")).to_have_attribute("lang", "en-US")
+            expect(health).to_contain_text("unpriced")
+            expect(page.locator(".quota-bars:visible").first).to_contain_text("Plus · 5 hours")
+            expect(page.locator(".quota-bars:visible").first).to_contain_text("Pro 200 · 7 days")
+            expect(page.locator(".quota-bars:visible").first).not_to_contain_text(
+                "Pro 200 · 5 hours"
+            )
+            english_ui(page)
+            if width == 1440:
+                screenshot(page, "console-en", save)
+            health.locator("details summary").click()
+            expect(health).to_contain_text("Example Render")
+            english_ui(page)
+            assert page.evaluate("""() => {
+              const custom = {name:'用量', note:'已开启', fullname:'模型', alias:'暂停', role:'未确认',
+                              summary:'已配置 · 允许管理 Key', label:'未记录模型', model:'未记录模型'};
+              const original = JSON.stringify(custom);
+              const data = deckLocale.payload({members:[custom],models:[{model:'模型',label:'模型'}],
+                items:[{keyId:'',label:'刷新'}], plans:[{label:'其他'}],
+                windows:[{label:'5 小时',windowSeconds:18000}],
+                jobs:[{summary:'诊断已排队'}]});
+              return JSON.stringify(custom)===original && data.models[0].label==='模型' &&
+                data.items[0].label==='刷新' && data.windows[0].label==='5 hours' &&
+                !/[\\u3400-\\u9fff]/.test(data.jobs[0].summary + data.plans[0].label) &&
+                deckT('{0} 个账号',1)==='1 account' && deckT('{0} 个账号',2)==='2 accounts';
+            }""")
+            page.goto(address + "/ops/#usage")
+            picker = page.locator("select[data-usage-model]:visible").first
+            picker.select_option(index=1)
+            selected = picker.input_value()
+            period = page.locator('[data-usage-period="usage72h"]:visible').first
+            period.click()
+            english_ui(page)
+            for lang in ("zh-CN", "en-US"):
+                toggle.click()
+                expect(page.locator("html")).to_have_attribute("lang", lang)
+                expect(picker).to_have_value(selected)
+                expect(period).to_have_attribute("aria-pressed", "true")
+                assert page.url.endswith("#usage")
+            page.click("#refreshBtn")
+            expect(picker).to_have_value(selected)
+            english_ui(page)
+            for view, selector in [
+                ("members", ".member-person"),
+                ("registry", "#registry-list article"),
+                ("admins", "#admin-list article"),
+            ]:
+                page.goto(address + "/ops/#" + view)
+                page.locator(selector + ":visible").first.wait_for()
+                if view == "members":
+                    page.locator(".member-person summary").first.click()
+                    page.locator(".member-key-budget:visible").first.wait_for()
+                english_ui(page)
+            page.goto(address + "/ops/pools/?lang=en")
+            pool = page.locator("#authorizedPools a").first
+            expect(pool).to_have_attribute("href", "/ops/pools/demo/?lang=en")
+            english_ui(page)
+            pool.click()
+            expect(health).to_be_visible()
+            expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
+            english_ui(page)
+            page.goto(address + "/demo/?lang=en")
+            content = page.locator("#usageContent")
+            expect(content).to_contain_text("10,821")
+            english_ui(page)
+            if width == 390:
+                screenshot(page, "usage-en", save)
+            period.click()
+            expect(content).to_contain_text("30,318")
+            page.select_option("#usageModel", index=1)
+            expect(content).not_to_contain_text("30,318")
+            rows = page.locator(".usage-user-row")
+            assert rows.count() > 0
+            ranks = rows.evaluate_all("rows => rows.map(row=>row.dataset.usageUser)")
+            model = page.locator("#usageModel").input_value()
+            before = len(requests)
+            toggle.click()
+            expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+            expect(content).to_contain_text("使用者用量")
+            toggle.click()
+            assert len(requests) == before
+            expect(period).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("#usageModel")).to_have_value(model)
+            assert ranks == rows.evaluate_all("rows => rows.map(row=>row.dataset.usageUser)")
+            with page.expect_response(lambda r: "/ops-public-api/" in r.url):
+                page.click("#refreshBtn")
+            expect(page.locator("#refreshBtn")).to_be_enabled()
+            expect(page.locator("#usageModel")).to_have_value(model)
+            english_ui(page)
+            page.goto(address + "/demo/?lang=zh")
+            expect(content).to_contain_text("使用者用量")
+            page.goto(address + "/demo/?lang=unknown")
+            expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+            page.close()
+            assert not errors, errors
+            print("Bilingual dashboards, permissions and rankings OK", width, flush=True)
+
+
+def inspect_managed_language(browser):
+    """Exercise the actual static export with a synthetic managed profile."""
+    errors = []
+    with local_server(demo, factory=True) as address, TemporaryDirectory() as target:
+        with redirect_stdout(StringIO()):
+            export(target, "https://usage.example.com", "Etc/UTC", "UTC", "Example Group")
+        names = {"demo": "Spruce", "ocean": "Ocean", "ridge": "Ridge"}
+
+        def respond(route):
+            url = route.request.url
+            if not url.startswith(address + "/") or route.request.method != "GET":
+                errors.append("unexpected managed request")
+                return route.abort()
+            path = urlsplit(url).path
+            if path.startswith("/ops/"):
+                file = path.rsplit("/", 1)[-1] or "index.html"
+                return route.fulfill(path=Path(target, "internal", file))
+            if path.startswith("/ops-"):
+                reply = route.fetch()
+                data = reply.json()
+                if path == "/ops-access":
+                    data["capabilities"] = dict(
+                        managed=True,
+                        publicPools=["demo"],
+                        features=dict(
+                            host=True,
+                            native=True,
+                            diagnostics=True,
+                            quota_guard=True,
+                            quota_refresh=True,
+                            lifecycle=True,
+                            administrators=True,
+                        ),
+                    )
+                for pool in data.get("pools", []):
+                    pool["name"] = names[pool["slug"]]
+                if path.endswith("/status"):
+                    for stack in data["cliproxyStacks"]:
+                        stack["name"] = names[stack["publicSlug"]]
+                        stack["quotaGuard"] = dict(version="sample", enabled=True, paused=1)
+                        quota = stack["quotaSummary"]
+                        quota["refresh"] = dict(enabled=True, refreshing=False)
+                        quota["accounts"] = [
+                            dict(
+                                label="Account A",
+                                planLabel="Pro 200",
+                                plan="pro-200",
+                                cached=True,
+                                autoPaused=True,
+                                primary=dict(label="5 小时", windowSeconds=18000, remainingPct=0),
+                                secondary=dict(label="7 天", windowSeconds=604800, remainingPct=52),
+                            )
+                        ]
+                        stack["modelCompatibility"] = dict(model="Example Lite", advertised=True)
+                    data["host"] = dict(hostname="host.example.com", uptimeSeconds=3602)
+                    data["system"] = {"cpu": {"cores": 2, "usedPct": 13}}
+                    data["alerts"] = [
+                        dict(
+                            title="Spruce：近期上游错误事件",
+                            detail="15 分钟内记录 3 条（含重试，非最终用户失败数）。",
+                        )
+                    ]
+                    data["operations"]["jobs"] = [
+                        dict(
+                            pool="8001",
+                            kind="diagnostic",
+                            id="sample",
+                            status="interrupted",
+                            summary="诊断无法继续：TimeoutError",
+                            steps=[
+                                dict(
+                                    label="流式 Responses · low",
+                                    status="failed",
+                                    detail="检查失败：TimeoutError",
+                                )
+                            ],
+                        )
+                    ]
+                return route.fulfill(response=reply, json=data)
+            return route.abort()
+
+        page = browser.new_page(viewport={"width": 360, "height": 820}, service_workers="block")
+        watch(page, errors)
+        page.route("**/*", respond)
+        page.goto(address + "/ops/?lang=en")
+        expect(page.locator("#nativeBilling")).to_have_attribute(
+            "href", "/pool-native/demo/management.html#/plugin-pages/cpa-key-billing/0"
+        )
+        expect(page.locator("#publicConsole")).to_have_attribute(
+            "href", "https://usage.example.com/demo/?lang=en"
+        )
+        expect(page.locator(".quota-guard:visible").first).to_contain_text("resume automatically")
+        details = page.locator(".quota-account-details:visible").first
+        details.locator("summary").click()
+        expect(details).to_contain_text("7 days")
+        expect(details).not_to_contain_text("5 hours")
+        english_ui(page)
+        page.goto(address + "/ops/?lang=en#host")
+        expect(page.locator("#hostView")).to_be_visible()
+        english_ui(page)
+        page.goto(address + "/ops/?lang=en#registry")
+        page.locator("#registry-list article").first.wait_for()
+        page.locator("#registry-add").click()
+        expect(page.locator("#registry-dialog")).to_be_visible()
+        english_ui(page)
+        page.close()
+        assert not errors, errors
+        print("Managed export, profile, pool tools and quota protection OK", flush=True)
+
+
 def authenticated(browser, server, actor, width, errors):
     page = browser.new_page(
         viewport={"width": width, "height": 900},
@@ -260,11 +524,20 @@ def authenticated(browser, server, actor, width, errors):
     return page
 
 
-def exercise(browser):
+def exercise(browser, english=False):
+    suffix = "?lang=en" if english else ""
+    saved = "saved and verified" if english else "已保存并核对"
+
+    def check_form(page):
+        if english:
+            english_ui(page)
+        else:
+            fits(page)
+
     errors = []
     with site() as server:
         page = authenticated(browser, server, OWNER, 1440, errors)
-        page.goto(ORIGIN + "/ops/")
+        page.goto(ORIGIN + "/ops/" + suffix)
         link = page.locator("#nativeBilling")
         expect(link).to_have_attribute("href", BILLING_LINK)
         expect(link).to_have_attribute("rel", "noopener noreferrer")
@@ -276,23 +549,26 @@ def exercise(browser):
         )
         page.select_option("#workspacePool", "spruce")
         page.goto(ORIGIN + "/ops/#registry")
-        for action, after in (("停用", "恢复"), ("恢复", "停用")):
+        disable, enable = ("Disable", "Enable") if english else ("停用", "恢复")
+        for action, after in ((disable, enable), (enable, disable)):
             page.get_by_role("button", name=action + " Ocean").click()
             expect(page.locator("#registry-preview")).to_be_visible()
+            check_form(page)
             page.click("#registry-confirm")
             expect(page.get_by_role("button", name=after + " Ocean")).to_be_visible()
-            assert server.state.enabled(server.b) == (action == "恢复")
+            assert server.state.enabled(server.b) == (action == enable)
         page.goto(ORIGIN + "/ops/#admins")
         page.click("#add-admin")
         for name, value in (("alias", "team"), ("fullname", "Example User"), ("email", MEMBER)):
             page.fill(f'#admin-form [name="{name}"]', value)
         page.check(f'#pool-list [value="{server.a.number}"]')
+        check_form(page)
         page.click("#save-admin")
         expect(page.locator("#admin-list")).to_contain_text(MEMBER)
         page.close()
         print("Admin grant and links OK", flush=True)
         page = authenticated(browser, server, MEMBER, 390, errors)
-        page.goto(ORIGIN + "/ops/pools/spruce/#members")
+        page.goto(ORIGIN + "/ops/pools/spruce/" + suffix + "#members")
         expect(page.locator("#nativeBilling")).to_have_attribute("href", BILLING_LINK)
         expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
         expect(page.locator("body")).not_to_contain_text("Ocean")
@@ -300,9 +576,13 @@ def exercise(browser):
         page.select_option("#keyCreateForm [name=memberChoice]", "new")
         page.fill("#keyCreateForm [name=alias]", "Orchid")
         page.fill("#keyCreateForm [name=fullname]", "Synthetic Member")
-        fits(page)
+        check_form(page)
         page.click("#keyCreateForm [type=submit]")
         page.locator(".credential-result").wait_for()
+        if english:
+            page.evaluate("document.querySelector('[data-deck-language]').click()")
+            expect(page.locator(".credential-result")).to_be_visible()
+            assert page.url.endswith("?lang=en#members")
         assert len(server.cpa.keys) == 2
         key = server.cpa.keys[-1]
         assert (
@@ -320,21 +600,21 @@ def exercise(browser):
         member.locator("[data-member-key-budget]").click()
         page.locator('[data-limit-view="concurrency"]').click()
         page.fill("#keyConcurrencyForm [name=concurrency]", "3")
-        fits(page)
+        check_form(page)
         page.click("#keyConcurrencyForm [type=submit]")
-        expect(page.locator("#budgetFeedback")).to_contain_text("已保存并核对")
+        expect(page.locator("#budgetFeedback")).to_contain_text(saved)
         page.locator('[data-limit-view="budget"]').click()
         page.check("#keyBudgetForm [name=enabled]")
         page.fill("#keyBudgetForm [name=amount]", "10")
         page.select_option("#keyBudgetForm [name=period]", "daily")
-        fits(page)
+        check_form(page)
         page.click("#keyBudgetForm [type=submit]")
-        expect(page.locator("#budgetFeedback")).to_contain_text("已保存并核对")
+        expect(page.locator("#budgetFeedback")).to_contain_text(saved)
         assert server.cpa.active[scope(key)]["concurrency_limit"] == 3
         assert server.cpa.active[scope(key)]["plan_id"] in server.cpa.plans
         page.click("#modalClose")
         member.locator("[data-member-key-delete]").click()
-        expect(page.locator("#modalTitle")).to_contain_text("已删除")
+        expect(page.locator("#modalTitle")).to_contain_text("deleted" if english else "已删除")
         assert key not in server.cpa.keys and len(server.other.keys) == 1
         page.close()
         print("Scoped concurrency, budget and revocation OK", flush=True)
@@ -345,15 +625,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", action="store_true")
     parser.add_argument("--channel")
-    parser.add_argument("--only", choices=("demo", "writes"))
+    parser.add_argument("--only", choices=("demo", "writes", "language"))
     args = parser.parse_args()
     with sync_playwright() as app:
-        browser = app.chromium.launch(channel=args.channel)
+        browser = app.chromium.launch(
+            channel=args.channel,
+            args=["--disable-gpu", "--renderer-process-limit=2", "--disable-background-networking"],
+        )
         try:
-            if args.only != "writes":
+            if args.only in (None, "demo"):
                 inspect_demo(browser, args.screenshots)
-            if args.only != "demo":
+            if args.only in (None, "writes"):
                 exercise(browser)
+            if args.only in (None, "language"):
+                inspect_language(browser, args.screenshots)
+                inspect_managed_language(browser)
+                exercise(browser, english=True)
         finally:
             browser.close()
 

@@ -174,6 +174,21 @@ class IdentityTests(unittest.TestCase):
 
 
 class ScopeTests(unittest.TestCase):
+    def test_only_language_survives_a_console_redirect(self):
+        with site() as s:
+            s.grant()
+            for path, who, destination in [
+                ("/?lang=en", OWNER, "/ops/?lang=en"),
+                ("/ops/?lang=en", MEMBER, "/ops/pools/?lang=en"),
+                ("/ops?lang=zh&pool=ocean", MEMBER, "/ops/pools/?lang=zh"),
+                ("/ops/?lang=%2Focean", MEMBER, "/ops/pools/"),
+            ]:
+                reply = s.request(path, who, follow_redirects=False)
+                self.assertEqual(reply.status_code, 303)
+                self.assertEqual(reply.headers["location"], destination)
+            self.assertEqual(s.request("/ops/pools/ocean/?lang=en", MEMBER).status_code, 403)
+            self.assertEqual(s.request("/ops/?lang=en", None).status_code, 401)
+
     def test_multi_pool_visibility_and_instant_revocation(self):
         with site() as s:
             s.grant()

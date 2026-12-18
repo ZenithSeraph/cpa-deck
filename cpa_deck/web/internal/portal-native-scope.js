@@ -5,6 +5,8 @@
   const pool = /^\/pool-native\/([a-z][a-z0-9-]{0,35})\//.exec(window.location.pathname)?.[1];
   if (!pool) throw new Error('Native CPA management is missing its pool scope');
 
+  let english = false;
+  try { english = localStorage.getItem('cpa-deck-language') === 'en'; } catch { /* Optional. */ }
   const prefix = `/pool-native/${pool}`;
   const nativePath = /^\/v[08]\/(?:management(?:\/|$)|resource\/plugins\/cpa-key-billing(?:\/|$))/;
 
@@ -106,7 +108,9 @@
       // Block loading the legacy app if its pool-specific storage cannot be
       // isolated. Modern supported browsers expose configurable properties.
       document.open();
-      document.write('<p>无法隔离此池的管理会话，请使用其他浏览器登录。</p>');
+      document.write(english
+        ? '<p lang="en">Cannot isolate this pool’s management session. Sign in using another browser.</p>'
+        : '<p lang="zh-CN">无法隔离此池的管理会话，请使用其他浏览器登录。</p>');
       document.close();
       throw error;
     }

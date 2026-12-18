@@ -35,7 +35,7 @@ jobs:
           python tools/audit.py --source head
           ruff check cpa_deck tests tools deploy
           ruff format --check cpa_deck tests tools deploy
-          for file in cpa_deck/web/*/*.js; do node --check "$file"; done
+          for file in cpa_deck/web/*/*.js cpa_deck/locales/*.js; do node --check "$file"; done
           bash -n deploy/stage.sh
           bash -n deploy/activate.sh
       - name: Test with synthetic accounts
@@ -53,8 +53,8 @@ jobs:
           .venv-smoke/bin/python -m pip check
           .venv-smoke/bin/python -I -m cpa_deck.managed --version
           .venv-smoke/bin/python -I -c "import bcrypt, yaml, cpa_deck.managed.preflight"
-          .venv-smoke/bin/python -I -c "from cpa_deck.http import page; assert page('internal','index.html').body and page('public','index.html').body"
-      - name: Test browser workflows
+          .venv-smoke/bin/python -I -c "from cpa_deck.http import page; assert page('internal','index.html').body and page('public','index.html').body and all(b'const deckLocale' in page(a, f).body for a, f in [('internal', 'app.js'), ('internal', 'pool-select.js'), ('public', 'app.js')])"
+      - name: Test Chinese and English browser workflows
         if: matrix.python == '3.13'
         run: |
           python -m playwright install --with-deps chromium

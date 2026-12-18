@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cpa-deck"
-version = "0.2.0"
+version = "0.3.0"
 description = "A self-hosted multi-pool console for CLIProxyAPI"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
@@ -27,7 +27,7 @@ packages = ["cpa_deck", "cpa_deck.managed"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-cpa_deck = ["web/internal/*.html", "web/internal/*.css", "web/internal/*.js", "web/public/*.html", "web/public/*.css", "web/public/*.js"]
+cpa_deck = ["locales/en.json", "locales/language.js", "web/internal/*.html", "web/internal/*.css", "web/internal/*.js", "web/public/*.html", "web/public/*.css", "web/public/*.js"]
 
 [tool.ruff]
 line-length = 100
