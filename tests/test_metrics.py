@@ -217,6 +217,28 @@ class QuotaTests(TestCase):
         self.assertFalse(q["freshness"]["ok"])
         self.assertEqual([w["sampleCount"] for w in q["windows"]], [2, 1])
 
+    def test_latest_sample_wins_and_missing_members_are_not_in_other_plans(self):
+        older = item("x", "plus", STAMP - 50, used=10)
+        newer = item("x", "pro-200", STAMP - 2, used=90)
+        group = item("y", "pro-20x", STAMP, used=40)
+        for rows in ([older, newer], [newer, older]):
+            data = quotas(set("xyz"), [*rows, group, [], None, {"authIndex": {}}], STAMP)
+            self.assertEqual(
+                {"pro-200": 2, "unknown": 1}, {p["plan"]: p["count"] for p in data["plans"]}
+            )
+            self.assertEqual(len(data["windows"]), 1)
+            window = data["windows"][0]
+            self.assertEqual(
+                (window["accountCount"], window["sampleCount"], window["remainingPct"]), (2, 2, 35)
+            )
+
+    def test_invalid_sample_cannot_poison_the_other_subscription(self):
+        for raw in [False, "NaN", None, float("inf"), 10**400, -0.1]:
+            invalid = item("a", "pro", used=raw)
+            invalid["quota"]["quota"].extend([None, {"window": "invalid"}])
+            data = quotas({"a", "b"}, [invalid, item("b", "business")], STAMP)
+            self.assertEqual([w["plan"] for w in data["windows"]], ["business", "business"])
+
     def test_stale_pro_short_window_and_separate_limits_do_not_inflate_coverage(self):
         entry = item("a", "pro")
         entry["quota"]["quota"][0]["key"] = "example-model.weekly"

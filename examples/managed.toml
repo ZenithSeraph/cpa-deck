@@ -1,0 +1,83 @@
+# All values below are examples. Keep the real file outside this repository, owned by root, mode 0600.
+[site]
+portal_host = "deck.example.com"
+api_host = "api.example.com"
+public_host = "usage.example.com"
+issuer = "https://example.cloudflareaccess.com"
+audience = "replace-with-the-64-character-application-audience"
+port = 18741
+portal_port = 18742
+timezone = "Etc/UTC"
+# unit = "cpa-deck-managed"
+# tunnel_unit = "cloudflared"
+# maintenance_host = "usage.example.com"
+# existing_ports = { spruce = 8317 }
+# bridge = "192.0.2.1"  # Replace with your private Docker bridge address.
+# diagnostic_model = "example-model"
+# price_source = "https://prices.example.com/catalog.json"
+
+[features]
+members = false
+administrators = false
+keys = false
+billing = false
+billing_sync = false
+monitor = false
+native = false
+native_write = false
+maintenance_checks = false
+host = false
+actions = false
+diagnostics = false
+quota_refresh = false
+quota_guard = false
+prices = false
+lifecycle = false
+
+[public]
+all_pools = false
+pools = []
+models = false
+weekly = false
+ranking = false
+aliases = false
+minimum = 3
+
+[gateway]
+wildcard = false
+extra_api_routes = []
+public_cache = "cpa_usage_ssl"
+disable_fast = true
+filter_image_tools = []
+
+[paths]
+registry = "/etc/cpa-deck/pools.json"
+roster = "/etc/cpa-deck/administrators.json"
+ops_proof = "/etc/cpa-deck/proxy.key"
+portal_proof = "/etc/cpa-deck/portal.key"
+database = "/var/lib/cpa-deck-managed/operations.db"
+key_meta = "/var/lib/cpa-deck-managed/members.json"
+backups = "/var/backups/cpa-deck-managed"
+jobs = "/var/lib/cpa-deck-managed/jobs"
+credentials = "/var/lib/cpa-deck-managed/credentials"
+config_root = "/etc/cliproxy"
+data_root = "/var/lib/cliproxy"
+keeper_root = "/opt"
+cpa_binary = "/usr/local/bin/cliproxy-current"
+api_log = "/var/log/nginx/cpa-api-access.log"
+maintenance_alerts = ""
+maintenance_lock = "/run/cpa-deck-maintenance/job.lock"
+price_lock = "/run/cpa-billing-price-refresh/job.lock"
+internal_root = "/var/www/cpa-deck/internal"
+public_root = "/var/www/cpa-deck/public"
+native_root = "/var/www/cpa-management"
+gateway_api = "/etc/nginx/conf.d/cpa-api-public.conf"
+gateway_portal = "/etc/nginx/conf.d/cpa-portal-local.conf"
+gateway_public = "/etc/nginx/conf.d/cpa-usage.conf"
+acme_root = "/var/www/acme-challenge"
+cert_root = "/etc/letsencrypt/live"
+origin_policy = ""
+gzip_config = "/etc/nginx/snippets/ops-ui-gzip.conf"
+proxy_include = "/etc/nginx/private/ops-proxy-proof.conf"
+portal_include = "/etc/nginx/private/cpa-portal-proxy-proof.conf"
+proof_map = "/etc/nginx/private/ops-proxy-proof-map.conf"

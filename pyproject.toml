@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cpa-deck"
-version = "0.1.0"
+version = "0.2.0"
 description = "A self-hosted multi-pool console for CLIProxyAPI"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
@@ -16,11 +16,14 @@ dependencies = [
   "cryptography>=48",
 ]
 
+[project.optional-dependencies]
+managed = ["PyYAML>=6.0.5,<7", "bcrypt>=5.1,<6"]
+
 [project.scripts]
 cpa-deck = "cpa_deck.cli:main"
 
 [tool.setuptools]
-packages = ["cpa_deck"]
+packages = ["cpa_deck", "cpa_deck.managed"]
 include-package-data = false
 
 [tool.setuptools.package-data]

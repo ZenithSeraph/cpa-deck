@@ -1,12 +1,12 @@
 # 从零安装 CPA Deck
 
-如果只想看看界面，先用 [本机只读演示](../README.md#先在本机试用)。以下步骤针对已有 CPA 的 Linux 服务器。先接一个池，只开读取，最后再决定是否加插件、写入和公开页。
+如果只想看看界面，先用 [本机只读演示](../README.md#先在本机试用)。以下步骤在已有 CPA 的 Linux 服务器安装**独立模式**。如需由 Deck 控制主机服务，请先读 [托管模式](MANAGED.md)。先接一个池，只开读取，最后再决定是否加插件、写入和公开页。
 
 ## 1. 先核对环境
 
 | 准备项 | 如何确认 |
 | --- | --- |
-| 系统 | 使用 systemd 的 Linux，Python 3.11–3.14，glibc 和可用的对应二进制依赖。首版实测 Debian 13 x86-64 |
+| 系统 | 使用 systemd 的 Linux，Python 3.11–3.14，glibc 和可用的对应二进制依赖。实测 Debian 13 x86-64 |
 | 本地 CPA | 已运行的 CLIProxyAPI v8，Deck 能通过 `127.0.0.1` 访问管理接口。确认端口、原有管理密钥及至少一把有效客户端 Key |
 | 管理域名 | 由 Cloudflare 托管的独立 HTTPS 主机名，如 `deck.example.com`，所有路径都受同一个 Access 应用保护 |
 | 网络 | 已有同机 Cloudflare Tunnel 或等效受控入口。服务器时钟准确，能通过 HTTPS 获取 Access 公钥 |
@@ -42,25 +42,25 @@ sudo apt-get install python3 python3-venv ca-certificates util-linux passwd
 
 从同一个 GitHub Release 下载 **三个附件** 到一个新目录。选择下面的项目发行包，不要混用页面自动生成的 Source code 压缩包。
 
-- `cpa-deck-0.1.0.tar.gz`，包含本指南、源码、配置模板和部署工具
-- `cpa_deck-0.1.0-py3-none-any.whl`，Deck 程序与所需页面
+- `cpa-deck-0.2.0.tar.gz`，包含本指南、源码、配置模板和部署工具
+- `cpa_deck-0.2.0-py3-none-any.whl`，Deck 程序与所需页面
 - `SHA256SUMS`，前两项的 SHA-256 清单
 
 先核对仓库、发布者和版本，再核对哈希。与文件同源的清单用于检查一致性，不能代替发布者身份验证。
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.1.0.tar.gz
-cd cpa-deck-0.1.0
+tar -xzf cpa-deck-0.2.0.tar.gz
+cd cpa-deck-0.2.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-linux.txt -d wheelhouse
-sudo bash deploy/stage.sh ../cpa_deck-0.1.0-py3-none-any.whl wheelhouse
+sudo bash deploy/stage.sh ../cpa_deck-0.2.0-py3-none-any.whl wheelhouse
 ```
 
 清单应输出两项 OK。任何一项不匹配都应停止。`pip download` 只下载锁定的依赖，`stage.sh` 从本地目录离线安装。离线部署可以在相同架构、Python 版本和兼容系统上提前下载，再把整个 `wheelhouse` 和发行文件带到目标机器。每次使用空目录，避免混入旧的 pip。
 
-`stage.sh` 创建专用用户及版本目录，首次放置配置模板。不要复用已有其他用途的同名用户、目录或服务。服务不需要 sudo 权限。成功后输出 `Staged 0.1.0`，此时没有启动服务。
+`stage.sh` 创建专用用户及版本目录，首次放置配置模板。不要复用已有其他用途的同名用户、目录或服务。服务不需要 sudo 权限。成功后输出 `Staged 0.2.0`，此时没有启动服务。
 
 ## 4. 填写第一座号池
 
@@ -89,7 +89,7 @@ sudoedit /etc/cpa-deck/deck.toml
 把下面的示例邮箱换成刚才获准通过 Access 登录的真实邮箱。先复核拼写，`init` 只允许空数据库执行一次。不要用 root 运行 Deck。以下命令中的路径由安装脚本创建。
 
 ```bash
-DECK=/opt/cpa-deck/releases/0.1.0/bin/cpa-deck
+DECK=/opt/cpa-deck/releases/0.2.0/bin/cpa-deck
 sudo -u cpa-deck "$DECK" init --owner owner@example.com
 sudo -u cpa-deck "$DECK" check
 sudo -u cpa-deck "$DECK" probe
@@ -101,12 +101,12 @@ sudo -u cpa-deck "$DECK" probe
 ## 6. 启动并验证拒绝访问
 
 ```bash
-sudo bash deploy/activate.sh 0.1.0
+sudo bash deploy/activate.sh 0.2.0
 sudo systemctl is-active cpa-deck
 sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
 ```
 
-应输出 `active`、`OK verify 0.1.0`。这项检查发送一个没有登录凭据的管理请求，预期是当前版本的 **401**。端口只监听 `127.0.0.1:8740`，不要向外转发裸端口。
+应输出 `active`、`OK verify 0.2.0`。这项检查发送一个没有登录凭据的管理请求，预期是当前版本的 **401**。端口只监听 `127.0.0.1:8740`，不要向外转发裸端口。
 
 ## 7. 接入管理域名
 

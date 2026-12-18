@@ -8,11 +8,11 @@ CPA Deck 是独立的第三方管理界面及服务，与下列项目及服务�
 
 ## 独立安装的项目与服务
 
-[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、[CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center)、[Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 和 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 是独立项目。Deck 只使用接口或链接，发行包没有捆绑其服务、控制面板或配置。请按采用版本的上游许可证使用和再分发。Cloudflare、OpenAI 和支付宝等在线服务适用各自的服务条款。
+[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、[CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center)、[Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 和 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 是独立项目。Deck 可接入其接口、链接、文件和本机服务。发行包没有捆绑其服务、控制面板或配置。请按采用版本的上游许可证使用和再分发。Cloudflare、OpenAI 和支付宝等在线服务适用各自的服务条款。
 
 ## 依赖与素材
 
-Python 依赖由部署者另行安装。运行版本见 [跨平台清单](requirements.txt) 与 [Linux 哈希清单](requirements-linux.txt)。Starlette、Uvicorn、Click、idna 和 pycparser 使用 BSD-3-Clause，AnyIO、h11 和 PyJWT 使用 MIT，cryptography 提供 Apache-2.0 或 BSD-3-Clause，cffi 的发行元数据标注 MIT-0，typing_extensions 使用 PSF-2.0，Windows 的 colorama 使用 BSD。请以各依赖发行物随附的完整声明为准。打包依赖或镜像时须分别检查和保留对应授权。
+Python 依赖由部署者另行安装。运行版本见 [跨平台清单](requirements.txt) 与 [Linux 哈希清单](requirements-linux.txt)。Starlette、Uvicorn、Click、idna 和 pycparser 使用 BSD-3-Clause，AnyIO、h11 和 PyJWT 使用 MIT，cryptography 提供 Apache-2.0 或 BSD-3-Clause，cffi 的发行元数据标注 MIT-0，typing_extensions 使用 PSF-2.0，Windows 的 colorama 使用 BSD。[托管模式附加依赖](requirements-managed.txt) 中 PyYAML 使用 MIT，bcrypt 使用 Apache-2.0。请以各依赖发行物随附的完整声明为准。打包依赖或镜像时须分别检查和保留对应授权。
 
 文档中的页面截图由虚构演示生成。自愿赞赏二维码由维护者提供，仅用于项目赞赏，在支付服务中扫描可能显示收款人信息。它不参与应用运行，也不会随应用 wheel 发送给访问者。分叉项目请移除或按需更换赞赏入口。
 

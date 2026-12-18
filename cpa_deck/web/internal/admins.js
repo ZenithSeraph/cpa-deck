@@ -65,7 +65,7 @@ function drawRoster() {
       ].join('、');
     const scope = label(account.enabled ? access : '已撤销', 'div', 'admin-access');
     const actions = label('', 'div', 'admin-actions');
-    if (!deckOptions.demo && (!account.owner || state.canEditOwner)) {
+    if (deckFeature('administrators') && !deckOptions.demo && (!account.owner || state.canEditOwner)) {
       actions.append(button(account.owner ? '编辑资料' : account.enabled ? '编辑管理员' : '重新授权',
         () => openEditor(account)));
     }
@@ -81,7 +81,8 @@ async function load() {
     if (managementAccessBlocked || workspaceView !== 'admins') return false;
     state = latest;
     drawRoster();
-    add.disabled = !!deckOptions.demo;
+    add.hidden = !deckFeature('administrators') || !!deckOptions.demo;
+    add.disabled = add.hidden;
     if (deckOptions.standalone) field.role.querySelector('option[value="global"]').disabled = true;
     message(pageMessage, state.accounts.length ? '' : '暂无管理员记录。');
     return true;

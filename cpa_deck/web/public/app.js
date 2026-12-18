@@ -155,9 +155,11 @@ function renderWeeklyQuota(stack) {
     const windowLabel = repeatedPlan ? ({ primary: '主窗口', secondary: '次窗口' }[item.window] || '') : '';
     const sampleKnown = Number.isInteger(item.sampleCount) && item.sampleCount >= 0;
     const countKnown = Number.isInteger(item.accountCount) && item.accountCount >= 0;
-    const coverage = sampleKnown && countKnown ? `样本覆盖 ${fmtNumber(item.sampleCount)} / ${fmtNumber(item.accountCount)} 个账号`
-      : countKnown ? `${fmtNumber(item.accountCount)} 个账号 · 样本待确认` : '样本覆盖待确认';
-    return `<article class="weekly-group${known && remaining <= 10 ? ' low' : ''}${known ? '' : ' unknown'}" data-weekly-plan="${escapeHtml(item.plan || 'unknown')}" data-weekly-window="${escapeHtml(item.window || 'unknown')}">
+    const coverage = sampleKnown && countKnown && item.sampleCount === item.accountCount
+      ? `${fmtNumber(item.accountCount)} 个账号`
+      : sampleKnown && countKnown ? `样本覆盖 ${fmtNumber(item.sampleCount)} / ${fmtNumber(item.accountCount)} 个账号`
+        : countKnown ? `${fmtNumber(item.accountCount)} 个账号 · 样本待确认` : '样本覆盖待确认';
+    return `<article class="weekly-group${known && remaining <= 10 ? ' low' : known && remaining <= 25 ? ' caution' : ''}${known ? '' : ' unknown'}" data-weekly-plan="${escapeHtml(item.plan || 'unknown')}" data-weekly-window="${escapeHtml(item.window || 'unknown')}">
       <div class="weekly-group-heading"><h3>${escapeHtml(label)}${windowLabel ? `<span> · ${windowLabel}</span>` : ''}</h3><strong data-weekly-remaining>${known ? `${usagePercentFormatter.format(remaining)}%` : '周剩余未知'}</strong></div>
       <div class="weekly-track" aria-hidden="true">${known ? `<progress max="100" value="${remaining}"></progress>` : ''}</div>
       <p class="weekly-coverage">${escapeHtml(coverage)}</p>
@@ -251,8 +253,8 @@ function renderUsage(stack) {
       <article><span>请求</span><strong data-total-requests>${fmtNumber(total.requests)}</strong></article>
       <article><span>${amountLabel} · USD</span>${moneyMarkup(total, true)}</article>
     </div>
-    <p class="money-note">${totalMoney.recorded ? 'Billing 已记账金额。' : '按当前模型价格估算，非实际扣费。'}${totalMoney.state === 'partial' ? totalMoney.recorded ? '账本有缺价或质量异常记录，未重新计价。' : '部分请求缺少逐请求明细，金额仅含可可靠计价部分。' : totalMoney.state === 'unknown' ? totalMoney.recorded ? '记账金额暂未确认。' : '当前价格或用量细分不足，参考金额暂未确认。' : ''}${totalMoney.excluded ? ` ${totalMoney.excluded} 个${totalMoney.recorded ? '异常记录' : '图片请求'}未计入金额。` : ''}${coverage ? ` <span data-billing-coverage>${escapeHtml(coverage)}</span>` : ''}</p>
-    <div class="usage-table-head"><h2>使用者用量</h2><span>${escapeHtml(label)} · ${escapeHtml(modelLabel)} · ${totalMoney.recorded ? '记账' : '已计价'}金额占比</span></div>
+    <p class="money-note" ${totalMoney.recorded && totalMoney.state === 'complete' && !totalMoney.excluded && !coverage ? 'hidden' : ''}>${totalMoney.recorded ? '' : '按当前模型价格估算，非实际扣费。'}${totalMoney.state === 'partial' ? totalMoney.recorded ? '账本有缺价或质量异常记录，未重新计价。' : '部分请求缺少逐请求明细，金额仅含可可靠计价部分。' : totalMoney.state === 'unknown' ? totalMoney.recorded ? '记账金额暂未确认。' : '当前价格或用量细分不足，参考金额暂未确认。' : ''}${totalMoney.excluded ? ` ${totalMoney.excluded} 个${totalMoney.recorded ? '异常记录' : '图片请求'}未计入金额。` : ''}${coverage ? ` <span data-billing-coverage>${escapeHtml(coverage)}</span>` : ''}</p>
+    <div class="usage-table-head"><h2>使用者用量</h2><span title="${escapeHtml(label)} · ${escapeHtml(modelLabel)}">${totalMoney.recorded ? '记账' : '已计价'}金额占比</span></div>
     ${total.requests === 0 ? `<p class="empty">${escapeHtml(label)}没有请求记录。</p>`
       : !rows ? '<p class="empty">当前没有可展示的使用者用量。</p>'
       : `<div class="usage-table-wrap"><table class="usage-table"><thead><tr><th scope="col">使用者</th><th scope="col">请求</th><th scope="col">${amountLabel}（USD）</th><th scope="col">金额占比</th></tr></thead><tbody>${rows}</tbody></table></div>`}`);
@@ -357,14 +359,28 @@ async function readStatus(interactive) {
 }
 
 // Filter feedback is limited to user gestures, never a background refresh.
+const filterMotion = matchMedia('(prefers-reduced-motion: no-preference)');
+let filterAnimation;
+filterMotion.addEventListener('change', () => filterAnimation?.cancel());
 function renderFilterChange() {
   if (!lastPayload) return;
+  filterAnimation?.cancel();
   renderUsage(lastPayload.stacks[0]);
-  if (matchMedia('(prefers-reduced-motion: no-preference)').matches) {
-    els.content.animate([{ opacity: .72, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }],
-      { duration: 160, easing: 'ease-out' });
+  if (filterMotion.matches && !document.hidden) {
+    filterAnimation = els.content.animate([{ opacity:.78, transform:'translateY(3px)' }, { opacity:1, transform:'none' }],
+      {duration:150, easing:'cubic-bezier(.2,.7,.3,1)'});
   }
 }
+
+document.querySelector('.usage-periods').addEventListener('keydown', event => {
+  if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+  const buttons = event.currentTarget.querySelectorAll('[data-usage-period]');
+  const index = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : Number(event.target === buttons[0]);
+  event.preventDefault();
+  buttons[index].focus({preventScroll:true});
+  buttons[index].click();
+});
 
 els.refresh.addEventListener('click', () => loadStatus());
 document.addEventListener('click', event => {

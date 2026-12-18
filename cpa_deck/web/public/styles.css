@@ -1,12 +1,14 @@
 :root {
   color-scheme: dark;
   --bg: #000;
-  --panel: #0d0d0d;
+  --accent: #fff;
+  --caution: #e3b477;
+  --panel: #0f0f10;
   --text: #fff;
-  --muted: #c2c2c2;
-  --line: #303030;
-  --error: #ff8585;
-  --font: Inter, "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --muted: #b8b8be;
+  --line: #303033;
+  --error: #ee9390;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --ease: cubic-bezier(.2,.7,.25,1);
   font: 14px/1.55 var(--font);
   font-variant-numeric: tabular-nums;
@@ -66,9 +68,9 @@ button, select {
 .weekly-empty, .empty { color: var(--muted); }
 .empty { padding-top: 22px; }
 
-.usage-periods { display: flex; flex: none; gap: 2px; padding: 3px; background: #1a1a1a; border: 1px solid var(--line); border-radius: 10px; }
+.usage-periods { display: flex; flex: none; gap: 2px; padding: 3px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
 .usage-periods button { flex: 1; min-height: 34px; padding: 6px 14px; color: var(--muted); white-space: nowrap; border-radius: 7px; font-weight: 550; }
-.usage-periods button[aria-pressed="true"] { background: #fff; color: #000; }
+.usage-periods button[aria-pressed="true"] { background: var(--accent); color: #000; }
 .usage-periods button:focus-visible { outline-offset: 1px; }
 .usage-model-filter { display: flex; align-items: center; gap: 12px; flex: 1; max-width: 380px; }
 .usage-model-filter > span { color: var(--muted); flex: none; }
@@ -143,20 +145,23 @@ button, select {
 }
 @media (prefers-reduced-motion: no-preference) {
   button, select, .usage-user-row { transition: background-color .15s, border-color .15s, color .15s, transform .15s var(--ease); }
-  button:active:not(:disabled) { transform: scale(.96); }
-  .weekly-quota, .usage-panel { animation: enter .2s var(--ease) backwards; }
-  .usage-panel { animation-delay: 40ms; }
+  button:active:not(:disabled) { transform: translateY(1px); }
   #refreshBtn[aria-busy="true"] .control-icon { animation: spin 1s linear .18s infinite; }
 }
 @keyframes spin { to { transform: rotate(1turn); } }
-@keyframes enter { from { opacity: .7; transform: translateY(5px); } }
 
 progress { display: block; appearance: none; height: 100%; width: 100%; border: none; background: transparent; color: #f4f4f4; }
 progress::-webkit-progress-bar { background: transparent; }
 progress::-webkit-progress-value { background: #f4f4f4; border-radius: 5px; }
 progress::-moz-progress-bar { background: #f4f4f4; }
-.low progress::-webkit-progress-value { background: var(--error); }
+.weekly-group { --fill:#d6d6da; }
+.weekly-group.caution { --fill:var(--caution); }
+.weekly-group.low { --fill:var(--error); }
+.weekly-group:is(.low,.caution) strong { color:var(--fill); }
+.weekly-track progress::-webkit-progress-value { background:var(--fill); }
+.weekly-track progress::-moz-progress-bar { background:var(--fill); }
 #refreshBtn { font-size: 24px; }
+#refreshBtn .control-icon { display:inline-block; line-height:1; }
 .weekly-coverage,.weekly-note,.update-status,.usage-table-head > span,.money-note,.usage-share,.footer { font-size:14px; line-height:1.6; }
 .weekly-note,.money-note { margin-top:14px; }
 .usage-table :is(th,td) { font-size:15px; line-height:1.5; }
@@ -169,4 +174,22 @@ progress::-moz-progress-bar { background: #f4f4f4; }
   .usage-table thead th,.weekly-coverage,.usage-share,.usage-table-head > span { font-size:13px; }
   .weekly-heading { flex-wrap:wrap; }
   .weekly-note,.money-note { line-height:1.65; }
+}
+
+.weekly-heading .weekly-note { margin:0; font-size:14px; }
+.weekly-heading h2 { font-size:19px; }
+.weekly-heading { gap:4px 12px; }
+.weekly-group-heading strong { font-size:24px; }
+.weekly-group h3 { font-weight:600; }
+.weekly-track { margin-block:10px 7px; }
+.weekly-coverage { color:var(--muted); }
+.usage-controls .usage-periods button { font-size:15px; min-height:38px; }
+.usage-overview strong { letter-spacing:-.025em; }
+.update-status[data-state="ready"] #publicSyncState { color:var(--accent); }
+.usage-table tbody tr:hover { background:rgba(255,255,255,.035); }
+@media(max-width:600px) {
+  .usage-controls .usage-periods button { min-height:40px; }
+  .weekly-coverage,.usage-table-head > span { font-size:14px; }
+  .weekly-group-heading strong { font-size:22px; }
+  .weekly-groups { gap:18px; }
 }

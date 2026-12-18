@@ -1,0 +1,91 @@
+"""Opt-in Linux deployment using the same distribution as the unprivileged console."""
+
+import argparse
+import os
+import sys
+
+from .. import __version__
+from .settings import ValidationError, activate, load, require
+
+
+def run(args=None):
+    parser = argparse.ArgumentParser(prog="python -m cpa_deck.managed")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--release", default=__version__)
+    parser.add_argument(
+        "action",
+        choices=[
+            "serve",
+            "check",
+            "verify-gateway",
+            "render-gateway",
+            "render-includes",
+            "init",
+            "pools",
+            "probe",
+            "prices",
+            "pool-worker",
+        ],
+    )
+    parser.add_argument("args", nargs="*")
+    ns = parser.parse_args(args)
+    os.umask(0o077)
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    require(sys.platform == "linux" and ns.release == __version__, "version or platform mismatch")
+    cfg = load(ns.config)
+    activate(cfg)
+    from . import preflight
+
+    if ns.action == "init":
+        require(len(ns.args) == 1, "provide the Access owner email")
+        return preflight.initialize(ns.args[0])
+    if ns.action == "render-includes":
+        require(len(ns.args) == 1, "provide a new private output directory")
+        return preflight.render_includes(ns.args[0])
+    if ns.action == "pool-worker":
+        require(cfg.features.lifecycle, "lifecycle is disabled")
+        from .lifecycle import main
+
+        return main(ns.args)
+    if ns.action == "probe":
+        from .management_check import main
+
+        return main(ns.args)
+    from . import pool_registry
+
+    if ns.action == "pools":
+        require(len(ns.args) <= 1, "expected at most one path")
+        for pool in pool_registry.active_pools(*ns.args):
+            print(pool["slug"], pool["port"])
+        return 0
+    if ns.action == "render-gateway":
+        require(len(ns.args) == 1, "provide an output directory")
+        return preflight.validate_gateway(pool_registry.load_registry(), ns.args[0])
+    require(not ns.args, "unexpected arguments")
+    if ns.action == "verify-gateway":
+        return preflight.validate_gateway(pool_registry.load_registry())
+    if ns.action == "prices":
+        require(cfg.features.prices, "price updates are disabled")
+        from .prices import main
+
+        return main()
+    preflight.check(startup=ns.action == "serve")
+    if ns.action == "serve":
+        from .server import serve
+
+        return serve()
+    print("Managed checks passed", __version__)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run())
+    except ValidationError as error:
+        print("Managed check failed", error, file=sys.stderr)
+        sys.exit(1)
+    except Exception as error:
+        # Do not echo parser input, filenames, command output or credentials in journal logs.
+        print("Managed command failed", type(error).__name__, file=sys.stderr)
+        sys.exit(1)

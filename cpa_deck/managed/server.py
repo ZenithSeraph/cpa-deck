@@ -1,0 +1,7512 @@
+import contextlib
+import copy
+import hashlib
+import hmac
+import http.client
+import http.cookiejar
+import json
+import math
+import os
+import re
+import base64
+import secrets
+import shutil
+import socket
+import sqlite3
+import ssl
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+
+from .. import __version__
+from ..plans import PLANS as QUOTA_PLAN_LABELS
+from ..plans import shared_windows, subscription
+from .upstream import gate
+from . import (
+    billing_usage,
+    keeper_native,
+    keeper_scope,
+    member_identity,
+    money_usage,
+    native_management,
+    ops_runtime,
+    peer_policy,
+    pool_registry,
+    portal_admin_roster,
+)
+from . import codex_quota_guard as quota_guard
+from .boundary import RequestBoundary, request_actor
+from .portal_auth import PortalAuth
+from .settings import current
+
+CONFIG = current()
+S, P, F, PUBLIC = CONFIG.site, CONFIG.paths, CONFIG.features, CONFIG.public
+USER_API_HOST = S.api_host
+USER_API_ORIGIN = "https://" + USER_API_HOST
+USER_API_PORT = 443
+HOST = "127.0.0.1"
+PORT = S.port
+OPS_PROXY_PROOF_FILE = P.ops_proof
+OPS_PORTAL_PROXY_PROOF_FILE = P.portal_proof
+PORTAL_HOST = S.portal_host
+PORTAL_ORIGIN_PORT = S.portal_port
+PORTAL_AUTH = PortalAuth(S.issuer, S.audience, P.roster)
+TIMEOUT = 3
+ACTION_TIMEOUT = 180
+STATUS_CACHE_TTL = 20
+UI_REVISION = "2.0.0-portal"
+QUOTA_REFRESH_ENABLED = F.quota_refresh
+QUOTA_REFRESH_INTERVAL_SEC = S.refresh_interval
+QUOTA_REFRESH_STALE_AFTER_SEC = S.stale_after
+QUOTA_REFRESH_POLL_SEC = S.poll_interval
+QUOTA_REFRESH_TIMEOUT_SEC = S.refresh_timeout
+QUOTA_RETRY_DELAYS_SEC = (15, 30, 60, 120, 300)
+PUBLIC_HOST = S.public_host
+PUBLIC_BASE = "https://" + PORTAL_HOST
+MAX_POST_BYTES = 16 * 1024
+CPU_SAMPLE = {"time": 0, "total": None, "idle": None, "usedPct": None}
+IGNORED_FAILED_UNITS = {"fwupd-refresh.service"}
+
+
+def stack_from_pool(pool):
+    slug, port = pool["slug"], pool["port"]
+    api = f"http://127.0.0.1:{port}"
+    origin = f"https://{PORTAL_HOST}" if PORTAL_HOST else PUBLIC_BASE
+    management = f"{origin}/pool-native/{slug}/management.html"
+    keeper = f"cpa-usage-keeper-{port}"
+    usage_path = f"/ops/pools/{slug}/#keeper"
+    native_path = f"/cpa-usage-{port}/"
+    pool = dict(pool)
+    pool.pop("enabled", None)
+    return {
+        **pool,
+        "id": str(port),
+        "publicSlug": slug,
+        "publicPath": f"/{slug}/",
+        "userApiHost": USER_API_HOST,
+        "userNetworkReady": True,
+        "apiExternalUrl": f"{USER_API_ORIGIN}/api/{slug}/v1",
+        "role": f"{port} / {pool['summary'] or pool['name']}",
+        "unit": slug,
+        "apiBase": api,
+        "managementUrl": management if F.native else "",
+        "managementProbeUrl": f"{api}/management.html",
+        "uiUrl": management if F.native else "",
+        "usageUrl": origin + usage_path if F.native else "",
+        "usagePath": usage_path if PORTAL_HOST else native_path,
+        "usageProbeUrl": f"http://127.0.0.1:{pool['containerPort']}{native_path}",
+        "configPath": f"{P.config_root}/{slug}/config.yaml",
+        "authDir": f"{P.data_root}/{slug}/auths",
+        "relayUnit": f"{slug}-relay",
+        "relayBind": f"{S.bridge}:{pool['relayPort']}",
+        "container": keeper,
+        "keeperDataDir": f"{P.keeper_root}/{keeper}/data",
+        "billingDataFile": f"{P.data_root}/{slug}/billing/key-billing-v1.db",
+        "access": "使用本池 CPA Key 访问 HTTPS 模型 API；池管理员仅管理获准池业务。",
+        "actions": [f"{kind}_{port}_restart" for kind in ("cliproxy", "usage", "relay")]
+        if F.actions
+        else [],
+    }
+
+
+def stack_actions(stack):
+    name, port = stack["name"], stack["port"]
+    for key, title, cmd, impact in (
+        (
+            "cliproxy",
+            name,
+            ["systemctl", "restart", stack["unit"]],
+            f"{name} / {port} API 和 usage 同步",
+        ),
+        (
+            "usage",
+            f"Usage Keeper {name}",
+            ["docker", "restart", stack["container"]],
+            f"{name} 用量统计页面",
+        ),
+        (
+            "relay",
+            f"Relay {name}",
+            ["systemctl", "restart", stack["relayUnit"]],
+            f"{name} usage keeper 到 Cliproxy 的桥接",
+        ),
+    ):
+        yield (
+            f"{key}_{port}_restart",
+            {
+                "title": f"重启 {title}",
+                "cmd": cmd,
+                "scope": name,
+                "kind": "restart",
+                "confirm": f"会短暂影响 {impact}。",
+            },
+        )
+
+
+def pool_routes(pools):
+    stacks = [stack_from_pool(pool) for pool in pools.values()]
+    actions = {
+        **dict(action for stack in stacks for action in stack_actions(stack)),
+        "nginx_reload": {
+            "title": "测试并重载 Nginx",
+            "cmd": ["/bin/sh", "-c", "nginx -t && systemctl reload nginx"],
+            "scope": "platform",
+            "kind": "reload",
+            "confirm": "会先执行 nginx -t，通过后再 reload。",
+        },
+    }
+    pattern = "(?:" + "|".join(re.escape(slug) for slug in pools) + ")"
+    return stacks, actions if F.actions else {}, pattern
+
+
+CLIPROXY_STACKS, ACTION_DEFS, POOL_PATH_PATTERN = pool_routes(peer_policy.POOLS)
+
+ACTION_STATE = {
+    "running": False,
+    "name": None,
+    "title": None,
+    "startedAt": None,
+    "finishedAt": None,
+    "code": None,
+    "ok": None,
+    "log": "尚未执行动作。",
+}
+ACTION_HISTORY = []
+ACTION_LOCK = threading.Lock()
+STATUS_CACHE = {"generatedAt": 0, "builtAt": 0, "expiresAt": 0, "generation": 0, "payload": None}
+STATUS_LOCK = threading.Lock()
+STATUS_BUILD_LOCK = threading.Lock()
+POOL_STATUS_CONTEXT = None
+POOL_BUILD_LOCKS = {}
+POOL_USAGE_BUILD_LOCKS = {}
+KEY_META_PATH = P.key_meta
+MUTATION_LOCK = threading.RLock()
+KEY_LOCK = MUTATION_LOCK
+QUOTA_REFRESH_LOCK = threading.Lock()
+QUOTA_REFRESH_STATE = {}
+QUOTA_SCHEDULER_STARTED = False
+
+
+def invalidate_status_cache():
+    global POOL_STATUS_CONTEXT
+    with STATUS_LOCK:
+        STATUS_CACHE["generatedAt"] = 0
+        STATUS_CACHE["builtAt"] = 0
+        STATUS_CACHE["expiresAt"] = 0
+        STATUS_CACHE["generation"] += 1
+        STATUS_CACHE["payload"] = None
+        POOL_STATUS_CONTEXT = None
+
+
+def run_cmd(cmd, timeout=TIMEOUT, env=None):
+    try:
+        merged_env = os.environ.copy()
+        if env:
+            merged_env.update(env)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=merged_env)
+        return (
+            proc.returncode == 0,
+            (proc.stdout or "").strip(),
+            (proc.stderr or "").strip(),
+            proc.returncode,
+        )
+    except Exception as e:
+        return False, "", f"ERROR: {e}", 1
+
+
+def systemctl_snapshot(services):
+    services = tuple(dict.fromkeys(services))
+    unknown = {"active": "unknown", "enabled": "unknown", "ok": False}
+    result = {service: dict(unknown) for service in services}
+    if not services:
+        return result
+    units = {
+        service: service if service.endswith(".service") else service + ".service"
+        for service in services
+    }
+    _, out, _, _ = run_cmd(
+        [
+            "systemctl",
+            "show",
+            "--no-pager",
+            "--property=Id,Names,LoadState,ActiveState,UnitFileState",
+            "--",
+            *units.values(),
+        ]
+    )
+    matches = {service: [] for service in services}
+    for block in re.split(r"\n\s*\n", out.strip()):
+        fields = {}
+        valid = True
+        for line in block.splitlines():
+            name, separator, value = line.partition("=")
+            if not separator or name in fields:
+                valid = False
+                break
+            fields[name] = value.strip()
+        if not valid or not fields.get("Id"):
+            continue
+        aliases = set(fields.get("Names", "").split()) | {fields["Id"]}
+        active = fields.get("ActiveState") or "unknown"
+        enabled = fields.get("UnitFileState") or "unknown"
+        state = {"active": active, "enabled": enabled, "ok": active == "active"}
+        for service, unit in units.items():
+            if unit in aliases:
+                matches[service].append((state, fields["Id"]))
+    for service, values in matches.items():
+        if values and all(value == values[0] for value in values):
+            state, canonical = values[0]
+            result[service] = dict(state)
+            if canonical != units[service]:
+                _, enabled, _, _ = run_cmd(["systemctl", "is-enabled", service])
+                result[service]["enabled"] = enabled.strip() if enabled else "unknown"
+    return result
+
+
+def systemctl_state(service, snapshot=None):
+    if snapshot is not None:
+        return dict(
+            snapshot.get(service) or {"active": "unknown", "enabled": "unknown", "ok": False}
+        )
+    ok, out, err, _ = run_cmd(["systemctl", "is-active", service])
+    active = out.strip() if out else ("unknown" if err else "unknown")
+    ok2, out2, err2, _ = run_cmd(["systemctl", "is-enabled", service])
+    enabled = out2.strip() if out2 else ("unknown" if err2 else "unknown")
+    return {
+        "active": active,
+        "enabled": enabled,
+        "ok": active == "active",
+    }
+
+
+def nginx_config_test():
+    ok, out, err, _ = run_cmd(["nginx", "-t"], timeout=5)
+    text = "\n".join([s for s in [out, err] if s])
+    return {"ok": ok, "output": text or "--"}
+
+
+def http_probe(url, ok_codes=None, ok_min=200, ok_max=399):
+    ok, out, err, _ = run_cmd(
+        [
+            "curl",
+            "-k",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            str(TIMEOUT),
+            url,
+        ]
+    )
+    code = out.strip() if out else None
+    try:
+        code_num = int(code)
+    except Exception:
+        code_num = None
+    if ok_codes is not None:
+        good = code_num in set(ok_codes)
+    else:
+        good = code_num is not None and ok_min <= code_num <= ok_max
+    if not ok and code_num is None:
+        return {"ok": False, "code": None, "error": err or "curl failed"}
+    return {"ok": bool(good), "code": code_num}
+
+
+def nginx_ops_probe():
+    arguments = [
+        "curl",
+        "--noproxy",
+        "*",
+        "-sS",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+        "--connect-timeout",
+        str(TIMEOUT),
+        "--max-time",
+        str(TIMEOUT),
+    ]
+    arguments += ["-H", f"Host: {PORTAL_HOST}", f"http://127.0.0.1:{PORTAL_ORIGIN_PORT}/ops/"]
+    ok, out, _, _ = run_cmd(arguments, timeout=TIMEOUT + 2)
+    try:
+        code = int(out.strip())
+    except (TypeError, ValueError):
+        code = None
+    return {"ok": bool(ok and code == (401 if PORTAL_HOST else 200)), "code": code}
+
+
+def port_listening(port, snapshot=None):
+    ok, out, err, _ = snapshot if snapshot is not None else run_cmd(["ss", "-ltn"])
+    if not ok:
+        return {"ok": False, "error": err or "ss failed"}
+    needle = f":{port} "
+    return {"ok": needle in out}
+
+
+def docker_state(name, snapshot=None):
+    if snapshot is None:
+        fmt = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}"
+        ok, out, err, _ = run_cmd(["docker", "inspect", "--format", fmt, name], timeout=5)
+    else:
+        ok, out, err, _ = snapshot
+        if ok and out:
+            try:
+                data = json.loads(out)
+                state = data[0]["State"]
+                health = state.get("Health")
+                out = "|".join(
+                    (state["Status"], health["Status"] if health else "none", state["StartedAt"])
+                )
+            except Exception as exc:
+                ok, err = False, str(exc)
+    if not ok or not out:
+        return {
+            "ok": False,
+            "running": False,
+            "status": "missing",
+            "health": "unknown",
+            "error": err,
+        }
+    parts = out.split("|")
+    status = parts[0] if len(parts) > 0 else "unknown"
+    health = parts[1] if len(parts) > 1 else "unknown"
+    started = parts[2] if len(parts) > 2 else ""
+    healthy = health in ("healthy", "none")
+    return {
+        "ok": status == "running" and healthy,
+        "running": status == "running",
+        "status": status,
+        "health": health,
+        "startedAt": started,
+    }
+
+
+def docker_info_ok():
+    ok, _, err, _ = run_cmd(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=5)
+    return {"ok": ok, "error": err if not ok else ""}
+
+
+def format_bytes(n):
+    units = ["B", "KB", "MB", "GB", "TB"]
+    i = 0
+    n = float(n)
+    while n >= 1024 and i < len(units) - 1:
+        n /= 1024
+        i += 1
+    return f"{n:.1f} {units[i]}"
+
+
+def read_text(path, limit=1024 * 1024):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except Exception:
+        return ""
+
+
+def strip_yaml_scalar(value):
+    value = value.strip()
+    if "#" in value:
+        value = value.split("#", 1)[0].strip()
+    if value.endswith(","):
+        value = value[:-1].strip()
+    return value.strip("\"'")
+
+
+def read_config_document(config_path):
+    import yaml
+
+    with open(config_path, encoding="utf-8") as handle:
+        text = handle.read(10 * 1024 * 1024 + 1)
+    if not text.strip() or len(text) > 10 * 1024 * 1024:
+        raise ValueError("empty or oversized configuration")
+    document = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    if not isinstance(document, dict):
+        raise ValueError("configuration must be a mapping")
+    return document
+
+
+def read_config_snapshot(config_path):
+    try:
+        return read_config_document(config_path), None
+    except Exception as exc:
+        return None, exc
+
+
+def api_keys_from_document(document):
+    # v8 separates caller credentials from upstream provider credentials.
+    # An explicit empty v8 list must never fall back to legacy/upstream keys.
+    if (
+        document.get("config-version") == 8
+        or "access" in document
+        or isinstance(document.get("api-keys"), dict)
+    ):
+        access = document.get("access", {})
+        if not isinstance(access, dict):
+            raise ValueError("access must be a mapping")
+        keys = access.get("api-keys", [])
+    else:
+        keys = document.get("api-keys", [])
+    if not isinstance(keys, list) or any(
+        not isinstance(key, str) or not key.strip() for key in keys
+    ):
+        raise ValueError("api-keys must be a list of nonempty strings")
+    return list(dict.fromkeys(keys))
+
+
+def read_api_keys(config_path):
+    return api_keys_from_document(read_config_document(config_path))
+
+
+def read_api_key_state(config_path, snapshot=None):
+    try:
+        if snapshot is None:
+            items = read_api_keys(config_path)
+        else:
+            document, error = snapshot
+            if error is not None:
+                raise error
+            items = api_keys_from_document(document)
+        return {"ok": True, "items": items, "errorClass": None}
+    except Exception as exc:
+        return {"ok": False, "items": None, "errorClass": type(exc).__name__}
+
+
+def stack_by_id(pool_id):
+    pool_id = str(pool_id or "").strip()
+    for cfg in CLIPROXY_STACKS:
+        if pool_id.casefold() in (
+            cfg["id"],
+            cfg["name"].casefold(),
+            cfg["unit"],
+            cfg.get("publicSlug", ""),
+        ):
+            return cfg
+    return None
+
+
+def key_id(api_key):
+    return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:18]
+
+
+def mask_key(api_key):
+    if not api_key:
+        return "--"
+    if len(api_key) <= 7:
+        return "***"
+    if len(api_key) <= 18:
+        return api_key[:4] + "..." + api_key[-3:]
+    return f"{api_key[:10]}...{api_key[-8:]}"
+
+
+def slugify(value, fallback="user"):
+    value = (value or "").strip().lower()
+    value = re.sub(r"[^a-z0-9]+", "-", value).strip("-")
+    return (value or fallback)[:32]
+
+
+def load_key_meta(strict=False):
+    try:
+        with open(KEY_META_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("key metadata must be a mapping")
+        return data
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        if strict:
+            raise
+        return {}
+
+
+def save_key_meta(data):
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=Path(KEY_META_PATH).parent, prefix=".members-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, KEY_META_PATH)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def key_meta_for(pool_id, api_key, meta=None):
+    meta = meta if meta is not None else load_key_meta()
+    pool_meta = meta.get(str(pool_id), {}) if isinstance(meta, dict) else {}
+    return pool_meta.get(key_id(api_key), {}) if isinstance(pool_meta, dict) else {}
+
+
+def display_label_for_key(api_key, meta_item=None, display_key="", key_alias=""):
+    meta_item = meta_item or {}
+    if meta_item.get("alias"):
+        return str(meta_item["alias"]).upper()
+    identity = (meta_item.get("identity") or "").strip()
+    if identity:
+        return identity
+    return key_alias or display_key or mask_key(api_key)
+
+
+def key_directory_for_stack(cfg, api_keys=None, usage=None, meta=None):
+    if api_keys is None:
+        api_keys = read_api_keys(cfg["configPath"])
+    meta = meta if meta is not None else load_key_meta()
+    if usage is None:
+        usage = usage_key_summary(cfg["keeperDataDir"], api_keys, cfg["id"], limit=None, meta=meta)
+    usage_by_id = {item.get("keyId"): item for item in usage.get("items", [])}
+    items = []
+    for api_key in api_keys:
+        kid = key_id(api_key)
+        note = key_meta_for(cfg["id"], api_key, meta)
+        stat = usage_by_id.get(kid, {})
+        items.append(
+            {
+                "id": kid,
+                "label": display_label_for_key(api_key, note),
+                "note": note.get("note") or "",
+                "memberId": note.get("memberId"),
+                "alias": note.get("alias"),
+                "fullname": note.get("fullname"),
+                "memberVersion": meta.get("_members", {})
+                .get(note.get("memberId"), {})
+                .get("version"),
+                "createdAt": note.get("createdAt"),
+                "maskedKey": mask_key(api_key),
+                "usage24h": stat.get("usage24h")
+                or (empty_usage_window(24) if usage.get("ok") else unknown_usage_window(24)),
+                "usage72h": stat.get("usage72h")
+                or (empty_usage_window(72) if usage.get("ok") else unknown_usage_window(72)),
+            }
+        )
+    return sorted_usage_items_for_window(items, "usage24h")
+
+
+def codex_base_url_for_stack(cfg):
+    return cfg["apiExternalUrl"]
+
+
+class KeyOperationError(RuntimeError):
+    def __init__(self, message, request_id, status="reconcile_required", http_status=409):
+        super().__init__(message)
+        self.request_id, self.status, self.http_status = request_id, status, http_status
+
+
+def pending_key_write(meta, pool):
+    """An interrupted Key or limit mutation freezes both write paths in its pool."""
+    return any(
+        isinstance(item, dict)
+        and item.get("status") in ("running", "reconcile_required")
+        and str(item.get("pool")) == str(pool)
+        for name in ("_operations", "_limitOperations")
+        for item in meta.get(name, {}).values()
+    )
+
+
+def normalize_request_id(value):
+    value = value or uuid.uuid4().hex
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", value):
+        raise ValueError("requestId must contain 8-100 letters, digits, hyphens or underscores")
+    return value
+
+
+def operations_snapshot(meta=None, meta_error=None, pool=None):
+    cfg = stack_by_id(pool) if pool is not None else None
+    if pool is not None and not cfg:
+        raise ValueError("unknown operations pool")
+    snapshot = (
+        ops_runtime.snapshot(cfg["id"], (cfg["slug"], cfg["name"]))
+        if cfg
+        else ops_runtime.snapshot()
+    )
+    try:
+        if meta_error is not None:
+            raise meta_error
+        meta = meta if meta is not None else load_key_meta(strict=True)
+        operations = {**meta.get("_operations", {}), **meta.get("_limitOperations", {})}
+        items = sorted(
+            (op for op in operations.values() if isinstance(op, dict)),
+            key=lambda op: op.get("startedAt") or 0,
+            reverse=True,
+        )
+        if cfg:
+            items = [
+                op for op in items if peer_policy.canonical_pool(op.get("pool")) == cfg["slug"]
+            ]
+        unresolved = [op for op in items if op.get("status") in ("running", "reconcile_required")]
+        selected = unresolved + [op for op in items if op not in unresolved][:20]
+        snapshot["keyOperations"] = [
+            {
+                key: op.get(key)
+                for key in (
+                    "requestId",
+                    "pool",
+                    "kind",
+                    "status",
+                    "phase",
+                    "startedAt",
+                    "finishedAt",
+                    "errorClass",
+                )
+            }
+            for op in selected
+        ]
+        snapshot["keyOperationsAvailable"] = True
+        snapshot["keyOperationsUnresolved"] = len(unresolved)
+    except Exception:
+        snapshot.update(
+            keyOperations=[], keyOperationsAvailable=False, keyOperationsUnresolved=None
+        )
+    snapshot["keyOperationsHelp"] = (
+        "待核对时不要删除或修改原操作编号。管理员先对照原生 API key 列表、config.yaml 与 key-meta.json 中的 keyId，"
+        "确认目标 Key 的新请求授权状态；保留现场后记录核对结果并将该操作标记为 succeeded 或 failed，"
+        "再继续该池 Key 操作。已有 WebSocket 连接不保证终止。"
+    )
+    return snapshot
+
+
+def emit_event(kind, pool, status, detail, operation_id=None):
+    # The transaction journal remains authoritative if event storage is unavailable.
+    try:
+        ops_runtime.emit_event(kind, pool, status, detail, operation_id=operation_id)
+    except Exception:
+        pass
+
+
+def cpa_management_request(cfg, method="GET", keys=None, *, etag=None):
+    if method not in ("GET", "PUT"):
+        raise ValueError("unsupported native key management method")
+    if method == "PUT" and (not isinstance(etag, str) or not re.fullmatch(r'"[0-9a-f]{64}"', etag)):
+        raise ValueError("native key update requires a strong configuration version")
+    secret = read_env_value(
+        os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"), "CPA_MANAGEMENT_KEY"
+    )
+    if not secret:
+        raise RuntimeError("CPA management credential is unavailable")
+    payload = json.dumps(keys).encode("utf-8") if keys is not None else None
+    headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"}
+    if method == "PUT":
+        headers["If-Match"] = etag
+    request = urllib.request.Request(
+        cfg["apiBase"] + "/v8/management/config/access/api-keys",
+        data=payload,
+        headers=headers,
+        method=method,
+    )
+    # A local management secret must never be forwarded through a proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ops_runtime.NoRedirect())
+    try:
+        with gate.attempt("cpa", cfg["port"]), opener.open(request, timeout=8) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+            version = response.headers.get("ETag")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
+    if len(raw) > 2 * 1024 * 1024:
+        raise RuntimeError("CPA management response is oversized")
+    result = json.loads(raw.decode("utf-8")) if raw else {}
+    return {"api-keys": result, "_configEtag": version} if method == "GET" else result
+
+
+def cpa_api_keys(cfg):
+    response = cpa_management_request(cfg)
+    keys = response.get("api-keys") if isinstance(response, dict) else None
+    if not isinstance(keys, list) or any(not isinstance(key, str) or not key for key in keys):
+        raise RuntimeError("CPA returned an invalid API key list")
+    if len(set(keys)) != len(keys):
+        raise RuntimeError("CPA API key list contains duplicates")
+    return keys
+
+
+def cpa_api_key_snapshot(cfg):
+    response = cpa_management_request(cfg)
+    keys = response.get("api-keys") if isinstance(response, dict) else None
+    version = response.get("_configEtag") if isinstance(response, dict) else None
+    if (
+        not isinstance(keys, list)
+        or any(not isinstance(key, str) or not key for key in keys)
+        or len(set(keys)) != len(keys)
+    ):
+        raise RuntimeError("CPA returned an invalid API key list")
+    if not isinstance(version, str) or not re.fullmatch(r'"[0-9a-f]{64}"', version):
+        raise RuntimeError("CPA returned no strong configuration version")
+    return keys, version
+
+
+def key_authorization_status(cfg, api_key):
+    request = urllib.request.Request(
+        cfg["apiBase"] + "/v1/models", headers={"Authorization": "Bearer " + api_key}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ops_runtime.NoRedirect())
+    try:
+        with opener.open(request, timeout=5) as response:
+            response.read(1024)
+            return response.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+def verify_key_state(cfg, expected, target, present):
+    # Watcher propagation is asynchronous; both persisted config and new-request
+    # authorization must agree before an operation is reported successful.
+    deadline = time.monotonic() + 12
+    while True:
+        actual = cpa_api_keys(cfg)
+        if set(actual) != set(expected):
+            raise RuntimeError("CPA API key list changed concurrently")
+        if set(read_api_keys(cfg["configPath"])) == set(expected):
+            code = key_authorization_status(cfg, target)
+            if code == (200 if present else 401):
+                return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("CPA key change did not pass read-back verification")
+        time.sleep(0.25)
+
+
+def key_operation_response(cfg, operation, keys, replayed):
+    target = next((key for key in keys if key_id(key) == operation["keyId"]), None)
+    kind = operation["kind"]
+    if kind == "create" and target is None:
+        raise KeyOperationError(
+            "该操作创建的 Key 已被撤销；不会重新生成。", operation["requestId"], "conflict", 410
+        )
+    if kind == "delete" and target is not None:
+        raise KeyOperationError(
+            "该 Key 后来被恢复；请使用新的操作编号。", operation["requestId"], "conflict"
+        )
+    result = {
+        "ok": True,
+        "pool": cfg["id"],
+        "poolName": cfg["name"],
+        "requestId": operation["requestId"],
+        "operationStatus": "succeeded",
+        "replayed": replayed,
+        "keyId": operation["keyId"],
+        "restartRequired": False,
+    }
+    if kind == "create":
+        current_meta = key_meta_for(cfg["id"], target)
+        result.update(
+            {
+                "identity": operation["identity"],
+                "note": operation["note"],
+                "apiKey": target,
+                "maskedKey": mask_key(target),
+                "baseUrl": codex_base_url_for_stack(cfg),
+            }
+        )
+        if member_identity.valid_id(current_meta.get("memberId")):
+            result.update(
+                {field: current_meta[field] for field in ("memberId", "alias", "fullname", "note")}
+            )
+    else:
+        result.update(
+            {
+                "deleted": operation.get("maskedKey"),
+                "newRequestsRejected": True,
+                "existingConnections": "not-terminated",
+            }
+        )
+    # Status enrichment failure must never turn a committed operation into a retry.
+    try:
+        result["keys"] = key_directory_for_stack(cfg, api_keys=keys)
+    except Exception:
+        result["keys"] = []
+    return result
+
+
+def prepare_member_identity(payload, pool_id, scope=None, proposed=None):
+    cfg = stack_by_id(pool_id)
+    if not cfg or not isinstance(payload, dict):
+        raise ValueError("Explicit member selection is required")
+    with MUTATION_LOCK:
+        meta = load_key_meta(strict=True)
+        visible = member_identity.visible_ids(meta, cfg["id"]) if scope else None
+        member = member_identity.selection(
+            meta,
+            mode=payload.get("memberMode"),
+            member_id=payload.get("memberId"),
+            alias_value=payload.get("alias"),
+            fullname_value=payload.get("fullname"),
+            visible_ids=visible,
+            proposed=proposed,
+        )
+        return member
+
+
+def member_key_matches(pool_id, kid, member_id):
+    meta = load_key_meta(strict=True)
+    return meta.get(str(stack_by_id(pool_id)["id"]), {}).get(kid, {}).get("memberId") == member_id
+
+
+def member_key_ids(pool_id, member_id):
+    cfg = stack_by_id(pool_id)
+    meta = load_key_meta(strict=True)
+    return {
+        key_id(key)
+        for key in cpa_api_keys(cfg)
+        if meta.get(cfg["id"], {}).get(key_id(key), {}).get("memberId") == member_id
+    }
+
+
+def member_directory(pool_id=None):
+    meta = load_key_meta(strict=True)
+    visible = {cfg["id"]: member_identity.visible_ids(meta, cfg["id"]) for cfg in CLIPROXY_STACKS}
+    if pool_id is None:
+        allowed = set().union(*visible.values())
+        shared = set()
+    else:
+        allowed = visible.pop(str(pool_id), set())
+        shared = allowed.intersection(set().union(*visible.values()))
+    return [
+        {**member_identity.public_member(member), "canEditMember": identifier not in shared}
+        for identifier, member in meta.get("_members", {}).items()
+        if identifier in allowed
+    ]
+
+
+def member_edit_capabilities(scope):
+    return {member["memberId"]: member["canEditMember"] for member in member_directory(scope)}
+
+
+def prepare_member_edit(member_id, alias, fullname, scope=None):
+    with MUTATION_LOCK:
+        meta = load_key_meta(strict=True)
+        current = meta.get("_members", {}).get(member_id)
+        if not current:
+            raise ValueError("The authorized member does not exist")
+        if scope and not member_edit_capabilities(stack_by_id(scope)["id"]).get(member_id):
+            raise ValueError("Global administrator access is required for this member")
+        after = {
+            **current,
+            "alias": member_identity.alias(alias),
+            "fullname": member_identity.fullname(fullname),
+            "version": current["version"] + 1,
+        }
+        return {"before": current, "after": after}
+
+
+def commit_member_edit(edit):
+    with MUTATION_LOCK:
+        meta = load_key_meta(strict=True)
+        old, new = edit["before"], edit["after"]
+        current = meta.get("_members", {}).get(old["memberId"])
+        if current == new:
+            return
+        if current != old:
+            raise ValueError("Member metadata changed concurrently")
+        meta["_members"][old["memberId"]] = new
+        for cfg in CLIPROXY_STACKS:
+            for item in meta.get(cfg["id"], {}).values():
+                if (
+                    isinstance(item, dict)
+                    and item.get("memberId") == old["memberId"]
+                    and not item.get("deletedAt")
+                ):
+                    item.update(member_identity.key_fields(new))
+        save_key_meta(meta)
+        invalidate_status_cache()
+
+
+def create_member_api_key(pool_id, data, scope=None):
+    fields = ("memberMode", "memberId", "alias", "fullname")
+    if not any(field in data for field in fields):
+        previous = load_key_meta(strict=True).get("_operations", {}).get(data.get("requestId"), {})
+        if previous.get("kind") != "create" or previous.get("pool") != stack_by_id(pool_id)["id"]:
+            raise ValueError("Explicit member selection, alias and fullname are required")
+        return create_api_key(
+            pool_id, data.get("identity"), data.get("note"), data.get("requestId")
+        )
+    return create_api_key(
+        pool_id,
+        data.get("alias"),
+        data.get("fullname"),
+        data.get("requestId"),
+        member_payload={field: data.get(field) for field in fields},
+        member_scope=scope,
+    )
+
+
+def mutate_api_key(
+    kind,
+    pool_id,
+    identity="",
+    note="",
+    kid="",
+    request_id=None,
+    member_payload=None,
+    member_scope=None,
+    member_proposal=None,
+):
+    cfg = stack_by_id(pool_id)
+    if not cfg:
+        raise ValueError("unknown or archived pool")
+    request_id = normalize_request_id(request_id)
+    identity, note, kid = (identity or "").strip(), (note or "").strip()[:240], (kid or "").strip()
+    if kind == "create" and (not identity or len(identity) > 48):
+        raise ValueError("identity must be 1-48 chars")
+    if kind == "delete" and not kid:
+        raise ValueError("missing key id")
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            [kind, cfg["id"], identity, note, kid, member_payload]
+            if member_payload is not None
+            else [kind, cfg["id"], identity, note, kid],
+            ensure_ascii=False,
+            sort_keys=member_payload is not None,
+        ).encode("utf-8")
+    ).hexdigest()
+    with MUTATION_LOCK:
+        meta = load_key_meta(strict=True)
+        operations = meta.setdefault("_operations", {})
+        previous = operations.get(request_id)
+        if previous:
+            if (
+                previous.get("actor") != request_actor.get()
+                or previous.get("fingerprint") != fingerprint
+            ):
+                raise KeyOperationError("requestId 已用于不同操作。", request_id, "conflict")
+            if previous.get("status") == "succeeded":
+                return key_operation_response(cfg, previous, cpa_api_keys(cfg), True)
+            raise KeyOperationError(
+                "原操作尚未确认；请检查操作记录，不会重复生成或撤销。",
+                request_id,
+                previous.get("status") or "reconcile_required",
+                409,
+            )
+        # Do not begin another mutation while a crash or rollback failure is unresolved.
+        if pending_key_write(meta, cfg["id"]):
+            raise KeyOperationError("该池有待核对的 Key 操作。", request_id, "reconcile_required")
+        member = None
+        if kind == "create" and member_payload is not None:
+            member = prepare_member_identity(
+                member_payload, cfg["id"], member_scope, member_proposal
+            )
+            identity, note = member["canonicalIdentity"], member["fullname"]
+        before, _ = cpa_api_key_snapshot(cfg)
+        if set(before) != set(read_api_keys(cfg["configPath"])):
+            raise KeyOperationError(
+                "CPA 当前列表与持久配置不一致，请稍后重试。", request_id, "reconcile_required"
+            )
+        if kind == "create":
+            target = "sk-" + secrets.token_hex(32)
+            if target in before:
+                raise RuntimeError("failed to generate unique key")
+            expected = before + [target]
+        else:
+            target = next((key for key in before if key_id(key) == kid), None)
+            if target is None:
+                raise ValueError("key not found")
+            if len(before) <= 1:
+                raise ValueError("不能删除该池最后一个 API key；请先创建替代 Key。")
+            expected = [key for key in before if key != target]
+        operation = {
+            "requestId": request_id,
+            "pool": cfg["id"],
+            "kind": kind,
+            "fingerprint": fingerprint,
+            "actor": request_actor.get(),
+            "status": "running",
+            "phase": "prepared",
+            "startedAt": int(time.time()),
+            "keyId": key_id(target),
+            "maskedKey": mask_key(target),
+            "identity": identity,
+            "note": note,
+        }
+        if member:
+            operation["member"] = member
+            member_identity.install(meta, member)
+        operations[request_id] = operation
+        save_key_meta(meta)
+        emit_event(
+            "key_" + kind,
+            cfg["id"],
+            "running",
+            {
+                "title": "创建 Key" if kind == "create" else "撤销 Key",
+                "detail": "prepared：已保存操作编号，等待 CPA 热更新与读回确认。",
+            },
+            request_id,
+        )
+        attempted = False
+        try:
+            current, version = cpa_api_key_snapshot(cfg)
+            if set(current) != set(before):
+                raise RuntimeError("CPA API key list changed before applying the operation")
+            attempted = True
+            cpa_management_request(cfg, "PUT", expected, etag=version)
+            verify_key_state(cfg, expected, target, kind == "create")
+            pool_meta = meta.setdefault(cfg["id"], {})
+            if kind == "create":
+                pool_meta[key_id(target)] = {
+                    "identity": identity,
+                    "note": note,
+                    "createdAt": int(time.time()),
+                    "pool": cfg["name"],
+                }
+                if member:
+                    pool_meta[key_id(target)].update(member_identity.key_fields(member))
+            else:
+                # Keep labels attached to historical usage after revocation.
+                pool_meta.setdefault(key_id(target), {})["deletedAt"] = int(time.time())
+            operation.update(
+                {"status": "succeeded", "phase": "verified", "finishedAt": int(time.time())}
+            )
+            save_key_meta(meta)
+        except Exception as exc:
+            precondition_failed = isinstance(exc, urllib.error.HTTPError) and exc.code == 412
+            rolled_back = not attempted or precondition_failed
+            if attempted and not precondition_failed:
+                try:
+                    current, version = cpa_api_key_snapshot(cfg)
+                    if set(current) == set(expected):
+                        cpa_management_request(cfg, "PUT", before, etag=version)
+                        verify_key_state(cfg, before, target, kind != "create")
+                        rolled_back = True
+                    elif set(current) == set(before):
+                        verify_key_state(cfg, before, target, kind != "create")
+                        rolled_back = True
+                except Exception:
+                    rolled_back = False
+            # Restore metadata from disk, not a potentially modified in-memory object.
+            try:
+                original = load_key_meta(strict=True)
+                operation.update(
+                    {
+                        "status": "failed" if rolled_back else "reconcile_required",
+                        "phase": (
+                            "precondition-failed"
+                            if precondition_failed
+                            else "rolled-back"
+                            if rolled_back
+                            else "verification-required"
+                        ),
+                        "errorClass": type(exc).__name__,
+                        "finishedAt": int(time.time()),
+                    }
+                )
+                original.setdefault("_operations", {})[request_id] = operation
+                if rolled_back and member and member_payload.get("memberMode") == "new":
+                    bound = any(
+                        member["memberId"] in member_identity.visible_ids(original, item["id"])
+                        for item in CLIPROXY_STACKS
+                    )
+                    if not bound and original.get("_members", {}).get(member["memberId"]) == member:
+                        original["_members"].pop(member["memberId"], None)
+                save_key_meta(original)
+            except Exception:
+                operation["status"] = "reconcile_required"
+            invalidate_status_cache()
+            emit_event(
+                "key_" + kind,
+                cfg["id"],
+                operation["status"],
+                {
+                    "title": (
+                        "Key 操作并发冲突"
+                        if precondition_failed
+                        else "Key 操作已回滚"
+                        if rolled_back
+                        else "Key 操作待核对"
+                    ),
+                    "detail": operation["phase"] + "；错误类型：" + type(exc).__name__,
+                },
+                request_id,
+            )
+            message = (
+                "Key 列表已被其他管理员修改；本次未写入，请重新读取后使用新的操作编号。"
+                if precondition_failed
+                else "Key 操作失败并已回滚。"
+                if rolled_back
+                else "Key 操作结果待核对；请保留操作编号。"
+            )
+            raise KeyOperationError(
+                message,
+                request_id,
+                operation["status"],
+                409 if operation["status"] == "failed" else 500,
+            ) from exc
+        invalidate_status_cache()
+        emit_event(
+            "key_" + kind,
+            cfg["id"],
+            "succeeded",
+            {
+                "title": "Key 创建完成" if kind == "create" else "Key 撤销完成",
+                "detail": "verified：已读回持久配置，新请求授权验证通过；未重启 CPA。",
+            },
+            request_id,
+        )
+        # The verified CPA change is final. Billing catches up on the monitor thread.
+        BILLING_MEMBERSHIP_STATE.pop(cfg["id"], None)
+        ops_runtime.KEYS_CHANGED.set()
+        return key_operation_response(cfg, operation, expected, False)
+
+
+def create_api_key(
+    pool_id,
+    identity,
+    note,
+    request_id=None,
+    *,
+    member_payload=None,
+    member_scope=None,
+    member_proposal=None,
+):
+    return mutate_api_key(
+        "create",
+        pool_id,
+        identity=identity,
+        note=note,
+        request_id=request_id,
+        member_payload=member_payload,
+        member_scope=member_scope,
+        member_proposal=member_proposal,
+    )
+
+
+def delete_api_key(pool_id, kid, request_id=None):
+    return mutate_api_key("delete", pool_id, kid=kid, request_id=request_id)
+
+
+KEY_LIMIT_PERIODS = {"daily": 86400, "weekly": 604800, "monthly": 2592000}
+KEY_BILLING_BASE = "/v0/management/plugins/cpa-key-billing"
+
+
+def billing_scope(api_key):
+    return hashlib.sha256(b"cli-proxy-api:caller-scope:v1\0" + api_key.encode("utf-8")).hexdigest()
+
+
+def billing_plan_id(cfg, scope):
+    return "ops-key-" + cfg["id"] + "-" + scope
+
+
+def billing_request(cfg, method, path, body=None):
+    """Only server-selected, pool-local billing operations are reachable."""
+    allowed = {
+        ("GET", "/v0/management/plugins"),
+        ("GET", "/keys"),
+        ("GET", "/plans"),
+        ("GET", "/config"),
+        ("POST", "/plans"),
+        ("PATCH", "/plans"),
+        ("POST", "/keys/sync"),
+        ("POST", "/keys/unbind"),
+        ("POST", "/keys/concurrency"),
+    }
+    if (method, path) not in allowed or cfg.get("apiBase") != f"http://127.0.0.1:{cfg['port']}":
+        raise ValueError("unsupported billing operation")
+    secret = read_env_value(
+        os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"), "CPA_MANAGEMENT_KEY"
+    )
+    if not secret:
+        raise RuntimeError("billing management unavailable")
+    endpoint = path if path == "/v0/management/plugins" else KEY_BILLING_BASE + path
+    request = urllib.request.Request(
+        cfg["apiBase"] + endpoint,
+        method=method,
+        data=json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None,
+        headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ops_runtime.NoRedirect())
+    with gate.attempt("cpa", cfg["port"]), opener.open(request, timeout=8) as response:
+        raw = response.read(2 * 1024 * 1024 + 1)
+    if len(raw) > 2 * 1024 * 1024:
+        raise RuntimeError("billing response too large")
+    result = json.loads(raw.decode("utf-8"))
+    if not isinstance(result, dict):
+        raise RuntimeError("invalid billing response")
+    return result
+
+
+def limit_amount(value, input_value=False):
+    if isinstance(value, bool) or value is None:
+        raise ValueError("invalid amount")
+    if input_value and (
+        not isinstance(value, str)
+        or not re.fullmatch(r"(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,2})?", value)
+    ):
+        raise ValueError("amount must be a decimal string with at most two decimal places")
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("invalid amount") from exc
+    if not amount.is_finite() or amount < 0 or amount > Decimal("1e30"):
+        raise ValueError("invalid amount")
+    if input_value:
+        if amount <= 0 or amount > 1000000:
+            raise ValueError("amount must be greater than zero and at most 1000000 USD")
+        return format(amount.quantize(Decimal("0.01")), "f")
+    return format(amount, "f")
+
+
+def valid_concurrency(value):
+    return type(value) is int and 0 <= value <= 10000
+
+
+def normalize_limit_policy(value):
+    if isinstance(value, dict) and set(value) == {"concurrency"}:
+        if not valid_concurrency(value["concurrency"]):
+            raise ValueError("invalid concurrency limit")
+        return {"concurrency": value["concurrency"]}
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"enabled", "amount", "period"}
+        or type(value["enabled"]) is not bool
+    ):
+        raise ValueError("policy requires enabled, amount and period")
+    if not value["enabled"]:
+        if value["amount"] is not None or value["period"] is not None:
+            raise ValueError("disabled policy requires null amount and period")
+        return {"enabled": False, "amount": None, "period": None}
+    if not isinstance(value["period"], str) or value["period"] not in KEY_LIMIT_PERIODS:
+        raise ValueError("unknown quota period")
+    return {
+        "enabled": True,
+        "amount": limit_amount(value["amount"], True),
+        "period": value["period"],
+    }
+
+
+def limit_cfg(pool_id):
+    for cfg in CLIPROXY_STACKS:
+        if cfg["id"] == pool_id:
+            return cfg
+    raise ValueError("unknown pool")
+
+
+def billing_key_records(cfg):
+    rows = billing_request(cfg, "GET", "/keys").get("keys")
+    if not isinstance(rows, list):
+        raise RuntimeError("invalid billing data")
+    records = {}
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("scope"), str)
+            or not re.fullmatch("[0-9a-f]{64}", row["scope"])
+            or row["scope"] in records
+        ):
+            raise RuntimeError("invalid billing keys")
+        records[row["scope"]] = row
+    return records
+
+
+def billing_snapshot(cfg):
+    status = billing_request(cfg, "GET", "/v0/management/plugins")
+    entries = status.get("plugins")
+    if status.get("plugins_enabled") is not True or not isinstance(entries, list):
+        raise RuntimeError("billing plugin unavailable")
+    matching = [
+        row for row in entries if isinstance(row, dict) and row.get("id") == "cpa-key-billing"
+    ]
+    if len(matching) != 1 or any(
+        matching[0].get(field) is not True
+        for field in ("registered", "enabled", "effective_enabled")
+    ):
+        raise RuntimeError("billing plugin unavailable")
+    records = billing_key_records(cfg)
+    plans = billing_request(cfg, "GET", "/plans").get("plans")
+    if not isinstance(plans, list):
+        raise RuntimeError("invalid billing plans")
+    catalog = {}
+    for plan in plans:
+        if (
+            not isinstance(plan, dict)
+            or not isinstance(plan.get("id"), str)
+            or plan["id"] in catalog
+        ):
+            raise RuntimeError("invalid billing plans")
+        catalog[plan["id"]] = plan
+    return {"records": records, "plans": catalog}
+
+
+def limit_version(cfg, api_key, snapshot):
+    scope = billing_scope(api_key)
+    row = snapshot["records"].get(scope, {})
+    plan_id = billing_plan_id(cfg, scope)
+    # Traffic counters are excluded so ordinary usage does not invalidate edits.
+    value = {
+        "pool": cfg["id"],
+        "keyId": key_id(api_key),
+        "boundPlan": row.get("plan_id") or "",
+        "plan": snapshot["plans"].get(row.get("plan_id") or plan_id),
+        "bindings": sorted(
+            other for other, item in snapshot["records"].items() if item.get("plan_id") == plan_id
+        ),
+    }
+    if row.get("concurrency_limit"):
+        value["concurrency"] = row["concurrency_limit"]
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+def owned_limit_plan(cfg, api_key, snapshot):
+    scope = billing_scope(api_key)
+    row = snapshot["records"].get(scope, {})
+    own_id = billing_plan_id(cfg, scope)
+    if row.get("plan_id") and row["plan_id"] != own_id:
+        raise ValueError("policy is managed outside Ops")
+    if any(
+        other != scope and item.get("plan_id") == own_id
+        for other, item in snapshot["records"].items()
+    ):
+        raise ValueError("policy is shared outside Ops")
+    plan = snapshot["plans"].get(own_id)
+    if plan is not None:
+        windows = plan.get("windows")
+        if (
+            plan.get("shared_quota", False) is not False
+            or plan.get("currency") != "USD"
+            or not isinstance(windows, list)
+            or len(windows) != 1
+            or not isinstance(windows[0], dict)
+            or not windows[0].get("id")
+            or windows[0].get("period_seconds") not in KEY_LIMIT_PERIODS.values()
+            or windows[0].get("token_limit", 0) != 0
+            or windows[0].get("request_limit", 0) != 0
+        ):
+            raise ValueError("policy is managed outside Ops")
+        limit_amount(str(windows[0].get("amount")), True)
+    return plan
+
+
+def limit_timestamp(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError("invalid quota timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("invalid quota timestamp") from exc
+    if parsed.tzinfo is None or parsed.year < 1970:
+        raise ValueError("invalid quota timestamp")
+    return value
+
+
+def key_limit_row(cfg, api_key, meta, snapshot=None):
+    result = {
+        "keyId": key_id(api_key),
+        "label": display_label_for_key(api_key, key_meta_for(cfg["id"], api_key, meta)),
+        "maskedKey": mask_key(api_key),
+        "policy": {"enabled": None, "amount": None, "period": None},
+        "usage": {"used": None, "remaining": None, "periodStart": None, "periodEnd": None},
+        "state": "unavailable",
+        "version": None,
+        "concurrencyLimit": None,
+    }
+    if snapshot is None:
+        return result
+    scope = billing_scope(api_key)
+    native_row = snapshot["records"].get(scope, {})
+    result["version"] = limit_version(cfg, api_key, snapshot)
+    limit = native_row.get("concurrency_limit")
+    if (
+        valid_concurrency(limit)
+        and not native_row.get("deleted_at")
+        and native_row.get("in_config") is not False
+    ):
+        result["concurrencyLimit"] = limit
+    try:
+        plan = owned_limit_plan(cfg, api_key, snapshot)
+    except ValueError:
+        result["state"] = "unmanaged"
+        return result
+    if native_row.get("deleted_at"):
+        return result
+    if not native_row.get("plan_id"):
+        result.update(policy={"enabled": False, "amount": None, "period": None}, state="unlimited")
+        return result
+    if plan is None:
+        return result
+    window = plan["windows"][0]
+    period = next(
+        name for name, seconds in KEY_LIMIT_PERIODS.items() if seconds == window["period_seconds"]
+    )
+    amount = limit_amount(str(window["amount"]), True)
+    views = native_row.get("windows")
+    if (
+        not isinstance(views, list)
+        or len(views) != 1
+        or not isinstance(views[0], dict)
+        or views[0].get("id") != window["id"]
+    ):
+        return result
+    dimensions = views[0].get("dimensions")
+    if not isinstance(dimensions, list):
+        return result
+    balances = [
+        item
+        for item in dimensions
+        if isinstance(item, dict)
+        and item.get("metric") == "amount"
+        and item.get("currency") == "USD"
+    ]
+    if len(balances) != 1:
+        return result
+    try:
+        used, remaining = (limit_amount(balances[0].get(name)) for name in ("used", "remaining"))
+        if Decimal(limit_amount(balances[0].get("limit"))) != Decimal(amount):
+            return result
+        started, ended = (limit_timestamp(views[0].get(name)) for name in ("start_at", "end_at"))
+    except ValueError:
+        return result
+    result.update(
+        policy={"enabled": True, "amount": amount, "period": period},
+        usage={"used": used, "remaining": remaining, "periodStart": started, "periodEnd": ended},
+        state="exhausted" if Decimal(used) >= Decimal(amount) else "active",
+    )
+    return result
+
+
+def key_limits_payload(cfg, native_keys, snapshot=None):
+    meta = load_key_meta()
+    rows = [key_limit_row(cfg, api_key, meta, snapshot) for api_key in native_keys]
+    available = snapshot is not None and all(row["state"] != "unavailable" for row in rows)
+    result = {
+        "ok": available,
+        "pool": cfg["id"],
+        "poolName": cfg["name"],
+        "available": available,
+        "currency": "USD",
+        "pluginHealth": {"available": snapshot is not None},
+        "keys": rows,
+    }
+    if not available:
+        result["error"] = "金额限额暂不可读取；不会将未知用量当作零或不限额。"
+    return result
+
+
+def get_key_limits(pool_id):
+    cfg = limit_cfg(pool_id)
+    try:
+        keys = read_api_keys(cfg["configPath"])
+    except Exception:
+        return key_limits_payload(cfg, [], None)
+    try:
+        snapshot = billing_snapshot(cfg)
+        return key_limits_payload(cfg, keys, snapshot)
+    except Exception:
+        return key_limits_payload(cfg, keys, None)
+
+
+def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
+    cfg = limit_cfg(pool_id)
+    policy = normalize_limit_policy(policy)
+    concurrent = "concurrency" in policy
+    label = "并发限制" if concurrent else "美元预算"
+    if not isinstance(request_id, str):
+        raise ValueError("requestId required")
+    request_id = normalize_request_id(request_id)
+    if not isinstance(kid, str) or not re.fullmatch("[0-9a-f]{18}", kid):
+        raise ValueError("invalid key id")
+    if not isinstance(expected_version, str) or not re.fullmatch("[0-9a-f]{64}", expected_version):
+        raise ValueError("refresh quota policy before editing")
+    fingerprint = hashlib.sha256(
+        json.dumps([cfg["id"], kid, policy, expected_version], sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    with MUTATION_LOCK:
+        meta = load_key_meta(strict=True)
+        journal = meta.setdefault("_limitOperations", {})
+        previous = journal.get(request_id)
+        if previous:
+            if (
+                previous.get("actor") != request_actor.get()
+                or previous.get("fingerprint") != fingerprint
+            ):
+                raise KeyOperationError("操作编号已用于其它限额修改。", request_id, "conflict")
+            if previous.get("status") != "succeeded":
+                raise KeyOperationError(
+                    "原限额修改待核对，不会重复执行。",
+                    request_id,
+                    previous.get("status") or "reconcile_required",
+                )
+            result = get_key_limits(cfg["id"])
+            result.update(
+                ok=True, requestId=request_id, operationStatus="succeeded", replayed=True, keyId=kid
+            )
+            return result
+        if pending_key_write(meta, cfg["id"]):
+            raise KeyOperationError("该池有限额操作待核对。", request_id, "reconcile_required")
+        keys = cpa_api_keys(cfg)
+        if set(keys) != set(read_api_keys(cfg["configPath"])):
+            raise KeyOperationError("原生 Key 列表待核对。", request_id, "reconcile_required")
+        api_key = next((key for key in keys if key_id(key) == kid), None)
+        if api_key is None:
+            raise ValueError("key not found in this pool")
+        snapshot = billing_snapshot(cfg)
+        if limit_version(cfg, api_key, snapshot) != expected_version:
+            raise KeyOperationError("限额已改变，请刷新后重试。", request_id, "conflict")
+        scope = billing_scope(api_key)
+        plan = None
+        before_row = key_limit_row(cfg, api_key, meta, snapshot)
+        if concurrent:
+            # A native per-Key limit is independent of any plan, including shared plans.
+            if before_row["concurrencyLimit"] is None:
+                raise KeyOperationError("并发限制尚未同步，请刷新后重试。", request_id, "conflict")
+        else:
+            try:
+                plan = owned_limit_plan(cfg, api_key, snapshot)
+            except ValueError as exc:
+                raise KeyOperationError(
+                    "该预算由其他方式维护，请在 Billing 核对。", request_id, "conflict"
+                ) from exc
+            own_id = billing_plan_id(cfg, scope)
+            if before_row["state"] == "unavailable":
+                raise RuntimeError("billing usage unavailable")
+        operation = {
+            "requestId": request_id,
+            "pool": cfg["id"],
+            "keyId": kid,
+            "kind": "limits",
+            "fingerprint": fingerprint,
+            "actor": request_actor.get(),
+            "status": "running",
+            "phase": "prepared",
+            "startedAt": int(time.time()),
+        }
+        journal[request_id] = operation
+        save_key_meta(meta)
+        attempted = False
+        try:
+            if scope not in snapshot["records"] or snapshot["records"][scope].get("deleted_at"):
+                # A budget may be edited before background reconciliation finishes.
+                if set(cpa_api_keys(cfg)) != set(keys) or set(
+                    read_api_keys(cfg["configPath"])
+                ) != set(keys):
+                    raise RuntimeError("native key list changed")
+                billing_request(cfg, "POST", "/keys/sync", {"keys": keys, "allow_empty": False})
+            current = billing_snapshot(cfg)
+            if (
+                scope not in current["records"]
+                or current["records"][scope].get("deleted_at")
+                or current["records"][scope].get("in_config") is False
+                or set(cpa_api_keys(cfg)) != set(keys)
+                or set(read_api_keys(cfg["configPath"])) != set(keys)
+                or limit_version(cfg, api_key, current) != expected_version
+            ):
+                raise RuntimeError("policy changed before write")
+            attempted = not concurrent or policy["concurrency"] != before_row["concurrencyLimit"]
+            if concurrent:
+                if attempted:
+                    billing_request(
+                        cfg,
+                        "POST",
+                        "/keys/concurrency",
+                        {"scope": scope, "concurrency_limit": policy["concurrency"]},
+                    )
+            elif policy["enabled"]:
+                window = {
+                    "name": "金额额度",
+                    "period_seconds": KEY_LIMIT_PERIODS[policy["period"]],
+                    "amount": float(Decimal(policy["amount"])),
+                }
+                if plan is not None:
+                    window["id"] = plan["windows"][0]["id"]
+                    anchor = plan["windows"][0].get("cycle_anchor_at")
+                    if anchor and plan["windows"][0]["period_seconds"] == window["period_seconds"]:
+                        window["cycle_anchor_at"] = anchor
+                body = {"id": own_id, "currency": "USD", "windows": [window], "scopes": [scope]}
+                if plan is None:
+                    body["name"] = "Ops Key " + kid
+                billing_request(cfg, "POST" if plan is None else "PATCH", "/plans", body)
+            elif current["records"].get(scope, {}).get("plan_id"):
+                billing_request(cfg, "POST", "/keys/unbind", {"scope": scope})
+            after = billing_snapshot(cfg)
+            after_row = key_limit_row(cfg, api_key, meta, after)
+            if concurrent:
+                if after_row["concurrencyLimit"] != policy["concurrency"]:
+                    raise RuntimeError("concurrency read-back failed")
+            elif after_row["policy"] != policy or after_row["state"] in (
+                "unavailable",
+                "unmanaged",
+            ):
+                raise RuntimeError("quota policy read-back failed")
+            if policy.get("enabled") and plan is not None:
+                after_window = after["plans"][own_id]["windows"][0]
+                if after_window["id"] != plan["windows"][0]["id"]:
+                    raise RuntimeError("quota window identity changed")
+                if policy["period"] == before_row["policy"].get("period") and (
+                    after_window.get("cycle_anchor_at") != plan["windows"][0].get("cycle_anchor_at")
+                ):
+                    raise RuntimeError("quota cycle anchor changed")
+            if set(cpa_api_keys(cfg)) != set(keys) or set(read_api_keys(cfg["configPath"])) != set(
+                keys
+            ):
+                raise RuntimeError("native key list changed during quota update")
+            if (
+                policy.get("enabled")
+                and before_row["policy"].get("enabled")
+                and before_row["policy"].get("period") == policy["period"]
+            ):
+                old, new = before_row["usage"], after_row["usage"]
+                if (
+                    old["periodStart"]
+                    and old["periodEnd"]
+                    and datetime.fromisoformat(old["periodEnd"].replace("Z", "+00:00")).timestamp()
+                    > time.time()
+                    and (
+                        new["periodStart"] != old["periodStart"]
+                        or new["periodEnd"] != old["periodEnd"]
+                        or Decimal(new["used"]) < Decimal(old["used"])
+                    )
+                ):
+                    raise RuntimeError("quota cycle changed unexpectedly")
+            operation.update(status="succeeded", phase="verified", finishedAt=int(time.time()))
+            save_key_meta(meta)
+        except Exception as exc:
+            # Rebinding or restoring a prior window can erase legitimate traffic.
+            # Preserve uncertain plugin writes for review instead of "rolling back"
+            # usage or overwriting a concurrent native-administrator change.
+            operation.update(
+                status="reconcile_required" if attempted else "failed",
+                phase="verification-required" if attempted else "not-applied",
+                finishedAt=int(time.time()),
+                errorClass=type(exc).__name__,
+            )
+            try:
+                save_key_meta(meta)
+            except Exception:
+                pass
+            emit_event(
+                "key_limits",
+                cfg["id"],
+                operation["status"],
+                {"title": f"Key {label}待核对", "detail": "请保留操作编号，由总管理员核对。"},
+                request_id,
+            )
+            raise KeyOperationError(
+                f"{label}修改结果待核对。" if attempted else f"{label}未修改，请刷新后重试。",
+                request_id,
+                operation["status"],
+                409 if attempted else 503,
+            ) from exc
+        if concurrent:
+            limit = policy["concurrency"]
+            detail = (
+                f"该 Key 最多同时处理 {limit} 个请求。" if limit else "已取消该 Key 的并发限制。"
+            )
+        else:
+            detail = (
+                "仅更新该 Key 的金额额度。改变周期会开启新周期。"
+                if policy["enabled"]
+                else "已取消预算。历史消费记录保留，重新启用将从新额度周期开始。"
+            )
+            invalidate_status_cache()
+        emit_event(
+            "key_limits",
+            cfg["id"],
+            "succeeded",
+            {"title": f"Key {label}已更新", "detail": detail},
+            request_id,
+        )
+        result = key_limits_payload(cfg, keys, after)
+        result.update(
+            ok=True, requestId=request_id, operationStatus="succeeded", replayed=False, keyId=kid
+        )
+        return result
+
+
+def count_files(path):
+    try:
+        if not os.path.isdir(path):
+            return 0
+        total = 0
+        for _, _, files in os.walk(path):
+            total += len(files)
+        return total
+    except Exception:
+        return 0
+
+
+@contextmanager
+def sqlite_connect_ro(db_path):
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+    try:
+        yield con
+    finally:
+        # sqlite3.Connection.__exit__ commits/rolls back, but does not close the
+        # connection. Explicit closure avoids accumulating live SQLite handles.
+        con.close()
+
+
+def codex_oauth_predicate(prefix=""):
+    return (
+        f"lower(coalesce({prefix}type,''))='codex' "
+        f"and lower(coalesce({prefix}auth_type_name,''))='oauth'"
+    )
+
+
+def usage_identity_summary(data_dir):
+    db_path = os.path.join(data_dir, "app.db")
+    default = {
+        "enabled": 0,
+        "usedEnabled": 0,
+        "notDeleted": 0,
+        "codexEnabled": 0,
+        "openaiCompatEnabled": 0,
+        "oauthEnabled": 0,
+        "ok": False,
+    }
+    try:
+        with sqlite_connect_ro(db_path) as con:
+            cur = con.cursor()
+            enabled_predicate = "coalesce(disabled,0)=0"
+            (
+                not_deleted,
+                enabled,
+                used_enabled,
+                codex_enabled,
+                openai_compat_enabled,
+                oauth_enabled,
+            ) = cur.execute(
+                "select count(*), "
+                f"count(case when {enabled_predicate} then 1 end), "
+                f"count(case when {enabled_predicate} and coalesce(total_requests,0)>0 then 1 end), "
+                f"count(case when {enabled_predicate} and {codex_oauth_predicate()} then 1 end), "
+                f"count(case when {enabled_predicate} and type='openai' then 1 end), "
+                f"count(case when {enabled_predicate} and auth_type_name='oauth' then 1 end) "
+                "from usage_identities where coalesce(is_deleted,0)=0"
+            ).fetchone()
+        return {
+            "enabled": enabled,
+            "usedEnabled": used_enabled,
+            "notDeleted": not_deleted,
+            "codexEnabled": codex_enabled,
+            "openaiCompatEnabled": openai_compat_enabled,
+            "oauthEnabled": oauth_enabled,
+            "ok": True,
+        }
+    except Exception as e:
+        default["error"] = str(e)
+        return default
+
+
+def read_env_value(env_path, key):
+    try:
+        with open(env_path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, value = line.split("=", 1)
+                if name.strip() != key:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                    value = value[1:-1]
+                return value
+    except Exception:
+        return ""
+    return ""
+
+
+def codex_credential_request(cfg, action, target):
+    method, path = {
+        "list": ("GET", "?auth_index=" + quote(target["auth_index"], safe="")),
+        "status": ("PATCH", "/status"),
+        "refresh": ("POST", "/refresh"),
+    }[action]
+    key = read_env_value(
+        os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"), "CPA_MANAGEMENT_KEY"
+    )
+    if not key:
+        raise RuntimeError("CPA management credential unavailable")
+    status, _, raw = native_management._exchange(
+        method,
+        "/v8/management/credentials" + path,
+        b"" if method == "GET" else json.dumps(target).encode(),
+        "application/json",
+        key,
+        {},
+        upstream_port=cfg["port"],
+    )
+    if status != 200:
+        raise RuntimeError("Codex credential operation failed")
+    return json.loads(raw) if method == "GET" else None
+
+
+def quota_codex_accounts(cfg):
+    db_path = os.path.join(cfg["keeperDataDir"], "app.db")
+    try:
+        with sqlite_connect_ro(db_path) as con:
+            con.row_factory = sqlite3.Row
+            rows = con.execute(
+                "select identity, name, file_name, account_id, disabled from usage_identities "
+                "where coalesce(is_deleted,0)=0 and " + codex_oauth_predicate() + " "
+                "and coalesce(identity,'')<>'' order by id"
+            ).fetchall()
+        return quota_guard.tracked(cfg, [dict(row) for row in rows])
+    except Exception as exc:
+        raise RuntimeError("Codex account metadata is unavailable") from exc
+
+
+def auth_row_label(row):
+    if not isinstance(row, dict):
+        return "Codex account"
+    for key in ("name", "file_name", "identity"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            return value
+    return "Codex account"
+
+
+def post_json_with_cookies(opener, url, payload=None, timeout=8, method="POST"):
+    body = None
+    headers = {"X-CPA-Usage-Keeper-Request": "fetch", "User-Agent": "CPA-Ops-Keeper/1.0"}
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    with opener.open(req, timeout=timeout) as resp:
+        limit = 8 * 1024 * 1024
+        raw = resp.read(limit + 1)
+        if len(raw) > limit:
+            raise RuntimeError("Keeper response too large")
+        if not raw:
+            return {}
+        return json.loads(raw.decode("utf-8"))
+
+
+@contextmanager
+def usage_keeper_session(cfg, login_timeout=5):
+    api_base = (cfg.get("usageProbeUrl") or "").rstrip("/") + "/api/v1"
+    parsed = urlparse(api_base)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in ("127.0.0.1", "::1")
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise RuntimeError("usage keeper session requires a loopback HTTP URL")
+    password = read_env_value(
+        os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"), "LOGIN_PASSWORD"
+    )
+    if not password:
+        raise RuntimeError("missing usage keeper LOGIN_PASSWORD")
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        ops_runtime.NoRedirect(),
+        urllib.request.HTTPCookieProcessor(jar),
+    )
+    try:
+        try:
+            with gate.attempt("keeper", cfg["port"]):
+                post_json_with_cookies(
+                    opener, api_base + "/auth/login", {"password": password}, timeout=login_timeout
+                )
+        finally:
+            del password
+        yield opener, api_base
+    finally:
+        # Login may have issued a cookie before a read/parse error. Always try to
+        # revoke it, including refresh errors and deadlines, without hiding the
+        # original result. Each caller owns its own jar; no shared-session races.
+        try:
+            if len(jar):
+                post_json_with_cookies(opener, api_base + "/auth/logout", {}, timeout=5)
+        except Exception as exc:
+            # After Keeper invalidates a session there is nothing left to revoke.
+            if not isinstance(exc, urllib.error.HTTPError) or exc.code != 401:
+                emit_event(
+                    "keeper_session_logout",
+                    cfg["id"],
+                    "failed",
+                    {"title": "Keeper 临时会话退出失败", "detail": type(exc).__name__},
+                )
+        finally:
+            jar.clear()
+
+
+def quota_state_for(pool_id):
+    cfg = stack_by_id(pool_id)
+    pool = cfg["id"] if cfg else str(pool_id or "")
+    state = QUOTA_REFRESH_STATE.get(pool)
+    if state is None:
+        state = {
+            "pool": pool,
+            "poolName": cfg["name"] if cfg else pool,
+            "enabled": QUOTA_REFRESH_ENABLED,
+            "refreshing": False,
+            "startedAt": None,
+            "lastAttemptAt": None,
+            "lastSuccessAt": None,
+            "lastFinishedAt": None,
+            "lastDurationSec": None,
+            "lastTrigger": None,
+            "lastError": None,
+            "failureCount": 0,
+            "retryMode": "normal",
+            "lastFullRefreshAt": None,
+            "lastResult": None,
+            "nextRefreshAt": None,
+            "intervalSec": QUOTA_REFRESH_INTERVAL_SEC,
+            "staleAfterSec": QUOTA_REFRESH_STALE_AFTER_SEC,
+        }
+        QUOTA_REFRESH_STATE[pool] = state
+    return state
+
+
+def snapshot_quota_refresh_state(pool_id, public=False):
+    with QUOTA_REFRESH_LOCK:
+        state = dict(quota_state_for(pool_id))
+    state["enabled"] = QUOTA_REFRESH_ENABLED
+    state["intervalSec"] = QUOTA_REFRESH_INTERVAL_SEC
+    state["staleAfterSec"] = QUOTA_REFRESH_STALE_AFTER_SEC
+    if public:
+        state.pop("lastError", None)
+        state.pop("lastResult", None)
+        state.pop("lastTrigger", None)
+    return state
+
+
+def parse_time_to_epoch(value):
+    if type(value) in (int, float):
+        return int(value) if 0 <= value <= 253402300799 else None
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return int(datetime.strptime(text[:19], fmt).timestamp())
+        except Exception:
+            continue
+    return None
+
+
+def quota_freshness(summary, refresh_state):
+    now = int(time.time())
+    codex_accounts = int(summary.get("codexAccounts") or 0)
+    cached_accounts = int(summary.get("cachedAccounts") or 0)
+    available = bool(summary.get("available"))
+    updated_at = parse_time_to_epoch(summary.get("oldestRefresh"))
+    age_sec = max(0, now - updated_at) if updated_at else None
+    stale_after = int(refresh_state.get("staleAfterSec") or QUOTA_REFRESH_STALE_AFTER_SEC)
+
+    if summary.get("sourceAvailable") is False:
+        status, label, ok = "unknown", "额度来源暂不可读取", False
+    elif not QUOTA_REFRESH_ENABLED:
+        status, label, ok = "disabled", "自动刷新已关闭", available
+    elif refresh_state.get("refreshing"):
+        status, label, ok = "refreshing", "刷新中", available
+    elif codex_accounts <= 0:
+        status, label, ok = "no-auths", "无启用 Codex 账号", True
+    elif not available:
+        status, label, ok = "missing", "暂无额度缓存", False
+    elif cached_accounts < codex_accounts:
+        status, label, ok = "partial", "缓存未覆盖全部账号", False
+    elif age_sec is None:
+        status, label, ok = "unknown", "缓存时间未知", False
+    elif age_sec > stale_after:
+        status, label, ok = "stale", "数据偏旧", False
+    else:
+        status, label, ok = "fresh", "数据新鲜", True
+
+    return {
+        "status": status,
+        "label": label,
+        "ok": ok,
+        "updatedAt": updated_at,
+        "ageSec": age_sec,
+        "staleAfterSec": stale_after,
+    }
+
+
+def attach_quota_refresh_status(summary, cfg):
+    refresh = snapshot_quota_refresh_state(cfg["id"])
+    summary["refresh"] = refresh
+    summary["freshness"] = quota_freshness(summary, refresh)
+    return summary
+
+
+def read_quota_cache_items(auth_rows, opener, api_base, timeout=8):
+    auth_indexes = [row["identity"] for row in auth_rows if row.get("identity")]
+    data = post_json_with_cookies(
+        opener, api_base + "/quota/cache", {"auth_indexes": auth_indexes}, timeout=timeout
+    )
+    return data.get("items") or []
+
+
+def read_quota_cache_summary(cfg, auth_rows, opener, api_base, timeout=8):
+    return summarize_quota_cache(
+        auth_rows, read_quota_cache_items(auth_rows, opener, api_base, timeout=timeout)
+    )
+
+
+def quota_task_auth_index(item):
+    if not isinstance(item, dict):
+        return None
+    for key in ("authIndex", "auth_index", "authindex"):
+        value = item.get(key)
+        if value:
+            return str(value)
+    nested = item.get("task")
+    if isinstance(nested, dict):
+        return quota_task_auth_index(nested)
+    return None
+
+
+def quota_task_status(payload):
+    if not isinstance(payload, dict):
+        return ""
+    task = payload.get("task")
+    if isinstance(task, dict):
+        return str(task.get("status") or payload.get("status") or "").lower()
+    return str(payload.get("status") or "").lower()
+
+
+def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline):
+    pending = set(auth_indexes)
+    completed = set()
+    failed = {}
+    unknown = {}
+    while pending and time.time() < deadline:
+        for auth_index in list(pending):
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                payload = post_json_with_cookies(
+                    opener,
+                    f"{api_base}/quota/refresh/{quote(str(auth_index), safe='')}",
+                    None,
+                    timeout=min(8, max(0.1, remaining)),
+                    method="GET",
+                )
+                status = quota_task_status(payload)
+                if status == "completed":
+                    completed.add(auth_index)
+                    pending.discard(auth_index)
+                elif status == "failed":
+                    failed[auth_index] = payload.get("error") or payload.get("message") or "failed"
+                    pending.discard(auth_index)
+                elif status:
+                    unknown[auth_index] = status
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    unknown[auth_index] = "not-found"
+                else:
+                    failed[auth_index] = f"HTTP {e.code}"
+                    pending.discard(auth_index)
+            except Exception as e:
+                unknown[auth_index] = str(e)
+        if pending:
+            remaining = deadline - time.time()
+            if remaining > 0:
+                time.sleep(min(QUOTA_REFRESH_POLL_SEC, remaining))
+    return {
+        "completed": len(completed),
+        "completedIndexes": completed,
+        "failed": len(failed),
+        "pending": len(pending),
+        "failedAuthIndexes": sorted(failed.keys())[:8],
+        "unknownSample": dict(list(unknown.items())[:5]),
+    }
+
+
+def update_quota_guard(data):
+    if (
+        set(data) != {"pool", "action", "expectedVersion"}
+        or data.get("action") not in ("enable", "disable-wait", "disable-resume")
+        or not isinstance(data.get("expectedVersion"), str)
+    ):
+        return 400, {"ok": False, "error": "请确认号池和额度保护操作。"}
+    with MUTATION_LOCK:
+        cfg = stack_by_id(data["pool"])
+        if not cfg or cfg["id"] != data["pool"]:
+            return 404, {"ok": False, "error": "号池已变更，请刷新。"}
+        if not QUOTA_REFRESH_ENABLED:
+            return 409, {"ok": False, "error": "系统额度刷新已停用，暂时无法更改额度保护。"}
+        try:
+            change = quota_guard.configure(
+                cfg,
+                data["action"],
+                data["expectedVersion"],
+                quota_codex_accounts,
+                lambda action, target: codex_credential_request(cfg, action, target),
+                parse_time_to_epoch,
+            )
+        except Exception:
+            invalidate_status_cache()
+            return 503, {"ok": False, "error": "未确认额度保护设置，请刷新后核对。"}
+        if change is None:
+            return 409, {"ok": False, "error": "设置或暂停名单已更新，请重新确认。"}
+        with QUOTA_REFRESH_LOCK:
+            state = quota_state_for(cfg["id"])
+            if state["refreshing"]:
+                state["recheckGuard"] = change["guard"]["enabled"]
+            elif change["guard"]["enabled"]:
+                state["nextRefreshAt"] = int(time.time())
+        invalidate_status_cache()
+    enabled = change["guard"]["enabled"]
+    detail = (
+        "下轮检查按最新额度执行。"
+        if enabled
+        else "已停止新增自动暂停。"
+        + (
+            f"已立即恢复 {change['resumed']} 个，未确认 {change['unconfirmed']} 个。"
+            if data["action"] == "disable-resume"
+            else "现有暂停等待额度恢复。"
+        )
+    )
+    emit_event(
+        "quota_guard",
+        cfg["id"],
+        "warning" if change["unconfirmed"] else "succeeded",
+        {"title": "额度保护已开启" if enabled else "额度保护已关闭", "detail": detail},
+    )
+    return 200, {"ok": True, "pool": cfg["id"], **change}
+
+
+def perform_quota_refresh(cfg):
+    started_at = time.time()
+    deadline = started_at + QUOTA_REFRESH_TIMEOUT_SEC
+    auth_rows = quota_codex_accounts(cfg)
+    auth_indexes = [row["identity"] for row in auth_rows if row.get("identity")]
+    result = {
+        "pool": cfg["id"],
+        "poolName": cfg["name"],
+        "accountCount": len(auth_indexes),
+        "accepted": 0,
+        "duplicate": 0,
+        "rejected": 0,
+        "completed": 0,
+        "failed": 0,
+        "pending": 0,
+        "cachedAccounts": 0,
+        "available": False,
+    }
+    if not auth_indexes:
+        result.update({"ok": True, "status": "no-auths"})
+        return result
+
+    def request(action, target):
+        return codex_credential_request(cfg, action, target)
+
+    quota_guard.prepare(cfg, auth_rows, request, parse_time_to_epoch)
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        raise TimeoutError("quota refresh deadline exceeded before login")
+    with usage_keeper_session(cfg, login_timeout=min(5, remaining)) as (opener, api_base):
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise TimeoutError("quota refresh deadline exceeded before enqueue")
+        refresh_resp = post_json_with_cookies(
+            opener,
+            api_base + "/quota/refresh",
+            {"auth_indexes": auth_indexes},
+            timeout=min(30, remaining),
+        )
+        tasks = refresh_resp.get("tasks") if isinstance(refresh_resp, dict) else []
+        rejected = refresh_resp.get("rejected") if isinstance(refresh_resp, dict) else []
+        tasks = tasks if isinstance(tasks, list) else []
+        rejected = rejected if isinstance(rejected, list) else []
+
+        accepted = [quota_task_auth_index(item) for item in tasks]
+        accepted = [item for item in accepted if item]
+        duplicate = []
+        hard_rejected = []
+        for item in rejected:
+            auth_index = quota_task_auth_index(item)
+            error = str((item or {}).get("error") or "").lower() if isinstance(item, dict) else ""
+            if error == "duplicate" and auth_index:
+                duplicate.append(auth_index)
+            else:
+                hard_rejected.append(auth_index or "unknown")
+
+        result["accepted"] = len(accepted)
+        result["duplicate"] = len(duplicate)
+        result["rejected"] = len(hard_rejected)
+
+        poll_targets = sorted(set(accepted + duplicate))
+        if not tasks and not rejected:
+            poll_targets = list(auth_indexes)
+        completed = set()
+        if poll_targets:
+            poll_result = poll_quota_refresh_tasks(
+                opener,
+                api_base,
+                poll_targets,
+                deadline,
+            )
+            completed = poll_result["completedIndexes"]
+            result.update(
+                {
+                    "completed": poll_result["completed"],
+                    "failed": poll_result["failed"],
+                    "pending": poll_result["pending"],
+                }
+            )
+            if poll_result.get("failedAuthIndexes"):
+                result["failedAuthIndexes"] = poll_result["failedAuthIndexes"]
+
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            result.update({"ok": False, "status": "timeout"})
+            return result
+        summary = read_quota_cache_summary(
+            cfg, auth_rows, opener, api_base, timeout=min(12, remaining)
+        )
+        result["cachedAccounts"] = summary.get("cachedAccounts") or 0
+        result["available"] = bool(summary.get("available"))
+        result["oldestRefresh"] = summary.get("oldestRefresh")
+        cache_complete = (
+            result["accountCount"] == 0 or result["cachedAccounts"] >= result["accountCount"]
+        )
+        fresh_accounts = sum(
+            1
+            for account in summary.get("accounts", [])
+            if account.get("cached") and (account.get("refreshedAt") or 0) >= int(started_at)
+        )
+        result["refreshedAccounts"] = fresh_accounts
+        result["ok"] = (
+            bool(summary.get("available"))
+            and cache_complete
+            and result["pending"] == 0
+            and result["completed"] >= result["accountCount"]
+            and result["failed"] == 0
+            and result["rejected"] == 0
+            and fresh_accounts >= result["accountCount"]
+        )
+        result["status"] = "ok" if result["ok"] else ("pending" if result["pending"] else "partial")
+        if hard_rejected:
+            result["rejectedAuthIndexes"] = hard_rejected[:8]
+    errors, reset = quota_guard.reconcile(
+        cfg, auth_rows, summary["accounts"], completed, started_at, request, parse_time_to_epoch
+    )
+    if errors:
+        result.update(ok=False, status="quota-guard-failed")
+    if reset:
+        result["checkAfterReset"] = reset
+    return result
+
+
+def quota_retry_delay(failures, auth_error=False):
+    if auth_error:
+        return QUOTA_REFRESH_INTERVAL_SEC, "authentication"
+    if failures <= len(QUOTA_RETRY_DELAYS_SEC):
+        return QUOTA_RETRY_DELAYS_SEC[max(0, failures - 1)], "backoff"
+    return QUOTA_REFRESH_INTERVAL_SEC, "normal"
+
+
+def finish_quota_refresh(
+    pool_id, started_at, trigger, result=None, error=None, *, expected_state=None
+):
+    finished = int(time.time())
+    with QUOTA_REFRESH_LOCK:
+        if not stack_by_id(pool_id) or (
+            expected_state is not None and QUOTA_REFRESH_STATE.get(pool_id) is not expected_state
+        ):
+            return
+        state = quota_state_for(pool_id)
+        if trigger == "scheduler" and (
+            state["refreshing"] or (state["lastAttemptAt"] or 0) >= started_at
+        ):
+            return  # A manual refresh took over during the header scan.
+        previous_failures = state.get("failureCount", 0)
+        state.update(
+            {
+                "refreshing": False,
+                "lastFinishedAt": finished,
+                "lastDurationSec": max(0, finished - int(started_at or finished)),
+                "lastTrigger": trigger,
+            }
+        )
+        full_success = error is None and bool(result and result.get("ok"))
+        state["failureCount"] = 0 if full_success else state.get("failureCount", 0) + 1
+        auth_error = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
+        delay, retry_mode = (
+            (QUOTA_REFRESH_INTERVAL_SEC, "normal")
+            if full_success
+            else quota_retry_delay(state["failureCount"], auth_error)
+        )
+        state["retryMode"] = retry_mode
+        reset = (result or {}).get("checkAfterReset")
+        if reset and full_success:
+            delay = min(delay, max(10, reset + 3 - finished))
+        # A refresh already in flight could have evaluated the previous policy.
+        if state.pop("recheckGuard", False) and full_success:
+            delay = 0
+        state["nextRefreshAt"] = finished + delay if QUOTA_REFRESH_ENABLED else None
+        state["lastResult"] = result
+        state["lastError"] = (
+            str(error)[:240]
+            if error
+            else ((result or {}).get("status") or "refresh failed")
+            if not full_success
+            else None
+        )
+        if full_success:
+            state["lastSuccessAt"] = finished
+            state["lastFullRefreshAt"] = finished
+    invalidate_status_cache()
+    if trigger == "manual" or not full_success or previous_failures:
+        emit_event(
+            "quota_refresh",
+            str(pool_id),
+            "succeeded" if full_success else "failed",
+            {
+                "title": ("额度刷新已恢复" if previous_failures else "额度刷新完成")
+                if full_success
+                else "额度刷新未完成",
+                "detail": "{}；完成 {}，等待 {}，失败 {}；错误类型 {}".format(
+                    trigger,
+                    (result or {}).get("completed", 0),
+                    (result or {}).get("pending", 0),
+                    (result or {}).get("failed", 0),
+                    type(error).__name__ if error else (result or {}).get("status", "--"),
+                ),
+            },
+        )
+
+
+def start_quota_refresh(cfg, trigger="manual", *, expected_state=None):
+    if not QUOTA_REFRESH_ENABLED:
+        return False, snapshot_quota_refresh_state(cfg["id"])
+    now = int(time.time())
+    with QUOTA_REFRESH_LOCK:
+        state = quota_state_for(cfg["id"])
+        if (
+            not stack_by_id(cfg["id"])
+            or state.get("refreshing")
+            or expected_state is not None
+            and state is not expected_state
+        ):
+            return False, dict(state)
+        state.update(
+            {
+                "enabled": QUOTA_REFRESH_ENABLED,
+                "refreshing": True,
+                "startedAt": now,
+                "lastAttemptAt": now,
+                "lastTrigger": trigger,
+                "lastError": None,
+                "lastResult": None,
+                "intervalSec": QUOTA_REFRESH_INTERVAL_SEC,
+                "staleAfterSec": QUOTA_REFRESH_STALE_AFTER_SEC,
+            }
+        )
+
+    def worker():
+        result = error = None
+        try:
+            result = perform_quota_refresh(cfg)
+        except Exception as exc:
+            error = exc
+        finish_quota_refresh(cfg["id"], now, trigger, result, error, expected_state=state)
+
+    try:
+        invalidate_status_cache()
+        if trigger == "manual":
+            emit_event(
+                "quota_refresh",
+                cfg["id"],
+                "running",
+                {
+                    "title": "手动刷新额度",
+                    "detail": "已提交后台刷新，等待各账号任务完成与新缓存确认。",
+                },
+            )
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception:
+        finish_quota_refresh(
+            cfg["id"],
+            now,
+            trigger,
+            error=RuntimeError("quota worker unavailable"),
+            expected_state=state,
+        )
+        return False, snapshot_quota_refresh_state(cfg["id"])
+    return True, snapshot_quota_refresh_state(cfg["id"])
+
+
+def quota_scheduler_loop():
+    next_scan = 0
+    while True:
+        if not QUOTA_REFRESH_ENABLED:
+            time.sleep(30)
+            continue
+        now = int(time.time())
+        scan = now >= next_scan
+        if scan:
+            next_scan = now + 15
+        for index, cfg in enumerate(CLIPROXY_STACKS):
+            state = None
+            try:
+                with QUOTA_REFRESH_LOCK:
+                    if stack_by_id(cfg["id"]) is not cfg:
+                        continue
+                    state = quota_state_for(cfg["id"])
+                    if state["refreshing"]:
+                        continue
+                    if state["nextRefreshAt"] is None:
+                        state["nextRefreshAt"] = now + index * 30
+                    due = now >= state["nextRefreshAt"]
+                    last = state["lastAttemptAt"]
+                    check = scan and not state["failureCount"] and last and now - last >= 15
+                if due:
+                    start_quota_refresh(cfg, "auto", expected_state=state)
+                elif (
+                    check
+                    and F.quota_guard
+                    and quota_guard.header_hit(cfg, max(last, now - 120), sqlite_connect_ro)
+                    and quota_guard.policy(cfg)["enabled"]
+                ):
+                    start_quota_refresh(cfg, "quota-header", expected_state=state)
+            except Exception as exc:
+                # A failed scan must never stop dispatch for the other pools.
+                if state is not None:
+                    finish_quota_refresh(
+                        cfg["id"],
+                        now,
+                        "scheduler",
+                        expected_state=state,
+                        error=RuntimeError("quota scheduler: " + type(exc).__name__),
+                    )
+                else:
+                    emit_event(
+                        "quota_refresh",
+                        cfg["id"],
+                        "failed",
+                        {"title": "额度调度异常", "detail": type(exc).__name__},
+                    )
+        time.sleep(5)
+
+
+def start_quota_scheduler():
+    global QUOTA_SCHEDULER_STARTED
+    with QUOTA_REFRESH_LOCK:
+        if QUOTA_SCHEDULER_STARTED:
+            return
+        QUOTA_SCHEDULER_STARTED = True
+    threading.Thread(target=quota_scheduler_loop, daemon=True).start()
+
+
+def quota_cache_item_auth_index(item):
+    if not isinstance(item, dict):
+        return ""
+    return str(item.get("auth_index") or item.get("authIndex") or "")
+
+
+def quota_reset_credit_count(quota):
+    if not isinstance(quota, dict):
+        return None
+    value = quota.get("rateLimitResetCreditsAvailableCount")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except Exception:
+        return None
+
+
+def quota_plan(quota, rows):
+    return subscription(quota, rows)
+
+
+def quota_plan_label(plan):
+    return QUOTA_PLAN_LABELS.get(plan, QUOTA_PLAN_LABELS["unknown"])
+
+
+def quota_window_seconds(row):
+    window = row.get("window")
+    value = window.get("seconds") if isinstance(window, dict) else None
+    if value is None:
+        value = row.get("windowSeconds")
+    return (
+        int(value)
+        if type(value) in (int, float) and 0 < value <= 31536000 and value == int(value)
+        else None
+    )
+
+
+def quota_window_label(row):
+    label = str(row.get("label") or "")
+    seconds = quota_window_seconds(row)
+    if seconds == 18000:
+        return "5小时"
+    if seconds == 604800:
+        return "周额度"
+    if label.lower() in ("monthly", "month"):
+        return "月额度"
+    if seconds:
+        return f"{seconds / 3600:g}小时"
+    return {"5h": "5小时", "weekly": "周额度"}.get(label.lower(), label or "窗口未标明")
+
+
+def quota_window_detail(row):
+    if not isinstance(row, dict):
+        return None
+    key = str(row.get("key") or row.get("label") or "quota")
+    label = quota_window_label(row)
+    used = row.get("usedPercent")
+    used_pct = float(used) if type(used) in (int, float) and 0 <= used <= 1e12 else None
+    remaining_pct = max(0, min(100, 100 - used_pct)) if used_pct is not None else None
+    reset_at = row.get("resetAt") or ""
+    return {
+        "key": key,
+        "label": label,
+        "plan": row.get("planType") or "",
+        "windowSeconds": quota_window_seconds(row),
+        "usedPct": used_pct,
+        "remainingPct": remaining_pct,
+        "resetAt": parse_time_to_epoch(reset_at),
+        "resetAtText": reset_at,
+        "resetAfterSeconds": row.get("resetAfterSeconds"),
+        "limitReached": row.get("limitReached") is True,
+        "allowed": row.get("allowed") if type(row.get("allowed")) is bool else None,
+    }
+
+
+def pick_quota_window(windows, primary):
+    key = "rate_limit.primary_window" if primary else "rate_limit.secondary_window"
+    return next((item for item in windows if item.get("key") == key), None)
+
+
+def quota_account_detail(auth_row, cache_item):
+    label = auth_row_label(auth_row)
+    quota = cache_item.get("quota") if isinstance(cache_item, dict) else None
+    rows = quota.get("quota") if isinstance(quota, dict) else []
+    rows = rows if isinstance(rows, list) else []
+    plan = quota_plan(quota, rows)
+    rows, conflict = shared_windows(rows, plan)
+    windows = [
+        item
+        for item in (quota_window_detail(row) for row in rows)
+        if item and not quota_guard.obsolete_window(plan, item["key"], item["windowSeconds"])
+    ]
+    refreshed = None
+    status = ""
+    if isinstance(cache_item, dict):
+        refreshed = cache_item.get("refreshed_at") or cache_item.get("refreshedAt")
+        status = str(cache_item.get("status") or "")
+    return {
+        "label": label,
+        "autoPaused": bool(auth_row.get("autoPaused")),
+        "plan": plan,
+        "planLabel": quota_plan_label(plan),
+        "cached": bool(cache_item and windows),
+        "windowConflict": conflict,
+        "status": status,
+        "refreshedAt": parse_time_to_epoch(refreshed),
+        "refreshedAtText": refreshed or "",
+        "resetCredits": quota_reset_credit_count(quota),
+        "primary": pick_quota_window(windows, True),
+        "secondary": pick_quota_window(windows, False),
+        "windows": windows,
+    }
+
+
+def quota_capacity_summary(accounts, source_available=True, now=None):
+    now = time.time() if now is None else now
+    counts = {"readyAccounts": 0, "limitedAccounts": 0, "staleAccounts": 0, "unknownAccounts": 0}
+    resets = []
+    for account in accounts:
+        windows = [
+            window for window in account.get("windows", []) if is_quota_summary_window(window)
+        ]
+        refreshed = account.get("refreshedAt")
+        if account.get("autoPaused"):
+            state = "limited"
+        elif (
+            not source_available
+            or not account.get("cached")
+            or account.get("windowConflict")
+            or not windows
+            or refreshed is None
+            or str(account.get("status") or "").lower() in ("failed", "error")
+        ):
+            state = "unknown"
+        elif now - refreshed > QUOTA_REFRESH_STALE_AFTER_SEC or refreshed > now + 60:
+            state = "stale"
+        elif any(
+            window.get("allowed") is False
+            or window.get("limitReached") is True
+            or (window.get("remainingPct") is not None and window["remainingPct"] <= 0)
+            for window in windows
+        ):
+            state = "limited"
+        elif all(
+            window.get("allowed") is True
+            and window.get("remainingPct") is not None
+            and window["remainingPct"] > 0
+            for window in windows
+        ):
+            state = "ready"
+        else:
+            state = "unknown"
+        account["capacityStatus"] = state
+        counts[state + "Accounts"] += 1
+        if state == "limited":
+            resets.extend(
+                window["resetAt"]
+                for window in windows
+                if window.get("resetAt") is not None
+                and window["resetAt"] > now
+                and (
+                    window.get("allowed") is False
+                    or window.get("limitReached") is True
+                    or window.get("remainingPct") == 0
+                )
+            )
+    return {
+        "available": source_available,
+        "estimated": True,
+        "totalAccounts": len(accounts) if source_available else None,
+        **counts,
+        "nextResetAt": min(resets) if resets else None,
+        "basis": "fresh-keeper-quota-allowed",
+        "status": (
+            "unknown"
+            if not source_available
+            else "empty"
+            if not accounts
+            else "ready"
+            if counts["readyAccounts"]
+            else "limited"
+            if counts["limitedAccounts"]
+            else "unknown"
+        ),
+        "note": "根据最近额度缓存及账号限制估计，实际请求仍受上游状态影响。",
+    }
+
+
+def is_quota_summary_window(row):
+    key = str(row.get("key") or "").lower()
+    return key in ("rate_limit.primary_window", "rate_limit.secondary_window")
+
+
+def summarize_quota_cache(auth_rows, cache_items):
+    # Match exactly one cache entry to each enabled or automatically paused identity.
+    auth_rows = list({r["identity"]: r for r in auth_rows if r.get("identity")}.values())
+    auth_count = len(auth_rows)
+    by_window = {}
+    items_by_auth = {}
+
+    def cache_time(entry):
+        return parse_time_to_epoch(entry.get("refreshed_at") or entry.get("refreshedAt")) or 0
+
+    for item in cache_items or []:
+        if not isinstance(item, dict):
+            continue
+        index = quota_cache_item_auth_index(item)
+        if not isinstance(index, str) or not index:
+            continue
+        previous = items_by_auth.get(index)
+        if previous is None or cache_time(item) > cache_time(previous):
+            items_by_auth[index] = item
+    accounts = [
+        quota_account_detail(row, items_by_auth.get(row.get("identity"))) for row in auth_rows
+    ]
+    plans = {}
+    for account in accounts:
+        plan = account["plan"]
+        plans[plan] = plans.get(plan, 0) + 1
+    active_indexes = {row.get("identity") for row in auth_rows}
+    cached_auths = set()
+    oldest_refresh = None
+    for auth_index, item in items_by_auth.items():
+        if auth_index not in active_indexes:
+            continue
+        quota = item.get("quota") or {}
+        rows = quota.get("quota") if isinstance(quota, dict) else []
+        if not auth_index or not isinstance(rows, list):
+            continue
+        plan = quota_plan(quota, rows)
+        rows, _ = shared_windows(rows, plan)
+        usable_rows = 0
+        counted = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            used = row.get("usedPercent")
+            if type(used) not in (int, float) or not 0 <= used <= 1e12:
+                continue
+            if not is_quota_summary_window(row):
+                continue
+            key = row.get("key") or row.get("label") or "quota"
+            label = quota_window_label(row)
+            seconds = quota_window_seconds(row)
+            if not seconds or seconds in counted or quota_guard.obsolete_window(plan, key, seconds):
+                continue
+            counted.add(seconds)
+            remaining = max(0, min(100, 100 - float(used)))
+            bucket = by_window.setdefault(
+                (plan, seconds),
+                {
+                    "key": key,
+                    "label": label,
+                    "plan": plan,
+                    "planLabel": quota_plan_label(plan),
+                    "windowSeconds": seconds,
+                    "remainingValues": [],
+                    "reportedValues": [],
+                    "usedValues": [],
+                    "resetAt": row.get("resetAt") or "",
+                },
+            )
+            bucket["remainingValues"].append(
+                0 if row.get("allowed") is False or row.get("limitReached") is True else remaining
+            )
+            bucket["reportedValues"].append(remaining)
+            bucket["usedValues"].append(float(used))
+            reset, prior = (
+                parse_time_to_epoch(row.get("resetAt")),
+                parse_time_to_epoch(bucket["resetAt"]),
+            )
+            if reset is not None and (prior is None or reset < prior):
+                bucket["resetAt"] = row.get("resetAt")
+            usable_rows += 1
+        if usable_rows:
+            cached_auths.add(auth_index)
+            refreshed = item.get("refreshed_at") or item.get("refreshedAt")
+            stamp, prior = cache_time(item), parse_time_to_epoch(oldest_refresh)
+            if stamp and (not prior or stamp < prior):
+                oldest_refresh = refreshed
+
+    def sort_key(window):
+        return (window["plan"], window["windowSeconds"])
+
+    windows = []
+    for bucket in sorted(by_window.values(), key=sort_key):
+        remaining_values = bucket.pop("remainingValues")
+        used_values = bucket.pop("usedValues")
+        reported_values = bucket.pop("reportedValues")
+        count = len(remaining_values)
+        windows.append(
+            {
+                **bucket,
+                "sampleCount": count,
+                "accountCount": plans[bucket["plan"]],
+                "remainingPct": round(sum(remaining_values) / count, 1) if count else None,
+                "reportedRemainingPct": round(sum(reported_values) / count, 1) if count else None,
+                "usedPct": round(sum(used_values) / count, 1) if count else None,
+            }
+        )
+
+    return {
+        "ok": bool(windows) or auth_count == 0,
+        "sourceAvailable": True,
+        "available": bool(windows),
+        "source": "usage-keeper-cache",
+        "codexAccounts": auth_count,
+        "pausedAccounts": sum(1 for a in accounts if a["autoPaused"]),
+        "cachedAccounts": len(cached_auths),
+        "missingAccounts": max(0, auth_count - len(cached_auths)),
+        "windows": windows,
+        "plans": [
+            {"plan": plan, "label": quota_plan_label(plan), "count": count}
+            for plan, count in sorted(plans.items())
+        ],
+        "aggregationNote": "按套餐与实际额度窗口分别显示账号平均比例；不同套餐不折算为总额度，仅含通用额度。",
+        "accounts": accounts,
+        "capacity": quota_capacity_summary(accounts),
+        "oldestRefresh": oldest_refresh,
+    }
+
+
+def usage_quota_summary(cfg):
+    try:
+        auth_rows = quota_codex_accounts(cfg)
+    except Exception as exc:
+        return attach_quota_refresh_status(
+            {
+                "ok": False,
+                "available": False,
+                "sourceAvailable": False,
+                "codexAccounts": None,
+                "cachedAccounts": None,
+                "missingAccounts": None,
+                "accounts": [],
+                "windows": [],
+                "capacity": quota_capacity_summary([], False),
+                "errorClass": type(exc).__name__,
+                "error": "账号元数据暂不可读取",
+            },
+            cfg,
+        )
+    if not auth_rows:
+        return attach_quota_refresh_status(summarize_quota_cache(auth_rows, []), cfg)
+    try:
+        with usage_keeper_session(cfg) as (opener, api_base):
+            return attach_quota_refresh_status(
+                read_quota_cache_summary(cfg, auth_rows, opener, api_base), cfg
+            )
+    except Exception as exc:
+        default = summarize_quota_cache(auth_rows, [])
+        default.update(
+            {
+                "ok": False,
+                "sourceAvailable": False,
+                "errorClass": type(exc).__name__,
+                "error": "额度缓存暂不可读取",
+                "capacity": quota_capacity_summary(default["accounts"], False),
+            }
+        )
+        return attach_quota_refresh_status(default, cfg)
+
+
+def read_config_counts(config_path, snapshot=None):
+    counts = {
+        "providers": None,
+        "upstreamEntries": None,
+        "configuredModels": None,
+        "items": [],
+        "ok": False,
+    }
+    try:
+        data, error = (
+            snapshot if snapshot is not None else (read_config_document(config_path), None)
+        )
+        if error is not None:
+            raise error
+        v8 = (
+            data.get("config-version") == 8
+            or "access" in data
+            or isinstance(data.get("api-keys"), dict)
+        )
+        groups = (
+            data.get("api-keys", {})
+            if v8
+            else {"openai-compatibility": data.get("openai-compatibility") or []}
+        )
+        if groups is None:
+            groups = {}
+        if not isinstance(groups, dict):
+            raise ValueError("upstream providers must be a mapping")
+        if not v8:
+            for kind in ("codex", "gemini", "claude", "vertex", "xai"):
+                legacy = data.get(kind + "-api-key") or []
+                if not isinstance(legacy, list) or any(
+                    not isinstance(entry, dict) for entry in legacy
+                ):
+                    raise ValueError("legacy provider entries must be a list")
+                groups[kind] = [{**entry, "api-key-entries": [entry]} for entry in legacy]
+        items = []
+        for kind, providers in groups.items():
+            if not isinstance(providers, list):
+                raise ValueError("provider group must be a list")
+            for provider in providers:
+                if not isinstance(provider, dict):
+                    raise ValueError("provider must be a mapping")
+                if provider.get("disabled"):
+                    continue
+                entries = provider.get("keys" if v8 else "api-key-entries", [])
+                if entries is None:
+                    entries = []
+                if not isinstance(entries, list) or any(
+                    not isinstance(entry, dict) for entry in entries
+                ):
+                    raise ValueError("provider keys must be a list of mappings")
+                entries = [
+                    entry for entry in entries if not entry.get("disabled") and entry.get("api-key")
+                ]
+                model_names = set()
+                for owner in [provider, *entries]:
+                    models = owner.get("models", [])
+                    if models is None:
+                        models = []
+                    if not isinstance(models, list):
+                        raise ValueError("provider models must be a list")
+                    for model in models:
+                        if isinstance(model, dict) and (model.get("alias") or model.get("name")):
+                            model_names.add(str(model.get("alias") or model.get("name")))
+                items.append(
+                    {
+                        "name": str(provider.get("name") or kind),
+                        "type": str(kind),
+                        "entries": len(entries),
+                        "models": sorted(model_names),
+                    }
+                )
+        counts.update(
+            {
+                "providers": len(items),
+                "upstreamEntries": sum(item["entries"] for item in items),
+                "configuredModels": sum(len(item["models"]) for item in items),
+                "items": items,
+                "ok": True,
+            }
+        )
+    except Exception as exc:
+        counts["errorClass"] = type(exc).__name__
+        counts["error"] = "配置暂不可读取"
+    return counts
+
+
+def usage_window_cutoffs():
+    now = datetime.now().astimezone()
+    return {
+        24: (now - timedelta(hours=24)).isoformat(timespec="seconds"),
+        72: (now - timedelta(hours=72)).isoformat(timespec="seconds"),
+    }
+
+
+def empty_usage_window(hours):
+    return {
+        "hours": hours,
+        "available": True,
+        "requests": 0,
+        "successes": 0,
+        "failures": 0,
+        "totalTokens": 0,
+        "totalTokensText": "0",
+        "successRate": None,
+        "money": billing_usage.known(),
+    }
+
+
+def unknown_usage_window(hours):
+    return {
+        "hours": hours,
+        "available": False,
+        "requests": None,
+        "successes": None,
+        "failures": None,
+        "totalTokens": None,
+        "totalTokensText": "--",
+        "successRate": None,
+        "money": billing_usage.unknown(),
+    }
+
+
+def usage_window_from_stat(stat, hours):
+    suffix = f"{hours}h"
+    requests = int(stat.get(f"requests_{suffix}") or 0)
+    successes = int(stat.get(f"successes_{suffix}") or 0)
+    failures = int(stat.get(f"failures_{suffix}") or 0)
+    total_tokens = int(stat.get(f"total_tokens_{suffix}") or 0)
+    return {
+        "hours": hours,
+        "available": True,
+        "requests": requests,
+        "successes": successes,
+        "failures": failures,
+        "totalTokens": total_tokens,
+        "totalTokensText": f"{total_tokens:,}",
+        "successRate": round((successes / requests * 100), 1) if requests else None,
+        "money": money_usage.project(stat.get(f"money_{suffix}"))
+        if f"money_{suffix}" in stat
+        else (
+            billing_usage.known()
+            if not requests and not total_tokens
+            else billing_usage.unknown(requests)
+        ),
+    }
+
+
+def sum_usage_windows(items, key, hours):
+    total = empty_usage_window(hours)
+    money_values = []
+    for item in items:
+        usage = item.get(key) or {}
+        total["requests"] += int(usage.get("requests") or 0)
+        total["successes"] += int(usage.get("successes") or 0)
+        total["failures"] += int(usage.get("failures") or 0)
+        total["totalTokens"] += int(usage.get("totalTokens") or 0)
+        if usage.get("requests") or usage.get("totalTokens"):
+            money_values.append(usage.get("money"))
+    total["totalTokensText"] = f"{total['totalTokens']:,}"
+    total["successRate"] = (
+        round((total["successes"] / total["requests"] * 100), 1) if total["requests"] else None
+    )
+    total["money"] = money_usage.aggregate(money_values) if money_values else billing_usage.known()
+    return total
+
+
+def sorted_usage_items_for_window(items, key):
+    # Retain the counter ranking when no non-zero monetary estimate is usable.
+    money_order = any(
+        (
+            ((item.get(key) or {}).get("money") or {}).get("available") is True
+            and (((item.get(key) or {}).get("money") or {}).get("amountUsd") or 0) > 0
+        )
+        for item in items or []
+    )
+    return sorted(
+        items or [],
+        key=lambda item: (
+            not bool(((item.get(key) or {}).get("money") or {}).get("available"))
+            if money_order
+            else False,
+            -float((((item.get(key) or {}).get("money") or {}).get("amountUsd")) or 0)
+            if money_order
+            else 0,
+            -int((item.get(key) or {}).get("totalTokens") or 0),
+            -int((item.get(key) or {}).get("requests") or 0),
+            str(item.get("label") or item.get("displayKey") or ""),
+        ),
+    )
+
+
+def summarize_key_usage_stats(key_rows, stats, active_api_keys, pool_id, meta, cutoffs, limit=None):
+    """Build one independent all-model or single-model Key ranking."""
+    active_set = set(active_api_keys or [])
+    keys = set(stats) | active_set
+    if active_api_keys is None:
+        keys.update(key_rows)
+    items = []
+    for key in keys:
+        row = key_rows.get(key, {})
+        stat = stats.get(key, {})
+        meta_item = key_meta_for(pool_id, key, meta) if pool_id else {}
+        usage24h = usage_window_from_stat(stat, 24)
+        usage72h = usage_window_from_stat(stat, 72)
+        active = key in active_set if active_api_keys is not None else None
+        deleted = not active if active is not None else None
+        items.append(
+            {
+                "keyId": key_id(key),
+                "label": display_label_for_key(
+                    key, meta_item, row.get("display_key") or "", row.get("key_alias") or ""
+                ),
+                "alias": meta_item.get("alias"),
+                "memberId": meta_item.get("memberId"),
+                "note": meta_item.get("note") or "",
+                "createdAt": meta_item.get("createdAt"),
+                "displayKey": row.get("display_key")
+                or (f"{key[:6]}...{key[-6:]}" if key else "--"),
+                "maskedKey": mask_key(key),
+                "active": active,
+                "deleted": deleted,
+                "usage24h": usage24h,
+                "usage72h": usage72h,
+                "lastSeen": stat.get("last_seen") or "",
+            }
+        )
+
+    items.sort(
+        key=lambda x: (
+            bool(x["active"]),
+            x["usage72h"]["totalTokens"],
+            x["usage24h"]["totalTokens"],
+            x["usage72h"]["requests"],
+        ),
+        reverse=True,
+    )
+    active_items = [item for item in items if item["active"]]
+    visible = [
+        item
+        for item in items
+        if item["active"] or item["usage72h"]["requests"] > 0 or item["active"] is None
+    ]
+    history_count = len([item for item in visible if item["deleted"] is True])
+    max_tokens_24h = max([item["usage24h"]["totalTokens"] for item in visible] or [0])
+    max_tokens_72h = max([item["usage72h"]["totalTokens"] for item in visible] or [0])
+    for item in visible:
+        item["sharePct24h"] = (
+            round((item["usage24h"]["totalTokens"] / max_tokens_24h * 100), 1)
+            if max_tokens_24h
+            else 0
+        )
+        item["sharePct72h"] = (
+            round((item["usage72h"]["totalTokens"] / max_tokens_72h * 100), 1)
+            if max_tokens_72h
+            else 0
+        )
+    visible24h = sorted_usage_items_for_window(visible, "usage24h")
+    visible72h = sorted_usage_items_for_window(visible, "usage72h")
+    if limit is not None:
+        visible24h, visible72h = visible24h[:limit], visible72h[:limit]
+    return {
+        "ok": True,
+        "available": True,
+        "keysAvailable": active_api_keys is not None,
+        "items": visible24h,
+        "items24h": visible24h,
+        "items72h": visible72h,
+        "hiddenHistoryCount": 0,
+        "totalItems": len(visible),
+        "activeItems": len(active_items) if active_api_keys is not None else None,
+        "historyItems": history_count if active_api_keys is not None else None,
+        "hasMore": limit is not None and len(visible) > limit,
+        "syncSource": "config.yaml + Billing recorded request ledger",
+        "usageScope": "all-upstreams-all-models",
+        "windowHours": [24, 72],
+        "windowCutoffs": {"24h": cutoffs[24], "72h": cutoffs[72]},
+        "maxTokens24h": max_tokens_24h,
+        "maxTokens72h": max_tokens_72h,
+        "usage24h": sum_usage_windows(items, "usage24h", 24),
+        "usage72h": sum_usage_windows(items, "usage72h", 72),
+        "activeUsage24h": sum_usage_windows(active_items, "usage24h", 24)
+        if active_api_keys is not None
+        else unknown_usage_window(24),
+        "activeUsage72h": sum_usage_windows(active_items, "usage72h", 72)
+        if active_api_keys is not None
+        else unknown_usage_window(72),
+    }
+
+
+def usage_key_summary(data_dir, active_api_keys, pool_id=None, limit=None, meta=None, cutoffs=None):
+    """Read recorded Billing amounts and counters without repricing history."""
+    cutoffs = usage_window_cutoffs() if cutoffs is None else cutoffs
+    now = datetime.fromisoformat(cutoffs[24]) + timedelta(hours=24)
+    key_rows = {}
+    meta = meta if meta is not None else load_key_meta()
+    cfg = stack_by_id(pool_id) if pool_id is not None else None
+    try:
+        with sqlite_connect_ro(os.path.join(data_dir, "app.db")) as con:
+            con.execute("pragma query_only=on")
+            con.row_factory = sqlite3.Row
+            for row in con.execute(
+                "select api_key, display_key, key_alias, coalesce(is_deleted,0) as is_deleted from cpa_api_keys"
+            ):
+                key_rows[row["api_key"]] = dict(row)
+    except Exception:
+        # Labels are optional; a Keeper outage must not erase the Billing ledger.
+        pass
+    scope_map = {
+        billing_scope(key): key
+        for key in set(key_rows) | set(active_api_keys or [])
+        if isinstance(key, str) and key
+    }
+    retention = None
+    if cfg:
+        try:
+            retention = billing_request(cfg, "GET", "/config").get("request_event_retention_days")
+        except Exception:
+            pass
+    ledger = billing_usage.read_usage(
+        cfg.get("billingDataFile") if cfg else None,
+        scope_map,
+        cutoffs,
+        now=now,
+        introduced_at=cfg.get("billingIntroducedAt") if cfg else None,
+        retention_days=retention,
+    )
+    coverage = public_billing_coverage(ledger.get("coverage"))
+    if ledger.get("available") is not True:
+        return {
+            "ok": False,
+            "available": False,
+            "error": "Billing 记账数据暂不可读取",
+            "items": [],
+            "items24h": [],
+            "items72h": [],
+            "usage24h": unknown_usage_window(24),
+            "usage72h": unknown_usage_window(72),
+            "windowHours": [24, 72],
+            "windowCutoffs": {"24h": cutoffs[24], "72h": cutoffs[72]},
+            "usageScope": "all-upstreams-all-models",
+            "modelsAvailable": False,
+            "modelUsage": [],
+            "billingCoverage": coverage,
+            "moneySource": "billing-recorded-cost",
+            "moneySourceLabel": "Billing 已记账金额",
+            "moneyDiagnostics": ledger.get("diagnostics", {}),
+        }
+    stats, model_stats = ledger["stats"], ledger["modelStats"]
+    key_rows.update(ledger.get("historicalKeys", {}))
+    result = summarize_key_usage_stats(
+        key_rows, stats, active_api_keys, pool_id, meta, cutoffs, limit
+    )
+    result.update(
+        moneySource="billing-recorded-cost",
+        moneySourceLabel="Billing 已记账金额",
+        billingCoverage=coverage,
+        moneyDiagnostics=ledger.get("diagnostics", {}),
+    )
+    models = []
+    for model, grouped in model_stats.items():
+        summary = summarize_key_usage_stats(
+            key_rows, grouped, active_api_keys, pool_id, meta, cutoffs, limit
+        )
+        summary.update(
+            model=model,
+            label=model if model is not None else "未记录模型",
+            usageScope="all-upstreams-single-model",
+            billingCoverage=coverage,
+        )
+        models.append(summary)
+    models.sort(
+        key=lambda item: (
+            -item["usage72h"]["totalTokens"],
+            -item["usage72h"]["requests"],
+            item["label"],
+        )
+    )
+    result.update(
+        modelsAvailable=True,
+        modelUsage=models,
+        aggregationNote="请求、Token 与金额均来自 Billing 同一时间窗口；金额按账本记录汇总，不重新定价。",
+    )
+    return result
+
+
+def keeper_db_size(data_dir):
+    total = 0
+    found = 0
+    try:
+        for name in os.listdir(data_dir):
+            if not name.startswith("app.db"):
+                continue
+            full = os.path.join(data_dir, name)
+            if os.path.isfile(full):
+                total += os.path.getsize(full)
+                found += 1
+    except Exception:
+        pass
+    return {"bytes": total, "text": format_bytes(total) if found else "--", "files": found}
+
+
+def classify_upstream_error(status_code, code, body):
+    try:
+        status_code = int(status_code)
+    except (TypeError, ValueError):
+        status_code = None
+    text = f"{code or ''} {body or ''}".lower()
+    if ("reasoning" in text or ("level " in text and "valid levels:" in text)) and any(
+        word in text for word in ("unsupported", "invalid", "not supported")
+    ):
+        return "reasoning", "推理档位不兼容"
+    if any(
+        word in text for word in ("usage_limit_reached", "insufficient_quota", "quota_exceeded")
+    ):
+        return "quota", "上游额度限制"
+    if status_code == 429:
+        return "rate_limit", "上游频率或额度限制"
+    if status_code in (401, 403):
+        return "auth", "上游授权错误"
+    if status_code is not None and status_code >= 500:
+        return "upstream", "上游服务错误"
+    if status_code == 408 or any(
+        word in text for word in ("timeout", "timed out", "connection reset", "connection refused")
+    ):
+        return "network", "上游连接或超时"
+    if status_code in (400, 404, 422):
+        return "request", "请求参数或模型错误"
+    return "other", "其他上游错误"
+
+
+def recent_http_health(slug, path=P.api_log):
+    """Sample completed gateway requests, independently of upstream retries and Billing."""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as log:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return {"available": False}
+            start = max(0, info.st_size - 131072)
+            log.seek(start)
+            data = log.read(info.st_size - start)
+    except OSError:
+        return {"available": False}
+
+    # Log rotation and concurrent appends may leave partial lines at either end.
+    target = b" POST /api/" + slug.encode("ascii") + b"/v1/"
+    sample = client = server = cancelled = 0
+    for line in reversed(data.split(b"\n")[int(start > 0) : -1]):
+        if target not in line:
+            continue
+        match = re.fullmatch(
+            rb"\S+ POST /api/[a-z0-9-]+/v1/[\w/-]+ ([2-5]\d\d) \d+(?:\.\d+)?", line
+        )
+        if not match:
+            continue
+        code = int(match[1])
+        sample += 1
+        client += 400 <= code < 500
+        cancelled += code == 499
+        server += code >= 500
+        if sample == 100:
+            break
+    return {
+        "available": True,
+        "sampleSize": sample,
+        "clientErrors": client,
+        "serverErrors": server,
+        "cancelled": cancelled,
+    }
+
+
+def recent_upstream_health(data_dir, now=None, limit=300):
+    now = time.time() if now is None else now
+    cutoff = now - 15 * 60
+    result = {
+        "available": False,
+        "windowMinutes": 15,
+        "sampleLimit": limit,
+        "sampledLines": 0,
+        "sampleSize": 0,
+        "truncated": False,
+        "errorEvents": 0,
+        "categories": [],
+        "lastError": None,
+        "scope": "upstream-diagnostic-events",
+        "status": "unknown",
+        "note": "上游错误事件，可能包含重试；不代表最终用户请求失败率。",
+    }
+    try:
+        with sqlite_connect_ro(os.path.join(data_dir, "app.db")) as con:
+            # A primary-key tail scan stays bounded even as Keeper history grows.
+            # Do not expose error bodies, auth indexes, account names or keys.
+            rows = con.execute(
+                "select timestamp, status_code, code, substr(body, 1, 4096) "
+                "from error_events order by id desc limit ?",
+                (limit + 1,),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        result["note"] = "近期事件暂不可读取；上游状态未知。"
+        return result
+    sampled = rows[:limit]
+    result["sampledLines"] = result["sampleSize"] = len(sampled)
+    times = [parse_time_to_epoch(row[0]) for row in sampled]
+    # If the oldest inspected event is still recent, more events may exist in
+    # the window. Counts are then explicitly a lower bound, never a full total.
+    result["truncated"] = len(rows) > limit and (
+        not times or times[-1] is None or times[-1] >= cutoff
+    )
+    categories = {}
+    for row, at in zip(sampled, times):
+        if at is None or at < cutoff or at > now + 60:
+            continue
+        key, label = classify_upstream_error(row[1], row[2], row[3])
+        item = categories.setdefault(key, {"key": key, "label": label, "count": 0})
+        item["count"] += 1
+        result["errorEvents"] += 1
+        if result["lastError"] is None or at > result["lastError"]["at"]:
+            result["lastError"] = {"category": key, "label": label, "at": at}
+    result["categories"] = sorted(
+        categories.values(), key=lambda item: (-item["count"], item["key"])
+    )
+    result["available"] = all(at is not None for at in times)
+    result["status"] = (
+        ("warn" if result["errorEvents"] else "ok") if result["available"] else "unknown"
+    )
+    if not result["available"]:
+        result["note"] = "部分错误记录时间无法解析，近期事件状态未知。"
+    if result["truncated"]:
+        result["note"] = (
+            f"仅统计最近 {limit} 条错误记录，窗口计数为下限；含上游重试，不代表最终用户失败率。"
+        )
+    return result
+
+
+def docker_image_tag(image):
+    ref = str(image or "").split("@", 1)[0]
+    tail = ref.rsplit("/", 1)[-1]
+    if ":" not in tail:
+        return ""
+    return ref.rsplit(":", 1)[1]
+
+
+def docker_image_info(name, snapshot=None):
+    ok, out, err, _ = (
+        snapshot if snapshot is not None else run_cmd(["docker", "inspect", name], timeout=5)
+    )
+    image = ""
+    image_id = ""
+    labels = {}
+    if ok and out:
+        try:
+            data = json.loads(out)
+            item = data[0] if isinstance(data, list) and data else {}
+            config = item.get("Config") or {}
+            image = config.get("Image") or ""
+            image_id = item.get("Image") or ""
+            labels = config.get("Labels") or {}
+        except Exception as e:
+            err = str(e)
+    tag = docker_image_tag(image)
+    app_version = labels.get("org.opencontainers.image.version") or ""
+    revision = labels.get("org.opencontainers.image.revision") or ""
+    created = labels.get("org.opencontainers.image.created") or ""
+    version = app_version or tag or (image or "--")
+    return {
+        "ok": bool(image),
+        "image": image,
+        "imageId": image_id,
+        "tag": tag,
+        "version": version,
+        "appVersion": app_version,
+        "revision": revision,
+        "created": created,
+        "error": err if not ok else "",
+    }
+
+
+class LoopbackHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            raw.close()
+            raise
+
+
+def curl_json_probe(url, api_key=None, *, full_catalog=False):
+    """Read fixed local model metadata without putting credentials in argv."""
+    connection = None
+    try:
+        target = urlparse(url)
+        origin = urlparse(USER_API_ORIGIN)
+        model_paths = {urlparse(cfg["apiExternalUrl"]).path + "/models" for cfg in CLIPROXY_STACKS}
+        if (
+            target.scheme != "https"
+            or target.netloc != origin.netloc
+            or target.path not in model_paths
+            or target.username
+            or target.password
+            or target.params
+            or target.query
+            or target.fragment
+        ):
+            return {
+                "ok": False,
+                "code": None,
+                "json": None,
+                "error": "model metadata target is not allowed",
+            }
+        headers = {"Accept": "application/json"}
+        if full_catalog:
+            headers["X-CPA-Key-Billing-Models"] = "all"
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
+        connection = LoopbackHTTPSConnection(
+            target.hostname,
+            target.port or 443,
+            timeout=TIMEOUT,
+            context=ssl.create_default_context(),
+        )
+        connection.request("GET", target.path, headers=headers)
+        response = connection.getresponse()
+        code = response.status
+        if not 200 <= code <= 299:
+            return {
+                "ok": False,
+                "code": code,
+                "json": None,
+                "error": "model metadata HTTP " + str(code),
+            }
+        body = response.read(1024 * 1024 + 1)
+        if len(body) > 1024 * 1024:
+            return {
+                "ok": False,
+                "code": code,
+                "json": None,
+                "error": "model metadata response is too large",
+            }
+        try:
+            parsed = json.loads(body) if body else None
+        except (ValueError, UnicodeError):
+            parsed = None
+        return {"ok": True, "code": code, "json": parsed, "error": ""}
+    except (TimeoutError, socket.timeout):
+        return {
+            "ok": False,
+            "code": None,
+            "json": None,
+            "error": "model metadata request timed out",
+        }
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        return {"ok": False, "code": None, "json": None, "error": "model metadata request failed"}
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def model_count_probe(url, api_key, *, full_catalog=False):
+    if not api_key:
+        return {"ok": False, "code": None, "count": 0, "error": "no api key"}
+    probe = curl_json_probe(url, api_key, full_catalog=full_catalog)
+    data = probe.get("json") or {}
+    items = data.get("data") if isinstance(data, dict) else None
+    count = len(items) if isinstance(items, list) else 0
+    return {
+        "ok": probe.get("ok") and count > 0,
+        "code": probe.get("code"),
+        "count": count,
+        "validList": isinstance(items, list),
+        "ids": sorted(
+            {
+                item["id"]
+                for item in (items or [])
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+        )
+        if isinstance(items, list)
+        else [],
+        "error": probe.get("error", ""),
+    }
+
+
+def websocket_probe(url, api_key):
+    if not api_key:
+        return {"ok": False, "code": None, "error": "no api key"}
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {base64.b64encode(secrets.token_bytes(16)).decode('ascii')}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            f"Authorization: Bearer {api_key}\r\n"
+            "\r\n"
+        )
+        with socket.create_connection((host, port), timeout=TIMEOUT) as sock:
+            sock.settimeout(TIMEOUT)
+            sock.sendall(request.encode("ascii"))
+            response = sock.recv(2048).decode("latin-1", errors="replace")
+        status_line = response.splitlines()[0] if response else ""
+        parts = status_line.split()
+        code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        return {"ok": code == 101, "code": code, "statusLine": status_line}
+    except Exception as e:
+        return {"ok": False, "code": None, "error": str(e)}
+
+
+def parse_meminfo():
+    vals = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                vals[k.strip()] = int(v.strip().split()[0])
+    except Exception:
+        return None
+    total = vals.get("MemTotal", 0) * 1024
+    avail = vals.get("MemAvailable", 0) * 1024
+    used = max(total - avail, 0)
+    return {
+        "total": total,
+        "used": used,
+        "usedPct": round((used / total * 100), 1) if total else 0,
+        "totalText": format_bytes(total),
+        "usedText": format_bytes(used),
+    }
+
+
+def get_swap_info():
+    try:
+        total = 0
+        used = 0
+        with open("/proc/swaps") as f:
+            next(f)
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 5:
+                    total += int(parts[2]) * 1024
+                    used += int(parts[3]) * 1024
+        pct = round((used / total * 100), 1) if total else 0
+        return {
+            "total": total,
+            "used": used,
+            "usedPct": pct,
+            "totalText": format_bytes(total),
+            "usedText": format_bytes(used),
+        }
+    except Exception:
+        return None
+
+
+def get_uptime_seconds():
+    try:
+        with open("/proc/uptime") as f:
+            return int(float(f.read().split()[0]))
+    except Exception:
+        return 0
+
+
+def read_cpu_times():
+    try:
+        with open("/proc/stat") as f:
+            parts = f.readline().split()[1:]
+        nums = [int(x) for x in parts]
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        return sum(nums), idle
+    except Exception:
+        return None
+
+
+def get_cpu_info(loadavg):
+    global CPU_SAMPLE
+    cores = os.cpu_count() or 1
+    now = time.time()
+    current = read_cpu_times()
+    used_pct = CPU_SAMPLE.get("usedPct")
+    if current:
+        prev_total = CPU_SAMPLE.get("total")
+        prev_idle = CPU_SAMPLE.get("idle")
+        prev_time = CPU_SAMPLE.get("time") or 0
+        if prev_total is not None and prev_idle is not None and now - prev_time >= 1:
+            total_delta = current[0] - prev_total
+            idle_delta = current[1] - prev_idle
+            if total_delta > 0:
+                used_pct = round(max(0, min(100, (1 - idle_delta / total_delta) * 100)), 1)
+        CPU_SAMPLE = {
+            "time": now,
+            "total": current[0],
+            "idle": current[1],
+            "usedPct": used_pct,
+        }
+    load1 = float(loadavg[0] if loadavg else 0)
+    return {
+        "cores": cores,
+        "usedPct": used_pct,
+        "load1Pct": round(min(999, load1 / cores * 100), 1) if cores else 0,
+        "loadPerCore": round(load1 / cores, 2) if cores else 0,
+    }
+
+
+def get_inode_info(path="/"):
+    try:
+        st = os.statvfs(path)
+        total = int(st.f_files or 0)
+        free = int(st.f_ffree or 0)
+        used = max(total - free, 0)
+        return {
+            "total": total,
+            "used": used,
+            "free": free,
+            "usedPct": round((used / total * 100), 1) if total else 0,
+        }
+    except Exception:
+        return None
+
+
+def get_network_summary():
+    interfaces = []
+    ok, out, _, _ = run_cmd(["ip", "-br", "addr"], timeout=2)
+    if ok:
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name = parts[0].split("@", 1)[0]
+            if (
+                name != (S.interface or "eth0")
+                and not name.startswith("zt")
+                and name != "wg0"
+                and not name.startswith("wg-")
+            ):
+                continue
+            addresses = [item.split("/", 1)[0] for item in parts[2:] if "/" in item]
+            address = addresses[0] if addresses else ""
+            interfaces.append(
+                {
+                    "name": name,
+                    "label": "公网出口"
+                    if name == (S.interface or "eth0")
+                    else ("WireGuard" if name == "wg0" or name.startswith("wg-") else "ZeroTier"),
+                    "state": parts[1],
+                    "address": address,
+                    "ok": parts[1] in ("UP", "UNKNOWN") and bool(address),
+                }
+            )
+
+    route_ok, route_out, _, _ = run_cmd(["ip", "route", "get", "192.0.2.1"], timeout=2)
+    route_line = route_out.splitlines()[0] if route_out else ""
+    dev = ""
+    src = ""
+    if route_line:
+        bits = route_line.split()
+        if "dev" in bits:
+            dev = bits[bits.index("dev") + 1]
+        if "src" in bits:
+            src = bits[bits.index("src") + 1]
+    eth_ok = any(item["name"] == (S.interface or "eth0") and item["ok"] for item in interfaces)
+    zt_total = sum(1 for item in interfaces if item["name"].startswith("zt"))
+    zt_ok = sum(1 for item in interfaces if item["name"].startswith("zt") and item["ok"])
+    return {
+        "ok": bool(route_ok and eth_ok),
+        "egressInterface": dev,
+        "egressSource": src,
+        "defaultRoute": route_line,
+        "zeroTierOk": zt_ok,
+        "zeroTierTotal": zt_total,
+        "wireGuardTotal": 0,
+        "wireGuardOk": 0,
+        "wireGuardChecks": [],
+        "retiredWireGuardPresent": any(
+            item["name"] in ("wg-mgmt", "wg-users") for item in interfaces
+        ),
+        "interfaces": interfaces,
+    }
+
+
+def get_tcp_connection_summary():
+    states = {
+        "01": "established",
+        "02": "synSent",
+        "03": "synRecv",
+        "04": "finWait1",
+        "05": "finWait2",
+        "06": "timeWait",
+        "07": "close",
+        "08": "closeWait",
+        "09": "lastAck",
+        "0A": "listen",
+        "0B": "closing",
+    }
+    counts = {name: 0 for name in states.values()}
+    total = 0
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 4:
+                        continue
+                    total += 1
+                    key = states.get(parts[3].upper(), "other")
+                    counts[key] = counts.get(key, 0) + 1
+        except Exception:
+            continue
+    pressure_pct = min(100, round(total / 5000 * 100, 1))
+    return {
+        "total": total,
+        "established": counts.get("established", 0),
+        "listen": counts.get("listen", 0),
+        "timeWait": counts.get("timeWait", 0),
+        "closeWait": counts.get("closeWait", 0),
+        "pressurePct": pressure_pct,
+    }
+
+
+def get_failed_units():
+    ok, out, _, _ = run_cmd(["systemctl", "--failed", "--no-legend", "--plain"], timeout=3)
+    if not ok and not out:
+        return []
+    units = []
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0] not in IGNORED_FAILED_UNITS:
+            units.append(parts[0])
+    return units[:8]
+
+
+def get_recent_risk_summary(failed_units=None):
+    ok, out, _, _ = run_cmd(
+        ["journalctl", "-p", "warning", "--since", "15 minutes ago", "-n", "300", "--no-pager"],
+        timeout=4,
+    )
+    lines = [line for line in out.splitlines() if line.strip()] if ok or out else []
+    failed_units = get_failed_units() if failed_units is None else failed_units
+    return {
+        "windowMinutes": 15,
+        "warningCount": len(lines),
+        "ufwBlocked": sum(1 for line in lines if "[UFW BLOCK]" in line),
+        "sshWarnings": sum(1 for line in lines if "sshd[" in line or "kex_exchange" in line),
+        "failedUnits": len(failed_units),
+        "failedUnitNames": failed_units[:4],
+    }
+
+
+def get_maintenance_status():
+    pressure = {"available": False, "avg10": None, "avg60": None, "avg300": None}
+    for line in read_text("/proc/pressure/memory", limit=2048).splitlines():
+        if not line.startswith("some "):
+            continue
+        try:
+            values = dict(field.split("=", 1) for field in line.split()[1:])
+            pressure.update({key: float(values[key]) for key in ("avg10", "avg60", "avg300")})
+            pressure["available"] = True
+        except (ValueError, KeyError):
+            pass
+    reboot_required = os.path.exists("/run/reboot-required")
+    packages = [
+        line.strip()
+        for line in read_text("/run/reboot-required.pkgs", limit=4096).splitlines()
+        if re.fullmatch(r"[A-Za-z0-9.+:_-]+", line.strip())
+    ]
+    return {
+        "rebootRequired": reboot_required,
+        "kernel": read_text("/proc/sys/kernel/osrelease", limit=256).strip(),
+        "rebootPackages": list(dict.fromkeys(packages))[:12],
+        "memoryPressure": pressure,
+        # PSI is a recent stall percentage. Cumulative memory.events counters
+        # cannot tell us whether the service is under pressure now.
+        "status": "warn" if reboot_required or (pressure.get("avg60") or 0) >= 5 else "ok",
+    }
+
+
+def build_service_summary(stacks, infrastructure, failed_units=None):
+    total = len(stacks) + len(infrastructure)
+    ok_count = sum(1 for s in stacks if s.get("ok")) + sum(1 for i in infrastructure if i.get("ok"))
+    failed_units = get_failed_units() if failed_units is None else failed_units
+    return {
+        "okCount": ok_count,
+        "total": total,
+        "badCount": total - ok_count,
+        "failedUnits": len(failed_units),
+        "failedUnitNames": failed_units[:4],
+    }
+
+
+def build_system_alerts(system):
+    alerts = []
+
+    def add_if(threshold, value, title, detail, severity="warn"):
+        if value is not None and value >= threshold:
+            alerts.append(
+                {
+                    "severity": severity,
+                    "scope": "system",
+                    "title": title,
+                    "detail": detail,
+                    "target": "host-health",
+                }
+            )
+
+    mem = system.get("memory") or {}
+    disk = system.get("disk") or {}
+    inodes = system.get("inodes") or {}
+    cpu = system.get("cpu") or {}
+    swap = system.get("swap") or {}
+    network = system.get("network") or {}
+    services = system.get("services") or {}
+    risks = system.get("risks") or {}
+    tcp = system.get("tcp") or {}
+    maintenance = system.get("maintenance") or {}
+
+    add_if(
+        90,
+        cpu.get("usedPct"),
+        "CPU 占用偏高",
+        f"{cpu.get('usedPct', '--')}%",
+        "bad" if (cpu.get("usedPct") or 0) >= 95 else "warn",
+    )
+    add_if(
+        90,
+        mem.get("usedPct"),
+        "内存使用率偏高",
+        f"{mem.get('usedText', '--')} / {mem.get('totalText', '--')}",
+        "bad" if (mem.get("usedPct") or 0) >= 95 else "warn",
+    )
+    add_if(
+        85,
+        disk.get("usedPct"),
+        "磁盘使用率偏高",
+        f"{disk.get('usedText', '--')} / {disk.get('totalText', '--')}",
+        "bad" if (disk.get("usedPct") or 0) >= 92 else "warn",
+    )
+    add_if(
+        85,
+        inodes.get("usedPct"),
+        "inode 使用率偏高",
+        f"{inodes.get('usedPct', '--')}% used",
+        "bad" if (inodes.get("usedPct") or 0) >= 92 else "warn",
+    )
+    add_if(
+        50,
+        swap.get("usedPct"),
+        "Swap 使用率偏高",
+        f"{swap.get('usedText', '--')} / {swap.get('totalText', '--')}",
+        "bad" if (swap.get("usedPct") or 0) >= 80 else "warn",
+    )
+    add_if(
+        120,
+        cpu.get("load1Pct"),
+        "单核负载偏高",
+        f"1m load ÷ core {cpu.get('loadPerCore', '--')}",
+        "bad" if (cpu.get("load1Pct") or 0) >= 180 else "warn",
+    )
+    if (tcp.get("total") or 0) >= 5000:
+        alerts.append(
+            {
+                "severity": "warn",
+                "scope": "system",
+                "title": "TCP 连接数偏高",
+                "detail": f"total {tcp.get('total')} / established {tcp.get('established')}",
+                "target": "host-health",
+            }
+        )
+    if not network.get("ok"):
+        alerts.append(
+            {
+                "severity": "bad",
+                "scope": "system",
+                "title": "公网出口异常",
+                "detail": network.get("defaultRoute") or "default route unavailable",
+                "target": "host-health",
+            }
+        )
+    if network.get("retiredWireGuardPresent"):
+        alerts.append(
+            {
+                "severity": "bad",
+                "scope": "system",
+                "title": "旧 CPA WireGuard 接口仍在线",
+                "detail": "发现已退役的 CPA 接入接口",
+                "target": "host-health",
+            }
+        )
+    if services.get("failedUnits"):
+        alerts.append(
+            {
+                "severity": "warn",
+                "scope": "system",
+                "title": "存在 failed systemd unit",
+                "detail": ", ".join(services.get("failedUnitNames") or []),
+                "target": "host-health",
+            }
+        )
+    if risks.get("warningCount", 0) >= 120:
+        alerts.append(
+            {
+                "severity": "warn",
+                "scope": "system",
+                "title": "近期 warning 日志偏多",
+                "detail": f"{risks.get('windowMinutes', 15)} 分钟内 {risks.get('warningCount')} 条",
+                "target": "host-health",
+            }
+        )
+    if maintenance.get("rebootRequired"):
+        alerts.append(
+            {
+                "severity": "warn",
+                "scope": "system",
+                "title": "系统更新等待维护重启",
+                "detail": "安排维护窗口使已安装的更新生效；服务当前可继续运行。",
+                "target": "host-health",
+            }
+        )
+    pressure = maintenance.get("memoryPressure") or {}
+    add_if(
+        5,
+        pressure.get("avg60"),
+        "近期内存等待偏高",
+        f"过去 60 秒 PSI some {pressure.get('avg60')}%",
+    )
+    # The timer publishes only the small operator-facing projection.
+    try:
+        rows = (
+            json.loads(read_text(P.maintenance_alerts, limit=8192) or "[]")
+            if P.maintenance_alerts
+            else []
+        )
+    except (ValueError, OSError):
+        rows = []
+    if isinstance(rows, list):
+        for row in rows:
+            if (
+                isinstance(row, dict)
+                and isinstance(row.get("title"), str)
+                and isinstance(row.get("detail"), str)
+            ):
+                alerts.append(
+                    {
+                        "severity": "bad",
+                        "scope": "system",
+                        "title": row["title"],
+                        "detail": row["detail"],
+                        "target": "host-health",
+                    }
+                )
+    return alerts
+
+
+def snapshot_action_state():
+    with ACTION_LOCK:
+        state = dict(ACTION_STATE)
+        state["history"] = list(ACTION_HISTORY[-8:])
+        return state
+
+
+def make_check(key, label, ok, detail="", required=True, code=None):
+    return {
+        "key": key,
+        "label": label,
+        "ok": bool(ok),
+        "detail": detail,
+        "required": bool(required),
+        "code": code,
+    }
+
+
+def read_pool_usage(cfg, api_keys, key_meta, cutoffs):
+    return {
+        "keyUsage": usage_key_summary(
+            cfg["keeperDataDir"], api_keys, cfg["id"], meta=key_meta, cutoffs=cutoffs
+        ),
+        "quotaSummary": usage_quota_summary(cfg),
+    }
+
+
+def build_cliproxy_stack(
+    cfg, listener_snapshot=None, key_meta=None, unit_snapshot=None, cutoffs=None, context=None
+):
+    if not F.host:
+        snapshot = read_config_snapshot(cfg["configPath"])
+        keys = read_api_key_state(cfg["configPath"], snapshot=snapshot)
+        items = keys.get("items") or []
+        usage = get_pool_usage(
+            cfg, context or get_status_collection(pool=cfg["id"]), key_state=keys, key_meta=key_meta
+        )
+        return {
+            **pool_fields(
+                cfg,
+                (
+                    "id",
+                    "name",
+                    "role",
+                    "summary",
+                    "apiExternalUrl",
+                    "publicSlug",
+                    "publicPath",
+                    "userNetworkReady",
+                    "managementUrl",
+                    "uiUrl",
+                    "usageUrl",
+                    "usagePath",
+                ),
+            ),
+            **usage,
+            "quotaGuard": quota_guard.policy(cfg) if F.quota_guard else None,
+            "ok": keys["ok"],
+            "statusText": "配置已读取" if keys["ok"] else "配置不可用",
+            "apiKeyCount": len(items),
+            "apiKeysAvailable": keys["ok"],
+            "keyDirectory": key_directory_for_stack(cfg, api_keys=items),
+            "identitySummary": usage_identity_summary(cfg["keeperDataDir"]),
+            "configCounts": read_config_counts(cfg["configPath"], snapshot=snapshot),
+            "actions": [],
+            "checks": [],
+        }
+    if unit_snapshot is None:
+        unit_snapshot = systemctl_snapshot((cfg["unit"], cfg["relayUnit"]))
+    if listener_snapshot is None:
+        listener_snapshot = run_cmd(["ss", "-ltn"])
+    unit = systemctl_state(cfg["unit"], snapshot=unit_snapshot)
+    tcp = port_listening(cfg["port"], snapshot=listener_snapshot)
+    config_snapshot = read_config_snapshot(cfg["configPath"])
+    key_state = read_api_key_state(cfg["configPath"], snapshot=config_snapshot)
+    key_meta = key_meta if key_meta is not None else load_key_meta()
+    api_keys = key_state["items"] or []
+    probe_key = api_keys[0] if api_keys else None
+    # Avoid unauthenticated active probes here. CPA logs those expected 401s as
+    # warnings, which makes the ops panel report noise generated by itself.
+    api_guard = {"ok": bool(api_keys), "code": None, "skipped": True}
+    models = model_count_probe(cfg["apiExternalUrl"] + "/models", probe_key)
+    # A raw WebSocket handshake followed by socket close is logged by CPA as an
+    # abnormal provider disconnect. Treat API port + key presence as the passive
+    # readiness signal and leave active WS testing to manual diagnostics.
+    ws = {
+        "ok": bool(probe_key and tcp.get("ok")),
+        "code": None,
+        "skipped": True,
+        "detail": "passive check",
+    }
+    # Do not probe management endpoints without a key. CPA counts those probes as
+    # failed management auth attempts and can temporarily ban localhost/relay,
+    # which then breaks Usage Keeper metadata and quota refresh.
+    mgmt_guard = {"ok": True, "code": None, "skipped": True, "verified": False}
+    management_page = http_probe(cfg["managementProbeUrl"])
+    relay_unit = systemctl_state(cfg["relayUnit"], snapshot=unit_snapshot)
+    relay_tcp = port_listening(cfg["relayPort"], snapshot=listener_snapshot)
+    container_snapshot = run_cmd(["docker", "inspect", cfg["container"]], timeout=5)
+    container = docker_state(cfg["container"], snapshot=container_snapshot)
+    image = docker_image_info(cfg["container"], snapshot=container_snapshot)
+    config_counts = read_config_counts(cfg["configPath"], snapshot=config_snapshot)
+    identities = usage_identity_summary(cfg["keeperDataDir"])
+    if context is None:
+        usage_data = read_pool_usage(cfg, key_state["items"], key_meta, cutoffs)
+    else:
+        usage_data = get_pool_usage(cfg, context, key_state=key_state, key_meta=key_meta)
+    key_usage = usage_data["keyUsage"]
+    quota_summary = usage_data["quotaSummary"]
+    try:
+        guard = quota_guard.policy(cfg) if F.quota_guard else None
+    except (OSError, sqlite3.Error):
+        guard = None
+    # Keeper can report enabled credentials briefly after CPA has paused them.
+    paused = quota_summary.get("pausedAccounts") or 0
+    waiting = (
+        paused > 0
+        and paused == quota_summary.get("codexAccounts")
+        and identities.get("enabled") == identities.get("codexEnabled")
+        and (identities.get("enabled") or 0) <= paused
+    )
+    expected_empty = (
+        models.get("code") == 200
+        and models.get("validList") is True
+        and models.get("count", 0) == 0
+        and config_counts.get("ok") is True
+        and config_counts.get("providers", 0) == 0
+        and config_counts.get("upstreamEntries", 0) == 0
+        and identities.get("ok") is True
+        and (identities.get("enabled", 0) == 0 or waiting)
+    )
+    models = dict(models)
+    models["expectedEmpty"] = expected_empty
+    if expected_empty:
+        models["ok"] = True
+    model_check_detail = f"HTTP {models.get('code') or '--'} / {models.get('count', 0)} models"
+    if expected_empty:
+        model_check_detail += " / 额度耗尽，等待恢复" if waiting else " / 空池（无启用上游）"
+    db_size = keeper_db_size(cfg["keeperDataDir"])
+    usage_probe_url = cfg.get("usageProbeUrl") or f"https://127.0.0.1{cfg['usagePath']}"
+    usage = http_probe(usage_probe_url)
+
+    checks = [
+        make_check("unit", "systemd", unit["ok"], f"{cfg['unit']} {unit['active']}"),
+        make_check("tcp", "API 端口", tcp.get("ok"), f"127.0.0.1:{cfg['port']}"),
+        make_check(
+            "api", "API 模型目录", models.get("ok"), model_check_detail, code=models.get("code")
+        ),
+        make_check(
+            "api-guard",
+            "未带 key 拦截",
+            api_guard.get("ok"),
+            "配置保护" if api_guard.get("ok") else "未配置 key",
+            required=False,
+            code=api_guard.get("code"),
+        ),
+        make_check(
+            "websocket",
+            "WebSocket 就绪条件",
+            ws.get("ok"),
+            ("端口与 key 已就绪；未发起握手" if ws.get("ok") else "端口或 key 未就绪；未发起握手")
+            if ws.get("detail") == "passive check"
+            else (ws.get("detail") or f"HTTP {ws.get('code') or '--'}"),
+            code=ws.get("code"),
+        ),
+        make_check(
+            "management-page",
+            "官方管理页",
+            management_page.get("ok"),
+            f"HTTP {management_page.get('code') or '--'}",
+            code=management_page.get("code"),
+        ),
+        make_check(
+            "management-guard",
+            "管理访问策略",
+            mgmt_guard.get("ok"),
+            "由 Nginx 策略控制；未主动验证",
+            required=False,
+            code=mgmt_guard.get("code"),
+        ),
+        make_check(
+            "relay-unit",
+            "relay 服务",
+            relay_unit["ok"],
+            f"{cfg['relayUnit']} {relay_unit['active']}",
+        ),
+        make_check("relay-port", "relay 端口", relay_tcp.get("ok"), cfg["relayBind"]),
+        make_check(
+            "keeper",
+            "Usage Keeper 容器",
+            container.get("ok"),
+            f"{container.get('status')} / {container.get('health')}",
+        ),
+        make_check(
+            "usage-page",
+            "Usage 统计页",
+            usage.get("ok"),
+            f"HTTP {usage.get('code') or '--'}",
+            code=usage.get("code"),
+        ),
+    ]
+
+    required_ok = all(c["ok"] for c in checks if c["required"])
+    return {
+        "id": cfg["id"],
+        "name": cfg["name"],
+        "publicSlug": cfg["publicSlug"],
+        "publicPath": cfg["publicPath"],
+        "userNetworkReady": cfg.get("userNetworkReady", False),
+        "role": cfg["role"],
+        "unit": cfg["unit"],
+        "port": cfg["port"],
+        "externalPort": cfg["externalPort"],
+        "apiBase": cfg["apiBase"],
+        "apiExternalUrl": cfg["apiExternalUrl"],
+        "managementUrl": cfg["managementUrl"],
+        "uiUrl": cfg.get("uiUrl") or cfg["managementUrl"],
+        "usageUrl": cfg["usageUrl"],
+        "usagePath": cfg["usagePath"],
+        "relayUnit": cfg["relayUnit"],
+        "relayBind": cfg["relayBind"],
+        "relayPort": cfg["relayPort"],
+        "container": cfg["container"],
+        "containerPort": cfg["containerPort"],
+        "summary": cfg["summary"],
+        "access": cfg["access"],
+        "flow": [
+            f"nginx:{USER_API_PORT}",
+            f"cliproxy:{cfg['port']}",
+            f"relay:{cfg['relayPort']}",
+            f"keeper:{cfg['containerPort']}",
+            cfg["usagePath"],
+        ],
+        "systemd": unit,
+        "tcp": tcp,
+        "api": {"ok": models.get("ok"), "code": models.get("code"), "count": models.get("count")},
+        "apiGuard": api_guard,
+        "models": models,
+        "modelCompatibility": ops_runtime.compatibility(cfg["id"], models),
+        "emptyPool": expected_empty and not waiting,
+        "quotaWaiting": expected_empty and waiting,
+        "quotaGuard": guard,
+        "websocket": ws,
+        "management": mgmt_guard,
+        "managementPage": management_page,
+        "relay": {"systemd": relay_unit, "tcp": relay_tcp},
+        "containerState": container,
+        "keeperImage": image,
+        "keeperVersion": image.get("version") or "--",
+        "keeperDbSize": db_size,
+        "usage": usage,
+        "apiKeyCount": len(api_keys) if key_state["ok"] else None,
+        "apiKeysAvailable": key_state["ok"],
+        "keyDirectory": key_directory_for_stack(
+            cfg, api_keys=api_keys, usage=key_usage, meta=key_meta
+        ),
+        "configCounts": config_counts,
+        "identitySummary": identities,
+        "keyUsage": key_usage,
+        "httpHealth": recent_http_health(cfg["publicSlug"]),
+        "recentHealth": recent_upstream_health(cfg["keeperDataDir"]),
+        "quotaSummary": quota_summary,
+        "ui": management_page,
+        "checks": checks,
+        "actions": cfg["actions"],
+        "ok": required_ok,
+        "statusText": (
+            "额度耗尽，等待恢复"
+            if expected_empty and waiting
+            else "正常（空池）"
+            if expected_empty
+            else "正常"
+        )
+        if required_ok
+        else "异常",
+    }
+
+
+def build_infrastructure(listener_snapshot=None, unit_snapshot=None):
+    nginx_state = systemctl_state("nginx", snapshot=unit_snapshot)
+    nginx_conf = nginx_config_test()
+    nginx_ops = nginx_ops_probe()
+    docker_unit = systemctl_state("docker", snapshot=unit_snapshot)
+    docker_info = docker_info_ok()
+    ops_state = systemctl_state(S.unit, snapshot=unit_snapshot)
+    ops_port = port_listening(PORT, snapshot=listener_snapshot)
+    ops_http = http_probe(f"http://127.0.0.1:{PORT}/healthz")
+
+    items = [
+        {
+            "key": "nginx",
+            "name": "Nginx HTTPS 网关",
+            "summary": "模型 API、公开用量页和管理门户的路由。",
+            "url": f"https://{PORTAL_HOST}/ops/",
+            "actions": ["nginx_reload"],
+            "checks": [
+                make_check("unit", "systemd", nginx_state["ok"], nginx_state["active"]),
+                make_check("config", "配置测试", nginx_conf["ok"], "nginx -t"),
+                make_check(
+                    "ops-route",
+                    "管理入口鉴权" if PORTAL_HOST else "/ops/ 路由",
+                    nginx_ops["ok"],
+                    f"HTTP {nginx_ops.get('code') or '--'}",
+                    code=nginx_ops.get("code"),
+                ),
+            ],
+        },
+        {
+            "key": "docker",
+            "name": "Docker Engine",
+            "summary": "承载各启用号池的 Usage Keeper 容器。",
+            "url": None,
+            "actions": [],
+            "checks": [
+                make_check("unit", "systemd", docker_unit["ok"], docker_unit["active"]),
+                make_check("info", "Docker API", docker_info["ok"], "docker info"),
+            ],
+        },
+        {
+            "key": "ops-api",
+            "name": "Ops API",
+            "summary": f"当前管理服务，监听 {HOST}:{PORT}。",
+            "url": None,
+            "actions": [],
+            "checks": [
+                make_check("unit", "systemd", ops_state["ok"], ops_state["active"]),
+                make_check("port", "端口", ops_port.get("ok"), f"127.0.0.1:{PORT}"),
+                make_check(
+                    "healthz",
+                    "健康接口",
+                    ops_http["ok"],
+                    f"HTTP {ops_http.get('code') or '--'}",
+                    code=ops_http.get("code"),
+                ),
+            ],
+        },
+    ]
+    if S.tunnel_unit:
+        connector = systemctl_state(S.tunnel_unit, snapshot=unit_snapshot)
+        items[0]["checks"].append(
+            make_check("portal-tunnel", "管理连接器", connector["ok"], connector["active"])
+        )
+
+    for item in items:
+        item["ok"] = all(c["ok"] for c in item["checks"] if c["required"])
+        item["statusText"] = "正常" if item["ok"] else "异常"
+    return items
+
+
+def build_alerts(stacks, infrastructure):
+    alerts = []
+    for stack in stacks:
+        for check in stack["checks"]:
+            if check["ok"]:
+                continue
+            alerts.append(
+                {
+                    "severity": "bad" if check["required"] else "warn",
+                    "scope": stack["name"],
+                    "title": f"{stack['name']}：{check['label']}异常",
+                    "detail": check["detail"],
+                    "target": stack["id"],
+                }
+            )
+        quota = stack.get("quotaSummary") or {}
+        recent = stack.get("recentHealth") or {}
+        if recent.get("available") and recent.get("errorEvents"):
+            alerts.append(
+                {
+                    "severity": "warn",
+                    "scope": stack["name"],
+                    "title": f"{stack['name']}：近期上游错误事件",
+                    "detail": f"{recent.get('windowMinutes', 15)} 分钟内记录 {recent['errorEvents']} 条（含重试，非最终用户失败数）。",
+                    "target": stack["id"],
+                }
+            )
+        freshness = quota.get("freshness") or {}
+        if (quota.get("refresh") or {}).get("lastError") == "quota-guard-failed":
+            alerts.append(
+                {
+                    "severity": "warn",
+                    "scope": stack["name"],
+                    "target": stack["id"],
+                    "title": f"{stack['name']}：额度保护操作未完成",
+                    "detail": "请核对 Codex 账号状态，系统将在下次刷新时复查。",
+                }
+            )
+        if freshness.get("status") in ("missing", "partial", "stale", "unknown"):
+            alerts.append(
+                {
+                    "severity": "warn",
+                    "scope": stack["name"],
+                    "title": f"{stack['name']}：额度数据需关注",
+                    "detail": freshness.get("label") or "额度缓存状态未知",
+                    "target": stack["id"],
+                }
+            )
+    for item in infrastructure:
+        for check in item["checks"]:
+            if check["ok"]:
+                continue
+            alerts.append(
+                {
+                    "severity": "bad" if check["required"] else "warn",
+                    "scope": item["name"],
+                    "title": f"{item['name']}：{check['label']}异常",
+                    "detail": check["detail"],
+                    "target": item["key"],
+                }
+            )
+    return alerts
+
+
+def new_status_collection():
+    # The caller holds STATUS_LOCK.
+    cutoffs = usage_window_cutoffs()
+    captured = datetime.fromisoformat(cutoffs[24]) + timedelta(hours=24)
+    return {
+        "generation": STATUS_CACHE["generation"],
+        "createdAt": time.monotonic(),
+        "builtAt": 0,
+        "snapshotId": secrets.token_hex(12),
+        "generatedAt": int(captured.timestamp()),
+        "cutoffs": cutoffs,
+        "stacks": {},
+        "usage": {},
+        "building": 0,
+        "billingLock": threading.Lock(),
+        "scoped": {},
+    }
+
+
+def get_status_collection(force=False, *, pool=None):
+    """Full status uses one window. A manual single-pool read expires with that window."""
+    global POOL_STATUS_CONTEXT
+    with STATUS_LOCK:
+        context = POOL_STATUS_CONTEXT
+        if (
+            force
+            or context is None
+            or context["generation"] != STATUS_CACHE["generation"]
+            or (context["builtAt"] and time.monotonic() - context["builtAt"] >= STATUS_CACHE_TTL)
+        ):
+            POOL_STATUS_CONTEXT = context = new_status_collection()
+        return context["scoped"].get(pool, context)
+
+
+def get_pool_usage(cfg, context, *, key_state=None, key_meta=None):
+    """Share usage reads with the Ops monitor without running pool health probes."""
+    pool = cfg["id"]
+    with STATUS_LOCK:
+        cached = context["usage"].get(pool)
+        if cached is not None:
+            return cached
+        lock = POOL_USAGE_BUILD_LOCKS.setdefault(pool, threading.Lock())
+    with lock:
+        with STATUS_LOCK:
+            cached = context["usage"].get(pool)
+            if cached is not None:
+                return cached
+        if key_state is None:
+            key_state = read_api_key_state(cfg["configPath"])
+        usage = read_pool_usage(cfg, key_state["items"], key_meta, context["cutoffs"])
+        with STATUS_LOCK:
+            context["usage"][pool] = usage
+            if not context["builtAt"]:
+                context["builtAt"] = time.monotonic()
+        return usage
+
+
+def read_billing_refresh():
+    """Read the latest completed worker or systemd failure without starting a refresh."""
+    unit_failed = "d9b373ed55a64feb8242e02dbe79a49c"
+    ok, raw, _, _ = run_cmd(
+        [
+            "journalctl",
+            "-u",
+            S.price_unit + ".service",
+            "--no-pager",
+            "-o",
+            "json",
+            "--output-fields=MESSAGE,MESSAGE_ID,INVOCATION_ID,_SYSTEMD_INVOCATION_ID",
+            "-g",
+            r"^\{|^" + re.escape(S.price_unit) + r"\.service: Failed with result ",
+            "-n",
+            "8",
+        ],
+        timeout=2,
+    )
+    if not ok or not raw:
+        return {}
+    reports = []
+    for line in raw.splitlines():
+        try:
+            item = json.loads(line)
+            at = int(item["__REALTIME_TIMESTAMP"]) / 1_000_000
+            systemd_failed = item.get("MESSAGE_ID") == unit_failed
+            job = {} if systemd_failed else json.loads(item["MESSAGE"])
+            if systemd_failed or job.get("status") in ("passed", "incomplete"):
+                reports.append(
+                    (
+                        at,
+                        item.get("INVOCATION_ID") or item.get("_SYSTEMD_INVOCATION_ID"),
+                        systemd_failed,
+                        job,
+                    )
+                )
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            continue
+    if not reports:
+        return {}
+    reports.sort(key=lambda report: report[0], reverse=True)
+    at, invocation, systemd_failed, job = reports[0]
+    if systemd_failed and invocation:
+        # The service exit normally follows a worker report. Use that report
+        # only when it belongs to the same failed invocation.
+        job = next(
+            (
+                report
+                for _, run, failed, report in reports[1:]
+                if run == invocation and not failed and report.get("status") == "incomplete"
+            ),
+            {},
+        )
+    failed_pool = {
+        "ok": False,
+        "refreshedAt": None,
+        "checkedAt": at,
+        "protected": False,
+        "pending": [],
+        "catalogOk": False,
+        "currencyError": False,
+    }
+    result = (
+        {cfg["slug"]: failed_pool for cfg in CLIPROXY_STACKS}
+        if systemd_failed or job.get("status") == "incomplete"
+        else {}
+    )
+    if job.get("scope") != "daily-native-billing-reference-prices":
+        return result
+    try:
+        for row in job["pools"]:
+            prices = row.get("priceSync") or {}
+            result[row["pool"]] = {
+                "ok": row.get("status") == "passed",
+                "refreshedAt": parse_time_to_epoch((row.get("after") or {}).get("fetched_at")),
+                "checkedAt": parse_time_to_epoch(job.get("finishedAt")) or at,
+                "protected": prices.get("unpricedProtected") is True,
+                "pending": pool_strings(prices.get("unpricedModels")),
+                "catalogOk": row.get("refreshStatus", row.get("status")) == "passed",
+                "currencyError": bool(prices.get("nonUsdModels")),
+            }
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        pass
+    return result
+
+
+def get_pool_status(
+    cfg, context=None, listener_snapshot=None, key_meta=None, unit_snapshot=None, *, force=False
+):
+    """Collect at most one pool; never acquire the full-status build lock here."""
+    global POOL_STATUS_CONTEXT
+    pool = cfg["id"]
+    initial = context if context is not None else get_status_collection(pool=pool)
+    with STATUS_LOCK:
+        stored = initial["stacks"].get(pool)
+        lock = POOL_BUILD_LOCKS.setdefault(pool, threading.Lock())
+    if not force and stored is not None:
+        return copy.deepcopy(stored), initial, True
+    with lock:
+        selected = context if context is not None else get_status_collection(pool=pool)
+        with STATUS_LOCK:
+            parent = POOL_STATUS_CONTEXT
+            # Coalesce overlapping clicks. Publish only after success, leaving
+            # the shared cross-pool cutoffs and the last good result intact.
+            if force and (selected is initial or pool not in selected["stacks"]):
+                selected = new_status_collection()
+            stored = selected["stacks"].get(pool)
+            if stored is None:
+                selected["building"] += 1
+        if stored is not None:
+            return copy.deepcopy(stored), selected, True
+        try:
+            stack = build_cliproxy_stack(
+                cfg,
+                listener_snapshot=listener_snapshot,
+                key_meta=key_meta,
+                unit_snapshot=unit_snapshot,
+                context=selected,
+            )
+            if not isinstance(stack, dict) or stack.get("id") != cfg["id"]:
+                raise RuntimeError("pool status unavailable")
+            with selected["billingLock"]:
+                if "billingRefresh" not in selected:
+                    selected["billingRefresh"] = (
+                        read_billing_refresh() if F.host and F.prices else {}
+                    )
+            refresh = selected["billingRefresh"].get(cfg["slug"])
+            if refresh:
+                stack["billingRefresh"] = refresh
+        except Exception:
+            with STATUS_LOCK:
+                # A failed pool must not discard another pool's in-flight snapshot.
+                selected["building"] -= 1
+                if (
+                    selected is POOL_STATUS_CONTEXT
+                    and not selected["building"]
+                    and not selected["stacks"]
+                ):
+                    POOL_STATUS_CONTEXT = None
+            raise
+        with STATUS_LOCK:
+            selected["building"] -= 1
+            if not selected["builtAt"]:
+                selected["builtAt"] = time.monotonic()
+            if (
+                parent is not None
+                and parent is POOL_STATUS_CONTEXT
+                and selected["generation"] == STATUS_CACHE["generation"]
+            ):
+                if force:
+                    parent["builtAt"] = parent["builtAt"] or selected["builtAt"]
+                    parent["scoped"][pool] = selected
+                if force or selected is parent:
+                    selected["stacks"][pool] = stack
+    return copy.deepcopy(stack), selected, False
+
+
+def build_status_payload(force=False):
+    # Identity works even when back-to-back reads share one clock tick.
+    with STATUS_LOCK:
+        previous = STATUS_CACHE["payload"] if force else None
+
+    def cached_payload():
+        with STATUS_LOCK:
+            cached = STATUS_CACHE["payload"]
+            built_at = STATUS_CACHE["builtAt"]
+            expires_at = STATUS_CACHE["expiresAt"] or (built_at + STATUS_CACHE_TTL)
+            fresh = time.monotonic() < expires_at
+            # Concurrent forced refreshes can share a build that completed after
+            # they arrived, instead of each launching all host/API probes.
+            if cached is None or not fresh or cached is previous:
+                return None
+        payload = copy.deepcopy(cached)
+        payload["cached"] = True
+        payload["system"]["repair"] = snapshot_action_state()
+        return payload
+
+    payload = cached_payload()
+    if payload is not None:
+        return payload
+    with STATUS_BUILD_LOCK:
+        payload = cached_payload()
+        if payload is not None:
+            return payload
+        context = get_status_collection(force=force)
+        generation = context["generation"]
+        payload = collect_status_payload(context=context)
+        published = copy.deepcopy(payload)
+        with STATUS_LOCK:
+            # A key/action/quota mutation during collection must not be hidden
+            # by publishing the snapshot collected before it completed.
+            completed_at = time.monotonic()
+            expires_at = (context["builtAt"] or completed_at) + STATUS_CACHE_TTL
+            if (
+                generation == STATUS_CACHE["generation"]
+                and context is POOL_STATUS_CONTEXT
+                and completed_at < expires_at
+            ):
+                STATUS_CACHE["generatedAt"] = payload["generatedAt"]
+                STATUS_CACHE["payload"] = published
+                STATUS_CACHE["builtAt"] = completed_at
+                STATUS_CACHE["expiresAt"] = expires_at
+        return payload
+
+
+def collect_status_payload(context=None):
+    context = get_status_collection() if context is None else context
+    now = context["generatedAt"]
+    if not F.host:
+        # Without host access do not run infrastructure, service or network probes.
+        stacks = [get_pool_status(cfg, context=context)[0] for cfg in CLIPROXY_STACKS]
+        return dict(
+            ok=True,
+            uiRevision=UI_REVISION,
+            generatedAt=now,
+            snapshotId=context["snapshotId"],
+            cached=False,
+            system={},
+            host={},
+            actions=[],
+            alerts=build_alerts(stacks, []),
+            cliproxyStacks=stacks,
+            archivedStacks=[],
+            operations=operations_snapshot(),
+            summary={
+                "stackCount": len(stacks),
+                "serviceCount": len(stacks),
+                "okCount": sum(bool(s.get("ok")) for s in stacks),
+            },
+        )
+    loadavg = os.getloadavg()
+    disk = shutil.disk_usage("/")
+    disk_info = {
+        "total": disk.total,
+        "used": disk.used,
+        "free": disk.free,
+        "usedPct": round(disk.used / disk.total * 100),
+        "totalText": format_bytes(disk.total),
+        "usedText": format_bytes(disk.used),
+    }
+    mem = parse_meminfo()
+    swap = get_swap_info()
+    cpu = get_cpu_info(loadavg)
+    inodes = get_inode_info("/")
+    unit_snapshot = systemctl_snapshot(
+        [name for cfg in CLIPROXY_STACKS for name in (cfg["unit"], cfg["relayUnit"])]
+        + ["nginx", "docker", S.unit]
+        + ([S.tunnel_unit] if S.tunnel_unit else [])
+    )
+    listener_snapshot = run_cmd(["ss", "-ltn"])
+    meta_error = None
+    try:
+        key_meta = load_key_meta(strict=True)
+    except Exception as exc:
+        key_meta, meta_error = {}, exc
+    # Share host snapshots, then collect independent pools alongside the remaining host probes.
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        pools = [
+            (
+                cfg,
+                workers.submit(
+                    get_pool_status,
+                    cfg,
+                    context=context,
+                    listener_snapshot=listener_snapshot,
+                    key_meta=key_meta,
+                    unit_snapshot=unit_snapshot,
+                ),
+            )
+            for cfg in CLIPROXY_STACKS
+        ]
+        network = get_network_summary()
+        tcp = get_tcp_connection_summary()
+        failed_units = get_failed_units()
+        risks = get_recent_risk_summary(failed_units=failed_units)
+        infrastructure = build_infrastructure(
+            listener_snapshot=listener_snapshot, unit_snapshot=unit_snapshot
+        )
+        stacks = []
+        for cfg, task in pools:
+            try:
+                stacks.append(task.result()[0])
+            except Exception as exc:
+                # Keep directory order and never publish a placeholder as a valid pool snapshot.
+                stacks.append(
+                    {
+                        "id": cfg["id"],
+                        "name": cfg["name"],
+                        "publicSlug": cfg["publicSlug"],
+                        "ok": False,
+                        "unavailable": True,
+                        "statusText": "状态暂不可用",
+                        "checks": [
+                            make_check(
+                                "collection",
+                                "状态采集",
+                                False,
+                                f"未能读取本池状态（{type(exc).__name__}），下次同步时重试。",
+                            )
+                        ],
+                    }
+                )
+    services = build_service_summary(stacks, infrastructure, failed_units=failed_units)
+    alerts = build_alerts(stacks, infrastructure)
+    system_payload = {
+        "memory": mem,
+        "disk": disk_info,
+        "inodes": inodes,
+        "swap": swap,
+        "cpu": cpu,
+        "network": network,
+        "tcp": tcp,
+        "services": services,
+        "risks": risks,
+        "maintenance": get_maintenance_status(),
+        "repair": snapshot_action_state(),
+    }
+    alerts.extend(build_system_alerts(system_payload))
+    bad_count = sum(1 for a in alerts if a["severity"] == "bad")
+    warn_count = sum(1 for a in alerts if a["severity"] == "warn")
+    entity_count = len(stacks) + len(infrastructure)
+    ok_count = sum(1 for s in stacks if s["ok"]) + sum(1 for i in infrastructure if i["ok"])
+
+    payload = {
+        "ok": True,
+        "uiRevision": UI_REVISION,
+        "generatedAt": now,
+        "snapshotId": secrets.token_hex(12),
+        "cached": False,
+        "host": {
+            "ip": (system_payload.get("network") or {}).get("egressSource") or "",
+            "hostname": socket.gethostname(),
+            "uptimeSeconds": get_uptime_seconds(),
+            "loadavg": [round(x, 2) for x in loadavg],
+        },
+        "system": system_payload,
+        "summary": {
+            "entityCount": entity_count,
+            "serviceCount": entity_count,
+            "okCount": ok_count,
+            "badCount": bad_count,
+            "warnCount": warn_count,
+            "stackCount": len(stacks),
+        },
+        "cliproxyStacks": stacks,
+        "archivedStacks": [],
+        "alerts": alerts,
+        "actions": [
+            {
+                "key": key,
+                "title": spec["title"],
+                "scope": spec.get("scope"),
+                "kind": spec.get("kind"),
+                "confirm": spec.get("confirm", ""),
+            }
+            for key, spec in ACTION_DEFS.items()
+        ],
+    }
+
+    ops_runtime.observe_alerts(alerts)
+    payload["operations"] = operations_snapshot(meta=key_meta, meta_error=meta_error)
+    return payload
+
+
+def public_usage_window(value, hours, available=True):
+    """Expose only counters needed by public usage; unreadable is never zero."""
+    unknown = {
+        "hours": hours,
+        "available": False,
+        "requests": None,
+        "totalTokens": None,
+        "money": billing_usage.unknown(),
+    }
+    if not available or not isinstance(value, dict) or value.get("available") is False:
+        return unknown
+    counters = {}
+    for key in ("requests", "totalTokens"):
+        counter = value.get(key)
+        if type(counter) is int and counter >= 0:
+            counters[key] = counter
+        elif (
+            type(counter) is float
+            and math.isfinite(counter)
+            and counter >= 0
+            and counter.is_integer()
+        ):
+            counters[key] = int(counter)
+        else:
+            return unknown
+    return {
+        "hours": hours,
+        "available": True,
+        **counters,
+        "money": money_usage.project(value.get("money")),
+    }
+
+
+def public_billing_coverage(value):
+    """Only a normalized start time and window flags may leave the ledger reader."""
+    value = value if isinstance(value, dict) else {}
+    started = value.get("startedAt")
+    try:
+        if not isinstance(started, str) or len(started) > 64:
+            raise ValueError("invalid start time")
+        stamp = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            raise ValueError("start time requires timezone")
+        started = stamp.isoformat()
+    except (ValueError, TypeError):
+        started = None
+    return {
+        "startedAt": started,
+        "fullWindow24h": started is not None and value.get("fullWindow24h") is True,
+        "fullWindow72h": started is not None and value.get("fullWindow72h") is True,
+    }
+
+
+def public_usage_rankings(value, public_slug, available):
+    from .projection import rankings
+
+    return rankings(value, available, PUBLIC, public_usage_window)
+
+
+def compact_status_rankings(payload):
+    """Trim only duplicate permutations on the request's own projected copy.
+
+    Both pages sort each period themselves. Preserve limited, empty or
+    otherwise different windows, including ties between identical labels.
+    """
+    public = payload.get("public") is True
+    field = "keyUsage" if public else "items"
+    for stack in payload.get("stacks" if public else "cliproxyStacks", []):
+        usage = stack if public else stack.get("keyUsage") or {}
+        for group in (usage, *usage.get("modelUsage", [])):
+            rows = group.get(field)
+            if not isinstance(rows, list):
+                continue
+
+            def ordered(items):
+                return sorted(
+                    items, key=lambda row: str(row.get("label") or row.get("displayKey") or "")
+                )
+
+            common = ordered(rows)
+            for period in ("24h", "72h"):
+                window = group.get(field + period)
+                if isinstance(window, list) and (window is rows or ordered(window) == common):
+                    del group[field + period]
+
+
+def public_weekly_quota(value):
+    """Expose existing per-plan weekly averages without account or maintenance data."""
+    quota = value if isinstance(value, dict) else {}
+
+    def plan_identity(raw):
+        plan = raw if isinstance(raw, str) and raw in QUOTA_PLAN_LABELS else "unknown"
+        return {"plan": plan, "planLabel": quota_plan_label(plan)}
+
+    plans = {}
+    for item in quota.get("plans") if isinstance(quota.get("plans"), list) else []:
+        if isinstance(item, dict) and isinstance(item.get("plan"), str):
+            count = item.get("count")
+            plans[item["plan"]] = count if type(count) is int and count >= 0 else None
+    groups, covered = [], set()
+    readable = quota.get("sourceAvailable") is True and quota.get("available") is True
+    for item in quota.get("windows") if isinstance(quota.get("windows"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        key, seconds = item.get("key"), item.get("windowSeconds")
+        if (
+            key not in ("rate_limit.primary_window", "rate_limit.secondary_window")
+            or type(seconds) not in (int, float)
+            or seconds != 604800
+        ):
+            continue
+        raw_plan = item.get("plan") if isinstance(item.get("plan"), str) else None
+        remaining, samples = item.get("remainingPct"), item.get("sampleCount")
+        valid = (
+            readable
+            and type(remaining) in (int, float)
+            and 0 <= remaining <= 100
+            and math.isfinite(remaining)
+            and type(samples) is int
+            and samples > 0
+        )
+        groups.append(
+            {
+                **plan_identity(raw_plan),
+                "window": "primary" if key == "rate_limit.primary_window" else "secondary",
+                "remainingPct": remaining if valid else None,
+                "sampleCount": samples if valid else None,
+                "accountCount": plans.get(raw_plan),
+            }
+        )
+        covered.add(raw_plan)
+    for raw_plan, count in plans.items():
+        if raw_plan not in covered:
+            identity = plan_identity(raw_plan)
+            if raw_plan == "unknown":
+                refresh = quota.get("refresh")
+                syncing = isinstance(refresh, dict) and refresh.get("refreshing") is True
+                identity["planLabel"] = "套餐同步中" if syncing else "套餐暂不可用"
+            groups.append(
+                {
+                    **identity,
+                    "window": None,
+                    "remainingPct": None,
+                    "sampleCount": None,
+                    "accountCount": count,
+                }
+            )
+    return {"available": any(item["remainingPct"] is not None for item in groups), "groups": groups}
+
+
+def public_stack_status(stack):
+    from .projection import publishable_label
+
+    cfg = stack_by_id(stack.get("id"))
+    if cfg is None:
+        raise ValueError("unknown public pool")
+    public_slug = cfg["publicSlug"]
+    key_usage = stack.get("keyUsage")
+    key_usage = key_usage if isinstance(key_usage, dict) else {}
+    available = key_usage.get("available") is True
+    models_available = PUBLIC.models and available and key_usage.get("modelsAvailable") is True
+    models = []
+    if models_available and isinstance(key_usage.get("modelUsage"), list):
+        for model in key_usage["modelUsage"]:
+            if not isinstance(model, dict) or not (
+                model.get("model") is None or publishable_label(model.get("model"), 128)
+            ):
+                continue
+            model_available = model.get("available") is True
+            models.append(
+                {
+                    "model": model.get("model"),
+                    "label": model.get("model") or "未记录模型",
+                    "available": model_available,
+                    "usage24h": public_usage_window(model.get("usage24h"), 24, model_available),
+                    "usage72h": public_usage_window(model.get("usage72h"), 72, model_available),
+                    **public_usage_rankings(model, public_slug, model_available),
+                    "billingCoverage": public_billing_coverage(model.get("billingCoverage")),
+                }
+            )
+    return {
+        "id": public_slug,
+        "name": cfg["name"],
+        "publicSlug": public_slug,
+        "publicPath": cfg["publicPath"],
+        "usageSummary": {
+            "available": available,
+            "modelsAvailable": models_available,
+            "usage24h": public_usage_window(key_usage.get("usage24h"), 24, available),
+            "usage72h": public_usage_window(key_usage.get("usage72h"), 72, available),
+        },
+        **public_usage_rankings(key_usage, public_slug, available),
+        "modelUsage": models,
+        "billingCoverage": public_billing_coverage(key_usage.get("billingCoverage")),
+        "weeklyQuota": published_quota(stack.get("quotaSummary")),
+    }
+
+
+def public_pool_directory():
+    return {
+        "ok": True,
+        "public": True,
+        "uiRevision": UI_REVISION,
+        "generatedAt": int(time.time()),
+        "pools": [
+            dict(
+                id=cfg["publicSlug"],
+                name=cfg["name"],
+                publicSlug=cfg["publicSlug"],
+                publicPath=cfg["publicPath"],
+            )
+            for cfg in CLIPROXY_STACKS
+            if PUBLIC.includes(cfg["slug"])
+        ],
+    }
+
+
+def build_public_status_payload(pool_slug=None):
+    if pool_slug is None:
+        return public_pool_directory()
+    cfg = next((item for item in CLIPROXY_STACKS if item["publicSlug"] == pool_slug), None)
+    if cfg is None or not PUBLIC.includes(pool_slug):
+        raise ValueError("unknown public pool")
+    context = get_status_collection(pool=cfg["id"])
+    usage = get_pool_usage(cfg, context)
+    return {
+        "ok": True,
+        "public": True,
+        "uiRevision": UI_REVISION,
+        "generatedAt": context["generatedAt"],
+        "stacks": [public_stack_status({"id": cfg["id"], **usage})],
+    }
+
+
+def pool_fields(value, names):
+    """Copy declared business scalars only; nested objects need their own schema."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: value[key]
+        for key in names
+        if key in value and (value[key] is None or isinstance(value[key], (str, int, float, bool)))
+    }
+
+
+def pool_rows(value):
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def pool_strings(value):
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def pool_operation_status(value):
+    return (
+        value
+        if value
+        in (
+            "queued",
+            "running",
+            "succeeded",
+            "failed",
+            "interrupted",
+            "reconcile_required",
+            "conflict",
+        )
+        else "unknown"
+    )
+
+
+def pool_diagnostic_metadata(value, cfg):
+    if not isinstance(value, dict) or not cfg:
+        return {}
+    if (
+        str(value.get("pool")) != str(cfg["id"])
+        or value.get("version", value.get("contractVersion")) != 1
+        or value.get("scope") != "server-pool-loopback"
+        or value.get("clientEndToEnd", value.get("userWgEndToEnd")) is not False
+    ):
+        return {}
+    model = value.get("model")
+    if (
+        not isinstance(model, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", model)
+        or model.casefold().startswith("sk-")
+    ):
+        return {}
+    key_id = value.get("keyId")
+    if key_id is not None and (
+        not isinstance(key_id, str) or not re.fullmatch(r"[0-9a-f]{18}", key_id)
+    ):
+        return {}
+    result = {
+        "contractVersion": 1,
+        "pool": cfg["id"],
+        "model": model,
+        "keyId": key_id,
+        "scope": "server-pool-loopback",
+        "clientEndToEnd": False,
+    }
+    if value.get("keySelection") == "first-configured-pool-key":
+        result["keySelection"] = "first-configured-pool-key"
+    for field, allowed in (
+        ("protocol", ("models", "responses")),
+        ("transport", ("json", "sse")),
+        ("reasoningEffort", ("low",)),
+    ):
+        if value.get(field) in allowed:
+            result[field] = value[field]
+    for field in ("catalogModelPresent", "generationAttempted"):
+        if type(value.get(field)) is bool:
+            result[field] = value[field]
+    for field in ("plannedGenerationChecks", "generationChecksAttempted"):
+        if type(value.get(field)) is int and 0 <= value[field] <= 3:
+            result[field] = value[field]
+    return result
+
+
+def pool_diagnostic_steps(steps, cfg=None):
+    labels = {"模型目录", "Responses · low", "流式 Responses · low", "工具调用 · low"}
+    reasons = {
+        "model_not_advertised": "本次目录未收录目标模型，生成项目未实测",
+        "catalog_request_failed": "模型目录检查未通过，生成项目未实测",
+        "no_api_key": "没有本池可用 Key，未实测",
+        "deadline_exhausted": "本次检查时间预算已用尽，未实测",
+        "model_advertised": "目录已收录目标模型；不代表生成成功",
+        "completed": "本次本池服务器请求通过",
+        "unexpected_response": "返回内容未满足本项检查条件",
+        "request_error": "本项服务器请求未通过",
+    }
+    result = []
+    for item in pool_rows(steps):
+        status = (
+            "skipped"
+            if item.get("status") == "skipped"
+            else pool_operation_status(item.get("status"))
+        )
+        reason = item.get("reason")
+        detail = reasons.get(reason)
+        if reason == "http_error":
+            match = re.fullmatch(r"HTTP ([1-5][0-9]{2})", str(item.get("detail") or ""))
+            detail = "HTTP " + match[1] if match else "本项服务器请求未通过"
+        if detail is None:
+            detail = {
+                "succeeded": "通过",
+                "running": "检查中",
+                "queued": "等待检查",
+                "failed": "本项检查未通过",
+                "interrupted": "检查已中断",
+                "skipped": "未实测",
+            }.get(status, "等待结果")
+        projected = {
+            "label": item.get("label") if item.get("label") in labels else "接口检查",
+            "status": status,
+            "detail": detail,
+        }
+        projected.update(pool_diagnostic_metadata(item, cfg))
+        if reason in reasons or reason == "http_error":
+            projected["reason"] = reason
+        result.append(projected)
+    return result
+
+
+def pool_usage_window(value):
+    result = pool_fields(
+        value,
+        (
+            "hours",
+            "available",
+            "requests",
+            "successes",
+            "failures",
+            "totalTokens",
+            "totalTokensText",
+            "successRate",
+        ),
+    )
+    result["money"] = (
+        money_usage.project(value.get("money"))
+        if isinstance(value, dict) and value.get("available") is not False
+        else billing_usage.unknown()
+    )
+    return result
+
+
+def pool_key_row(value):
+    result = pool_fields(
+        value,
+        (
+            "id",
+            "keyId",
+            "label",
+            "note",
+            "createdAt",
+            "displayKey",
+            "memberId",
+            "alias",
+            "fullname",
+            "memberVersion",
+            "maskedKey",
+            "active",
+            "deleted",
+            "lastSeen",
+            "sharePct24h",
+            "sharePct72h",
+        ),
+    )
+    for key in ("usage24h", "usage72h"):
+        if key in value:
+            result[key] = pool_usage_window(value[key])
+    return result
+
+
+def pool_key_usage(value, include_models=True):
+    value = value if isinstance(value, dict) else {}
+    result = pool_fields(
+        value,
+        (
+            "ok",
+            "available",
+            "keysAvailable",
+            "hiddenHistoryCount",
+            "totalItems",
+            "activeItems",
+            "historyItems",
+            "hasMore",
+            "usageScope",
+            "maxTokens24h",
+            "maxTokens72h",
+            "modelsAvailable",
+            "model",
+            "label",
+            "moneySource",
+            "moneySourceLabel",
+        ),
+    )
+    result["windowHours"] = [24, 72]
+    result["billingCoverage"] = public_billing_coverage(value.get("billingCoverage"))
+    result["windowCutoffs"] = pool_fields(value.get("windowCutoffs"), ("24h", "72h"))
+    for key in ("usage24h", "usage72h", "activeUsage24h", "activeUsage72h"):
+        if key in value:
+            result[key] = pool_usage_window(value[key])
+    for key in ("items", "items24h", "items72h"):
+        result[key] = [pool_key_row(item) for item in pool_rows(value.get(key))]
+    if include_models:
+        result["modelUsage"] = [
+            pool_key_usage(item, False) for item in pool_rows(value.get("modelUsage"))
+        ]
+    result["aggregationNote"] = "请求、Token 与金额均来自 Billing 同一时间窗口；不重新定价。"
+    return result
+
+
+def pool_quota_window(value):
+    if not isinstance(value, dict):
+        return None
+    return pool_fields(
+        value,
+        (
+            "key",
+            "label",
+            "plan",
+            "planLabel",
+            "windowSeconds",
+            "resetAt",
+            "resetAtText",
+            "resetAfterSeconds",
+            "sampleCount",
+            "accountCount",
+            "remainingPct",
+            "reportedRemainingPct",
+            "usedPct",
+            "limitReached",
+            "allowed",
+        ),
+    )
+
+
+def pool_quota_refresh(value, cfg):
+    value = value if isinstance(value, dict) else {}
+    result = {
+        **pool_fields(
+            value,
+            (
+                "enabled",
+                "refreshing",
+                "startedAt",
+                "lastAttemptAt",
+                "lastSuccessAt",
+                "lastFinishedAt",
+                "lastDurationSec",
+                "failureCount",
+                "lastFullRefreshAt",
+                "nextRefreshAt",
+                "intervalSec",
+                "staleAfterSec",
+            ),
+        ),
+        "pool": cfg["id"],
+        "poolName": cfg["name"],
+        "lastError": "额度刷新未完成，请稍后重试。" if value.get("lastError") else None,
+    }
+    if isinstance(value.get("lastResult"), dict):
+        result["lastResult"] = pool_fields(
+            value["lastResult"],
+            (
+                "accountCount",
+                "accepted",
+                "duplicate",
+                "rejected",
+                "completed",
+                "failed",
+                "pending",
+                "cachedAccounts",
+                "available",
+                "ok",
+                "oldestRefresh",
+                "refreshedAccounts",
+            ),
+        )
+    return result
+
+
+def pool_quota_summary(value, cfg):
+    value = value if isinstance(value, dict) else {}
+    result = pool_fields(
+        value,
+        (
+            "ok",
+            "sourceAvailable",
+            "available",
+            "codexAccounts",
+            "cachedAccounts",
+            "missingAccounts",
+            "pausedAccounts",
+            "oldestRefresh",
+        ),
+    )
+    result["windows"] = [pool_quota_window(item) for item in pool_rows(value.get("windows"))]
+    result["plans"] = [
+        pool_fields(item, ("plan", "label", "count")) for item in pool_rows(value.get("plans"))
+    ]
+    accounts = []
+    for item in pool_rows(value.get("accounts")):
+        account = pool_fields(
+            item,
+            (
+                "label",
+                "plan",
+                "planLabel",
+                "cached",
+                "status",
+                "refreshedAt",
+                "refreshedAtText",
+                "resetCredits",
+                "capacityStatus",
+                "autoPaused",
+            ),
+        )
+        account["windows"] = [pool_quota_window(row) for row in pool_rows(item.get("windows"))]
+        account.update(
+            primary=pool_quota_window(item.get("primary")),
+            secondary=pool_quota_window(item.get("secondary")),
+        )
+        accounts.append(account)
+    result["accounts"] = accounts
+    result["capacity"] = pool_fields(
+        value.get("capacity"),
+        (
+            "available",
+            "estimated",
+            "totalAccounts",
+            "readyAccounts",
+            "limitedAccounts",
+            "staleAccounts",
+            "unknownAccounts",
+            "nextResetAt",
+            "status",
+        ),
+    )
+    result["capacity"]["note"] = "根据最近额度与账号限制估计，实际请求仍受上游状态影响。"
+    result["freshness"] = pool_fields(
+        value.get("freshness"), ("status", "label", "ok", "updatedAt", "ageSec", "staleAfterSec")
+    )
+    result["refresh"] = pool_quota_refresh(value.get("refresh"), cfg)
+    result["aggregationNote"] = "按套餐与实际额度窗口显示账号平均比例；不同套餐不折算为总额度。"
+    return result
+
+
+def pool_business_stack(value, cfg):
+    result = {
+        **pool_fields(
+            value, ("userNetworkReady", "apiKeyCount", "apiKeysAvailable", "emptyPool", "ok")
+        ),
+        "id": cfg["id"],
+        "name": cfg["name"],
+        "publicSlug": cfg["slug"],
+        "apiExternalUrl": cfg["apiExternalUrl"],
+        "publicPath": cfg["publicPath"],
+        "role": cfg["name"] + " 号池",
+        "summary": "模型接口、账号额度与使用量",
+        "statusText": (
+            "额度耗尽，等待恢复"
+            if value.get("quotaWaiting")
+            else "正常（空池）"
+            if value.get("emptyPool")
+            else "正常"
+        )
+        if value.get("ok")
+        else "异常",
+        "actions": [],
+    }
+    models = value.get("models") or {}
+    result["models"] = {
+        **pool_fields(models, ("ok", "code", "count", "validList", "expectedEmpty")),
+        "ids": pool_strings(models.get("ids")),
+    }
+    result["api"] = pool_fields(value.get("api"), ("ok", "code", "count"))
+    counts = value.get("configCounts") or {}
+    result["configCounts"] = {
+        **pool_fields(counts, ("ok", "providers", "upstreamEntries", "configuredModels")),
+        "items": [
+            {
+                **pool_fields(item, ("name", "type", "entries")),
+                "models": pool_strings(item.get("models")),
+            }
+            for item in pool_rows(counts.get("items"))
+        ],
+    }
+    result["identitySummary"] = pool_fields(
+        value.get("identitySummary"),
+        (
+            "ok",
+            "enabled",
+            "usedEnabled",
+            "notDeleted",
+            "codexEnabled",
+            "openaiCompatEnabled",
+            "oauthEnabled",
+        ),
+    )
+    result["keyDirectory"] = [pool_key_row(item) for item in pool_rows(value.get("keyDirectory"))]
+    result["keyUsage"] = pool_key_usage(value.get("keyUsage"))
+    result["quotaSummary"] = pool_quota_summary(value.get("quotaSummary"), cfg)
+    result["quotaGuard"] = pool_fields(value.get("quotaGuard"), ("enabled",))
+    result["httpHealth"] = pool_fields(
+        value.get("httpHealth"),
+        ("available", "sampleSize", "clientErrors", "serverErrors", "cancelled"),
+    )
+    recent = value.get("recentHealth") or {}
+    result["recentHealth"] = {
+        **pool_fields(
+            recent,
+            (
+                "available",
+                "windowMinutes",
+                "sampleLimit",
+                "sampleSize",
+                "truncated",
+                "errorEvents",
+                "status",
+            ),
+        ),
+        "categories": [
+            pool_fields(item, ("key", "label", "count"))
+            for item in pool_rows(recent.get("categories"))
+        ],
+        "lastError": pool_fields(recent.get("lastError"), ("category", "label", "at")),
+        "note": "上游错误事件可能包含重试，不等同于最终用户请求失败率。",
+    }
+    compatibility = value.get("modelCompatibility") or {}
+    result["modelCompatibility"] = {
+        **pool_fields(
+            compatibility, ("model", "advertised", "historyAvailable", "lastCheckedAt", "jobId")
+        ),
+        "reasoningLevels": [],
+        "reasoningSource": "检查范围为服务器本池接口；用户 HTTPS 端到端访问需单独验证。目录确认模型收录，人工生成仅实测 low。",
+        "scope": "server-pool-loopback",
+        "clientEndToEnd": False,
+        "historyScopeVerified": compatibility.get("historyScopeVerified") is True,
+        "legacyHistoryAvailable": compatibility.get("legacyHistoryAvailable") is True,
+        "diagnosticContract": pool_diagnostic_metadata(
+            compatibility.get("diagnosticContract"), cfg
+        ),
+        "checks": pool_diagnostic_steps(compatibility.get("checks"), cfg),
+    }
+    return result
+
+
+def pool_limit_row(value):
+    result = {
+        field: value.get(field) if isinstance(value.get(field), str) else None
+        for field in ("keyId", "label", "maskedKey", "version")
+    }
+    limit = value.get("concurrencyLimit")
+    result["concurrencyLimit"] = limit if valid_concurrency(limit) else None
+    result["state"] = (
+        value.get("state")
+        if value.get("state") in ("unlimited", "active", "exhausted", "unavailable", "unmanaged")
+        else "unavailable"
+    )
+    policy = value.get("policy") if isinstance(value.get("policy"), dict) else {}
+    period = policy.get("period")
+    result["policy"] = {
+        "enabled": policy.get("enabled") if type(policy.get("enabled")) is bool else None,
+        "amount": None,
+        "period": period if isinstance(period, str) and period in KEY_LIMIT_PERIODS else None,
+    }
+    try:
+        if policy.get("amount") is not None:
+            result["policy"]["amount"] = limit_amount(policy["amount"], True)
+    except ValueError:
+        pass
+    usage = value.get("usage") if isinstance(value.get("usage"), dict) else {}
+    result["usage"] = {"used": None, "remaining": None, "periodStart": None, "periodEnd": None}
+    for field in ("used", "remaining"):
+        try:
+            if usage.get(field) is not None:
+                result["usage"][field] = limit_amount(usage[field])
+        except ValueError:
+            pass
+    for field in ("periodStart", "periodEnd"):
+        try:
+            result["usage"][field] = limit_timestamp(usage.get(field))
+        except ValueError:
+            pass
+    return result
+
+
+def run_action(action_key):
+    with ACTION_LOCK:
+        spec = ACTION_DEFS.get(action_key)
+        if not spec or ACTION_STATE["running"]:
+            return False
+        ACTION_STATE.update(
+            {
+                "running": True,
+                "name": action_key,
+                "title": spec["title"],
+                "startedAt": int(time.time()),
+                "finishedAt": None,
+                "code": None,
+                "ok": None,
+                "log": f"[{time.strftime('%F %T')}] 开始执行：{spec['title']}\n$ {' '.join(spec['cmd'])}\n",
+            }
+        )
+    emit_event(
+        "service_action",
+        spec.get("scope"),
+        "running",
+        {"title": spec["title"], "detail": "已接受动作，等待维护锁并执行：" + action_key},
+    )
+
+    def worker():
+        ok = False
+        code = None
+        output = ""
+        try:
+            with MUTATION_LOCK:
+                proc = subprocess.run(
+                    spec["cmd"], capture_output=True, text=True, timeout=ACTION_TIMEOUT
+                )
+            code = proc.returncode
+            output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            ok = proc.returncode == 0
+        except Exception as e:
+            output = f"ERROR: {e}\n"
+        finally:
+            finished = int(time.time())
+            with ACTION_LOCK:
+                ACTION_STATE["running"] = False
+                ACTION_STATE["finishedAt"] = finished
+                ACTION_STATE["code"] = code
+                ACTION_STATE["ok"] = ok
+                ACTION_STATE["log"] += output.strip() or "(无输出)"
+                ACTION_STATE["log"] += f"\n\n[{time.strftime('%F %T')}] 执行结束。"
+                ACTION_HISTORY.append(
+                    {
+                        "name": action_key,
+                        "title": spec["title"],
+                        "startedAt": ACTION_STATE["startedAt"],
+                        "finishedAt": finished,
+                        "ok": ok,
+                        "code": code,
+                    }
+                )
+                del ACTION_HISTORY[:-8]
+            invalidate_status_cache()
+            emit_event(
+                "service_action",
+                spec.get("scope"),
+                "succeeded" if ok else "failed",
+                {"title": spec["title"], "detail": "{}；退出码 {}".format(action_key, code)},
+            )
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def published_quota(quota):
+    if not PUBLIC.weekly:
+        return {"available": False, "groups": []}
+    groups = public_weekly_quota(quota)["groups"]
+    if PUBLIC.minimum > 1:
+        groups = [row for row in groups if (row["sampleCount"] or 0) >= PUBLIC.minimum]
+    return {"available": any(r["remainingPct"] is not None for r in groups), "groups": groups}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
+    def _require_management_origin(self):
+        if self._same_site():
+            return True
+        self._send(403, {"ok": False, "error": "verified HTTPS origin required"})
+        return False
+
+    def _read_json_body(self, *, max_bytes=MAX_POST_BYTES):
+        # The proxy proof and verified Access identity are checked before dispatch.
+        # Reject ambiguous framing before decoding a bounded body.
+        if not self._require_management_origin():
+            return None
+        if self.headers.get_content_type() != "application/json":
+            self._send(415, {"ok": False, "error": "application/json required"})
+            return None
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            self.headers.get("Transfer-Encoding")
+            or len(lengths) != 1
+            or not re.fullmatch(r"[0-9]+", lengths[0])
+        ):
+            self._send(400, {"ok": False, "error": "one valid Content-Length required"})
+            return None
+        if len(lengths[0]) > 8:
+            self._send(413, {"ok": False, "error": "request body too large"})
+            return None
+        length = int(lengths[0])
+        if length > max_bytes:
+            self._send(413, {"ok": False, "error": "request body too large"})
+            return None
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("incomplete request body")
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=peer_policy.unique_object)
+            if not isinstance(data, dict):
+                raise ValueError("JSON object required")
+            for key in (
+                "pool",
+                "identity",
+                "note",
+                "keyId",
+                "action",
+                "requestId",
+                "memberMode",
+                "memberId",
+                "alias",
+                "fullname",
+            ):
+                if data.get(key) is not None and not isinstance(data[key], str):
+                    raise ValueError(f"{key} must be a string")
+        except (ValueError, UnicodeError, RecursionError, TimeoutError):
+            self._send(400, {"ok": False, "error": "invalid JSON request"})
+            return None
+        # Access can expire or be revoked while a client is sending its request.
+        if (
+            getattr(self, "_response_scope", None) == "global"
+            and self._access_role() != "full-admin"
+        ):
+            self._send(403, {"ok": False, "error": "global administrator required"})
+            return None
+        return data
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if (
+            parsed.path.startswith("/ops-api/") or parsed.path in ("/status", "/keys")
+        ) and self._access_role() != "full-admin":
+            self._send(403, {"ok": False, "error": "full administrator access required"})
+            return
+        if (
+            parsed.path.startswith("/ops-api/") or parsed.path in ("/status", "/keys")
+        ) and not self._require_management_origin():
+            return
+        clean_path = parsed.path.rstrip("/")
+        if clean_path == "" or parsed.path == "/healthz":
+            self._send(200, {"ok": True, "service": "cpa-deck-managed"})
+            return
+        if parsed.path in ("/status", "/ops-api/status"):
+            self._send_status(parsed, build_status_payload)
+            return
+        if parsed.path == "/ops-api/keys/limits":
+            values = parse_qs(parsed.query or "", keep_blank_values=True).get("pool", [])
+            try:
+                limits = get_key_limits(values[0] if len(values) == 1 else None)
+            except ValueError:
+                self._send(400, {"ok": False, "error": "one current pool required"})
+                return
+            self._send(200, limits)
+            return
+        if parsed.path in ("/ops-public-api/status", "/ops-public-api/pools"):
+            self._send(200, public_pool_directory())
+            return
+        public_match = re.fullmatch(rf"/ops-public-api/({POOL_PATH_PATTERN})/status", parsed.path)
+        if public_match:
+            try:
+                payload = build_public_status_payload(public_match.group(1))
+            except ValueError:
+                self._send(404, {"ok": False, "error": "unknown public pool"})
+            except RuntimeError:
+                self._send(503, {"ok": False, "error": "pool status unavailable"})
+            else:
+                self._send(200, payload, compact=parse_qs(parsed.query).get("compact") == ["1"])
+            return
+        if parsed.path in ("/keys", "/ops-api/keys"):
+            qs = parse_qs(parsed.query or "")
+            pool = (qs.get("pool") or [""])[0]
+            cfg = stack_by_id(pool)
+            if not cfg:
+                self._send(404, {"ok": False, "error": "unknown pool"})
+                return
+            try:
+                keys = key_directory_for_stack(cfg)
+                members = member_directory()
+            except Exception as exc:
+                self._send(
+                    503,
+                    {"ok": False, "error": "Key 数据暂不可读取", "errorClass": type(exc).__name__},
+                )
+                return
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "pool": cfg["id"],
+                    "poolName": cfg["name"],
+                    "keys": keys,
+                    "members": members,
+                },
+            )
+            return
+        if parsed.path == "/ops-api/operations":
+            self._send(200, {"ok": True, **operations_snapshot()})
+            return
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        role = self._access_role()
+        if role != "full-admin":
+            self._send(403, {"ok": False, "error": "administrator access required"})
+            return
+        data = self._read_json_body()
+        if data is None:
+            return
+        if parsed.path == "/ops-api/keys/limits":
+            if set(data) != {"pool", "keyId", "policy", "expectedVersion", "requestId"}:
+                self._send(
+                    400,
+                    {"ok": False, "error": "unexpected quota fields", "operationStatus": "failed"},
+                )
+                return
+            try:
+                result = mutate_key_limit(
+                    data["pool"],
+                    data["keyId"],
+                    data["policy"],
+                    data["expectedVersion"],
+                    data["requestId"],
+                )
+            except KeyOperationError as exc:
+                self._send(
+                    exc.http_status,
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "requestId": exc.request_id,
+                        "operationStatus": exc.status,
+                    },
+                )
+            except ValueError:
+                self._send(
+                    400,
+                    {
+                        "ok": False,
+                        "error": "金额、周期、并发数或 Key 标识不正确。",
+                        "operationStatus": "failed",
+                    },
+                )
+            except Exception:
+                self._send(
+                    503,
+                    {
+                        "ok": False,
+                        "error": "使用限制暂不可用，请刷新后核对。",
+                        "operationStatus": "failed",
+                    },
+                )
+            else:
+                self._send(200, result)
+            return
+        if parsed.path == "/ops-api/diagnostics":
+            cfg = stack_by_id(data.get("pool"))
+            if not cfg:
+                self._send(400, {"ok": False, "error": "unknown or archived pool"})
+                return
+            try:
+                request_id = normalize_request_id(data.get("requestId"))
+                job = ops_runtime.submit_diagnostic(cfg, request_id, read_api_keys)
+            except ValueError as exc:
+                self._send(400, {"ok": False, "error": str(exc)})
+                return
+            self._send(200 if job.get("startFailed") else 202, {"ok": True, "job": job})
+            return
+        if parsed.path in ("/quota/refresh", "/ops-api/quota/refresh"):
+            cfg = stack_by_id(data.get("pool"))
+            if not cfg:
+                self._send(400, {"ok": False, "error": "unknown pool"})
+                return
+            if not QUOTA_REFRESH_ENABLED:
+                self._send(
+                    503,
+                    {
+                        "ok": False,
+                        "error": "quota refresh disabled",
+                        "refresh": snapshot_quota_refresh_state(cfg["id"]),
+                    },
+                )
+                return
+            started, state = start_quota_refresh(cfg, trigger="manual")
+            if not started:
+                busy = state.get("refreshing")
+                self._send(
+                    409 if busy else 503,
+                    {
+                        "ok": False,
+                        "refresh": state,
+                        "error": "quota refresh already running"
+                        if busy
+                        else "额度刷新启动失败，将自动重试",
+                    },
+                )
+                return
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "started": True,
+                    "pool": cfg["id"],
+                    "poolName": cfg["name"],
+                    "refresh": state,
+                },
+            )
+            return
+        if parsed.path in ("/action", "/ops-api/action"):
+            action = data.get("action")
+            if action not in ACTION_DEFS:
+                self._send(400, {"ok": False, "error": "unknown action"})
+                return
+            started = run_action(action)
+            if not started:
+                self._send(
+                    409,
+                    {
+                        "ok": False,
+                        "error": "action already running",
+                        "repair": snapshot_action_state(),
+                    },
+                )
+                return
+            self._send(200, {"ok": True, "started": True, "repair": snapshot_action_state()})
+            return
+        if parsed.path in ("/keys/create", "/ops-api/keys/create"):
+            try:
+                result = create_member_api_key(data.get("pool"), data)
+            except KeyOperationError as e:
+                self._send(
+                    e.http_status,
+                    {
+                        "ok": False,
+                        "error": str(e),
+                        "requestId": e.request_id,
+                        "operationStatus": e.status,
+                    },
+                )
+                return
+            except ValueError as e:
+                self._send(
+                    400,
+                    {
+                        "ok": False,
+                        "error": str(e),
+                        "operationStatus": "failed",
+                        "requestId": data.get("requestId"),
+                    },
+                )
+                return
+            except Exception as e:
+                self._send(500, {"ok": False, "error": str(e)})
+                return
+            self._send(200, result)
+            return
+        if parsed.path in ("/keys/delete", "/ops-api/keys/delete"):
+            try:
+                result = delete_api_key(data.get("pool"), data.get("keyId"), data.get("requestId"))
+            except KeyOperationError as e:
+                self._send(
+                    e.http_status,
+                    {
+                        "ok": False,
+                        "error": str(e),
+                        "requestId": e.request_id,
+                        "operationStatus": e.status,
+                    },
+                )
+                return
+            except ValueError as e:
+                self._send(
+                    400,
+                    {
+                        "ok": False,
+                        "error": str(e),
+                        "operationStatus": "failed",
+                        "requestId": data.get("requestId"),
+                    },
+                )
+                return
+            except Exception as e:
+                self._send(500, {"ok": False, "error": str(e)})
+                return
+            self._send(200, result)
+            return
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def pool_operations_snapshot(cfg, snapshot=None):
+    snapshot = operations_snapshot(pool=cfg["id"]) if snapshot is None else snapshot
+
+    def belongs(row):
+        return isinstance(row, dict) and peer_policy.canonical_pool(row.get("pool")) == cfg["slug"]
+
+    operations = [row for row in pool_rows(snapshot.get("keyOperations")) if belongs(row)]
+    titles = {
+        "key_create": "创建 Key",
+        "key_delete": "撤销 Key",
+        "key_limits": "修改 Key 使用限制",
+        "diagnostic": "本池接口检查",
+        "quota_refresh": "本池额度刷新",
+        "quota_guard": "本池额度保护设置",
+    }
+    events = []
+    for row in pool_rows(snapshot.get("events")):
+        if belongs(row):
+            events.append(
+                {
+                    **pool_fields(row, ("id", "createdAt", "operationId")),
+                    "kind": row.get("kind") if row.get("kind") in titles else "operation",
+                    "pool": cfg["id"],
+                    "status": pool_operation_status(row.get("status")),
+                    "title": titles.get(row.get("kind"), "本池操作"),
+                    "detail": (
+                        "本池接口检查记录"
+                        if row.get("kind") == "diagnostic"
+                        else "本池 Key 操作记录"
+                        if row.get("kind") in ("key_create", "key_delete", "key_limits")
+                        else "本池操作记录"
+                    ),
+                }
+            )
+    jobs = []
+    for row in pool_rows(snapshot.get("jobs")):
+        if not belongs(row):
+            continue
+        job = pool_fields(
+            row, ("id", "requestId", "createdAt", "updatedAt", "startedAt", "finishedAt")
+        )
+        job.update(
+            pool=cfg["id"],
+            kind="diagnostic" if row.get("kind") == "diagnostic" else "operation",
+            status=pool_operation_status(row.get("status")),
+            title=titles.get(row.get("kind"), "本池操作"),
+            summary="",
+        )
+        if row.get("kind") == "diagnostic":
+            if row.get("startFailed"):
+                job["summary"] = "检查未启动，未发起模型请求，可立即重试。"
+            job["steps"] = pool_diagnostic_steps(row.get("steps"), cfg)
+            job["diagnosticContract"] = pool_diagnostic_metadata(row.get("diagnosticContract"), cfg)
+            job["legacyDiagnosticMetadata"] = not bool(job["diagnosticContract"])
+        else:
+            job["steps"] = []
+        jobs.append(job)
+    return {
+        "ok": bool(snapshot.get("ok")),
+        **pool_fields(snapshot, ("updatedAt",)),
+        "jobs": jobs,
+        "events": events,
+        "keyOperations": [
+            {
+                **pool_fields(row, ("requestId", "startedAt", "finishedAt")),
+                "pool": cfg["id"],
+                "kind": row.get("kind")
+                if row.get("kind") in ("create", "delete", "limits")
+                else "operation",
+                "status": pool_operation_status(row.get("status")),
+            }
+            for row in operations
+        ],
+        "keyOperationsAvailable": bool(snapshot.get("keyOperationsAvailable")),
+        "keyOperationsUnresolved": (
+            sum(row.get("status") in ("running", "reconcile_required") for row in operations)
+            if snapshot.get("keyOperationsAvailable")
+            else None
+        ),
+        "keyOperationsHelp": "仅显示本池操作；待核对记录请联系总管理员。",
+    }
+
+
+def pool_stack(value, cfg):
+    result = pool_business_stack(value, cfg)
+    refresh = value.get("billingRefresh")
+    if isinstance(refresh, dict):
+        result["billingRefresh"] = {
+            **pool_fields(
+                refresh,
+                ("ok", "refreshedAt", "checkedAt", "protected", "catalogOk", "currencyError"),
+            ),
+            "pending": pool_strings(refresh.get("pending")),
+        }
+    result["managementUrl"] = cfg["managementUrl"]
+    result["usagePath"] = f"/ops-pool-api/{cfg['slug']}/keeper-native/"
+    result["usageUrl"] = f"https://{PORTAL_HOST}{result['usagePath']}"
+    return result
+
+
+def pool_response_payload(payload, code, cfg):
+    result = pool_fields(
+        payload,
+        (
+            "ok",
+            "started",
+            "requestId",
+            "operationStatus",
+            "replayed",
+            "keyId",
+            "identity",
+            "note",
+            "apiKey",
+            "maskedKey",
+            "deleted",
+            "newRequestsRejected",
+            "memberId",
+            "alias",
+            "fullname",
+            "existingConnections",
+            "generatedAt",
+            "cached",
+            "uiRevision",
+            "baseUrl",
+            "snapshotId",
+            "unchanged",
+        ),
+    )
+    result.update(
+        role="pool-admin", scope={"pool": cfg["id"], "slug": cfg["slug"], "name": cfg["name"]}
+    )
+    for field in ("enabled", "passwordSet"):
+        if field in payload:
+            result[field] = payload[field] is True
+    if payload.get("object") == "list" and isinstance(payload.get("data"), list):
+        result["object"] = "list"
+        result["data"] = [
+            {"id": row["id"], "object": "model"}
+            for row in pool_rows(payload["data"])
+            if isinstance(row.get("id"), str)
+        ]
+    if "managementUrl" in payload:
+        result["managementUrl"] = cfg["managementUrl"]
+    if "pool" in payload:
+        result.update(pool=cfg["id"], poolName=cfg["name"])
+    if "cliproxyStacks" in payload:
+        result["cliproxyStacks"] = [
+            pool_stack(row, cfg)
+            for row in pool_rows(payload["cliproxyStacks"])
+            if row.get("id") == cfg["id"]
+        ]
+        result["summary"] = pool_fields(
+            payload.get("summary"),
+            ("entityCount", "serviceCount", "stackCount", "okCount", "badCount", "warnCount"),
+        )
+    if "alerts" in payload:
+        result["alerts"] = [
+            {
+                "severity": row.get("severity")
+                if row.get("severity") in ("bad", "warn", "ok")
+                else "warn",
+                "scope": cfg["name"],
+                "target": cfg["id"],
+                "title": "本池状态提醒",
+                "detail": "部分本池功能暂不可用，请联系管理员核对。",
+            }
+            for row in pool_rows(payload["alerts"])
+            if str(row.get("target")) == cfg["id"]
+        ]
+    if "operations" in payload:
+        result["operations"] = pool_operations_snapshot(cfg, payload["operations"])
+    if any(field in payload for field in ("jobs", "events", "keyOperations")):
+        result.update(pool_operations_snapshot(cfg, payload))
+    if "keys" in payload:
+        if payload.get("currency") == "USD" and "pluginHealth" in payload:
+            health = payload.get("pluginHealth") or {}
+            result.update(
+                available=payload.get("available") is True,
+                currency="USD",
+                pluginHealth={"available": health.get("available") is True},
+            )
+            result["keys"] = [pool_limit_row(row) for row in pool_rows(payload["keys"])]
+        else:
+            result["keys"] = [pool_key_row(row) for row in pool_rows(payload["keys"])]
+    if payload.get("_includeMembers") is True or isinstance(payload.get("members"), list):
+        result["members"] = member_directory(cfg["id"])
+    if isinstance(payload.get("member"), dict):
+        result["member"] = next(
+            (
+                item
+                for item in member_directory(cfg["id"])
+                if item["memberId"] == payload["member"].get("memberId")
+            ),
+            None,
+        )
+    if isinstance(payload.get("refresh"), dict):
+        result["refresh"] = pool_quota_refresh(payload["refresh"], cfg)
+    if isinstance(payload.get("job"), dict):
+        jobs = pool_operations_snapshot(
+            cfg, {"ok": True, "jobs": [payload["job"]], "events": [], "keyOperations": []}
+        )["jobs"]
+        if jobs:
+            result["job"] = jobs[0]
+    if payload.get("error"):
+        result["error"] = {
+            400: "输入或池范围不正确。",
+            403: "仅可管理获准的本池资源。",
+            404: "找不到本池功能。",
+            409: "操作需要核对，请保留操作编号。",
+            410: "操作对应的 Key 已失效。",
+            413: "请求内容过大。",
+            415: "请使用 JSON 请求。",
+        }.get(code, "本池服务暂不可用，请联系总管理员核对。")
+    return result
+
+
+def build_pool_status_payload(cfg, *, force=False):
+    selected, context, cached = get_pool_status(cfg, force=force)
+    alerts = build_alerts([selected], [])
+    return {
+        "ok": True,
+        "uiRevision": UI_REVISION,
+        "generatedAt": context["generatedAt"],
+        "cached": cached,
+        "snapshotId": context["snapshotId"] + "-" + cfg["slug"],
+        "cliproxyStacks": [selected],
+        "alerts": alerts,
+        "summary": {
+            "entityCount": 1,
+            "serviceCount": 1,
+            "stackCount": 1,
+            "okCount": int(bool(selected.get("ok"))),
+            "badCount": sum(row.get("severity") == "bad" for row in alerts),
+            "warnCount": sum(row.get("severity") == "warn" for row in alerts),
+        },
+        "operations": operations_snapshot(pool=cfg["id"]),
+    }
+
+
+BILLING_MEMBERSHIP_STATE = {}
+BILLING_RECHECK_SECONDS = 600
+
+
+def sync_pool_billing_membership(cfg):
+    """Compare live scopes, preserving historical rows and all budget bindings."""
+
+    def active_scopes():
+        return {
+            scope for scope, row in billing_key_records(cfg).items() if not row.get("deleted_at")
+        }
+
+    keys = read_api_keys(cfg["configPath"])
+    if not keys:
+        raise RuntimeError("empty native key set requires review")
+    wanted = {billing_scope(key) for key in keys}
+    if active_scopes() == wanted:
+        return False
+    with MUTATION_LOCK:
+        if stack_by_id(cfg["id"]) != cfg:
+            return False
+
+        if pending_key_write(load_key_meta(strict=True), cfg["id"]):
+            raise RuntimeError("unresolved pool write")
+
+        def verify_native():
+            if set(cpa_api_keys(cfg)) != set(keys) or set(read_api_keys(cfg["configPath"])) != set(
+                keys
+            ):
+                raise RuntimeError("native key set changed during membership sync")
+
+        verify_native()
+        billing_request(cfg, "POST", "/keys/sync", {"keys": keys, "allow_empty": False})
+        if active_scopes() != wanted:
+            raise RuntimeError("billing membership read-back failed")
+        verify_native()
+        return True
+
+
+def reconcile_billing_membership():
+    if not F.billing_sync:
+        return
+    for cfg in CLIPROXY_STACKS:
+        pool = cfg["id"]
+        last = BILLING_MEMBERSHIP_STATE.get(pool)
+        try:
+            # Detect edits made outside Ops at the existing monitor cadence.
+            info = os.stat(cfg["configPath"])
+            stamp = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if last and last[0] == stamp and time.monotonic() < last[1]:
+                continue
+            sync_pool_billing_membership(cfg)
+            BILLING_MEMBERSHIP_STATE[pool] = (stamp, time.monotonic() + BILLING_RECHECK_SECONDS)
+        except Exception as exc:
+            BILLING_MEMBERSHIP_STATE[pool] = ()
+            if last != ():
+                emit_event(
+                    "billing_membership",
+                    pool,
+                    "failed",
+                    {
+                        "title": "Billing 名单待同步",
+                        "detail": "下轮自动重试，错误类型 " + type(exc).__name__,
+                    },
+                )
+        else:
+            if last == ():
+                emit_event(
+                    "billing_membership", pool, "resolved", {"title": "Billing 名单已恢复同步"}
+                )
+
+
+LegacyHandler = Handler
+
+
+def trusted_ops_proxy(client_address, headers, *, header_name="X-Ops-Proxy-Proof", proof_file=None):
+    """Require proof from the dedicated loopback proxy."""
+    if client_address not in ("127.0.0.1", "::1"):
+        return False
+    values = headers.get_all(header_name, [])
+    if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", values[0]):
+        return False
+    try:
+        path = Path(proof_file if proof_file is not None else OPS_PROXY_PROOF_FILE)
+        if not path.is_absolute():
+            return False
+        for parent in path.parents:
+            info = parent.lstat()
+            if stat.S_ISLNK(info.st_mode) or (
+                os.name == "posix" and (info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022)
+            ):
+                return False
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size > 258
+            or (os.name == "posix" and (info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600))
+        ):
+            return False
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                return False
+            proof = stream.read(259).strip()
+        if not re.fullmatch(rb"[A-Za-z0-9_-]{32,256}", proof):
+            return False
+        return hmac.compare_digest(values[0].encode("ascii"), proof)
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+
+POOL_JOB = Path(P.jobs) / "job.json"
+
+
+def pool_job_view(job):
+    if (
+        not isinstance(job, dict)
+        or job.get("status") not in ("queued", "running", "succeeded", "failed")
+        or job.get("action") not in ("create", "disable", "enable")
+    ):
+        raise ValueError("invalid job")
+    fields = ("id", "action", "slug", "status", "message")
+    if any(not isinstance(job.get(key), str) for key in fields):
+        raise ValueError("invalid job details")
+    return {key: job[key] for key in fields}
+
+
+def reload_pool_directory(expected_version):
+    """Load only the validated local file prepared by the lifecycle worker."""
+    global CLIPROXY_STACKS, ACTION_DEFS, POOL_PATH_PATTERN
+    with MUTATION_LOCK:
+        data = pool_registry.load_registry()
+        if pool_registry.registry_version(data) != expected_version:
+            raise ValueError("registry changed")
+        if data == peer_policy.REGISTRY:
+            return
+        pools = peer_policy.active_directory(data)
+        stacks, actions, pattern = pool_routes(pools)
+        # In-flight requests must never follow a changed binding to a different pool.
+        previous = {row["slug"]: row["port"] for row in peer_policy.REGISTRY["pools"]}
+        if any(
+            (row["slug"] in previous or row["port"] in previous.values())
+            and previous.get(row["slug"]) != row["port"]
+            for row in data["pools"]
+        ):
+            raise ValueError("pool port reassignment requires maintenance")
+        with ACTION_LOCK, QUOTA_REFRESH_LOCK:
+            if ACTION_STATE["running"]:
+                raise ValueError("service action in progress")
+            changed = set(peer_policy.POOLS) ^ set(pools)
+            for slug in changed:
+                pool_id = (pools.get(slug) or peer_policy.POOLS[slug])["id"]
+                keeper_native.forget_pool(slug)
+                QUOTA_REFRESH_STATE.pop(pool_id, None)
+                BILLING_MEMBERSHIP_STATE.pop(pool_id, None)
+            peer_policy.REGISTRY, peer_policy.POOLS = data, pools
+            CLIPROXY_STACKS, ACTION_DEFS, POOL_PATH_PATTERN = stacks, actions, pattern
+            invalidate_status_cache()
+
+
+def pool_management_state():
+    try:
+        with POOL_JOB.open("rb") as stream:
+            job = pool_job_view(json.load(stream))
+            # Same lease as cpa-pool-manager.submit and systemd RuntimeMaxSec.
+            # Display a timed-out worker without altering its durable record.
+            if (
+                job["status"] in ("queued", "running")
+                and time.time() - os.fstat(stream.fileno()).st_mtime > 900
+            ):
+                job.update(status="failed", message="任务已超时，请核对服务状态后重试")
+    except FileNotFoundError:
+        job = None
+    registry = peer_policy.REGISTRY
+    return {
+        "ok": True,
+        "version": pool_registry.registry_version(registry),
+        "pools": registry["pools"],
+        "job": job,
+    }
+
+
+def pool_management_change(data):
+    if (
+        not isinstance(data, dict)
+        or set(data) - {"phase", "action", "slug", "summary", "version"}
+        or data.get("phase") not in ("preview", "apply")
+        or not isinstance(data.get("version"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", data["version"])
+    ):
+        return 400, {"ok": False, "error": "请核对号池操作和目录版本"}
+    registry = peer_policy.REGISTRY
+    if data["version"] != pool_registry.registry_version(registry):
+        return 409, {"ok": False, "error": "号池目录已有更新，请刷新后重试"}
+    try:
+        _, pool = pool_registry.plan_change(
+            registry, data.get("action"), data.get("slug"), data.get("summary", "")
+        )
+    except ValueError as error:
+        return 400, {"ok": False, "error": str(error)}
+    preview = data["phase"] == "preview"
+    result = subprocess.run(
+        CONFIG.command("pool-worker", "preview" if preview else "submit"),
+        input=json.dumps(data),
+        text=True,
+        encoding="utf-8",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    output = json.loads(result.stdout)
+    if not isinstance(output, dict):
+        raise ValueError("invalid helper output")
+    if result.returncode or output.get("ok") is not True:
+        message = output.get("error")
+        if not isinstance(message, str) or not message:
+            raise ValueError("missing helper error")
+        return 409, {"ok": False, "error": message}
+    if preview:
+        return 200, {
+            "ok": True,
+            "version": data["version"],
+            "pool": pool,
+            "message": output["message"],
+        }
+    return 202, {"ok": True, "job": pool_job_view(output["job"])}
+
+
+class Handler(RequestBoundary, LegacyHandler):
+    """Authorize portal administrators and authenticated local maintenance."""
+
+    def _is_portal_request(self):
+        if self.headers.get_all("X-Ops-Access-Mode", []) or self.headers.get_all(
+            "X-Ops-Portal-Proof", []
+        ):
+            return True
+        return bool(
+            PORTAL_HOST
+            and any(
+                host.lower().rstrip(".") in (PORTAL_HOST, PORTAL_HOST + ":443")
+                for header in ("Host", "X-Forwarded-Host")
+                for host in self.headers.get_all(header, [])
+            )
+        )
+
+    def _portal_principal(self):
+        if PORTAL_AUTH is None or not PORTAL_HOST:
+            return None
+        if (
+            self.headers.get_all("X-Ops-Access-Mode", []) != ["https"]
+            or self.headers.get_all("Host", []) != [PORTAL_HOST]
+            or self.headers.get_all("X-Forwarded-Host", []) != [PORTAL_HOST]
+            or self.headers.get_all("X-Forwarded-Proto", []) != ["https"]
+        ):
+            return None
+        if getattr(self, "_portal_proof_verified", None) is None:
+            self._portal_proof_verified = trusted_ops_proxy(
+                self.client_address[0],
+                self.headers,
+                header_name="X-Ops-Portal-Proof",
+                proof_file=OPS_PORTAL_PROXY_PROOF_FILE,
+            )
+        tokens = self.headers.get_all("Cf-Access-Jwt-Assertion", [])
+        if not self._portal_proof_verified or len(tokens) != 1:
+            return None
+        return PORTAL_AUTH.principal(tokens[0])
+
+    def _principal(self):
+        if getattr(self, "_proxy_proof_verified", None) is None:
+            self._proxy_proof_verified = trusted_ops_proxy(self.client_address[0], self.headers)
+        if not self._proxy_proof_verified:
+            return None
+        principal = self._portal_principal() if self._is_portal_request() else None
+        if principal:
+            actor = principal["memberId"]
+            if request_actor.get() not in (None, actor):
+                return None
+            request_actor.set(actor)
+        return principal
+
+    def _access_role(self):
+        peer = self._principal()
+        if not peer:
+            return None
+        if peer["globalAdmin"]:
+            return "full-admin"
+        return "pool-admin" if peer_policy.admin_pools(peer) else "user"
+
+    def _can_admin_pool(self, pool):
+        return peer_policy.can_admin(self._principal(), pool)
+
+    def _native_context(self):
+        cfg = getattr(self, "_native_cfg", None) or getattr(self, "_pool_scope", None)
+        peer = self._principal()
+        if not cfg or not peer or not peer_policy.can_admin(peer, cfg["slug"]):
+            return None
+        principal_id = peer["memberId"] if peer.get("accessMode") == "https" else peer["peerId"]
+        return {
+            "peerId": principal_id,
+            "slug": cfg["slug"],
+            "name": cfg["name"],
+            "port": cfg["port"],
+            "externalPort": cfg["externalPort"],
+            "managementUrl": cfg["managementUrl"],
+        }
+
+    def _send_status(self, parsed, build, *args):
+        qs = parse_qs(parsed.query)
+        force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+        compact = qs.get("compact") == ["1"]
+        try:
+            data = build(*args, force=force)
+        except Exception:
+            self._send(503, {"ok": False, "error": "status temporarily unavailable"})
+            return
+        # Reuse only an exact, in-scope snapshot. _send still rechecks the live grant.
+        if (
+            compact
+            and not force
+            and data.get("cached")
+            and data.get("snapshotId")
+            and qs.get("since") == [data["snapshotId"]]
+        ):
+            brief = pool_fields(data, ("ok", "uiRevision", "snapshotId", "cached", "generatedAt"))
+            if args:
+                # The per-pool operations timeline is read fresh even on cache hits.
+                brief["operations"] = data["operations"]
+            data = dict(brief, unchanged=True)
+        self._send(200, data, compact=compact)
+
+    def _send(self, code, payload, *, compact=False):
+        cfg = getattr(self, "_pool_scope", None)
+        response_scope = getattr(self, "_response_scope", None)
+        if response_scope == "global":
+            role = self._access_role()
+            if role != "full-admin":
+                code, payload = 403, {"ok": False, "error": "global administrator required"}
+            elif code < 400:
+                payload = {**payload, "role": role}
+        if response_scope == "access" and code < 400:
+            peer = self._principal()
+            pools = peer_policy.admin_pools(peer)
+            if not peer or not pools:
+                code, payload = 403, {"ok": False, "error": "administrator access required"}
+            else:
+                payload = {
+                    "ok": True,
+                    "role": "full-admin" if peer["globalAdmin"] else "pool-admin",
+                    "pools": [
+                        {key: item[key] for key in ("id", "slug", "name")} | {"role": "admin"}
+                        for item in pools
+                    ],
+                }
+                if peer.get("accessMode") == "https":
+                    payload["accessMode"] = "https"
+                    payload["capabilities"] = {
+                        "managed": True,
+                        "version": __version__,
+                        "features": vars(F),
+                        "publicAliases": PUBLIC.aliases,
+                        "publicPools": [x["slug"] for x in pools if PUBLIC.includes(x["slug"])],
+                    }
+                    payload["sessionActor"] = peer["memberId"]
+                    if peer["globalAdmin"] and self._is_portal_request():
+                        payload["canManagePools"] = F.lifecycle
+                    expiry = peer.get("accessExpiresAt")
+                    duration = peer.get("accessDurationSeconds")
+                    if type(expiry) is int and type(duration) is int:
+                        payload.update(sessionExpiresAt=expiry, sessionDurationSeconds=duration)
+        if cfg and not self._can_admin_pool(cfg["slug"]):
+            code, payload = 403, {"ok": False, "error": "pool administrator access required"}
+            cfg = None
+        if cfg:
+            payload = pool_response_payload(payload, code, cfg)
+        if compact and code == 200:
+            compact_status_rankings(payload)
+        if cfg and "managementUrl" in payload:
+            payload["managementUrl"] = cfg["managementUrl"]
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(code)
+        for name, value in (
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Content-Length", str(len(raw))),
+        ):
+            self.send_header(name, value)
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+
+    def _reset_scope(self):
+        request_actor.set(None)
+        self._proxy_proof_verified = None
+        self._portal_proof_verified = None
+        self._pool_scope = None
+        self._native_cfg = None
+        self._native_portal = False
+        self._response_scope = None
+
+    def _portal_dispatch(self, path):
+        if path not in ("/portal-entry", "/portal-authorize"):
+            return False
+        peer = self._principal()
+        if not peer or peer.get("accessMode") != "https":
+            self._send(401, {"ok": False, "error": "verified portal login required"})
+            return True
+        pools = peer_policy.admin_pools(peer)
+        if path == "/portal-authorize":
+            scopes = self.headers.get_all("X-Ops-Portal-Scope", [])
+            allowed = len(scopes) == 1 and (
+                (scopes[0] == "any" and bool(pools))
+                or (scopes[0] == "global" and peer["globalAdmin"])
+                or (
+                    scopes[0].startswith("pool:")
+                    and scopes[0][5:] in peer_policy.POOLS
+                    and peer_policy.can_admin(peer, scopes[0][5:])
+                )
+            )
+            self.send_response(204 if allowed else 403)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif not pools:
+            self._send(403, {"ok": False, "error": "administrator access required"})
+        else:
+            location = "/ops/" if peer["globalAdmin"] else "/ops/pools/"
+            if not peer["globalAdmin"] and len(pools) == 1:
+                location += pools[0]["slug"] + "/"
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        return True
+
+    def _portal_account_security(self):
+        if not self._is_portal_request():
+            self._send(404, {"ok": False, "error": "not found"})
+            return
+        peer = self._principal()
+        if not peer or not peer_policy.admin_pools(peer):
+            self._send(403, {"ok": False, "error": "需要已登录的管理员身份"})
+            return
+        try:
+            location = PORTAL_AUTH.passkey_management_url(PORTAL_HOST)
+        except (OSError, ValueError):
+            self._send(502, {"ok": False, "error": "Cloudflare 通行密钥管理暂不可用，请稍后重试"})
+            return
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _update_portal_member(self, data, cfg=None):
+        if not self._is_portal_request():
+            self._send(404, {"ok": False, "error": "not found"})
+            return
+        try:
+            if set(data) != {
+                "pool",
+                "memberId",
+                "alias",
+                "fullname",
+                "expectedVersion",
+                "requestId",
+            }:
+                raise ValueError("unexpected member fields")
+            request_id = normalize_request_id(data["requestId"])
+            expected = data["expectedVersion"]
+            if type(expected) is not int or expected < 1 or not stack_by_id(data["pool"]):
+                raise ValueError("invalid member version or pool")
+            with MUTATION_LOCK:
+                # Grants may have changed while this edit was queued.
+                if cfg:
+                    if not self._authorize_pool(cfg, body=data):
+                        return
+                elif self._access_role() != "full-admin":
+                    self._send(403, {"ok": False, "error": "global administrator required"})
+                    return
+                edit = prepare_member_edit(
+                    data["memberId"],
+                    data["alias"],
+                    data["fullname"],
+                    scope=cfg["id"] if cfg else None,
+                )
+                before, after = edit["before"], edit["after"]
+                identical = all(before[field] == after[field] for field in ("alias", "fullname"))
+                if before["version"] != expected and not (
+                    identical and before["version"] == expected + 1
+                ):
+                    self._send(409, {"ok": False, "error": "member changed; reload member details"})
+                    return
+                if not identical:
+                    commit_member_edit(edit)
+            self._send(200, {"ok": True, "memberId": before["memberId"], "requestId": request_id})
+        except (ValueError, KeyError, TypeError):
+            self._send(400, {"ok": False, "error": "invalid or unauthorized member details"})
+        except Exception:
+            self._send(503, {"ok": False, "error": "member update unconfirmed"})
+
+    def _reload_pools(self):
+        # No gateway location. The local worker can request a version, never supply a directory.
+        if (
+            self.headers.get_all("Host", []) != [f"{HOST}:{PORT}"]
+            or self._is_portal_request()
+            or "Origin" in self.headers
+            or "X-Forwarded-Host" in self.headers
+            or not F.lifecycle
+            or not self._maintenance()
+        ):
+            self._send(403, {"ok": False})
+            return
+        versions = self.headers.get_all("X-Ops-Registry-Version", [])
+        if (
+            len(versions) != 1
+            or "Transfer-Encoding" in self.headers
+            or self.headers.get_all("Content-Length", []) != ["0"]
+        ):
+            self._send(400, {"ok": False})
+            return
+        try:
+            reload_pool_directory(versions[0])
+        except (ValueError, OSError):
+            self._send(409, {"ok": False})
+            return
+        self._send(200, {"ok": True})
+
+    def _portal_pools(self):
+        if not self._is_portal_request():
+            self._send(404, {"ok": False, "error": "not found"})
+            return
+        actor = self._principal()
+        if (
+            not actor
+            or actor.get("accessMode") != "https"
+            or actor.get("enabled") is not True
+            or actor.get("globalAdmin") is not True
+        ):
+            self._send(403, {"ok": False, "error": "需要全局管理员权限"})
+            return
+        self._response_scope = "global"
+        try:
+            if self.command == "GET":
+                if self._require_management_origin():
+                    self._send(200, pool_management_state())
+                return
+            if self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]:
+                self._send(403, {"ok": False, "error": "请从当前管理门户提交"})
+                return
+            data = self._read_json_body(max_bytes=4096)
+            if data is not None:
+                code, payload = pool_management_change(data)
+                if code == 202:
+                    job = payload["job"]
+                    emit_event(
+                        "pool_" + job["action"],
+                        "platform",
+                        "accepted",
+                        {
+                            "title": "号池变更已受理",
+                            "detail": f"{actor['memberId']} · {job['action']} · {job['slug']}",
+                        },
+                        job["id"],
+                    )
+                self._send(code, payload)
+        except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+            self._send(503, {"ok": False, "error": "无法确认号池任务状态，请刷新查看进度"})
+
+    def _portal_administrators(self):
+        if not self._is_portal_request():
+            self._send(404, {"ok": False, "error": "not found"})
+            return
+        actor = self._principal()
+        if not actor or not actor["globalAdmin"]:
+            self._send(403, {"ok": False, "error": "需要全局管理员权限"})
+            return
+        if not self._require_management_origin():
+            return
+        actor_id = actor["memberId"]
+        try:
+            if self.command == "GET":
+                # A successful POST can itself revoke the actor's global role.
+                self._response_scope = "global"
+                state = portal_admin_roster.execute({"phase": "Read"}, actor_id)
+                owner_id = state["ownerMemberId"]
+                accounts = []
+                for email, account in sorted(state["accounts"].items()):
+                    accounts.append(
+                        {
+                            "email": email,
+                            "alias": account["alias"],
+                            "fullname": account["fullname"],
+                            "memberId": account["memberId"],
+                            "enabled": account.get("enabled", True),
+                            "owner": account["memberId"] == owner_id,
+                            "global": account["globalAdmin"],
+                            "suspendedPools": portal_admin_roster.suspended_pools(account),
+                            "pools": sorted(
+                                slug
+                                for slug, role in account.get("poolRoles", {}).items()
+                                if role == "admin" and slug in peer_policy.POOLS
+                            ),
+                        }
+                    )
+                self._send(
+                    200,
+                    {
+                        "ok": True,
+                        "version": state["digest"],
+                        "accounts": accounts,
+                        "canEditOwner": actor_id == owner_id,
+                        "pools": [
+                            {"id": slug, "name": peer_policy.POOLS[slug]["name"]}
+                            for slug in state["pools"]
+                        ],
+                    },
+                )
+                return
+            if self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]:
+                self._send(403, {"ok": False, "error": "请从当前管理门户提交"})
+                return
+            data = self._read_json_body()
+            if data is None:
+                return
+            if not isinstance(data, dict):
+                raise ValueError("请核对邮箱和操作内容")
+            if "memberId" in data:
+                raise ValueError(portal_admin_roster.MEMBER_BINDING_ERROR)
+            if (
+                set(data) - {"action", "email", "pools", "global", "alias", "fullname", "version"}
+                or data.get("action") not in ("Set", "Remove")
+                or not isinstance(data.get("email"), str)
+                or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data["email"])
+                or not isinstance(data.get("version"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", data["version"])
+            ):
+                raise ValueError("请核对邮箱和操作内容")
+            if data["action"] == "Set" and (
+                type(data.get("global")) is not bool
+                or not isinstance(data.get("pools"), list)
+                or len(data["pools"]) > len(peer_policy.POOLS)
+                or any(not isinstance(pool, str) for pool in data["pools"])
+                or any(not isinstance(data.get(key, ""), str) for key in ("alias", "fullname"))
+            ):
+                raise ValueError("请核对管理员身份和池权限")
+            portal_admin_roster.apply_change(
+                {
+                    **data,
+                    "phase": "Apply",
+                    "digest": data["version"],
+                },
+                actor_id,
+            )
+            self._send(200, {"ok": True})
+        except portal_admin_roster.RosterConflict as error:
+            self._send(409, {"ok": False, "error": str(error)})
+        except PermissionError:
+            self._send(403, {"ok": False, "error": "需要有效的全局管理员权限"})
+        except ValueError as error:
+            self._send(400, {"ok": False, "error": str(error)})
+        except (KeyError, OSError, TypeError):
+            self._send(503, {"ok": False, "error": "管理员名单暂不可用"})
+
+    def _pool_route(self, path):
+        match = re.fullmatch(rf"/ops-pool-api/({POOL_PATH_PATTERN})/([a-z/]+)", path)
+        if match:
+            return stack_by_id(match[1]), match[2]
+        return None, None
+
+    def _retired_pool_route(self):
+        path = urlparse(self.path).path
+        if (
+            path == "/ops-api/peers"
+            or path.startswith("/ops-api/wg/")
+            or re.fullmatch(rf"/ops-pool-api/({POOL_PATH_PATTERN})/(?:peers|wg/.*)", path)
+        ):
+            self._send(404, {"ok": False, "error": "not found"})
+            return True
+        return False
+
+    def _authorize_pool(self, cfg, query="", body=None):
+        if not self._can_admin_pool(cfg["slug"]):
+            self._send(403, {"ok": False, "error": "pool administrator access required"})
+            return False
+        if not self._require_management_origin():
+            return False
+        values = parse_qs(query, keep_blank_values=True).get("pool")
+        if values is not None and (
+            len(values) != 1 or peer_policy.canonical_pool(values[0]) != cfg["slug"]
+        ):
+            self._send(403, {"ok": False, "error": "cross-pool scope denied"})
+            return False
+        if (
+            body is not None
+            and body.get("pool") is not None
+            and peer_policy.canonical_pool(body["pool"]) != cfg["slug"]
+        ):
+            self._send(403, {"ok": False, "error": "cross-pool scope denied"})
+            return False
+        self._pool_scope = cfg
+        return True
+
+    def _native_management(self):
+        parsed = urlparse(self.path)
+        scoped = re.fullmatch(
+            rf"/pool-native/({POOL_PATH_PATTERN})(/v[08]/management/.*)", parsed.path
+        )
+        if not scoped:
+            return False
+        self._pool_scope = None
+        cfg = stack_by_id(scoped[1])
+        native_path = scoped[2]
+        if not cfg or not self._can_admin_pool(cfg["slug"]):
+            self._send(403, {"ok": False, "error": "pool administrator access required"})
+            return True
+        if self._is_portal_request() and not self._require_management_origin():
+            return True
+        self._native_cfg = cfg
+        self._native_portal = bool(
+            scoped
+            and self._is_portal_request()
+            and self.headers.get_all("X-Ops-Pool", []) == [cfg["slug"]]
+            and (self._principal() or {}).get("accessMode") == "https"
+        )
+        if parsed.params or not self._native_portal:
+            self._send(403, {"ok": False, "error": "pool mismatch"})
+            return True
+        original = self.path
+        self.path = native_path + ("?" + parsed.query if parsed.query else "")
+        try:
+            secret = read_env_value(
+                os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"), "CPA_MANAGEMENT_KEY"
+            )
+            if self._native_portal:
+                with MUTATION_LOCK if self.command != "GET" else contextlib.nullcontext():
+                    if self.command != "GET" and pending_key_write(
+                        load_key_meta(strict=True), cfg["id"]
+                    ):
+                        raise native_management.NativeError(
+                            409, "本池有待核对的写入，请先检查操作记录"
+                        )
+                    if native_management.portal_request(self, secret, cfg):
+                        return True
+            if self.command.upper() != "GET":
+                version, suffix, _ = native_management._parse_target(native_path)
+                kind, _ = native_management._route(version, suffix, self.command.upper())
+                if kind == "keys":
+                    raise native_management.NativeError(403, "use the pool Ops Key transaction")
+
+            def transport(method, target, body, content_type, upstream_secret, headers):
+                def send():
+                    if not self._can_admin_pool(cfg["slug"]):
+                        raise native_management.NativeError(
+                            403, "pool administrator access revoked"
+                        )
+                    checked_body = body
+                    target_path = urlparse(target).path
+                    if method != "GET" and (
+                        "/management/plugins/cpa-key-billing/" in target_path
+                        or target_path.endswith("/management/api-call")
+                    ):
+
+                        def provider_source():
+                            status, _, raw = native_management._forward(
+                                "GET",
+                                "/v8/management/config/api-keys",
+                                b"",
+                                "application/json",
+                                upstream_secret,
+                                headers,
+                                upstream_port=cfg["port"],
+                            )
+                            if status != 200:
+                                raise native_management.NativeError(
+                                    503, "current pool provider metadata unavailable"
+                                )
+                            return native_management._parse_json(raw)
+
+                        checked_body = native_management.guarded_billing_body(
+                            method,
+                            target,
+                            body,
+                            key_source=lambda: (
+                                read_api_keys(cfg["configPath"]),
+                                cpa_api_keys(cfg),
+                            ),
+                            provider_source=provider_source,
+                        )
+                    return native_management._forward(
+                        method,
+                        target,
+                        checked_body,
+                        content_type,
+                        upstream_secret,
+                        headers,
+                        upstream_port=cfg["port"],
+                    )
+
+                # Native Billing and Ops share the existing mutation boundary.
+                # A fixed-provider balance HTTP read holds no ledger/config lock.
+                if (
+                    method != "GET"
+                    and "/management/plugins/cpa-key-billing/" in urlparse(target).path
+                ):
+                    with MUTATION_LOCK:
+                        response = send()
+                else:
+                    response = send()
+                if not self._can_admin_pool(cfg["slug"]):
+                    raise native_management.NativeError(403, "pool administrator access revoked")
+                return response
+
+            native_management.proxy_request(self, secret, transport=transport)
+        except native_management.NativeError as error:
+            self._send(error.status, {"ok": False, "error": error.message})
+        except Exception:
+            self._send(503, {"ok": False, "error": "pool management unavailable"})
+        finally:
+            self.path = original
+            if self.command == "PATCH" and native_path.endswith(
+                ("/credentials/status", "/auth-files/status")
+            ):
+                invalidate_status_cache()
+        return True
+
+    def _keeper_page(self, parsed):
+        match = re.fullmatch(
+            rf"/ops-pool-api/({POOL_PATH_PATTERN})/keeper-native/(.*)", parsed.path
+        )
+        if not match:
+            return False
+        cfg = stack_by_id(match[1])
+        if (
+            not cfg
+            or parsed.params
+            or not self._is_portal_request()
+            or self.headers.get_all("X-Ops-Pool", []) != [cfg["slug"]]
+            or (self._principal() or {}).get("accessMode") != "https"
+        ):
+            self._send(403, {"ok": False, "error": "portal access required"})
+            return True
+        if not self._authorize_pool(cfg, parsed.query):
+            return True
+        path = match[2]
+        method = self.command
+        # Keeper encodes email filenames with encodeURIComponent. Normalize only
+        # the two safe escaped ID characters, before both the lock and the proxy.
+        if method == "PATCH" and path.startswith(("api/v1/credentials/", "api/v1/ai-providers/")):
+            path = path.replace("%40", "@").replace("%2B", "+").replace("%2b", "+")
+        route = path.removeprefix("api/v1/")
+        body = None
+        if method != "GET":
+            if (
+                not path.startswith("api/v1/")
+                or not self.headers.get("Origin")
+                or not keeper_scope.target(method, route, parsed.query, keeper_native._REPORTS)
+            ):
+                self._send(403, {"ok": False, "error": "Keeper operation denied"})
+                return True
+            if keeper_scope.empty_body(method, route):
+                if self.headers.get("Transfer-Encoding") or self.headers.get_all(
+                    "Content-Length", []
+                ) not in ([], ["0"]):
+                    self._send(400, {"ok": False, "error": "Unexpected body"})
+                    return True
+            else:
+                body = self._read_json_body(max_bytes=1024 * 1024)
+                if body is None:
+                    return True
+        try:
+            if method == "GET" and path in (
+                "api/v1/usage/events/export",
+                "api/v1/usage/events/live",
+            ):
+                keeper_native.stream(self, cfg, route, parsed.query, usage_keeper_session)
+                return True
+            edit = contextlib.nullcontext()
+            targets = None
+            if method in ("PATCH", "DELETE") and route.startswith("credentials"):
+                parts = route.split("/")
+                targets = [parts[1]] if len(parts) == 3 else (body or {}).get("names")
+                if not isinstance(targets, list) or not targets:
+                    raise keeper_scope.KeeperViewError(400, "请先选择账号。")
+                edit = (
+                    quota_guard.pool_lock(cfg["id"])
+                    if self._access_role() == "full-admin"
+                    else quota_guard.delegated_edit(cfg, targets)
+                )
+            try:
+                with edit:
+                    result = keeper_native.fetch(
+                        cfg,
+                        f"/ops-pool-api/{cfg['slug']}/keeper-native",
+                        path,
+                        parsed.query,
+                        usage_keeper_session,
+                        body,
+                        method=method,
+                        authorized=lambda: self._can_admin_pool(cfg["slug"]),
+                    )
+                    if targets and result and (method == "DELETE" or route.endswith("/status")):
+                        quota_guard.operator_changed(cfg["id"], targets)
+                        invalidate_status_cache()
+            except quota_guard.ProtectedAccount as exc:
+                raise keeper_scope.KeeperViewError(403, str(exc)) from exc
+            if result and method != "GET" and route.startswith("pricing/"):
+                emit_event(
+                    "keeper_pricing",
+                    cfg["id"],
+                    "accepted",
+                    {"title": "Keeper 价格操作已受理", "detail": method + " " + route},
+                )
+        except keeper_scope.KeeperViewError as exc:
+            if self._can_admin_pool(cfg["slug"]):
+                # Only local text and a bounded Keeper error code, never its raw response.
+                self._pool_scope = None
+                self._send(
+                    exc.status,
+                    {"ok": False, "error": exc.message, "message": exc.message, "code": exc.code},
+                )
+            else:
+                self._send(403, {"ok": False, "error": "access revoked"})
+            return True
+        except Exception:
+            self._send(503, {"ok": False, "error": "Keeper operation unavailable"})
+            return True
+        if not result:
+            self._send(403, {"ok": False, "error": "Keeper operation denied"})
+            return True
+        if not self._can_admin_pool(cfg["slug"]):
+            self._send(403, {"ok": False, "error": "access revoked"})
+            return True
+        mime, raw = result
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
+        self.end_headers()
+        self.wfile.write(raw)
+        return True
+
+    def do_GET(self):
+        self._reset_scope()
+        if not self._admit():
+            return
+        if self._retired_pool_route():
+            return
+        if self._native_management():
+            return
+        parsed = urlparse(self.path)
+        if self._keeper_page(parsed) or self._portal_dispatch(parsed.path):
+            return
+        if parsed.path == "/ops-api/pools":
+            self._portal_pools()
+            return
+        if parsed.path == "/ops-api/admins":
+            self._portal_administrators()
+            return
+        if parsed.path == "/ops-api/account-security":
+            self._portal_account_security()
+            return
+        if parsed.path == "/ops-access":
+            self._response_scope = "access"
+            if not peer_policy.admin_pools(self._principal()):
+                self._send(403, {"ok": False, "error": "administrator access required"})
+            elif self._require_management_origin():
+                # _send rechecks the current grant and builds the response once.
+                self._send(200, {})
+            return
+        cfg, suffix = self._pool_route(parsed.path)
+        if cfg:
+            if not self._authorize_pool(cfg, parsed.query):
+                return
+            try:
+                if suffix == "status":
+                    self._send_status(parsed, build_pool_status_payload, cfg)
+                elif suffix == "operations":
+                    self._send(200, pool_operations_snapshot(cfg))
+                elif suffix == "keys":
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "pool": cfg["id"],
+                            "keys": key_directory_for_stack(cfg),
+                            "_includeMembers": True,
+                        },
+                    )
+                elif suffix == "keys/limits":
+                    self._send(200, get_key_limits(cfg["id"]))
+                elif suffix == "models":
+                    # The native UI asks its root origin for /v1/models. Never trust a
+                    # browser-supplied key or base URL when selecting this pool.
+                    keys = read_api_keys(cfg["configPath"])
+                    # Match the native admin catalog even if the first key has routing restrictions.
+                    probe = (
+                        model_count_probe(
+                            cfg["apiExternalUrl"] + "/models", keys[0], full_catalog=True
+                        )
+                        if keys
+                        else None
+                    )
+                    if probe is not None and not probe.get("validList"):
+                        self._send(503, {"ok": False, "error": "model list unavailable"})
+                    else:
+                        ids = (probe or {}).get("ids", [])
+                        self._send(
+                            200,
+                            {"ok": True, "object": "list", "data": [{"id": name} for name in ids]},
+                        )
+                else:
+                    self._send(404, {"ok": False, "error": "not found"})
+            except native_management.NativeError as error:
+                self._send(error.status, {"ok": False, "error": error.message})
+            except Exception:
+                self._send(503, {"ok": False, "error": "pool data unavailable"})
+            return
+        if parsed.path.startswith("/ops-api/") or parsed.path in ("/status", "/keys"):
+            self._response_scope = "global"
+        super().do_GET()
+
+    def do_POST(self):
+        self._reset_scope()
+        if not self._admit():
+            return
+        if self.path == "/_ops/reload-pools":
+            self._reload_pools()
+            return
+        if self._retired_pool_route():
+            return
+        if self._native_management():
+            return
+        parsed = urlparse(self.path)
+        if self._keeper_page(parsed):
+            return
+        if parsed.path == "/ops-api/pools":
+            self._portal_pools()
+            return
+        if parsed.path == "/ops-api/admins":
+            self._portal_administrators()
+            return
+        if parsed.path == "/ops-api/quota/guard":
+            self._response_scope = "global"
+            if (
+                not self._is_portal_request()
+                or self._access_role() != "full-admin"
+                or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
+            ):
+                self._send(403, {"ok": False, "error": "仅总管理员可从门户设置额度保护。"})
+                return
+            if parsed.query or parsed.params:
+                self._send(400, {"ok": False, "error": "请在当前号池内操作。"})
+                return
+            data = self._read_json_body(max_bytes=1024)
+            if data is not None:
+                self._send(*update_quota_guard(data))
+            return
+        if parsed.path == "/ops-api/members/update":
+            self._response_scope = "global"
+            if self._access_role() != "full-admin":
+                self._send(403, {"ok": False, "error": "global administrator required"})
+                return
+            data = self._read_json_body()
+            if data is not None:
+                self._update_portal_member(data)
+            return
+        cfg, suffix = self._pool_route(parsed.path)
+        if not cfg:
+            self._response_scope = "global"
+            super().do_POST()
+            return
+        if not self._authorize_pool(cfg, parsed.query):
+            return
+        if suffix == "members/update":
+            data = self._read_json_body()
+            if data is not None:
+                self._update_portal_member(data, cfg)
+            return
+        if suffix in ("quota/refresh", "diagnostics"):
+            data = self._read_json_body()
+            if data is None or not self._authorize_pool(cfg, parsed.query, data):
+                return
+            if set(data) - {"pool", "requestId"}:
+                self._send(400, {"ok": False, "error": "invalid pool operation fields"})
+                return
+            if suffix == "quota/refresh":
+                if not QUOTA_REFRESH_ENABLED:
+                    self._send(
+                        503,
+                        {
+                            "ok": False,
+                            "error": "quota refresh disabled",
+                            "refresh": snapshot_quota_refresh_state(cfg["id"]),
+                        },
+                    )
+                    return
+                started, state = start_quota_refresh(cfg, trigger="manual")
+                self._send(
+                    200 if started else (409 if state.get("refreshing") else 503),
+                    {"ok": started, "started": started, "pool": cfg["id"], "refresh": state},
+                )
+            else:
+                try:
+                    request_id = normalize_request_id(data.get("requestId"))
+                    job = ops_runtime.submit_diagnostic(cfg, request_id, read_api_keys)
+                except ValueError:
+                    self._send(400, {"ok": False, "error": "invalid diagnostic operation"})
+                    return
+                self._send(
+                    200 if job.get("startFailed") else 202,
+                    {"ok": True, "pool": cfg["id"], "job": job},
+                )
+            return
+        if suffix not in ("keys/create", "keys/delete", "keys/limits"):
+            self._send(403, {"ok": False, "error": "pool business operation required"})
+            return
+        data = self._read_json_body()
+        if data is None or not self._authorize_pool(cfg, parsed.query, data):
+            return
+        try:
+            with MUTATION_LOCK:
+                if not self._authorize_pool(cfg, parsed.query, data):
+                    return
+                if suffix == "keys/create":
+                    if set(data) - {
+                        "pool",
+                        "identity",
+                        "note",
+                        "requestId",
+                        "memberMode",
+                        "memberId",
+                        "alias",
+                        "fullname",
+                    }:
+                        raise ValueError("unexpected key fields")
+                    result = create_member_api_key(cfg["id"], data, cfg["id"])
+                elif suffix == "keys/delete":
+                    if set(data) - {"pool", "keyId", "requestId"}:
+                        raise ValueError("unexpected key fields")
+                    result = delete_api_key(cfg["id"], data.get("keyId"), data.get("requestId"))
+                else:
+                    if set(data) != {"pool", "keyId", "policy", "expectedVersion", "requestId"}:
+                        raise ValueError("unexpected quota fields")
+                    result = mutate_key_limit(
+                        cfg["id"],
+                        data["keyId"],
+                        data["policy"],
+                        data["expectedVersion"],
+                        data["requestId"],
+                    )
+        except KeyOperationError as error:
+            self._send(
+                error.http_status,
+                {
+                    "ok": False,
+                    "error": str(error),
+                    "requestId": error.request_id,
+                    "operationStatus": error.status,
+                },
+            )
+        except native_management.NativeError as error:
+            self._send(error.status, {"ok": False, "error": error.message})
+        except (ValueError, KeyError) as error:
+            failure = {"ok": False, "error": "invalid business fields"}
+            if suffix in ("keys/create", "keys/delete") and isinstance(error, ValueError):
+                failure.update(requestId=data.get("requestId"), operationStatus="failed")
+            self._send(400, failure)
+        except Exception:
+            self._send(503, {"ok": False, "error": "operation unconfirmed"})
+        else:
+            self._send(200, result)
+
+    def do_PUT(self):
+        self._reset_scope()
+        if not self._admit():
+            return
+        if self._retired_pool_route():
+            return
+        if not self._keeper_page(urlparse(self.path)) and not self._native_management():
+            self._send(405, {"ok": False, "error": "method not allowed"})
+
+    def do_PATCH(self):
+        self.do_PUT()
+
+    def do_DELETE(self):
+        self.do_PUT()
+
+    def do_OPTIONS(self):
+        self._reset_scope()
+        if not self._admit():
+            return
+        self._send(405, {"ok": False, "error": "method not allowed"})
+
+
+class ManagedServer(ThreadingHTTPServer):
+    """Cap workers even when a slow native request overlaps a monitoring refresh."""
+
+    request_queue_size = 64
+
+    def __init__(self, *args, max_workers=48, **kwargs):
+        self._capacity = threading.BoundedSemaphore(max_workers)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._capacity.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 2\r\nContent-Length: 0\r\n\r\n"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._capacity.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._capacity.release()
+
+    def handle_error(self, request, client_address):
+        # Tracebacks can include upstream response bodies and request URLs.
+        print("Managed HTTP request interrupted", file=sys.stderr)
+
+
+def serve():
+    with ManagedServer((HOST, PORT), Handler) as httpd:
+        # Only after owning the listener can this process recover interrupted diagnostics.
+        with ops_runtime.db():
+            pass
+        if F.quota_refresh:
+            start_quota_scheduler()
+        if F.monitor:
+            ops_runtime.start_monitor(build_status_payload, reconcile_billing_membership)
+        httpd.serve_forever()

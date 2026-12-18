@@ -1,0 +1,26 @@
+name: 功能建议 / Feature request
+description: 说明你想完成的任务和如何验收。Describe the workflow and success criteria.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        只使用虚构数据，无需上传配置、截图或日志。Use fictional examples and omit configurations, screenshots and logs.
+  - type: textarea
+    id: need
+    attributes:
+      label: 使用场景 / Use case
+      description: "谁需要完成什么操作？目前卡在哪里？Who needs to do what, and what gets in the way?"
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 涉及的模式、角色与数据 / Deployment, roles and data
+      description: "哪些池或访客应能看到结果？Which pools or visitors should see the result?"
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 验收方法 / How to verify it
+      description: "给一个可复现的例子。Give one testable example."
+    validations:
+      required: true

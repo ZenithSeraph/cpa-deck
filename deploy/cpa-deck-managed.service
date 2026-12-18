@@ -1,0 +1,27 @@
+[Unit]
+Description=CPA Deck Linux host integration
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/cpa-deck/managed.toml
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=/opt/cpa-deck/managed-current/bin/python -I -B -m cpa_deck.managed --config /etc/cpa-deck/managed.toml serve
+Restart=on-failure
+RestartSec=15
+LimitCORE=0
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+TimeoutStopSec=30
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

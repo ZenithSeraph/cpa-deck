@@ -14,10 +14,10 @@
       cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(8000)
     }).catch(() => null);
   </script>
-  <link rel="stylesheet" href="./styles.css?v=0.1.0" />
-  <link rel="stylesheet" href="./workspace.css?v=0.1.0" />
-  <link rel="stylesheet" href="./fullname-forms.css?v=0.1.0" />
-  <link rel="stylesheet" href="./portal-workspace.css?v=0.1.0" />
+  <link rel="stylesheet" href="./styles.css?v=0.2.0" />
+  <link rel="stylesheet" href="./workspace.css?v=0.2.0" />
+  <link rel="stylesheet" href="./fullname-forms.css?v=0.2.0" />
+  <link rel="stylesheet" href="./portal-workspace.css?v=0.2.0" />
 </head>
 <body class="portal-console">
   <div class="shell">
@@ -28,7 +28,7 @@
           <path d="M7 4v16M17 4v16"/>
         </svg>
         <div>
-          <strong>CPA Deck</strong>
+          <strong>CPA Deck</strong><b id="navPool" aria-live="polite"></b>
           <span>管理控制台</span>
         </div>
       </div>
@@ -59,7 +59,7 @@
       </div>
     </aside>
     <header class="topbar">
-      <div class="overview-heading"><div><p class="eyebrow">管理控制台</p><h1 id="overviewTitle">号池概览</h1></div><p class="sync-status" id="syncStatus" role="status">正在读取状态…</p><p class="sync-status" id="peerStatus" role="status" hidden></p></div>
+      <div class="overview-heading"><div><p class="eyebrow">管理控制台</p><h1 id="overviewTitle" tabindex="-1">号池概览</h1></div><p class="sync-status" id="syncStatus" role="status">正在读取状态…</p><p class="sync-status" id="peerStatus" role="status" hidden></p></div>
       <div class="top-controls">
         <div class="top-actions">
           <button class="btn" type="button" id="refreshBtn" aria-label="刷新号池概览" title="刷新号池概览" aria-busy="false">
@@ -277,8 +277,8 @@
     </div>
   </div>
 
-  <script defer src="./app.js?v=0.1.0"></script>
-  <script defer src="./members.js?v=0.1.0"></script>
-  <script defer src="./workspace.js?v=0.1.0"></script>
+  <script defer src="./app.js?v=0.2.0"></script>
+  <script defer src="./members.js?v=0.2.0"></script>
+  <script defer src="./workspace.js?v=0.2.0"></script>
 </body>
 </html>

@@ -1,0 +1,726 @@
+import http.client
+import json
+from pathlib import Path
+import secrets
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+import unittest
+from unittest.mock import patch
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+import jwt
+
+from cpa_deck.managed import settings
+from tests.managed_support import config_text, configure, registry_row
+
+
+def setUpModule():
+    global cfg, server
+    temp = TemporaryDirectory()
+    unittest.addModuleCleanup(temp.cleanup)
+    cfg = configure(temp.name)
+    unittest.addModuleCleanup(setattr, settings, "_active", None)
+    from cpa_deck.managed import server
+
+
+class SettingsTests(unittest.TestCase):
+    def test_strict_features_and_example(self):
+        base = config_text()
+
+        def read(text):
+            return settings.parse(text.encode(), "/etc/cpa-deck/managed.toml")
+
+        self.assertFalse(any(vars(read(base).features).values()))
+        for bad in [
+            "port=0",
+            "portal_port=18741",
+            'bridge="127.0.0.1"',
+            "[features]\nnative_write=true",
+            "[features]\nquota_guard=true",
+            "[features]\nhost=1",
+            "[features]\nkeys=true",
+            "[features]\nadmin=true",
+            "[features]\nprices=true",
+            "[features]\nactions=true",
+            "[features]\ndiagnostics=true",
+            "[paths]\nroster='/etc/../file'",
+            "[paths]\ninternal_root='/var/www;include'",
+            "[public]\nminimum=0",
+            "[public]\naliases=true",
+            "[public]\npools=['a/b']",
+            "[gateway]\npublic_cache='bad;name'",
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                read(base + bad)
+        example = (Path(__file__).resolve().parents[1] / "examples" / "managed.toml").read_text()
+        with self.assertRaises(ValueError):
+            read(example)
+        read(
+            example.replace(
+                "replace-with-the-64-character-application-audience", secrets.token_hex(32)
+            )
+        )
+
+    def test_credential_includes_are_private_new_and_independent(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import os
+        from cpa_deck.managed import preflight
+
+        with TemporaryDirectory() as tmp, patch.object(preflight, "trusted") as trusted:
+            root = Path(tmp)
+            ops = root / "proxy.key"
+            portal = root / "portal.key"
+            from dataclasses import replace
+
+            paths = replace(cfg.paths, ops_proof=str(ops), portal_proof=str(portal))
+            trusted.return_value.st_mode = 0o600
+            trusted.return_value.st_size = 64
+            first, second = secrets.token_hex(32), secrets.token_hex(32)
+            ops.write_text(first)
+            portal.write_text(first)
+            dest = root / "out"
+            with patch.object(preflight, "current", return_value=replace(cfg, paths=paths)):
+                with self.assertRaisesRegex(ValueError, "independent"):
+                    preflight.render_includes(dest)
+                self.assertFalse(dest.exists())
+                portal.write_text(second)
+                output = StringIO()
+                with redirect_stdout(output):
+                    preflight.render_includes(dest)
+                with self.assertRaises(FileExistsError):
+                    preflight.render_includes(dest)
+                for path, header, token in (
+                    (paths.proxy_include, "Proxy", first),
+                    (paths.portal_include, "Portal", second),
+                ):
+                    include = dest / Path(path).name
+                    self.assertEqual(
+                        include.read_text(), f'proxy_set_header X-Ops-{header}-Proof "{token}";\n'
+                    )
+                    self.assertNotIn(token, output.getvalue())
+                    if os.name == "posix":
+                        self.assertEqual(include.stat().st_mode & 0o777, 0o600)
+
+    def test_registry_and_rendering(self):
+        from cpa_deck.managed import gateway, pool_registry as reg
+
+        data = reg.load_registry()
+        self.assertEqual(reg.active_pools(), data["pools"])
+        for bad in [
+            registry_row("ocean", 8317),
+            registry_row("admin", 8403),
+            registry_row("two", 8412),
+        ]:
+            with self.assertRaises(ValueError):
+                reg.validate_registry(dict(version=1, pools=[*data["pools"], bad]))
+        before = reg.registry_version(data)
+        new, added = reg.plan_change(data, "create", "garden")
+        self.assertNotEqual(reg.registry_version(new), before)
+        self.assertEqual(added["port"], 8400)
+        self.assertEqual(reg.registry_version(reg.load_registry()), before)
+        view = gateway.files(data)
+        self.assertEqual(view, gateway.files(data))
+        portal = view[Path(cfg.paths.gateway_portal)].decode()
+        self.assertIn("127.0.0.1:18742", portal)
+        self.assertIn("/pool-native/ocean/", portal)
+        self.assertNotIn("/_ops/", portal)
+        public = view[Path(cfg.paths.gateway_public)].decode()
+        self.assertNotIn("ocean", public)
+        self.assertIn("spruce", public)
+        self.assertNotIn("/ops-api/", public)
+        self.assertNotIn("{P.", public)
+        self.assertNotIn("0.0." + "0.0:", public)
+
+    def test_managed_db_read_only_compatibility(self):
+        from cpa_deck.managed import ops_runtime, preflight
+
+        with ops_runtime.db() as db:
+            db.execute(
+                "insert into codex_quota_pauses values (?,?,?,?,?,?,?,?)",
+                ("8317", "example", "hash", "sample", 1, "[]", "value", 0),
+            )
+        file = Path(ops_runtime.DB_PATH)
+        before = file.read_bytes()
+        with patch.object(preflight, "trusted"):
+            preflight.check_database(file)
+        self.assertEqual(before, file.read_bytes())
+        with ops_runtime.db() as db:
+            db.execute("delete from codex_quota_pauses where auth_index='example'")
+
+
+class AccessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.proofs = {
+            k: secrets.token_urlsafe(48) for k in ("X-Ops-Proxy-Proof", "X-Ops-Portal-Proof")
+        }
+        cls.accounts = {}
+        cls.app = server.ManagedServer(("127.0.0.1", 0), server.Handler)
+        cls.worker = Thread(target=cls.app.serve_forever, daemon=True)
+        cls.worker.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.shutdown()
+        cls.app.server_close()
+        cls.worker.join(2)
+
+    def setUp(self):
+        self.accounts.clear()
+        for name, pools in {
+            "owner": [],
+            "single": ["spruce"],
+            "multi": ["spruce", "ocean"],
+            "viewer": [],
+        }.items():
+            self.accounts[name + "@example.com"] = {
+                "memberId": "member-" + secrets.token_hex(16),
+                "identity": name,
+                "globalAdmin": name == "owner",
+                "poolRoles": dict.fromkeys(pools, "admin"),
+            }
+
+        def proof(addr, headers, *, header_name="X-Ops-Proxy-Proof", **kw):
+            return addr == "127.0.0.1" and headers.get_all(header_name, []) == [
+                self.proofs[header_name]
+            ]
+
+        for mocker in [
+            patch.object(server, "trusted_ops_proxy", side_effect=proof),
+            patch.object(server.PORTAL_AUTH, "_read_roster", return_value=self.accounts),
+            patch.object(server.PORTAL_AUTH, "_key_for", return_value=self.key.public_key()),
+        ]:
+            mocker.start()
+            self.addCleanup(mocker.stop)
+
+    def headers(self, name="single", **changes):
+        now = int(time.time())
+        claims = dict(
+            iss=cfg.site.issuer,
+            aud=[cfg.site.audience],
+            iat=now - 120,
+            exp=now + 900,
+            type="app",
+            sub="subject",
+            email=name + "@example.com",
+        )
+        claims.update(changes)
+        token = jwt.encode(claims, self.key, algorithm="RS256", headers={"kid": "test"})
+        return {
+            **self.proofs,
+            "Host": cfg.site.portal_host,
+            "Origin": "https://" + cfg.site.portal_host,
+            "X-Forwarded-Host": cfg.site.portal_host,
+            "X-Forwarded-Proto": "https",
+            "X-Real-IP": "127.0.0.1",
+            "X-Ops-Access-Mode": "https",
+            "Cf-Access-Jwt-Assertion": token,
+        }
+
+    def request(self, path, headers, method="GET", body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.app.server_port, timeout=4)
+        try:
+            conn.request(
+                method,
+                path,
+                body=None if body is None else json.dumps(body),
+                headers={"Content-Type": "application/json", **headers},
+            )
+            res = conn.getresponse()
+            raw = res.read()
+            return res.status, json.loads(raw) if raw else dict(res.getheaders())
+        finally:
+            conn.close()
+
+    def test_user_policy_and_immediate_revocation(self):
+        for name, grants in [
+            ("owner", ["spruce", "ocean"]),
+            ("single", ["spruce"]),
+            ("multi", ["spruce", "ocean"]),
+        ]:
+            code, out = self.request("/ops-access", self.headers(name))
+            self.assertEqual(code, 200)
+            self.assertEqual([x["slug"] for x in out["pools"]], grants)
+            self.assertTrue(out["capabilities"]["managed"])
+        h = self.headers()
+        self.assertEqual(self.request("/portal-entry", h)[1]["Location"], "/ops/pools/spruce/")
+        self.assertEqual(self.request("/ops-access", self.headers("viewer"))[0], 403)
+        self.accounts["single@example.com"]["enabled"] = False
+        self.assertEqual(self.request("/ops-access", h)[0], 403)
+
+    def test_invalid_jwt_host_proof_and_origin(self):
+        for changes in (
+            dict(aud=["other"]),
+            dict(iss="https://other.example.com"),
+            dict(exp=int(time.time()) - 30),
+            dict(type="service"),
+            dict(sub=""),
+        ):
+            self.assertEqual(self.request("/ops-access", self.headers(**changes))[0], 403)
+        h = self.headers()
+        for key in [
+            *self.proofs,
+            "Cf-Access-Jwt-Assertion",
+            "X-Ops-Access-Mode",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Host",
+            "Host",
+        ]:
+            self.assertEqual(self.request("/ops-access", {**h, key: "wrong"})[0], 403, key)
+        for origin in ("https://other.example.com", "", "null"):
+            self.assertEqual(
+                self.request(
+                    "/ops-api/members/update",
+                    {**self.headers("owner"), "Origin": origin},
+                    "POST",
+                    {},
+                )[0],
+                403,
+            )
+
+    def test_pool_authorization_filters_replies(self):
+        h = self.headers()
+        for path in (
+            "/ops-api/admins",
+            "/ops-api/status",
+            "/ops-api/keys?pool=8317",
+            "/ops-pool-api/ocean/keys",
+            "/ops-pool-api/ocean/operations",
+            "/ops-pool-api/spruce/keys?pool=ocean",
+            "/ops-pool-api/spruce/keys?pool=spruce&pool=8317",
+            "/pool-native/ocean/v8/management/config",
+            "/ops-pool-api/ocean/keeper-native/",
+        ):
+            self.assertIn(self.request(path, h)[0], (403, 404), path)
+        for scope, code in [
+            ("global", 403),
+            ("pool:ocean", 403),
+            ("pool:spruce", 204),
+            ("any", 204),
+        ]:
+            self.assertEqual(
+                self.request("/portal-authorize", {**h, "X-Ops-Portal-Scope": scope})[0], code
+            )
+        with patch.object(server, "create_member_api_key") as create:
+            self.assertEqual(
+                self.request("/ops-pool-api/spruce/keys/create", h, "POST", {"pool": "8402"})[0],
+                403,
+            )
+            create.assert_not_called()
+
+        def revoke(*args, **kw):
+            self.accounts["single@example.com"]["enabled"] = False
+            return dict(ok=True, secret="hidden", cliproxyStacks=[])
+
+        with patch.object(server, "build_pool_status_payload", side_effect=revoke):
+            code, response = self.request("/ops-pool-api/spruce/status?compact=1", h)
+            self.assertEqual(code, 403)
+            self.assertNotIn("hidden", str(response))
+
+    def test_scope_cache_and_actor_isolation(self):
+        multi = self.headers("multi")
+        with patch.object(
+            server,
+            "build_pool_status_payload",
+            return_value=dict(
+                ok=True,
+                cached=True,
+                snapshotId="mock-spruce",
+                operations={},
+                cliproxyStacks=[],
+                generatedAt=20,
+                uiRevision=server.UI_REVISION,
+            ),
+        ):
+            path = "/ops-pool-api/spruce/status?compact=1&since="
+            self.assertNotIn("unchanged", self.request(path + "mock-ocean", multi)[1])
+            self.assertTrue(self.request(path + "mock-spruce", multi)[1]["unchanged"])
+        with patch.object(server, "mutate_key_limit") as op:
+            self.assertEqual(
+                self.request("/ops-pool-api/ocean/keys/limits", self.headers(), "POST", {})[0], 403
+            )
+            op.assert_not_called()
+
+    def test_proof_alone_never_becomes_global(self):
+        h = {"Host": cfg.site.public_host, "X-Ops-Proxy-Proof": self.proofs["X-Ops-Proxy-Proof"]}
+        for method, path in [
+            ("GET", "/ops-access"),
+            ("GET", "/ops-api/admins"),
+            ("GET", "/ops-api/keys?pool=8317"),
+            ("POST", "/ops-api/keys/create"),
+            ("POST", "/_ops/reload-pools"),
+        ]:
+            self.assertEqual(self.request(path, h, method)[0], 403)
+        snapshot = dict(
+            ok=True,
+            cliproxyStacks=[
+                dict(
+                    id="8317",
+                    ok=True,
+                    configCounts={"ok": True},
+                    quotaSummary={"sourceAvailable": True},
+                    keyUsage={"available": True},
+                    privateValue="hidden",
+                )
+            ],
+        )
+        with patch.object(server, "build_status_payload", return_value=snapshot):
+            code, out = self.request("/ops-api/status?refresh=1", h)
+            self.assertEqual(code, 200)
+            self.assertNotIn("hidden", str(out))
+            self.assertEqual(
+                self.request(
+                    "/ops-api/status?refresh=1", {**h, "Origin": "https://usage.example.com"}
+                )[0],
+                403,
+            )
+        with patch.object(
+            server,
+            "get_key_limits",
+            return_value=dict(ok=True, available=True, currency="USD", keys=["hidden"]),
+        ):
+            self.assertEqual(
+                self.request("/ops-api/keys/limits?pool=8317", h)[1],
+                dict(ok=True, available=True, currency="USD", pool="8317"),
+            )
+
+    def test_global_revocation_during_body_read_stops_the_mutation(self):
+        parse = server.peer_policy.unique_object
+
+        def revoke(pairs):
+            record = parse(pairs)
+            if record.get("pool") == "8317":
+                self.accounts["owner@example.com"]["enabled"] = False
+            return record
+
+        with (
+            patch.object(server.peer_policy, "unique_object", side_effect=revoke),
+            patch.object(server, "update_quota_guard") as update,
+        ):
+            result = self.request(
+                "/ops-api/quota/guard", self.headers("owner"), "POST", {"pool": "8317"}
+            )
+            self.assertEqual(result[0], 403)
+            self.assertFalse(self.accounts["owner@example.com"]["enabled"])
+            update.assert_not_called()
+
+    def test_disabled_writes_and_foreign_context_never_dispatch(self):
+        from dataclasses import replace
+
+        h = self.headers("owner")
+        with (
+            patch.object(settings, "_active", replace(cfg, features=settings.Features())),
+            patch.object(server, "mutate_api_key") as mutate,
+        ):
+            for route in (
+                "keys/create",
+                "keys/delete",
+                "keys/limits",
+                "admins",
+                "action",
+                "pools",
+                "quota/guard",
+                "quota/refresh",
+                "diagnostics",
+                "members/update",
+            ):
+                for prefix in ("/ops-api/", "/ops-pool-api/spruce/"):
+                    self.assertIn(
+                        self.request(prefix + route, h, "POST", {"pool": "8317"})[0], (403, 404)
+                    )
+            self.assertEqual(self.request("/pool-native/spruce/v8/management/config", h)[0], 403)
+            mutate.assert_not_called()
+        for field, value in [
+            ("Origin", "https://other.example.com"),
+            ("Sec-Fetch-Site", "cross-site"),
+            ("X-Forwarded-Proto", "http"),
+        ]:
+            self.assertEqual(
+                self.request("/ops-api/keys/create", {**h, field: value}, "POST", {})[0], 403
+            )
+
+    def test_worker_limit_is_released_after_a_slow_client_disconnects(self):
+        server1 = server.ManagedServer(("127.0.0.1", 0), server.Handler, max_workers=1)
+        t = Thread(target=server1.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(server1._capacity.acquire(blocking=False))
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", server1.server_port, timeout=2)
+                conn.request("GET", "/healthz")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 503)
+                self.assertEqual(response.read(), b"")
+                conn.close()
+            finally:
+                server1._capacity.release()
+            conn = http.client.HTTPConnection("127.0.0.1", server1.server_port, timeout=2)
+            conn.request("GET", "/healthz")
+            with conn.getresponse() as res:
+                self.assertEqual(res.status, 200)
+                self.assertTrue(json.loads(res.read())["ok"])
+            conn.close()
+        finally:
+            server1.shutdown()
+            server1.server_close()
+            t.join(2)
+
+    def test_public_scope_is_separate(self):
+        h = {
+            "Host": cfg.site.public_host,
+            "X-Ops-Proxy-Proof": self.proofs["X-Ops-Proxy-Proof"],
+            "X-Forwarded-Host": cfg.site.public_host,
+            "X-Forwarded-Proto": "https",
+            "X-Real-IP": "192.0.2.1",
+        }
+        code, out = self.request("/ops-public-api/pools", h)
+        self.assertEqual(code, 200)
+        self.assertEqual([p["publicSlug"] for p in out["pools"]], ["spruce"])
+        self.assertNotIn("8317", str(out))
+        self.assertEqual(self.request("/ops-public-api/ocean/status", h)[0], 404)
+        self.assertEqual(self.request("/ops-public-api/pools", h, "POST", {})[0], 404)
+        self.assertEqual(self.request("/ops-api/admins", h)[0], 403)
+
+
+class MixedSubscriptions(unittest.TestCase):
+    def test_mixed_pool_has_one_sample_per_account_and_uses_only_the_newest_cache(self):
+        now = int(time.time())
+
+        def entry(key, plan, week, stamp):
+            return dict(
+                authIndex=key,
+                refreshedAt=stamp,
+                status="completed",
+                quota=dict(
+                    subscription={"plan": plan},
+                    quota=[
+                        dict(
+                            key="rate_limit.primary_window",
+                            windowSeconds=18000,
+                            usedPercent=100,
+                            allowed=True,
+                        ),
+                        dict(
+                            key="rate_limit.secondary_window",
+                            windowSeconds=604800,
+                            usedPercent=week,
+                            allowed=True,
+                        ),
+                        dict(
+                            key="rate_limit.secondary_window",
+                            windowSeconds=604800,
+                            usedPercent=week,
+                            allowed=True,
+                        ),
+                        dict(
+                            key="model-example", windowSeconds=18000, usedPercent=100, allowed=True
+                        ),
+                    ],
+                ),
+            )
+
+        rows = [dict(identity=x) for x in "abcdefg"]
+        entries = [
+            entry("a", "plus", 45, now),
+            entry("b", "pro-10x", 10, now),
+            entry("b", "plus", 99, now - 5),
+            entry("c", "pro-100", 30, now),
+            entry("d", "business", 60, now),
+            entry("e", "business-premium", 50, now),
+            entry("f", "pro-200", 100, now),
+            entry("outside", "plus", 90, now),
+        ]
+        for samples in (entries, entries[::-1]):
+            quota = server.summarize_quota_cache([*rows, rows[0]], samples)
+            answers = {
+                (w["plan"], w["windowSeconds"]): (
+                    w["remainingPct"],
+                    w["accountCount"],
+                    w["sampleCount"],
+                )
+                for w in quota["windows"]
+            }
+            self.assertEqual(
+                answers,
+                {
+                    ("plus", 18000): (0, 1, 1),
+                    ("plus", 604800): (55, 1, 1),
+                    ("pro-100", 604800): (80, 2, 2),
+                    ("pro-200", 604800): (0, 1, 1),
+                    ("business", 18000): (0, 1, 1),
+                    ("business", 604800): (40, 1, 1),
+                    ("business-premium", 604800): (50, 1, 1),
+                },
+            )
+            self.assertEqual((quota["codexAccounts"], quota["cachedAccounts"]), (7, 6))
+            self.assertEqual(server.published_quota(quota)["groups"], [])
+            self.assertNotIn("identity", str(server.public_weekly_quota(quota)))
+            from cpa_deck.managed.codex_quota_guard import exhausted
+
+            self.assertEqual(
+                [exhausted(a, now) for a in quota["accounts"]],
+                [True, False, False, True, False, True, None],
+            )
+
+    def test_conflicting_cache_samples_never_trigger_a_pause_or_resume(self):
+        from cpa_deck.managed.codex_quota_guard import exhausted
+
+        now = int(time.time())
+        first = dict(
+            key="rate_limit.primary_window", windowSeconds=604800, usedPercent=50, allowed=True
+        )
+        second = dict(first, usedPercent=100)
+        for rows in ([first, second], [second, first]):
+            cache = dict(
+                auth_index="one",
+                refreshedAt=now,
+                status="completed",
+                quota=dict(subscription={"plan": "pro"}, quota=rows),
+            )
+            data = server.summarize_quota_cache([dict(identity="one")], [cache])
+            self.assertEqual(data["windows"], [])
+            self.assertEqual(data["capacity"]["unknownAccounts"], 1)
+            self.assertIsNone(exhausted(data["accounts"][0], now))
+
+    def test_invalid_usage_is_unknown_and_only_legitimate_weekly_exhaustion_stops_pro(self):
+        from cpa_deck.managed.codex_quota_guard import exhausted
+
+        win = {
+            "key": "rate_limit.primary_window",
+            "windowSeconds": 604800,
+            "allowed": True,
+            "usedPct": 100,
+        }
+        account = {"plan": "pro", "status": "completed", "windows": [win]}
+        self.assertTrue(exhausted(account, 10))
+        for usage in (False, None, float("nan"), "100"):
+            win["usedPct"] = usage
+            self.assertIsNone(exhausted(account, 10))
+        win.update(usedPct=100, resetAt=10)
+        self.assertIsNone(exhausted(account, 10))
+        win.update(usedPct=100, resetAt=11, windowSeconds=18000)
+        self.assertIsNone(exhausted(account, 10))
+
+    def test_public_model_labels_and_aliases_reject_sensitive_text(self):
+        from cpa_deck.managed.projection import publishable_label
+
+        hidden = [
+            "member@example.com",
+            "https://example.com",
+            "192.0.2.8",
+            "sk-test",
+            "A\nB",
+            "model?token=example",
+            "Bearer example",
+            "f" * 48,
+            "a" * 140,
+        ]
+        for value in hidden:
+            self.assertFalse(publishable_label(value, 128))
+        models = [
+            dict(model=name, available=True) for name in [*hidden, "vendor/model-v1:fast", None]
+        ]
+        result = server.public_stack_status(
+            dict(id="8317", keyUsage=dict(available=True, modelsAvailable=True, modelUsage=models))
+        )
+        self.assertEqual([m["model"] for m in result["modelUsage"]], ["vendor/model-v1:fast", None])
+
+    def test_keeper_reply_has_a_memory_bound(self):
+        from unittest.mock import MagicMock
+
+        request = MagicMock()
+        read = request.open.return_value.__enter__.return_value.read
+        read.side_effect = lambda size: b"x" * size
+        with self.assertRaisesRegex(RuntimeError, "response too large"):
+            server.post_json_with_cookies(request, "http://127.0.0.1/")
+        read.assert_called_once_with(8 * 1024 * 1024 + 1)
+
+    def test_public_rankings_do_not_carry_hidden_periods_or_aliases(self):
+        value = dict(
+            items=[
+                dict(
+                    memberId=f"fake-{n}",
+                    alias=f"hidden-{n}",
+                    usage24h={"requests": int(n < 2), "totalTokens": 10},
+                    usage72h={"requests": n + 1, "totalTokens": 100},
+                )
+                for n in range(3)
+            ]
+        )
+        result = server.public_usage_rankings(value, "spruce", True)
+        self.assertEqual(result["keyUsage24h"], [])
+        self.assertEqual(len(result["keyUsage72h"]), 3)
+        self.assertNotIn("hidden", str(result))
+        self.assertNotIn("fake", str(result))
+        self.assertNotIn("usage24h", str(result["keyUsage72h"]))
+        server.compact_status_rankings(dict(public=True, stacks=[result]))
+        self.assertIn("keyUsage72h", result)
+        self.assertNotIn("keyUsage24h", result)
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_strict_preflight_and_recoverable_diagnostics(self):
+        from cpa_deck.managed import preflight, ops_runtime
+
+        with ops_runtime.db() as db:
+            db.execute(
+                "insert into jobs values (?,?,?,?,?,?,?)",
+                ("demo", "example", "8317", "running", 1, 1, "{}"),
+            )
+        try:
+            with patch.object(preflight, "trusted"):
+                with self.assertRaisesRegex(ValueError, "outstanding diagnostics"):
+                    preflight.check_database(ops_runtime.DB_PATH)
+                preflight.check_database(ops_runtime.DB_PATH, startup=True)
+            with patch.object(ops_runtime, "_ready_path", None), ops_runtime.db() as db:
+                self.assertEqual(
+                    db.execute("select status from jobs where id='demo'").fetchone()[0],
+                    "interrupted",
+                )
+        finally:
+            with ops_runtime.db() as db:
+                db.execute("delete from jobs where id='demo'")
+
+    def test_pending_key_or_limit_keeps_other_pool_writable(self):
+        for name in ["_operations", "_limitOperations"]:
+            meta = {name: {"sample": {"status": "reconcile_required", "pool": "8317"}}}
+            self.assertTrue(server.pending_key_write(meta, "8317"))
+            self.assertFalse(server.pending_key_write(meta, "8402"))
+            with (
+                patch.object(server, "load_key_meta", return_value=meta),
+                patch.object(server, "cpa_api_keys") as read,
+            ):
+                with self.assertRaises(server.KeyOperationError):
+                    server.mutate_api_key("create", "8317", "Example", request_id="demo-1234")
+                with self.assertRaises(server.KeyOperationError):
+                    server.mutate_key_limit(
+                        "8317", "a" * 18, {"concurrency": 2}, "b" * 64, "demo-1234"
+                    )
+                read.assert_not_called()
+
+    def test_credential_lock_and_transient_throttle_are_service_and_pool_scoped(self):
+        from urllib.error import HTTPError
+        from cpa_deck.managed.upstream import ServiceGate, PausedConnection, retry_delay
+
+        gate = ServiceGate()
+        for code in (401, 403):
+            with self.assertRaises(HTTPError), gate.attempt("keeper", code):
+                raise HTTPError("http://127.0.0.1", code, "rejected", {}, None)
+            with self.assertRaises(PausedConnection), gate.attempt("keeper", code):
+                self.fail()
+            with gate.attempt("cpa", code):
+                pass
+        with patch("time.monotonic", return_value=12):
+            with gate.attempt("cpa", 8317) as done:
+                done(429, {"Retry-After": "5"})
+            with self.assertRaises(PausedConnection), gate.attempt("cpa", 8317):
+                self.fail()
+            with gate.attempt("cpa", 8402):
+                pass
+        with patch("time.monotonic", return_value=18), gate.attempt("cpa", 8317):
+            pass
+        self.assertEqual(retry_delay(None), 60)
+        self.assertEqual(retry_delay("bogus"), 60)

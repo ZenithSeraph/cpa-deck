@@ -147,7 +147,7 @@ class ExportTests(TestCase):
                 self.assertEqual({p.name for p in (folder / area).iterdir()}, set(expected))
             page = (folder / "internal/index.html").read_text(encoding="utf8")
             self.assertIn('name="deck-public" content="https://usage.example.com"', page)
-            self.assertNotIn("?v=0.1.0", page)
+            self.assertNotIn("?v=0.2.0", page)
             self.assertIn("2.0.0-portal", (folder / "internal/app.js").read_text(encoding="utf8"))
             with self.assertRaises(ValueError):
                 export(folder)

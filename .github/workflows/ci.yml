@@ -27,7 +27,7 @@ jobs:
         run: |
           python -m venv .venv
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-linux.txt
+          .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-managed.txt
           .venv/bin/python -m pip install -r requirements-dev.txt
           .venv/bin/python -m pip check
       - name: Check files and syntax
@@ -49,6 +49,10 @@ jobs:
           .venv-smoke/bin/python -m pip install --no-deps dist/*.whl
           .venv-smoke/bin/python -m pip check
           .venv-smoke/bin/cpa-deck --version
+          .venv-smoke/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-managed.txt
+          .venv-smoke/bin/python -m pip check
+          .venv-smoke/bin/python -I -m cpa_deck.managed --version
+          .venv-smoke/bin/python -I -c "import bcrypt, yaml, cpa_deck.managed.preflight"
           .venv-smoke/bin/python -I -c "from cpa_deck.http import page; assert page('internal','index.html').body and page('public','index.html').body"
       - name: Test browser workflows
         if: matrix.python == '3.13'

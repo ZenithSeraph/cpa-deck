@@ -60,6 +60,70 @@ def screenshot(page, name, save):
         page.screenshot(path=str(path), animations="disabled")
 
 
+def inspect_navigation(page, width):
+    """Only gestures animate. Keep unaffected pool cards in place on a refresh."""
+    groups = page.locator(".stack-row:visible .quota-plan")
+    expect(groups).to_have_count(2)
+    expect(groups.first).to_contain_text("8 个账号")
+    expect(groups.last.locator(".quota-bar-row")).to_have_count(1)
+    if width <= 860:
+        toggle = page.locator("#navToggle")
+        toggle.click()
+        expect(page.locator('[data-workspace-view="pools"]')).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(toggle).to_be_focused()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+    first = page.locator(".pool-tile").first
+    first.press("ArrowRight")
+    expect(page.locator(".pool-tile").nth(1)).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Home")
+    expect(first).to_have_attribute("aria-pressed", "true")
+    assert page.evaluate("""() => {
+      const stacks = lastPayload.cliproxyStacks;
+      const before = [...els.stackList.children];
+      const changed = stacks.map((s,i) => i === 1 ? {...s,statusText:'测试更新'} : s);
+      renderStacks(changed);
+      const after = [...els.stackList.children];
+      renderStacks(stacks);
+      workspaceUpdate();
+      return before[0] === after[0] && before[1] !== after[1] && before[2] === after[2] &&
+        !document.getAnimations().some(a=>a.playState==='running');
+    }""")
+    if width in (390, 1440):
+        page.emulate_media(reduced_motion="no-preference")
+        page.wait_for_function("() => viewMotion.matches")
+        assert page.evaluate("""() => {
+          const tiles = [...document.querySelectorAll('.pool-tile')];
+          for(let n=1;n<=12;n++) tiles[n%tiles.length].click();
+          return tiles[0].getAttribute('aria-pressed') === 'true' &&
+            els.stackList.getAnimations({subtree:true}).filter(a => !a.transitionProperty).length === 1;
+        }""")
+        page.emulate_media(reduced_motion="reduce")
+        page.wait_for_function("() => !document.getAnimations().some(a=>a.playState==='running')")
+    fits(page)
+
+
+def inspect_large_directory(page):
+    assert page.evaluate("""() => {
+      const dir = memberKeyDirectory.values().next().value;
+      for(let n=1;n<=180;n++){
+        const id='member-'+n.toString(16).padStart(32,'0');
+        dir.members.push({memberId:id,alias:'test'+n,fullname:'Example',version:1});
+        dir.keys.push({...dir.keys[0],memberId:id,id:n.toString(16).padStart(18,'0')});
+      }
+      renderMembers(false);
+      return document.querySelectorAll('.member-person').length>=180 &&
+        document.querySelectorAll('[data-member-key]').length<20;
+    }""")
+    row = page.locator(".member-person").filter(has_text="TEST180").first
+    row.locator("summary").click()
+    expect(row.locator("[data-member-key]")).to_have_count(1)
+    page.locator("#peerSearch").fill("test180")
+    expect(page.locator(".member-person")).to_have_count(1)
+    expect(row.locator("[data-member-key]")).to_be_visible()
+    fits(page)
+
+
 def inspect_demo(browser, save):
     errors = []
     with local_server(demo, factory=True) as address:
@@ -96,6 +160,7 @@ def inspect_demo(browser, save):
             }""")
             fits(page)
             screenshot(page, "console", save)
+            inspect_navigation(page, width)
             disclosure = health.locator("details")
             expect(disclosure).not_to_have_attribute("open", "")
             disclosure.locator("summary").click()
@@ -135,6 +200,7 @@ def inspect_demo(browser, save):
                     )
                     fits(page)
                     screenshot(page, "members", save)
+                    inspect_large_directory(page)
             page.goto(address + "/demo/")
             page.locator(".weekly-group h3").first.wait_for()
             assert (
@@ -146,7 +212,7 @@ def inspect_demo(browser, save):
             expect(page.locator("#usageContent")).to_contain_text("10,821")
             fits(page)
             screenshot(page, "usage", save)
-            page.locator('[data-usage-period="usage72h"]').click()
+            page.locator('[data-usage-period="usage24h"]').press("ArrowRight")
             expect(page.locator("#usageContent")).to_contain_text("30,318")
             page.select_option("#usageModel", index=1)
             expect(page.locator("#usageContent")).not_to_contain_text("30,318")

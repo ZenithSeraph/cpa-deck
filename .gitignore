@@ -22,6 +22,16 @@ secrets/
 state/
 deck.toml
 !examples/deck.toml
+managed.toml
+!examples/managed.toml
+deck-runtime.json
+pools.json
+administrators.json
+members.json
+*.env
+*.p12
+*.pfx
+*.crt
 wheelhouse/
 *.pem
 *.key

@@ -4,7 +4,6 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
 from http.cookies import SimpleCookie
-import math
 import sqlite3
 import time
 
@@ -13,25 +12,7 @@ from .ledger import read_usage, _aggregate_money
 from .native import exchange, key_id, scope
 from .state import Problem
 
-PLANS = {
-    "free": "Free",
-    "plus": "Plus",
-    "go": "Go",
-    "pro": "Pro",
-    "business": "Business",
-    "team": "Team",
-    "edu": "Edu",
-    "enterprise": "Enterprise",
-    "pro-5x": "Pro 100",
-    "pro-20x": "Pro 200",
-    "pro-10x": "Pro 100",
-    "pro-50x": "Pro 500",
-    "business-standard": "Business Standard",
-    "business-premium": "Business Premium",
-    "pro-100": "Pro 100",
-    "pro-200": "Pro 200",
-    "pro-500": "Pro 500",
-}
+from .plans import PLANS, shared_windows, subscription
 
 
 def aggregate(stats, hours):
@@ -162,7 +143,7 @@ def publication(pool, data, quota, generated, directory):
 
 def timestamp(raw):
     if type(raw) in (float, int):
-        return int(raw)
+        return int(raw) if 0 <= raw <= 253402300799 else None
     if isinstance(raw, str):
         try:
             dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -176,30 +157,39 @@ def timestamp(raw):
 def quotas(ids, items, now):
     windows = defaultdict(list)
     plans = Counter()
-    seen = set()
+    latest = {}
     times = []
     for item in items:
-        auth = item.get("auth_index") or item.get("authIndex")
-        if auth not in ids or auth in seen:
+        if not isinstance(item, dict):
             continue
-        seen.add(auth)
-        quota = item.get("quota") or {}
-        rows = quota.get("quota") or []
-        plan = (quota.get("subscription") or {}).get("plan") or next(
-            (r["planType"] for r in rows if r.get("planType")), ""
-        )
-        normalized = (
-            plan.strip().lower().replace("_", "-").replace(" ", "-")
-            if isinstance(plan, str)
-            else ""
-        )
-        code = normalized if normalized in PLANS else "unknown"
-        plans[code] += 1
+        auth = item.get("auth_index") or item.get("authIndex")
+        if not isinstance(auth, str) or auth not in ids:
+            continue
         stamp = timestamp(item.get("refreshed_at") or item.get("refreshedAt"))
-        if not stamp or not 0 <= now - stamp <= 3600:
+        # A late duplicate must not override a newer, successful read for the same account.
+        if stamp is None or stamp > now:
+            continue
+        if auth not in latest or latest[auth][0] < stamp:
+            latest[auth] = (stamp, item)
+    missing = len(ids) - len(latest)
+    if missing:
+        plans["unknown"] += missing
+    for stamp, item in latest.values():
+        quota = item.get("quota")
+        if not isinstance(quota, dict):
+            quota = {}
+        rows = quota.get("quota")
+        if not isinstance(rows, list):
+            rows = []
+        code = subscription(quota, rows)
+        plans[code] += 1
+        if not stamp or now - stamp > 3600 or item.get("status") not in (None, "", "completed"):
             continue
         used_windows = set()
-        for w in rows:
+        readable, _ = shared_windows(rows, code)
+        for w in readable:
+            if not isinstance(w, dict):
+                continue
             # Do not mix model/feature-specific caps into the shared account allowance.
             if w.get("key") not in (
                 None,
@@ -210,24 +200,24 @@ def quotas(ids, items, now):
                 "5h",
             ):
                 continue
-            seconds = (w.get("window") or {}).get("seconds") or w.get("windowSeconds")
-            if seconds == 18000 and (
-                code == "pro" or code.startswith("pro-") or code == "business-premium"
-            ):
-                continue
+            window = w.get("window")
+            seconds = window.get("seconds") if isinstance(window, dict) else None
+            if seconds is None:
+                seconds = w.get("windowSeconds")
             used = w.get("usedPercent")
             reset = timestamp(w.get("resetAt"))
             if (
-                seconds not in (18000, 604800)
+                type(seconds) not in (int, float)
+                or seconds not in (18000, 604800)
                 or seconds in used_windows
                 or type(used) not in (int, float)
-                or not math.isfinite(used)
-                or used < 0
+                or not 0 <= used <= 1e12
+                or (w.get("resetAt") not in (None, "") and reset is None)
                 or (reset is not None and reset <= now)
             ):
                 continue
             used_windows.add(seconds)
-            available = not w.get("limitReached") and w.get("allowed") is not False
+            available = w.get("limitReached") is not True and w.get("allowed") is not False
             windows[code, seconds].append(max(0, 100 - used) if available else 0)
         if used_windows:
             times.append(stamp)
@@ -251,7 +241,10 @@ def quotas(ids, items, now):
         sourceAvailable=True,
         codexAccounts=len(ids),
         cachedAccounts=len(times),
-        plans=[dict(label=PLANS.get(plan, "其他"), count=n) for plan, n in plans.items()],
+        plans=[
+            dict(plan=plan, label=PLANS.get(plan, "其他"), count=n)
+            for plan, n in sorted(plans.items())
+        ],
         windows=groups,
         freshness=dict(
             ok=len(times) == len(ids),

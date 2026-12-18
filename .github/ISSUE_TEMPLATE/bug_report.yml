@@ -1,0 +1,46 @@
+name: 问题反馈 / Bug report
+description: 用虚构数据描述可复现的问题。Use fictional data only.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全问题请按 SECURITY.md 私下报告。请勿提交原始日志、配置、截图、密钥、域名、真实身份或账本。
+        Follow SECURITY.md for private security reports. Omit raw logs, configurations, screenshots, secrets, hostnames, identities and billing records.
+  - type: input
+    id: version
+    attributes:
+      label: 版本与环境 / Version and environment
+      placeholder: "0.2.0, Debian 13, Python 3.13, Chromium (390 px)"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 运行方式 / Deployment
+      options:
+        - 本地演示 / Local demo
+        - 独立模式 / Standalone
+        - 托管模式 / Managed
+        - 页面导出 / UI export
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: "说明角色、池数及最少操作。Include the role, number of pools and minimal steps."
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 预期和实际结果 / Expected and observed behavior
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私检查 / Privacy check
+      options:
+        - label: 已移除真实数据与凭据。I removed private data and credentials.
+          required: true

@@ -1,12 +1,12 @@
 # 兼容性与共享前端
 
-## 0.1.0 的范围
+## 0.2.0 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
-| Deck | Python 3.11–3.14，systemd，单进程，SQLite 格式 1。离线演示可在其他支持的 Python 平台运行 |
+| Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。离线演示可在其他支持的 Python 平台运行 |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | 以 8.1.31 验证 `/v8/management/config/access/api-keys`。写入要求强 ETag、If-Match 和写后回读。不自动降级到其他写协议 |
-| [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立 HTTPS 入口。Deck 不托管管理密钥，目标面板自己鉴权 |
+| [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立模式为 HTTPS 链接，由目标面板鉴权。托管模式可选按池代理与服务端鉴权 |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证 `/v0/management/plugins` 下的 keys、sync、concurrency、plans 和 unbind。另可选只读 SQLite `request_events` |
 | [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | 以 2.2.3 验证登录、缓存、登出。按本地 `usage_identities` 中的有效 Codex OAuth 身份选择缓存。只使用登录密码，不支持需要交互式二次验证的 Keeper 登录 |
 | 浏览器 | 现代 Chromium 的桌面与移动视口。移动视口验证不等同于实体设备或 Safari 验证 |
@@ -17,7 +17,7 @@
 
 - 使用账本中记录的币种、金额和价格来源，不按当前价格重算。24 小时与 72 小时窗口均含起点、不含采样时刻。时间戳按纳秒读取。只能部分计价时标明不完整，未知金额和已确认的零值分开。
 - 按 `billing_model` 分组，空值回退到 `upstream_model`。数据库缺表、字段不符、查询超时、记录异常或超过分组上限时，用量可能不可用。覆盖状态取决于配置的接入日期与保留期，不证明采集过程中从未中断。
-- Keeper 按套餐显示实际缓存窗口。按 [OpenAI 共享用量规则](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)，Pro 各档和 Business Premium 的通用额度只展示周窗口。Plus 和 Business Standard 可同时展示 5 小时与周窗口。独立模型或功能限制不折入通用额度。页面刷新只重新读取可用数据，不强制刷新供应商额度。网络错误、上游服务错误事件与账本失败记录代表不同的指标。
+- Keeper 按套餐显示实际缓存窗口。按 [OpenAI 共享用量规则](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)，Pro 各档和 Business Premium 的通用额度只展示周窗口。Plus 和 Business Standard 可同时展示 5 小时与周窗口。独立模型或功能限制不折入通用额度。同一账号同一窗口的重复项只计一次，互相冲突的窗口不作有效读数。普通页面刷新只读取已有数据。托管模式可另行开启主动刷新与保护。网络错误、上游服务错误事件与账本失败记录代表不同的指标。
 - 预算周期按 Billing 处理，30 天不是自然月。独占单一美元窗口以外的复杂限制在原生插件处理。修改同一周期的金额需保留窗口 ID 和已有周期锚点。并发 0 表示不设上限。
 - 默认通过浏览器本地时区显示时间。统计窗口按绝对时刻计算，不随显示时区变化。
 
@@ -40,7 +40,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.1.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.2.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -59,6 +59,6 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 验证边界
 
-首版在隔离环境以合成身份、临时密钥和虚构数据测试。实测 Debian 13 x86-64、Python 3.13、systemd 的干净安装、受控安装中断、首次激活失败恢复、升级与自动回退、服务重启和关机后冷启动。升级使用同格式的合成旧版本验证，没有更早的公开版本可作历史迁移证明。
+在隔离 Debian 13 x86-64、Python 3.13、systemd 上使用合成身份、临时凭据与虚构数据。独立模式覆盖干净安装、中断重试、首次激活失败恢复、从已发布 0.1.0 升级、回滚、服务重启及关机后冷启动。托管模式覆盖同一 wheel 的独立安装目录、严格预检、兼容脚本、systemd 启动及诊断中断恢复。UI 按 320–1440 像素的多个视口检查，包括键盘切换与减少动态效果。
 
 使用真实组件二进制验证了空账本读取、生成和撤销原生 Key、同步、并发、设定与修改预算、解除绑定、Keeper 缓存接口。计费事件、套餐与大量用量在本地使用合成数据验证。未通过真实付费推理验证扣费、超限、并发拦截或供应商额度。Cloudflare 测试使用临时 RSA 签名和本地模拟公钥，部署者仍需在自己的域名测试 Access、Tunnel 和面板登录。其他架构或第三方版本需单独验证。

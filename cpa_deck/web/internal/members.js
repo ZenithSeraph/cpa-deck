@@ -1,5 +1,7 @@
 /* HTTPS member and Key controls share the existing Ops modal and request flow. */
 const expandedMembers = new Set();
+const memberCollator = new Intl.Collator('zh-CN');
+let searchFrame;
 const memberKeyDirectory = new Map();
 let directoryScope = '';
 let directorySequence = 0;
@@ -32,7 +34,7 @@ function availableKeyPools() {
   if (!scope || directoryScope !== scope.context) return [];
   return scope.pools.filter(stack => {
     const data = memberKeyDirectory.get(stack.publicSlug);
-    return data && !data.error && data.pool === String(stack.id) && (!deckOptions.standalone || deckPool(stack.id)?.writable);
+    return data && !data.error && data.pool === String(stack.id) && deckFeature('keys') && (!deckOptions.standalone || deckPool(stack.id)?.writable);
   });
 }
 
@@ -42,11 +44,14 @@ function selectedMemberPool() {
 
 function updateCreateKeyControl() {
   const slug = selectedMemberPool();
-  document.getElementById('createCpaKey').disabled = Boolean(directoryPromise) ||
+  const button = document.getElementById('createCpaKey');
+  button.hidden = !deckFeature('keys') || !!deckOptions.demo;
+  button.disabled = button.hidden || Boolean(directoryPromise) ||
     !availableKeyPools().some(stack => !slug || stack.publicSlug === slug);
 }
 
 function clearKeyDirectory() {
+  cancelAnimationFrame(searchFrame);
   directorySequence += 1;
   memberKeyDirectory.clear();
   directoryScope = '';
@@ -175,7 +180,7 @@ function memberKeyRows(member, keys) {
   return slugs.map(slug => {
     const pool = poolDefinitions[slug];
     const values = keys.filter(key => key.slug === slug);
-    const create = member.selectable && (!deckOptions.standalone || pool.writable) ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
+    const create = deckFeature('keys') && member.selectable && (!deckOptions.standalone || pool.writable) ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
       data-member-pool="${pool.id}" title="新建 ${escapeHtml(pool.name)} CPA Key" aria-label="新建 ${escapeHtml(pool.name)} CPA Key">${controlIcon('plus')}</button>` : '';
     return `<div class="member-key-pool" data-member-key-pool="${slug}">
       <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong><span>${values.length} 把 Key</span>${create}</div>
@@ -189,7 +194,7 @@ function memberKeyRows(member, keys) {
         <div class="member-key-actions" role="cell" data-field-label="操作">
           <button ${deckOptions.standalone && pool.billing === false ? "hidden" : ""} class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
             title="使用限制" aria-label="使用限制">${controlIcon('sliders-horizontal')}</button>
-          <button ${deckOptions.standalone && !pool.writable ? "hidden" : ""} class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+          <button ${!deckFeature('keys') || (deckOptions.standalone && !pool.writable) ? "hidden" : ""} class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
             title="删除 CPA Key" aria-label="删除 CPA Key">${controlIcon('trash-2')}</button>
         </div></div>`).join('')}</div></div>`;
   }).join('');
@@ -221,14 +226,16 @@ function renderMembers(updateWorkspace = true) {
     const hasMembership = !pool && member.selectable;
     return {identifier, member, keys, visible:(!search || text.includes(search)) &&
       (hasMembership || keys.length > 0)};
-  }).filter(row => row.visible).sort((a,b) => String(a.member.alias).localeCompare(String(b.member.alias),'zh-CN'));
+  }).filter(row => row.visible).sort((a,b) => memberCollator.compare(a.member.alias,b.member.alias));
   const duplicates = new Map();
   inventory.forEach(member => {
     const label = `${member.alias}\0${member.fullname}`;
     duplicates.set(label,(duplicates.get(label)||0)+1);
   });
+  const deferDetails = shown.length > 40 || shown.some(row => row.keys.length > 40);
   const markup = shown.map(({identifier,member,keys}) => {
-    const editable = member.memberId && member.canEditMember === true;
+    const lazy = deferDetails && !expandedMembers.has(identifier);
+    const editable = deckFeature('members') && member.memberId && member.canEditMember === true;
     const duplicate = duplicates.get(`${member.alias}\0${member.fullname}`) > 1;
     return `<details class="member-person" data-member-row="${escapeHtml(identifier)}"${expandedMembers.has(identifier) ? ' open' : ''}>
       <summary class="member-person-head">
@@ -242,8 +249,8 @@ function renderMembers(updateWorkspace = true) {
         </span>
       </summary>
       <div class="member-inventory">
-        <section class="member-cpa-section member-access-panel" aria-label="CPA Key">
-          ${memberKeyRows(member,keys) || '<p class="member-section-empty">当前范围没有 CPA Key</p>'}
+        <section class="member-cpa-section member-access-panel" aria-label="CPA Key"${lazy ? ' data-load-keys' : ''}>
+          ${lazy ? '' : memberKeyRows(member,keys) || '<p class="member-section-empty">当前范围没有 CPA Key</p>'}
         </section>
       </div>
     </details>`;
@@ -277,7 +284,7 @@ async function openHttpsMember(member) {
     openModal('修改成员资料', current.alias.toLocaleUpperCase(),
       `<form id="httpsMemberForm" class="member-edit-form" data-pool="${escapeHtml(poolId)}"
         data-member="${escapeHtml(current.memberId)}" data-version="${current.version}">
-        <label><span>${deckOptions.standalone ? "简称（仅管理端）" : "简称（公开）"}</span><input name="alias" class="fullname-alias-input" value="${escapeHtml(current.alias.toLocaleUpperCase())}" maxlength="48" required autocomplete="off"></label>
+        <label><span>${aliasLabel()}</span><input name="alias" class="fullname-alias-input" value="${escapeHtml(current.alias.toLocaleUpperCase())}" maxlength="48" required autocomplete="off"></label>
         <label><span>姓名（仅管理端）</span><input name="fullname" value="${escapeHtml(current.fullname)}" maxlength="${deckOptions.standalone ? 48 : 160}" required autocomplete="off"></label>
         <button class="btn btn-primary" type="submit">${controlContent('save', '保存成员资料')}</button>
         <p class="form-feedback" data-https-member-feedback role="status"></p>
@@ -344,7 +351,12 @@ function openMemberKeyCreate(slug, memberId = '') {
 }
 
 document.getElementById('createCpaKey').addEventListener('click', () => openMemberKeyCreate(selectedMemberPool()));
-document.getElementById('peerSearch')?.addEventListener('input', () => renderMembers(false));
+document.getElementById('peerSearch')?.addEventListener('input', () => {
+  cancelAnimationFrame(searchFrame);
+  searchFrame = requestAnimationFrame(() => {
+    if (workspaceView === 'members' && !managementAccessBlocked) renderMembers(false);
+  });
+});
 document.getElementById('peerPoolFilter')?.addEventListener('change', () => {
   renderPendingKeyOperations();
   renderMembers(false);
@@ -388,6 +400,15 @@ document.addEventListener('toggle', event => {
   if (!member.matches?.('#peerMembers details.member-person')) return;
   if (member.open) {
     expandedMembers.add(member.dataset.memberRow);
+    const section = member.querySelector('[data-load-keys]');
+    if (section && memberScope()?.context === directoryScope) {
+      const row = memberInventory().get(member.dataset.memberRow);
+      if (!row) return;
+      const slug = selectedMemberPool();
+      const keys = row.keys.filter(key => !slug || key.slug === slug);
+      setMarkup(section, memberKeyRows(row,keys) || '<p class="member-section-empty">当前范围没有 CPA Key</p>');
+      section.removeAttribute('data-load-keys');
+    }
     loadVisibleBudgets(member);
   } else expandedMembers.delete(member.dataset.memberRow);
 }, true);

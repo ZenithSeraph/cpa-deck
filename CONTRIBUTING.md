@@ -10,6 +10,7 @@
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m pip install PyYAML==6.0.5 bcrypt==5.1.0
 python -m pip check
 python -m unittest discover -v
 ruff check cpa_deck tests tools deploy
@@ -21,6 +22,8 @@ python -m playwright install chromium
 python tools/browser_check.py
 python tools/audit.py
 ```
+
+Linux 持续集成使用 `pip install --require-hashes --only-binary=:all: -r requirements-managed.txt` 安装两种模式的运行依赖。托管测试使用临时文件和虚构服务，部分 Linux 专用检查会在其他系统跳过。无需以 root 身份运行单测。
 
 使用已安装的 Chrome 时可运行 `python tools/browser_check.py --channel chrome`。追加 `--screenshots` 仅覆盖文档中的五张合成演示截图，不读取任何真实管理会话。测试启动临时回环服务、临时 RSA 密钥和模拟 CPA，浏览器写入场景使用拦截的示例域名。不要使用线上令牌或数据。
 

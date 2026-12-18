@@ -14,6 +14,10 @@ TOP = {
     ".gitignore",
     "LICENSE",
     "README.md",
+    "README.en.md",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/pull_request_template.md",
     "CHANGELOG.md",
     "SECURITY.md",
     "CONTRIBUTING.md",
@@ -21,14 +25,15 @@ TOP = {
     "pyproject.toml",
     "requirements.txt",
     "requirements-linux.txt",
+    "requirements-managed.txt",
     "requirements-dev.txt",
 }
 PATHS = re.compile(
-    r"(?:\.github/workflows/ci\.yml|cpa_deck/[a-z_]+\.py|"
+    r"(?:\.github/workflows/ci\.yml|cpa_deck/(?:managed/)?[a-z_]+\.py|"
     r"cpa_deck/web/(?:internal|public)/[a-z-]+\.(?:html|css|js)|"
-    r"deploy/(?:activate\.sh|stage\.sh|credential\.py|cpa-deck\.service|tunnel\.example\.yml)|"
+    r"deploy/(?:compat/(?:pool_registry|management_check)\.py|cpa-deck-managed\.service|managed-stage\.sh|activate\.sh|stage\.sh|credential\.py|cpa-deck\.service|tunnel\.example\.yml)|"
     r"docs/[A-Z_]+\.md|docs/images/(?:coffee|members|console(?:-mobile)?|usage(?:-mobile)?)\.png|"
-    r"examples/deck\.toml|(?:tests|tools)/[a-z0-9_]+\.py)"
+    r"examples/(?:deck|managed)\.toml|(?:tests|tools)/[a-z0-9_]+\.py)"
 )
 DANGERS = [
     re.compile(
@@ -36,7 +41,7 @@ DANGERS = [
     ),
     re.compile(r"\beyJ[\w-]{15,}\.[\w-]{12,}\.[\w-]{12,}"),
     re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"),
-    re.compile(r"(?i)(?:[a-z]:[\\/](?:Users|Projects)[\\/]|/(?:Users|home)/[a-z0-9_.-]+/)"),
+    re.compile(r"(?i)(?:[a-z]:[\\/](?:Users|Projects)[\\/]|(?<!/v1)/(?:Users|home)/[a-z0-9_.-]+/)"),
     re.compile(r"(?i)https?://[^\s/\"']+:[^\s/\"']+@"),
 ]
 IP = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")

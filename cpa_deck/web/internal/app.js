@@ -100,19 +100,24 @@ const poolDefinitions = Object.create(null);
 const poolSlugById = Object.create(null);
 let canManagePools = false;
 let deckOptions = {};
+// Missing capabilities identify an older portal. Managed features are explicitly granted.
+const deckFeature = name => !deckOptions.managed || deckOptions.features?.[name] === true;
+const deckHost = () => !deckOptions.standalone && deckFeature('host');
+const aliasLabel = () => deckOptions.standalone || (deckOptions.managed && !deckOptions.publicAliases)
+  ? '简称（仅管理端）' : '简称（公开）';
 const deckVersions = new Map();
 const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
   deckOptions = data.capabilities || {};
+  document.querySelector('[data-workspace-view="host"]').hidden = scopedAdmin || !deckHost();
+  if (!deckHost() && workspaceView === 'host') window.workspaceNavigate('pools');
   if (!deckOptions.standalone) return;
-  document.querySelector('[data-workspace-view="host"]').hidden = true;
   if (deckOptions.demo) document.getElementById('workspaceScope').textContent = '离线演示 · 只读';
   document.querySelector('.brand span').textContent = deckOptions.demo ? '离线演示 · 只读' : '管理控制台';
   if (deckOptions.demo) {
     document.querySelector('.portal-logout').hidden = true;
     document.querySelector('.brand').classList.add('demo-brand');
   }
-  if (workspaceView === 'host') window.workspaceNavigate('pools');
 }
 const scopedMatch = /^\/ops\/pools\/([a-z][a-z0-9-]{0,47})\/(?:index\.html)?$/.exec(window.location.pathname);
 const scopedPoolSlug = scopedMatch?.[1] || '';
@@ -429,6 +434,24 @@ function clearManagementView(message) {
     document.getElementById('opsLoginHelp')?.setAttribute('hidden', '');
     document.getElementById('peerStatus').textContent = '';
     document.getElementById('peerSearch').value = '';
+    stopViewAnimation();
+    deckVersions.clear();
+    deckOptions = {};
+    for (const slug of Object.keys(poolDefinitions)) delete poolDefinitions[slug];
+    for (const id of Object.keys(poolSlugById)) delete poolSlugById[id];
+    for (const id of ['workspacePool','peerPoolFilter','navPool']) {
+      const node = document.getElementById(id);
+      node?.replaceChildren();
+      if (node) {
+        delete node.dataset.signature;
+        delete node.dataset.linkedPool;
+        delete node.dataset.lastPool;
+      }
+    }
+    document.querySelectorAll('#officialTools a').forEach(link => link.removeAttribute('href'));
+    document.querySelector('#officialTools small').textContent = '';
+    document.querySelector('.brand span').textContent = '';
+    document.title = 'CPA Deck';
     document.getElementById('workspaceScope').textContent = '权限未确认';
     document.getElementById('overviewTitle').textContent = '管理权限已更新';
     window.workspaceRender = window.workspaceUpdate = window.workspaceNavigate = () => {};
@@ -526,10 +549,11 @@ function verifyManagementAccess() {
       }
       const actor = typeof data.sessionActor === 'string' ? data.sessionActor : null;
       const actorChanged = sessionActor !== null && actor !== sessionActor;
+      const optionsChanged = httpsAccess && JSON.stringify(deckOptions) !== JSON.stringify(data.capabilities || {});
       const renewedGrantChanged = renewalPending && (
         !actor || !sessionActor || JSON.stringify(poolDefinitions) !== JSON.stringify(scope.entries));
       finishSessionRenewal();
-      if (!scope.current || managementAccessBlocked || actorChanged || renewedGrantChanged) {
+      if (!scope.current || managementAccessBlocked || actorChanged || optionsChanged || renewedGrantChanged) {
         const target = scope.current && !managementAccessBlocked ? window.location.href : scope.route;
         clearManagementView('权限范围已变更，正在进入当前获准的管理页。');
         window.location.replace(target);
@@ -569,11 +593,36 @@ function usageTabs(stackId) {
   return `<div class="usage-periods" role="group" aria-label="用量时间范围">${[['usage24h', '近 24 小时'], ['usage72h', '近 72 小时']].map(([key, label]) => `<button type="button" data-usage-period="${key}" aria-pressed="${selected === key}">${label}</button>`).join('')}</div>`;
 }
 
-function revealView(node) {
-  if (!matchMedia('(prefers-reduced-motion: no-preference)').matches) return;
-  node?.animate?.([{opacity:.65, transform:'translateY(5px)'}, {opacity:1, transform:'none'}],
-    {duration:180, easing:'cubic-bezier(.2,.7,.3,1)'});
+const viewMotion = matchMedia('(prefers-reduced-motion: no-preference)');
+let viewAnimation;
+function stopViewAnimation() {
+  viewAnimation?.cancel();
+  viewAnimation = null;
 }
+viewMotion.addEventListener('change', stopViewAnimation);
+function revealView(node) {
+  stopViewAnimation();
+  if (!node?.animate || !viewMotion.matches || document.hidden) return;
+  viewAnimation = node.animate([{opacity:.78, transform:'translateY(3px)'}, {opacity:1, transform:'none'}],
+    {duration:155, easing:'cubic-bezier(.2,.7,.3,1)'});
+  viewAnimation.onfinish = () => { viewAnimation = null; };
+}
+
+// Native buttons remain the input mechanism for touch and keyboard navigation.
+document.addEventListener('keydown', event => {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  const current = event.target.closest('[data-usage-period], [data-workspace-pool]');
+  if (!current || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+  const selector = current.hasAttribute('data-usage-period') ? '[data-usage-period]' : '[data-workspace-pool]';
+  const buttons = [...current.parentElement.querySelectorAll(selector)].filter(item => !item.disabled && !item.hidden);
+  const at = buttons.indexOf(current);
+  if (at < 0 || buttons.length < 2) return;
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length-1
+    : (at + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+  event.preventDefault();
+  buttons[next].focus({preventScroll:true});
+  buttons[next].click();
+});
 
 function applyUsagePeriods(root = document) {
   const scopes = root.matches?.('[data-usage-scope]') ? [root] : root.querySelectorAll('[data-usage-scope]');
@@ -614,7 +663,7 @@ function usageModelFilter(stack) {
 }
 
 function replaceUsageScope(scope, stack, refreshOptions = false) {
-  lastMarkup.delete(els.stackList);
+  lastMarkup.delete(scope.closest('article'));
   // Keep the native picker connected while its change event is completing.
   // Recreating and focusing a select can reopen the picker on mobile browsers.
   const scroll = refreshOptions
@@ -655,40 +704,57 @@ function patchUsageScope(scope, next, preserveControl = false, refreshOptions = 
   applyUsagePeriods(scope);
 }
 
-function renderStackMarkup(container, markup) {
-  if (lastMarkup.get(container) === markup) return;
-  const focused = document.activeElement;
-  if (!container.contains(focused) || !focused.matches('[data-usage-model]')) {
-    deferredUsageScopeId = null;
-    setMarkup(container, markup);
+function renderStackMarkup(container, rows) {
+  if (!rows.length) {
+    setMarkup(container, '<div class="empty">号池数据尚未读取。</div>');
     return;
   }
   lastMarkup.delete(container);
-  // Update live data without detaching the active native picker or its options.
-  // Its option list is refreshed normally after focus leaves the control.
-  const scope = focused.closest('[data-usage-scope]');
-  deferredUsageScopeId = scope.dataset.usageScope;
-  const card = scope.closest('article');
+  const existing = new Map([...container.children].map(card => [card.id,card]));
+  const wanted = new Set(rows.map(row => row.id));
+  for (const [id,card] of existing) if (!wanted.has(id)) card.remove();
+  const focused = document.activeElement;
+  const picker = focused?.matches('[data-usage-model]') && container.contains(focused) ? focused : null;
+  if (!picker) deferredUsageScopeId = null;
   const template = document.createElement('template');
-  template.innerHTML = markup;
-  const fresh = [...template.content.children];
-  const keep = fresh.find(item => item.id === card.id);
-  const nextScope = keep?.querySelector('[data-usage-scope]');
-  if (!nextScope) {
-    deferredUsageScopeId = null;
-    setMarkup(container, markup);
-    return;
+  let anchor = container.firstElementChild;
+  for (const {id,markup} of rows) {
+    let card = existing.get(id);
+    if (!card || lastMarkup.get(card) !== markup) {
+      template.innerHTML = markup;
+      const fresh = template.content.firstElementChild;
+      const nextScope = picker && card?.contains(picker) && fresh.querySelector('[data-usage-scope]');
+      if (nextScope) {
+        // Refresh figures without closing a mobile picker or detaching its option list.
+        const scope = picker.closest('[data-usage-scope]');
+        deferredUsageScopeId = scope.dataset.usageScope;
+        patchUsageScope(scope,nextScope,true);
+        card.className = fresh.className;
+        for (const part of ['.stack-heading','[data-pool-content="pools"]']) {
+          card.querySelector(part).replaceWith(fresh.querySelector(part));
+        }
+        lastMarkup.delete(card);
+      } else {
+        if (card) {
+          if (anchor === card) anchor = fresh;
+          card.replaceWith(fresh);
+        }
+        card = fresh;
+        lastMarkup.set(card,markup);
+      }
+    }
+    // Never move an active picker even if the registry order changes.
+    if (card !== anchor) {
+      if (picker && card.contains(picker)) {
+        while (anchor && anchor !== card) {
+          const next = anchor.nextElementSibling;
+          container.append(anchor);
+          anchor = next;
+        }
+      } else container.insertBefore(card,anchor);
+    }
+    anchor = card.nextElementSibling;
   }
-  patchUsageScope(scope, nextScope, true);
-  card.className = keep.className;
-  for (const part of ['.stack-heading', '[data-pool-content="pools"]']) {
-    card.querySelector(part).replaceWith(keep.querySelector(part));
-  }
-  // Rebuild the siblings in registry order while the focused picker stays attached.
-  for (const old of [...container.children]) if (old !== card) old.remove();
-  const index = fresh.indexOf(keep);
-  card.before(...fresh.slice(0, index));
-  card.after(...fresh.slice(index + 1));
 }
 
 function escapeHtml(value) {
@@ -957,10 +1023,11 @@ function renderQuotaAccounts(stack, quota) {
 }
 
 function canSetQuotaGuard(stack) {
-  return httpsAccess && !scopedAdmin && Boolean(stack?.quotaGuard?.version) && stack.quotaSummary?.refresh?.enabled !== false;
+  return deckFeature('quota_guard') && httpsAccess && !scopedAdmin && Boolean(stack?.quotaGuard?.version) && stack.quotaSummary?.refresh?.enabled !== false;
 }
 
 function renderQuotaGuard(stack) {
+  if (!deckFeature('quota_guard')) return '';
   const quota = stack.quotaSummary || {};
   const guard = stack.quotaGuard;
   const paused = guard?.paused ?? quota.pausedAccounts ?? 0;
@@ -971,14 +1038,14 @@ function renderQuotaGuard(stack) {
     : !known ? '暂时无法读取保护设置。'
     : guard.enabled ? '通用额度耗尽时暂停，确认额度恢复后自动启用。'
     : '额度用尽后仍可请求，可能消耗账号 credit。';
-  const count = paused ? `已自动暂停 ${fmtNumber(paused)} 个账号。${stopped ? '' : guard?.enabled === false ? '确认额度恢复后自动启用。' : scopedAdmin && known ? '暂停期间仅总管理员可手动启用。' : ''}` : '';
+  const count = paused ? `已自动暂停 ${fmtNumber(paused)} 个账号。${stopped || !known ? '' : '确认额度恢复后自动启用。'}${scopedAdmin && !stopped && known && guard.enabled ? '暂停期间仅总管理员可手动启用。' : ''}` : '';
   const editable = canSetQuotaGuard(stack);
   const id = escapeHtml(stack.id);
   const control = editable
     ? `<button type="button" class="guard-switch" role="switch" aria-checked="${guard.enabled}" aria-label="${escapeHtml(stack.name)} 额度保护" data-quota-guard="${id}">${state}<i aria-hidden="true"></i></button>`
     : `<span class="guard-state">${state}</span>`;
   return `<div class="quota-guard">
-    <div><strong>额度保护</strong><p>${note}${count}</p></div>${control}
+    <div><strong title="${escapeHtml(note)}">额度保护</strong>${guard?.enabled && !stopped && !count ? '' : `<p>${guard?.enabled && !stopped ? '' : note}${count}</p>`}</div>${control}
     ${editable && !guard.enabled && paused ? `<button class="btn btn-ghost btn-sm" type="button" data-guard-resume data-quota-guard="${id}">立即恢复已暂停账号</button>` : ''}
   </div>`;
 }
@@ -1033,6 +1100,50 @@ function openQuotaGuard(button) {
   };
 }
 
+// Keep independent account denominators for each subscription and window.
+function quotaPlanGroups(quota, windows) {
+  const groups = new Map();
+  const add = (code, label, count) => {
+    const key = code || label || 'unknown';
+    if (!groups.has(key)) groups.set(key, {label:label || code || '类型未知', count:null, rows:[]});
+    const group = groups.get(key);
+    if (Number.isInteger(count) && count > 0) group.count = count;
+    return group;
+  };
+  for (const plan of quota.plans || []) {
+    if (plan?.count > 0) add(plan.plan, plan.label, plan.count);
+  }
+  for (const item of windows) add(item.plan, item.planLabel, item.accountCount).rows.push(item);
+  return [...groups.values()].map(group => {
+    const count = group.count ? `<span>${fmtNumber(group.count)} 个账号</span>` : '';
+    const rows = group.rows.map(item => {
+      const sample = Number.isInteger(item.sampleCount) && item.sampleCount >= 0 ? item.sampleCount : null;
+      const remaining = Number.isFinite(item.remainingPct) && item.remainingPct >= 0 && item.remainingPct <= 100
+        && sample !== 0 && !(group.count && sample > group.count) ? item.remainingPct : null;
+      const tone = remaining == null ? 'neutral' : remaining <= 10 ? 'bad' : remaining <= 25 ? 'warn' : 'ok';
+      const adjusted = Number.isFinite(item.reportedRemainingPct) && remaining != null
+        && Math.abs(item.reportedRemainingPct - remaining) > 0.05;
+      const notes = [];
+      if (sample == null) notes.push('样本数待确认');
+      else if (!group.count) notes.push(`${fmtNumber(sample)} 个账号均值`);
+      else if (sample !== group.count) notes.push(sample < group.count
+        ? `仅覆盖 ${fmtNumber(sample)} / ${fmtNumber(group.count)} 个账号` : '样本数异常');
+      if (adjusted) notes.push(`上游报告剩余 ${fmtPercent(item.reportedRemainingPct)}，受限额度按 0 计入`);
+      const name = item.label || item.key || '额度窗口';
+      return `<div class="quota-bar-row ${tone}">
+        <div class="quota-bar-label">
+          <span><span class="visually-hidden">${escapeHtml(group.label)} · </span>${escapeHtml(name)}</span>
+          <b>${remaining == null ? '额度未知' : `<span class="visually-hidden">${adjusted ? '平均有效剩余' : '平均剩余'} </span>${fmtPercent(remaining)}`}</b>
+        </div>
+        <div class="quota-bar-track" aria-hidden="true" data-state="${remaining == null ? 'unknown' : 'known'}"><i style="width:${remaining || 0}%"></i></div>
+        ${notes.length ? `<div class="quota-bar-stats"><span>${escapeHtml(notes.join(' · '))}</span></div>` : ''}
+      </div>`;
+    }).join('');
+    return `<section class="quota-plan"><div class="quota-plan-head"><h4>${escapeHtml(group.label)}</h4>${count}</div>
+      ${rows || '<span class="quota-no-data">暂无有效额度数据</span>'}</section>`;
+  }).join('');
+}
+
 function renderQuotaSummary(stack) {
   if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable)
     return '<div class="quota-summary"><strong>Codex OAuth 额度</strong><p class="quota-status-line">未接入 Usage Keeper 或额度缓存不可读。</p></div>';
@@ -1041,7 +1152,7 @@ function renderQuotaSummary(stack) {
   const windows = (quota.windows || []).filter(item => showQuotaWindow(item));
   const refresh = quota.refresh || {};
   const freshness = quota.freshness || {};
-  const title = 'Codex OAuth 额度';
+  const title = windows.length ? '平均剩余额度' : 'Codex OAuth 额度';
   const plans = (quota.plans || []).map(item => `${item.label || item.plan || '未知套餐'} ${fmtNumber(item.count)}个`).join(' · ');
   const freshnessLabel = freshness.label || (refresh.refreshing ? '刷新中' : '状态未知');
   const updated = freshness.updatedAt ? `${fmtShortTs(freshness.updatedAt)} (${fmtAge(freshness.ageSec)})` : '未读取';
@@ -1056,7 +1167,8 @@ function renderQuotaSummary(stack) {
       ? `${fmtNumber(quota.cachedAccounts)} / ${fmtNumber(quota.codexAccounts)}` : '未确认'],
     ['缓存状态', freshnessLabel], ['缓存最早更新', updated], ['下次调度', nextRefresh],
   ];
-  if (deckOptions.standalone) facts.pop();
+  if (deckOptions.standalone || !deckFeature('quota_refresh')) facts.pop();
+  facts.push(['统计范围', '各套餐内的 Codex OAuth 账号，不含 API Key 供应商']);
   const quotaTitle = [
     '仅统计 Codex OAuth 账号额度；API Key 供应商不计入此处。数据来自 Usage Keeper quota cache。',
     `自动刷新间隔：${Math.round((refresh.intervalSec || 900) / 60)} 分钟。下次调度时间由 CPA Deck 根据刷新任务状态计算。`,
@@ -1069,15 +1181,24 @@ function renderQuotaSummary(stack) {
   const buttonText = refreshing ? '刷新中' : '刷新额度';
   const statusClass = freshness.ok ? 'ok' : 'warn';
   const capacity = quota.capacity || {};
-  const capacityText = capacity.available === true ? `预计可用 ${fmtNumber(capacity.readyAccounts)} / ${fmtNumber(capacity.totalAccounts)} 个账号 · 受限 ${fmtNumber(capacity.limitedAccounts)} · 过期 ${fmtNumber(capacity.staleAccounts)} · 未知 ${fmtNumber(capacity.unknownAccounts)}${capacity.nextResetAt ? ` · 下次额度重置 ${fmtShortTs(capacity.nextResetAt)}` : ''}` : '可用容量尚未确认';
-  const accountDetails = deckOptions.standalone ? '' : `<div class="quota-capacity ${capacity.available && capacity.readyAccounts > 0 ? 'ok' : 'warn'}"><strong>${escapeHtml(capacityText)}</strong></div>${renderQuotaGuard(stack)}${renderQuotaAccounts(stack, quota)}`;
+  const accountDetails = deckOptions.standalone ? '' : renderQuotaGuard(stack) + renderQuotaAccounts(stack, quota);
+  let summary = '缓存详情';
+  if (capacity.available) {
+    summary = `预计可用 ${fmtNumber(capacity.readyAccounts)} / ${fmtNumber(capacity.totalAccounts)} 个账号`;
+    facts.push(['受限', fmtNumber(capacity.limitedAccounts)], ['过期', fmtNumber(capacity.staleAccounts)],
+      ['未知', fmtNumber(capacity.unknownAccounts)]);
+    if (capacity.nextResetAt) facts.push(['下次额度重置', fmtShortTs(capacity.nextResetAt)]);
+  }
+  if (freshness.ok === false || (quota.codexAccounts > 0 && quota.cachedAccounts < quota.codexAccounts)) {
+    summary = (capacity.available ? summary + ' · ' : '') + `缓存 ${facts[2][1]} · ${freshnessLabel}`;
+  } else if (refreshing) summary += ' · 刷新中';
   const header = `<div class="quota-summary-head">
     <div class="quota-title-block">
       <strong>${title}</strong>
     </div>
-    <button ${deckOptions.standalone ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button>
+    <button ${deckOptions.standalone || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button>
   </div><details class="deck-notes quota-source" data-detail-id="source-${escapeHtml(stack.id)}">
-    <summary><span>${escapeHtml(facts[1][1])} · 缓存 ${escapeHtml(facts[2][1])} · ${escapeHtml(freshnessLabel)}</span>${controlIcon('chevron-down')}</summary>
+    <summary><span class="quota-capacity ${(capacity.available && !capacity.readyAccounts) || freshness.ok === false ? 'warn' : 'ok'}">${escapeHtml(summary)}</span>${controlIcon('chevron-down')}</summary>
     <dl class="quota-facts">${facts.map(([label,value]) =>
     `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl></details>`;
   if (!windows.length) {
@@ -1088,31 +1209,10 @@ function renderQuotaSummary(stack) {
       ${accountDetails}
     </div>`;
   }
-  return `<div class="quota-summary">
+  return `<div class="quota-summary has-plans">
     ${header}
 
-    <div class="quota-bars">
-      ${windows.map(item => {
-        const remaining = typeof item.remainingPct === 'number' && Number.isFinite(item.remainingPct)
-          && item.remainingPct >= 0 && item.remainingPct <= 100 ? item.remainingPct : null;
-        const tone = remaining == null ? 'neutral' : remaining <= 10 ? 'bad' : remaining <= 25 ? 'warn' : 'ok';
-
-        const adjusted = item.reportedRemainingPct != null && remaining != null && Math.abs(Number(item.reportedRemainingPct) - remaining) > 0.05;
-        const sample = Number.isInteger(item.sampleCount) ? item.sampleCount
-          : Number.isInteger(quota.cachedAccounts) ? quota.cachedAccounts : null;
-        return `<div class="quota-bar-row ${tone}">
-          <div class="quota-bar-label">
-            <span>${escapeHtml([item.planLabel, item.label || item.key || 'quota'].filter(Boolean).join(' · '))}</span>
-            <b>${remaining == null ? '额度未知' : `${adjusted ? '平均有效剩余' : '平均剩余'} ${fmtPercent(remaining)}`}</b>
-          </div>
-          <div class="quota-bar-track" data-state="${remaining == null ? 'unknown' : 'known'}"><i style="width:${remaining || 0}%"></i></div>
-          <div class="quota-bar-stats">
-            <span>${adjusted ? `上游报告剩余 ${fmtPercent(item.reportedRemainingPct)} · 受限额度按 0 计入` : ""}</span>
-            <span>${sample == null ? '样本数量未确认' : `${fmtNumber(sample)} 个账号均值`}</span>
-          </div>
-        </div>`;
-      }).join('')}
-    </div>
+    <div class="quota-bars">${quotaPlanGroups(quota, windows)}</div>
     ${lastResult ? `<p class="quota-status-line ${statusClass}">${escapeHtml(lastResult)}</p>` : ''}
     ${accountDetails}
   </div>`;
@@ -1222,7 +1322,7 @@ function renderKeyManager(stack, members = [], selection = {}) {
   const fields = !stack ? '' : `
       <form class="key-form" id="keyCreateForm">
         <label class="member-choice"><span>成员</span><select name="memberChoice" required>${memberChoiceOptions(members,selection.draft ? 'new' : selection.memberId)}</select></label>
-        <label><span>${deckOptions.standalone ? "简称（仅管理端）" : "简称（公开）"}</span><input name="alias" class="fullname-alias-input" autocomplete="off" maxlength="48" required /></label>
+        <label><span>${aliasLabel()}</span><input name="alias" class="fullname-alias-input" autocomplete="off" maxlength="48" required /></label>
         <label><span>姓名（仅管理端）</span><input name="fullname" autocomplete="off" maxlength="${deckOptions.standalone ? 48 : 160}" required /></label>
         <button class="btn btn-primary" type="submit">${controlContent('plus','生成 CPA Key')}</button>
       </form>`;
@@ -1263,7 +1363,7 @@ function validConcurrency(value) {
 }
 
 function canEditLimit(pool, record, concurrency = false) {
-  return (!deckOptions.standalone || deckPool(pool)?.limits === true)
+  return deckFeature('billing') && (!deckOptions.standalone || deckPool(pool)?.limits === true)
     && keyLimitsByPool.get(String(pool))?.data?.pluginHealth?.available === true
     && /^[a-f0-9]{64}$/i.test(record?.version || '')
     && (concurrency ? validConcurrency(record.concurrencyLimit)
@@ -1342,7 +1442,7 @@ function renderBudgetEditor(pool, keyId, message = '', tone = '', concurrency = 
   const policy = record?.policy || {};
   const editable = canEditLimit(pool, record);
   const canSetConcurrency = canEditLimit(pool, record, true);
-  const readOnly = deckOptions.standalone && !deckPool(pool)?.limits;
+  const readOnly = !deckFeature('billing') || (deckOptions.standalone && !deckPool(pool)?.limits);
   const pending = budgetOperations.find(item => item.payload.pool === String(pool) && item.payload.keyId === keyId);
   if (pending) concurrency = validConcurrency(pending.payload.policy.concurrency);
   const state = budgetStateLabels[record?.state] || '预算尚未确认';
@@ -1843,8 +1943,8 @@ function renderOverview(data) {
     const calls = stack.keyUsage?.usage24h?.requests;
     const accounts = stack.identitySummary?.codexEnabled ?? stack.quotaSummary?.codexAccounts;
     const label = stack.emptyPool && stack.ok ? '暂无上游' : stack.statusText || (stack.ok ? '运行正常' : '异常');
-    return `<button type="button" class="pool-tile" data-workspace-pool="${escapeHtml(stack.id)}">
-      <span class="tile-label"><span class="tile-name" title="${escapeHtml(stack.name)}">${escapeHtml(stack.name)}</span><small><i class="status-dot ${stack.ok ? 'ok' : 'bad'}"></i>${escapeHtml(label)}</small></span>
+    return `<button type="button" class="pool-tile" data-condition="${stack.ok ? 'ok' : 'bad'}" data-workspace-pool="${escapeHtml(stack.id)}">
+      <span class="tile-label"><span class="tile-name" title="${escapeHtml(stack.name)}">${escapeHtml(stack.name)}</span><small><i class="status-dot ${stack.ok ? 'ok' : 'bad'}"></i><span>${escapeHtml(label)}</span></small></span>
       <span class="tile-value">${fmtNumber(calls)}<small>近 24h 请求</small></span>
       <span class="pool-count">${accounts == null ? '' : fmtNumber(accounts) + ' 个账号 · '}${fmtNumber(stack.apiKeyCount)} 个 Key</span>
     </button>`;
@@ -1892,7 +1992,7 @@ function renderHealth(stack) {
     const limit = price.protected ? '已限制调用' : '保护状态待核对';
     metric('billing-refresh', 'Billing 价格', price.ok && models.length ? pending : status,
       models.length ? (price.ok ? limit : pending + ' · ' + limit) : stamp,
-      !price.ok || (models.length && !price.protected) ? 'bad' : '');
+      !price.ok || (models.length && !price.protected) ? 'bad' : models.length ? 'warn' : '');
     notes.push(`<div><b>Billing 价格 · ${escapeHtml(status)} · ${escapeHtml(stamp)}</b>${models.length ?
       '<ul>' + models.map(name => '<li>' + escapeHtml(name) + '</li>').join('') + '</ul>' : ''}</div>`);
   }
@@ -1919,7 +2019,7 @@ function renderPoolOperations(stacks) {
       let label = stackActionLabel(action);
       return actionButton(key, label, true);
     }).join('');
-    const serviceActions = scopedAdmin ? '' : `<details class="service-details" data-detail-id="service-${escapeHtml(stack.id)}"><summary>${deckOptions.standalone ? '服务检查' : '服务检查与操作'}${controlIcon('chevron-down')}</summary>
+    const serviceActions = scopedAdmin ? '' : `<details class="service-details" data-detail-id="service-${escapeHtml(stack.id)}"><summary>${!actionHtml ? '服务检查' : '服务检查与操作'}${controlIcon('chevron-down')}</summary>
           <div class="stack-meta"><span>${escapeHtml(stack.name)}</span><span>${escapeHtml(stack.publicSlug || poolSlugById[String(stack.id)] || '')}</span></div>
           <ul class="map-checks">${(stack.checks || []).map(check => `<li><span class="map-check-state ${check.ok === true ? 'ok' : check.ok === false ? 'bad' : 'neutral'}">${check.ok === true ? '通过' : check.ok === false ? '未通过' : '待确认'}</span><div><strong>${escapeHtml(check.label || '本池检查')}</strong><p>${escapeHtml(check.detail || '未提供明细')}</p></div></li>`).join('')}</ul>
           <div class="stack-actions">${actionHtml}</div>
@@ -1927,7 +2027,7 @@ function renderPoolOperations(stacks) {
 
     return `<article class="operation-stack-row ${stack.ok ? '' : 'is-bad'}" id="operations-pool-${encodeURIComponent(stack.id)}" data-operations-pool="${escapeHtml(stack.id)}">
       <div class="operation-stack-main">
-        ${deckOptions.standalone ? "" : renderCompatibility(stack)}
+        ${deckOptions.standalone || !deckFeature('diagnostics') ? "" : renderCompatibility(stack)}
         ${serviceActions}
       </div>
     </article>`;
@@ -1950,7 +2050,7 @@ function renderDeckUsage(stack) {
     (u.usage72h?.money?.complete === false ? '<small>* 存在缺价或异常记录</small>' : '');
 }
 function renderStacks(stacks) {
-  const markup = stacks.map(stack => {
+  const render = stack => {
     if (stack.unavailable) return `<article class="stack-row is-bad" id="pool-${encodeURIComponent(stack.id)}">
       <div class="stack-main"><div class="stack-heading"><h3>${escapeHtml(stack.name)}</h3>
         <div class="stack-status bad">状态暂不可用</div></div>
@@ -1968,8 +2068,8 @@ function renderStacks(stacks) {
         <div data-pool-content="usage">${renderKeyUsage(stack)}</div>
       </div>
     </article>`;
-  }).join('');
-  renderStackMarkup(els.stackList, markup || '<div class="empty">号池数据尚未读取。</div>');
+  };
+  renderStackMarkup(els.stackList, stacks.map(stack => ({id:'pool-' + encodeURIComponent(stack.id), markup:render(stack)})));
   renderPoolOperations(stacks);
 }
 
@@ -2144,14 +2244,14 @@ async function readStatus(force = false) {
     const focusedPeriod = focused.dataset?.usagePeriod;
     lastPayload = data;
     workspaceSelectPool(workspacePool);
-    actionMap = new Map((scopedAdmin ? [] : data.actions || []).map(action => [action.key, action]));
-    if (!scopedAdmin && !deckOptions.standalone) renderHost(data);
+    actionMap = new Map((scopedAdmin || !deckFeature("actions") ? [] : data.actions || []).map(action => [action.key, action]));
+    if (!scopedAdmin && deckHost()) renderHost(data);
     renderOverview(data);
     renderStacks(data.cliproxyStacks || []);
     renderOperations(data.operations || operationsPayload);
     if (!data.operations) void loadOperations();
     renderAlerts(data.alerts || []);
-    if (!scopedAdmin && !deckOptions.standalone) {
+    if (!scopedAdmin && deckHost()) {
       renderResources(data);
     }
     applyUsagePeriods();
@@ -2227,7 +2327,7 @@ async function reloadAfterMutation() {
 }
 
 function quotaRefreshable(quota) {
-  return quota.refresh?.enabled !== false && quota.sourceAvailable !== false && Number(quota.codexAccounts) > 0;
+  return deckFeature('quota_refresh') && quota.refresh?.enabled !== false && quota.sourceAvailable !== false && Number(quota.codexAccounts) > 0;
 }
 
 async function triggerQuotaRefresh(pool, button) {
@@ -2406,7 +2506,10 @@ document.addEventListener('keydown', event => {
 });
 
 function refreshVisibleView() {
-  if (document.hidden) clearTimeout(operationsTimer);
+  if (document.hidden) {
+    clearTimeout(operationsTimer);
+    stopViewAnimation();
+  }
   else if (window.isAdminView()) void verifyManagementAccess();
   else void load();
 }
