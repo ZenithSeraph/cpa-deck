@@ -67,6 +67,23 @@ def money(value):
     return float(num)
 
 
+def valid_budget_amount(value):
+    return (
+        type(value) in (str, int, float)
+        and re.fullmatch(r"(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,2})?", str(value)) is not None
+        and 0 < Decimal(str(value)) <= 1_000_000
+    )
+
+
+def plan_binding(record, plans):
+    """Ignore changing balances, but check the assigned limits and window anchors."""
+    bound = record.get("plan_id") or ""
+    plan = plans.get(bound) or {}
+    fields = ("id", "period_seconds", "amount", "cycle_anchor_at", "request_limit", "token_limit")
+    windows = [[w.get(k) for k in fields] for w in plan.get("windows") or []]
+    return version([bound, plan.get("currency"), plan.get("shared_quota", False), windows])
+
+
 def cycle_time(value):
     if value in (None, ""):
         return None
@@ -92,6 +109,7 @@ def budget(pool, key, records, plans):
         "amount": None,
         "period": None,
         "used": None,
+        "binding": plan_binding(record, plans),
         "version": version([pool.id, sid, concurrency, bound, plan, owners]),
         "managed": False,
     }
@@ -110,6 +128,7 @@ def budget(pool, key, records, plans):
         if (
             win.get("period_seconds") not in PERIODS
             or not win.get("id")
+            or not valid_budget_amount(win.get("amount"))
             or win.get("token_limit", 0) != 0
             or win.get("request_limit", 0) != 0
         ):
@@ -211,8 +230,19 @@ class Native:
             if action == "revoke" and len(keys) <= 1:
                 raise Problem("last-key")
             policy = None
+            preserved = {}
             if action in ("create", "revoke") and self.pool.billing_write:
-                self.policies()
+                records, plans = self.policies()
+                for existing in keys:
+                    sid = scope(existing)
+                    row = records.get(sid)
+                    if (
+                        existing != key
+                        and row
+                        and not row.get("deleted_at")
+                        and row.get("in_config") is not False
+                    ):
+                        preserved[sid] = (row.get("concurrency_limit", 0), plan_binding(row, plans))
             if action in ("budget", "concurrency"):
                 policy = self.policy_edit(key, cmd)
                 expect(self.keys(), (keys, tag))
@@ -227,7 +257,7 @@ class Native:
                     after, after_tag = self.keys()
                     check(after == updated and after_tag and after_tag != tag)
                     if self.pool.billing_write:
-                        self.sync(after, after_tag)
+                        self.sync(after, after_tag, preserved)
                 elif policy:
                     path, method, body, verify = policy
                     self.call(BILLING + path, method, body)
@@ -243,17 +273,20 @@ class Native:
                 raise Problem("pending") from None
             return {"key": key, "kid": kid} if action == "create" else {"kid": kid}
 
-    def sync(self, keys, tag):
+    def sync(self, keys, tag, preserved):
         check(self.pool.billing_write and keys and tag)
         check(self.keys() == (keys, tag))
         self.call(BILLING + "/keys/sync", "POST", {"keys": keys, "allow_empty": False})
-        records, _ = self.policies()
+        records, plans = self.policies()
         live = {
             sid
             for sid, row in records.items()
             if not row.get("deleted_at") and row.get("in_config") is not False
         }
         check(live == set(map(scope, keys)) and self.keys() == (keys, tag))
+        for sid, previous in preserved.items():
+            row = records[sid]
+            check(previous == (row.get("concurrency_limit", 0), plan_binding(row, plans)))
 
     def policy_edit(self, key, cmd):
         records, plans = self.policies()
@@ -269,7 +302,7 @@ class Native:
             check(type(value) is int and 0 <= value <= 10000)
 
             def verify(row, _):
-                check(row and row["concurrency"] == value and row["amount"] == current["amount"])
+                check(row and row["concurrency"] == value and row["binding"] == current["binding"])
 
             return "/keys/concurrency", "POST", {"scope": sid, "concurrency_limit": value}, verify
 
@@ -289,7 +322,7 @@ class Native:
             check(cmd["period"] is None and current["amount"] is not None)
             amount = period = None
             return "/keys/unbind", "POST", {"scope": sid}, verify_budget
-        check(type(cmd["amount"]) is str and re.fullmatch(r"\d{1,8}(?:\.\d{1,4})?", cmd["amount"]))
+        check(type(cmd["amount"]) is str and valid_budget_amount(cmd["amount"]))
         amount, period = money(cmd["amount"]), cmd["period"]
         check(amount > 0 and type(period) is int and period in PERIODS)
         window = {"name": "USD", "amount": amount, "period_seconds": period}

@@ -27,7 +27,7 @@
 | `api_url` | 选填，提供给新 Key 持有人的 HTTPS Base URL。路径必须以 `/v1` 结尾，不带用户信息、查询参数或片段 |
 | `keys_write` | 默认 false。启用后授权人员可以创建和撤销原生 CPA Key。成员简称和姓名只在 Deck 管理端保存，编辑资料不需要此项 |
 | `billing` | 默认 false。开启后读取本池 Billing 插件中的预算和并发配置 |
-| `billing_write` | 默认 false，依赖 `billing`。允许修改可管理的美元预算、各 Key 的并发，以及在 Key 变动时同步当前非空集合 |
+| `billing_write` | 默认 false，依赖 `billing`。单 Key 预算为 0.01 至 1,000,000 美元，最多两位小数。并发为 0 至 10000 的整数。Key 变动时同步当前非空集合并复核保留项的原有策略 |
 | `billing_namespace` | 迁移时可指定既有预算命名空间，例 `"8317"`。默认按 `id`。只识别对应的独占计划，不重命名或接管其他计划 |
 | `ledger` | 可选，Billing SQLite 账本的只读路径。用量统计独立于插件写开关 |
 | `history_start`、`retention_days` | 一起指定，需要 `ledger`。前者为带时区的 RFC 3339 起始时间，后者为 1–3650 天。仅描述可用覆盖范围，不会删除数据。未配置时窗口覆盖标为未确认 |

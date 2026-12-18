@@ -193,6 +193,16 @@ class BillingTests(TestCase):
                 dict(concurrency=-1),
                 dict(concurrency=10001),
                 dict(enabled=True, amount="0", period="daily"),
+                dict(enabled=True, amount=True, period="daily"),
+                dict(enabled=True, amount=False, period="daily"),
+                dict(enabled=True, amount=1, period="daily"),
+                dict(enabled=True, amount="0.001", period="daily"),
+                dict(enabled=True, amount="1e2", period="daily"),
+                dict(enabled=True, amount="-0.01", period="daily"),
+                dict(enabled=True, amount="Infinity", period="daily"),
+                dict(enabled=True, amount="1000000.01", period="daily"),
+                dict(enabled=True, amount="1000001", period="daily"),
+                dict(enabled=True, amount="１.００", period="daily"),
                 dict(enabled=True, amount="nan", period="weekly"),
                 dict(enabled=True, amount="9", period="hourly"),
                 dict(concurrency=4, amount="500"),
@@ -203,3 +213,50 @@ class BillingTests(TestCase):
             s.cpa.active[scope(s.cpa.keys[0])]["concurrency_limit"] = 6
             self.assertEqual(s.request("/ops-api/keys/limits", body=old).status_code, 409)
             self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
+
+    def test_existing_limits_survive_key_sync(self):
+        with site() as s:
+            original = s.cpa.keys[0]
+            kid = key_id(original)
+            sid = scope(original)
+            for value in ["0.01", "1000000.00"]:
+                s.data(
+                    "/ops-api/keys/limits",
+                    body=s.policy(kid, enabled=True, amount=value, period="daily"),
+                )
+            s.data("/ops-api/keys/limits", body=s.policy(kid, concurrency=4))
+            before = s.cpa.active[sid].copy()
+            issued = s.data("/ops-api/keys/create", body=s.create())
+            self.assertEqual(s.cpa.active[sid], before)
+            s.data(
+                "/ops-api/keys/delete",
+                body=dict(
+                    keyId=issued["keyId"],
+                    pool=s.a.number,
+                    requestId=rid(),
+                    configVersion=s.directory()["configVersion"],
+                ),
+            )
+            self.assertEqual(s.cpa.active[sid], before)
+            plan = s.cpa.plans[before["plan_id"]]
+            plan["windows"][0]["amount"] = 0.001
+            row = s.data("/ops-api/keys/limits?pool=" + s.a.number)["keys"][0]
+            self.assertEqual(row["state"], "unmanaged")
+            self.assertEqual(row["concurrencyLimit"], 4)
+
+    def test_policy_loss_blocks_confirmation(self):
+        with site() as s:
+            sid = scope(s.cpa.keys[0])
+            s.cpa.active[sid]["plan_id"] = "external"
+            sync = s.cpa.sync
+
+            def drops_binding(keys):
+                sync(keys)
+                s.cpa.active[sid].pop("plan_id")
+
+            s.cpa.sync = drops_binding
+            body = s.create()
+            result = s.request("/ops-api/keys/create", body=body)
+            self.assertEqual(result.json()["code"], "pending")
+            self.assertNotIn("apiKey", result.json())
+            self.assertEqual(s.state.pending(s.a.id), body["requestId"])
