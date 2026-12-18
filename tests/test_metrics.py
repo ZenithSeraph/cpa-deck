@@ -1,0 +1,293 @@
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timezone
+from email.message import Message
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from cpa_deck.config import Pool
+from cpa_deck.ledger import _epoch_ns
+from cpa_deck.metrics import Keeper, ledger, management_usage, publication, quotas
+from cpa_deck.native import scope, key_id
+from cpa_deck.state import Problem
+
+
+NOW = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
+STAMP = int(NOW.timestamp())
+HOUR = 3600 * 10**9
+
+
+class LedgerTests(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "ledger.db"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.db.execute("""CREATE TABLE request_events(
+          at INTEGER, scope TEXT, billing_model TEXT, upstream_model TEXT, failed INTEGER,
+          total_cost REAL, currency TEXT, accounting_quality TEXT, price_source TEXT,
+          uncached_input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+          billed_output_tokens INTEGER)""")
+        self.pool = Pool(
+            "spruce",
+            "private-pool",
+            8317,
+            "",
+            ledger=self.path,
+            public_slug="demo",
+            public_name="Demo",
+            public_models=("example-lite",),
+            public_ranking=True,
+            history_start="2026-02-28T12:00:00Z",
+            retention_days=7,
+        )
+
+    def add(
+        self,
+        key,
+        ago,
+        amount=1,
+        model="example-lite",
+        fail=0,
+        tokens=10,
+        quality="complete",
+        currency="USD",
+        price="custom",
+    ):
+        self.db.execute(
+            "INSERT INTO request_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                _epoch_ns(NOW) - ago,
+                scope(key),
+                model,
+                "private-fallback",
+                fail,
+                amount,
+                currency,
+                quality,
+                price,
+                tokens,
+                0,
+                0,
+                0,
+            ),
+        )
+        self.db.commit()
+
+    def read(self, *keys):
+        return ledger(self.pool, keys, NOW)
+
+    def test_exact_windows_and_coverage(self):
+        for ago in (0, 1, 24 * HOUR, 24 * HOUR + 1, 72 * HOUR, 72 * HOUR + 1, -1):
+            self.add("key", ago, 0.1, fail=int(ago == 1))
+        raw = self.path.read_bytes()
+        stats = self.read("key")
+        self.assertTrue(stats["available"])
+        self.assertEqual(raw, self.path.read_bytes())
+        result = management_usage(stats, {})
+        self.assertTrue(result["billingCoverage"]["fullWindow24h"])
+        self.assertFalse(result["billingCoverage"]["fullWindow72h"])
+        for h, count in ((24, 2), (72, 4)):
+            window = result[f"usage{h}h"]
+            self.assertEqual(window["requests"], count)
+            self.assertEqual(window["failures"], 1)
+            self.assertEqual(window["totalTokens"], count * 10)
+            self.assertEqual(window["money"]["amountUsd"], count * 0.1)
+            self.assertTrue(window["money"]["complete"])
+
+    def test_partial_missing_and_zero_amounts(self):
+        self.add("missing", 1, 5, currency="EUR")
+        self.add("missing", 25 * HOUR, 2, model="private-model")
+        self.add("zero", 2, 0, tokens=0, quality="")
+        self.add("multiplier", 3, 4, price="builtin:x2.5")
+        data = self.read("missing", "zero", "multiplier")
+        sm = data["stats"][key_id("missing")]
+        self.assertIsNone(sm["money_24h"]["amountUsd"])
+        self.assertEqual(sm["money_72h"]["amountUsd"], 2)
+        self.assertFalse(sm["money_72h"]["complete"])
+        self.assertTrue(data["stats"][key_id("zero")]["money_24h"]["complete"])
+        self.assertTrue(data["stats"][key_id("multiplier")]["money_24h"]["complete"])
+        total = management_usage(data, {})["usage24h"]
+        self.assertEqual(total["money"]["unpricedRequests"], 1)
+        self.assertEqual(total["money"]["amountUsd"], 4)
+
+    def test_invalid_schema_or_record_is_not_a_zero(self):
+        self.add("key", 1, tokens=-2)
+        self.assertFalse(self.read("key")["available"])
+        self.db.execute("DROP TABLE request_events")
+        self.assertEqual(self.read()["diagnostics"]["reason"], "schema-unavailable")
+        missing = self.path.with_name("missing.db")
+        self.assertFalse(ledger(replace(self.pool, ledger=missing), [], NOW)["available"])
+        self.assertFalse(missing.exists())
+
+    def test_public_consent_and_independent_samples(self):
+        people = {}
+        for key, person, hours in (
+            ("one", "one", 1),
+            ("copy", "one", 2),
+            ("two", "two", 3),
+            ("old", "three", 40),
+        ):
+            self.add(key, hours * HOUR)
+            people[key_id(key)] = {
+                "memberId": person,
+                "alias": "private-alias",
+                "fullname": "private-fullname",
+            }
+        self.add("deleted", 1, model="private-model")
+        data = self.read("one", "copy", "two", "old")
+
+        def publish(pool=self.pool):
+            return publication(pool, data, {}, STAMP, people)["stacks"][0]
+
+        stack = publish()
+        self.assertEqual(stack["usageSummary"]["usage24h"]["requests"], 4)
+        self.assertEqual(stack["usageSummary"]["usage72h"]["requests"], 5)
+        self.assertEqual(len(stack["modelUsage"]), 1)
+        for group in (stack, stack["modelUsage"][0]):
+            self.assertEqual(group["keyUsage24h"], [])
+            ranks = group["keyUsage72h"]
+            self.assertEqual(len(ranks), 3)
+            self.assertEqual(ranks[0]["usage72h"]["requests"], 2)
+            self.assertEqual(ranks[0]["label"], "#01")
+            self.assertTrue(all(set(row) == {"label", "usage72h"} for row in ranks))
+        raw = json.dumps(stack)
+        for token in ("private-", "8317", "memberId", "keyId", "scope", scope("deleted"), *people):
+            self.assertNotIn(token, raw)
+        disabled = publish(replace(self.pool, public_ranking=False, public_models=()))
+        self.assertFalse(disabled["keyUsage72h"])
+        self.assertFalse(disabled["modelUsage"])
+        self.assertEqual(
+            publication(self.pool, data, {}, STAMP, {})["stacks"][0]["keyUsage72h"], []
+        )
+
+    def test_large_ledger_stays_bounded(self):
+        self.add("key", 1, amount=2)
+        for _ in range(15):
+            self.db.execute("INSERT INTO request_events SELECT * FROM request_events")
+        self.db.commit()
+        result = self.read("key")
+        self.assertTrue(result["available"])
+        self.assertEqual(result["stats"][key_id("key")]["requests_24h"], 32768)
+        with patch("cpa_deck.ledger.QUERY_BUDGET_SECONDS", 0):
+            self.assertFalse(self.read("key")["available"])
+
+
+def item(name, plan="pro-10x", stamp=STAMP, used=50):
+    return dict(
+        auth_index=name,
+        refreshed_at=stamp,
+        quota=dict(
+            subscription=dict(plan=plan),
+            quota=[
+                dict(windowSeconds=604800, usedPercent=used),
+                dict(windowSeconds=18000, usedPercent=60, resetAt=STAMP + 20),
+            ],
+        ),
+    )
+
+
+class QuotaTests(TestCase):
+    def test_plan_allowlist_missing_stale_and_invalid_samples(self):
+        for code in ["pro-5x", "pro-10x", "pro-20x", "pro-50x", "pro-100", "pro-200", "pro-500"]:
+            q = quotas({"x"}, [item("x", code)], STAMP)
+            self.assertNotEqual(q["plans"][0]["label"], "其他")
+            self.assertEqual([w["windowSeconds"] for w in q["windows"]], [604800])
+        for code in ["pro", "Pro 200", "business-premium", "business_premium"]:
+            windows = quotas({"x"}, [item("x", code)], STAMP)["windows"]
+            self.assertEqual([w["windowSeconds"] for w in windows], [604800])
+        for code in ["plus", "business-standard"]:
+            windows = quotas({"x"}, [item("x", code)], STAMP)["windows"]
+            self.assertEqual([w["windowSeconds"] for w in windows], [18000, 604800])
+        entries = [
+            item("a", "plus"),
+            item("a", "plus"),
+            item("b", stamp=STAMP - 3601),
+            item("c", stamp=STAMP + 5),
+            item("ignored"),
+            item("d", "plus", used=float("nan")),
+        ]
+        q = quotas(set("abcd"), entries, STAMP)
+        self.assertEqual(q["cachedAccounts"], 2)
+        self.assertFalse(q["freshness"]["ok"])
+        self.assertEqual([w["sampleCount"] for w in q["windows"]], [2, 1])
+
+    def test_stale_pro_short_window_and_separate_limits_do_not_inflate_coverage(self):
+        entry = item("a", "pro")
+        entry["quota"]["quota"][0]["key"] = "example-model.weekly"
+        summary = quotas({"a"}, [entry], STAMP)
+        self.assertEqual(summary["windows"], [])
+        self.assertEqual(summary["cachedAccounts"], 0)
+        self.assertFalse(summary["freshness"]["ok"])
+
+    def test_public_weekly_quota_needs_consent_and_three_accounts(self):
+        p = Pool("spruce", "Spruce", 8317, "", public_slug="demo", public_name="Demo")
+        entries = [item("a", used=20), item("b", used=30), item("c", used=40)]
+        for allowed, n, visible in [(False, 3, False), (True, 2, False), (True, 3, True)]:
+            q = quotas(set("abc"), entries[:n], STAMP)
+            stack = publication(
+                replace(p, public_quota=allowed), {"available": False}, q, STAMP, {}
+            )["stacks"][0]
+            self.assertEqual(stack["weeklyQuota"]["available"], visible)
+            if visible:
+                groups = stack["weeklyQuota"]["groups"]
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(groups[0]["remainingPct"], 70)
+                self.assertNotIn("auth_index", json.dumps(stack))
+
+    def test_keeper_only_reads_cache_and_logs_out(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "keeper.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute(
+                    "CREATE TABLE usage_identities(identity,type,auth_type_name,disabled,is_deleted)"
+                )
+                db.executemany(
+                    "INSERT INTO usage_identities VALUES(?,?,?,?,?)",
+                    [
+                        ("a", "codex", "oauth", 0, 0),
+                        ("b", "codex", "oauth", 1, 0),
+                        ("c", "codex", "oauth", 0, 1),
+                        ("d", "other", "oauth", 0, 0),
+                        ("e", "codex", "api-key", 0, 0),
+                    ],
+                )
+                db.commit()
+            pool = Pool(
+                "spruce",
+                "Spruce",
+                8317,
+                "",
+                keeper_port=8080,
+                keeper_secret="synthetic",
+                keeper_db=path,
+            )
+            headers = Message()
+            headers.add_header("Set-Cookie", "cache_session=synthetic; Path=/; HttpOnly")
+            for error in (None, Problem("limited"), Problem("upstream-auth")):
+                replies = [({}, headers), error or ({"items": [item("a")]}, {}), ({}, {})]
+                with patch("cpa_deck.metrics.exchange", side_effect=replies) as exchange:
+                    keeper = Keeper(pool)
+                    value = keeper.get(STAMP)
+                    self.assertEqual(value["sourceAvailable"], error is None)
+                    self.assertEqual(
+                        [c.args[1] for c in exchange.call_args_list],
+                        ["/api/v1/auth/login", "/api/v1/quota/cache", "/api/v1/auth/logout"],
+                    )
+                    for call in exchange.call_args_list:
+                        self.assertEqual(call.args[2]["X-CPA-Usage-Keeper-Request"], "fetch")
+                    self.assertEqual(exchange.call_args_list[1].args[4], {"auth_indexes": ["a"]})
+                    self.assertEqual(
+                        exchange.call_args_list[2].args[2]["Cookie"], "cache_session=synthetic"
+                    )
+                    if error:
+                        keeper.get(STAMP)
+                        self.assertEqual(exchange.call_count, 3)
+                        self.assertEqual(
+                            keeper.retry == float("inf"), error.code == "upstream-auth"
+                        )

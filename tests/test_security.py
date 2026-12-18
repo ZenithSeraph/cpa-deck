@@ -1,0 +1,307 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import sqlite3
+import time
+import unittest
+from unittest.mock import patch
+
+from cpa_deck.auth import Access, parse
+from cpa_deck.demo import demo
+from cpa_deck.state import State
+from .support import site, OWNER, MEMBER, PUBLIC, BILLING_LINK, Issuer, local_server, rid
+import httpx
+
+
+class IdentityTests(unittest.TestCase):
+    def test_valid_signature_required_everywhere(self):
+        with site() as s:
+            for route in (
+                "/",
+                "/ops/",
+                "/ops-access",
+                "/ops/app.js",
+                "/ops/pools/",
+                "/ops/pools/spruce/",
+                "/ops-api/status",
+                "/ops-api/keys",
+                "/ops-pool-api/spruce/status",
+                "/ops-api/admins",
+                "/ops-api/pools",
+            ):
+                invalid = s.request(
+                    route,
+                    None,
+                    headers={
+                        "Cf-Access-Authenticated-User-Email": OWNER,
+                        "X-Forwarded-User": OWNER,
+                        "Authorization": "Bearer " + s.cpa.secret,
+                        "Cookie": "CF_Authorization=" + s.issuer.assertion(),
+                    },
+                )
+                self.assertEqual(invalid.status_code, 401, route)
+            self.assertEqual(s.fetch.call_count, 0)
+            self.assertEqual(s.cpa.trace, [])
+            data = s.request("/ops/")
+            self.assertEqual(data.status_code, 200)
+            self.assertIn("frame-ancestors 'none'", data.headers["content-security-policy"])
+            self.assertIn("no-store", data.headers["cache-control"])
+            self.assertEqual(s.request("/ops-access", "missing@example.com").status_code, 403)
+
+    def test_claims_and_key_binding(self):
+        with site() as s:
+            now = int(time.time())
+            for delta in [
+                dict(iss="https://unrelated.example.com"),
+                dict(aud=["other"]),
+                dict(aud=None),
+                dict(nbf=now + 400),
+                dict(exp=now - 2),
+                dict(iat=now + 25),
+                dict(iat=True),
+                dict(nbf=None),
+                dict(sub=""),
+                dict(type="org"),
+                dict(email=None),
+                dict(type=None),
+                dict(common_name="machine"),
+                dict(headers={"jku": "https://example.com/"}),
+            ]:
+                token = s.issuer.assertion(**delta)
+                self.assertEqual(
+                    s.request(
+                        "/ops-access", None, headers={"Cf-Access-Jwt-Assertion": token}
+                    ).status_code,
+                    401,
+                    delta.keys(),
+                )
+            for bad in [Issuer(s.cfg).assertion(), "eyJhbGciOiJub25lIn0.e30.", ".", "a.b.c"]:
+                self.assertEqual(
+                    s.request(
+                        "/ops-access", None, headers={"Cf-Access-Jwt-Assertion": bad}
+                    ).status_code,
+                    401,
+                )
+            self.assertEqual(s.request("/ops-access").status_code, 200)
+            self.assertEqual(s.fetch.call_count, 1)
+            with self.assertRaises(ValueError):
+                parse(b'{"alg":"none","alg":"RS256"}')
+
+    def test_duplicate_headers_and_keys(self):
+        with site() as s:
+            assertion = s.issuer.assertion()
+            r = s.client.get(
+                "/ops-access",
+                headers=[
+                    ("Host", s.cfg.admin_host),
+                    ("Cf-Access-Jwt-Assertion", assertion),
+                    ("cf-access-jwt-assertion", assertion),
+                ],
+            )
+            self.assertNotEqual(r.status_code, 200)
+            s.fetch.return_value = [s.issuer.jwk, s.issuer.jwk]
+            self.assertEqual(s.request("/ops-access").status_code, 401)
+
+    def test_key_rotation_outage_and_throttling(self):
+        with site() as s:
+            validator = Access(s.cfg)
+            self.assertEqual(validator.verify(s.issuer.assertion()), OWNER)
+            replacement = Issuer(s.cfg)
+            replacement.jwk["kid"] = "next"
+            s.fetch.return_value = [replacement.jwk]
+            with self.assertRaises(ValueError):
+                validator.verify(replacement.assertion())
+            self.assertEqual(s.fetch.call_count, 1)
+            validator.refresh_after = 0
+            self.assertEqual(validator.verify(replacement.assertion()), OWNER)
+            validator.expires = validator.refresh_after = 0
+            s.fetch.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                validator.verify(replacement.assertion())
+
+    def test_no_cross_host_confusion(self):
+        with site() as s:
+            for path in [
+                "/ops/",
+                "/ops-access",
+                "/ops-api/status",
+                "/ops-api/admins",
+                "/ops/pools/",
+            ]:
+                self.assertEqual(
+                    s.request(
+                        path, headers={"Host": PUBLIC, "X-Forwarded-Host": s.cfg.admin_host}
+                    ).status_code,
+                    404,
+                )
+            self.assertEqual(
+                s.request("/ops/", headers={"Host": "unknown.example.com"}).status_code, 421
+            )
+            self.assertEqual(s.request("/ops/", body={}, headers={"Host": PUBLIC}).status_code, 405)
+            self.assertEqual(
+                s.request("/ops-public-api/spruce/status", headers={"Host": PUBLIC}).status_code,
+                404,
+            )
+            self.assertFalse(s.fetch.called)
+            self.assertFalse(s.cpa.trace)
+
+    def test_origin_content_size_and_scope(self):
+        with site() as s:
+            for headers in [
+                {"Origin": "null"},
+                {"Origin": "https://usage.example.com"},
+                {"Origin": "https://deck.example.com:443"},
+                {"X-Deck-Request": ""},
+                {"Sec-Fetch-Site": "cross-site"},
+                {"Content-Type": "text/plain"},
+            ]:
+                self.assertIn(
+                    s.request("/ops-api/admins", body={}, headers=headers).status_code, (403, 415)
+                )
+            self.assertEqual(s.request("/ops-api/admins", body={"a": "a" * 17000}).status_code, 413)
+            for path in [
+                "/ops-api/keys?pool=1&pool=2",
+                "/ops-api/status?pool=x",
+                "/ops-api//status",
+                "/ops-api/%73tatus",
+                "/v8/management/config",
+                "/ops-pool-api/ocean/keeper-native/",
+                "/pool-native/spruce/management.html",
+                "/ops-api/status.json",
+            ]:
+                self.assertIn(s.request(path).status_code, (400, 403, 404))
+            self.assertEqual(s.request("/ops-api/keys", body={}, method="PUT").status_code, 405)
+            self.assertFalse(s.cpa.trace)
+
+
+class ScopeTests(unittest.TestCase):
+    def test_multi_pool_visibility_and_instant_revocation(self):
+        with site() as s:
+            s.grant()
+            access = s.data("/ops-access", MEMBER)
+            self.assertEqual([p["slug"] for p in access["pools"]], ["spruce"])
+            self.assertEqual(access["pools"][0]["links"]["Billing"], BILLING_LINK)
+            self.assertNotIn("metrics.example.com", json.dumps(access))
+            scoped = s.data("/ops-pool-api/spruce/status", MEMBER)
+            self.assertEqual(scoped["role"], "pool-admin")
+            self.assertNotIn(s.cpa.secret, json.dumps(scoped))
+            for path in [
+                "/ops-api/status",
+                "/ops-api/pools",
+                "/ops-api/admins",
+                "/ops-api/operations",
+                "/ops/pools/ocean/",
+                "/ops-pool-api/ocean/status",
+                "/ops-pool-api/spruce/keys?pool=" + s.b.number,
+            ]:
+                self.assertEqual(s.request(path, MEMBER).status_code, 403, path)
+            self.assertEqual(
+                s.request(
+                    "/ops-pool-api/spruce/keys/create", MEMBER, body=dict(pool=s.b.number)
+                ).status_code,
+                403,
+            )
+            self.assertEqual(s.request("/ops-api/admins", MEMBER, body={}).status_code, 403)
+            self.assertFalse(s.other.trace)
+            s.grant([s.a.number, s.b.number])
+            self.assertEqual(len(s.data("/ops-access", MEMBER)["pools"]), 2)
+            token = s.issuer.assertion(MEMBER)
+            s.data(
+                "/ops-api/admins",
+                body=dict(
+                    action="Remove", email=MEMBER, version=s.data("/ops-api/admins")["version"]
+                ),
+            )
+            self.assertEqual(
+                s.request(
+                    "/ops-access", None, headers={"Cf-Access-Jwt-Assertion": token}
+                ).status_code,
+                403,
+            )
+
+    def test_owner_and_registry(self):
+        with site() as s:
+            s.grant()
+            old = s.data("/ops-api/admins")["version"]
+            self.assertEqual(
+                s.request(
+                    "/ops-api/admins", body=dict(action="Remove", email=OWNER, version=old)
+                ).status_code,
+                400,
+            )
+            cmd = dict(action="disable", slug="spruce", version=old, phase="preview")
+            s.data("/ops-api/pools", body=cmd)
+            self.assertTrue(s.state.enabled(s.a))
+            cmd.update(phase="apply")
+            s.data("/ops-api/pools", body=cmd)
+            self.assertFalse(s.state.enabled(s.a))
+            self.assertEqual(s.request("/ops-access", MEMBER).status_code, 403)
+            self.assertEqual(s.request("/ops-api/pools", body=cmd).status_code, 409)
+            cmd.update(slug="ocean", version=s.data("/ops-api/admins")["version"])
+            self.assertNotEqual(s.request("/ops-api/pools", body=cmd).status_code, 200)
+            cmd.update(slug="spruce", action="enable")
+            s.data("/ops-api/pools", body=cmd)
+            self.assertEqual(s.request("/ops-access", MEMBER).status_code, 200)
+
+    def test_demo_cannot_use_live_state(self):
+        with (
+            patch("cpa_deck.native.exchange", side_effect=AssertionError),
+            patch("cpa_deck.auth.fetch", side_effect=AssertionError),
+        ):
+            with (
+                local_server(demo(8741)) as address,
+                httpx.Client(base_url=address, trust_env=False) as client,
+            ):
+                h = {"Host": "127.0.0.1:8741"}
+                self.assertEqual(client.get("/ops-access", headers=h).status_code, 200)
+                self.assertTrue(client.get("/ops-public-api/demo/status", headers=h).json()["demo"])
+                self.assertEqual(client.post("/ops-api/keys/create", headers=h).status_code, 405)
+                self.assertEqual(
+                    client.get("/ops-access", headers={"Host": "deck.example.com"}).status_code, 421
+                )
+
+
+class JournalTests(unittest.TestCase):
+    def test_member_retry_and_backup(self):
+        with site() as s:
+            m = s.directory()["members"][0]
+            update = dict(
+                memberId=m["memberId"],
+                expectedVersion=m["version"],
+                alias="demo",
+                fullname="Demo",
+                requestId=rid(),
+                pool=s.a.number,
+            )
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                statuses = list(
+                    ex.map(
+                        lambda _: s.request("/ops-api/members/update", body=update).status_code,
+                        range(2),
+                    )
+                )
+            self.assertEqual(statuses, [200, 200])
+            self.assertEqual(s.directory()["members"][0]["version"], 2)
+            update["alias"] = "changed"
+            self.assertEqual(s.request("/ops-api/members/update", body=update).status_code, 409)
+            s.grant()
+            path = s.cfg.state.parent / "backup"
+            s.state.backup(path)
+            with self.assertRaises(ValueError):
+                s.state.backup(path)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT revision FROM profiles").fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT email FROM grants").fetchone()[0], MEMBER)
+            db.close()
+            self.assertNotIn(s.cpa.keys[0].encode(), path.read_bytes())
+            self.assertNotIn(s.cpa.secret.encode(), path.read_bytes())
+
+    def test_no_implicit_state_creation_or_stamp_downgrade(self):
+        with site() as s:
+            with self.assertRaises(ValueError):
+                s.state.initialize("another@example.com")
+            with s.state.db() as db:
+                db.execute("PRAGMA user_version=999")
+            with self.assertRaises(ValueError):
+                State(s.cfg).validate()
+            with s.state.db() as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 999)

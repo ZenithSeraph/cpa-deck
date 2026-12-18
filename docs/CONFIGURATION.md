@@ -1,0 +1,98 @@
+# 配置参考
+
+从 [examples/deck.toml](../examples/deck.toml) 开始。正式服务默认读取 `/etc/cpa-deck/deck.toml`。所有路径使用绝对路径，配置、密码和状态文件都放在发布目录之外。不要将实际配置提交到 Git。
+
+## 站点
+
+| `[site]` 字段 | 要求 |
+| --- | --- |
+| `admin_host` | 必填，小写 DNS 名称。只允许这一 Host 进入管理路由 |
+| `public_host` | 选填，必须与管理域名不同，只有匿名只读路由 |
+| `team` | Access 团队短名，如 `example-team`。公钥主机固定为团队的 `cloudflareaccess.com` 域名 |
+| `audience` | 单一管理应用的 64 位小写十六进制 AUD |
+| `state` | 专用用户拥有的 `0700` 目录。systemd 安装保留 `/var/lib/cpa-deck` |
+| `port` | 默认为 `8740`。仅监听 IPv4 回环地址。更换端口时同步更新入口 |
+
+## 号池
+
+每个池用一个 `[[pools]]` 表。允许 1 至 32 个池，至少配置一个启用池。所有本地端口须在 1024 到 65535 之间且互不冲突。每池使用独立管理密钥、独立文件和独立账本。不要复用其他池的 ID、数据库、链接或密钥。
+
+| 字段 | 用途 |
+| --- | --- |
+| `id` | 必填，以小写字母开头，后续只用小写字母、数字和短横线，最多 36 个字符。这个标识关联授权、成员、操作和默认预算命名空间。上线后保持稳定 |
+| `name` | 必填，管理端显示名称，最多 48 字符 |
+| `port` | 必填，本机 CPA 管理端口。兼容协议中用其十进制字符串指代该池 |
+| `management_file` | 必填，保存原有 CPA 管理密钥明文的文件。每个池单独设置 |
+| `enabled` | 默认 true。首次登记时的初始开关。页面操作后，数据库中的启停状态优先 |
+| `api_url` | 选填，提供给新 Key 持有人的 HTTPS Base URL。路径必须以 `/v1` 结尾，不带用户信息、查询参数或片段 |
+| `keys_write` | 默认 false。启用后授权人员可以创建和撤销原生 CPA Key。成员简称和姓名只在 Deck 管理端保存，编辑资料不需要此项 |
+| `billing` | 默认 false。开启后读取本池 Billing 插件中的预算和并发配置 |
+| `billing_write` | 默认 false，依赖 `billing`。允许修改可管理的美元预算、各 Key 的并发，以及在 Key 变动时同步当前非空集合 |
+| `billing_namespace` | 迁移时可指定既有预算命名空间，例 `"8317"`。默认按 `id`。只识别对应的独占计划，不重命名或接管其他计划 |
+| `ledger` | 可选，Billing SQLite 账本的只读路径。用量统计独立于插件写开关 |
+| `history_start`、`retention_days` | 一起指定，需要 `ledger`。前者为带时区的 RFC 3339 起始时间，后者为 1–3650 天。仅描述可用覆盖范围，不会删除数据。未配置时窗口覆盖标为未确认 |
+| `keeper_port`、`keeper_file`、`keeper_db` | 三项一起配置。本机 Usage Keeper 端口、已有登录密码文件和只读 SQLite 数据库。只请求额度缓存，不发起上游刷新 |
+
+**停用池** 只影响 Deck 的访问与展示，现有 CPA 客户端、面板服务和插件继续运行。暂停期间保留授权，恢复后原授权再次生效。若需永久下线，先撤销该池的授权，核对未决操作，再移除配置。不要把旧 ID 分配给其他池。
+
+### 已有凭据
+
+新部署建议使用密码管理器生成的独立随机凭据。默认要求单行 16–4096 个可见 ASCII 字符，无空格且至少含八种字符。可用 `sudo python3 -I deploy/credential.py spruce.keeper` 创建 Keeper 密码文件。已有文件不会被覆盖。
+
+仅当原系统密码确实不符合默认格式时，才在对应的 `[[pools]]` 中设置 `legacy_credentials = true`。该项只放宽本池已有 CPA 和 Keeper 凭据的格式校验，接受非空的单行可打印 ASCII，最多 4096 字节。它不改变原系统密码，也不放宽 Access、文件权限或管理授权。完成轮换后关闭。
+
+## 独立面板
+
+把链接表放在对应池的普通字段之后、下一个 `[[pools]]` 之前。任意项都可省略。链接不用于代理登录。
+
+```toml
+[pools.links]
+CPAMC = "https://panel.example.com/management.html"
+Billing = "https://panel.example.com/management.html#/plugin-pages/cpa-key-billing/0"
+Keeper = "https://keeper.example.com/"
+```
+
+只接受 HTTPS DNS 地址和简单路径，禁止 URL 用户信息、查询串、任意片段或路径穿越。唯一的片段例外是上面的 Billing 插件路由。每个目标必须独立验证身份和池权限。撤销 Deck 授权时检查原生面板和 Access 的授权与会话。不得把凭据放进 URL 路径。
+
+## 公开范围
+
+默认没有公开页。添加 `[site]` 下的 `public_host = "usage.example.com"`，再在需要公开的池内选择字段。以下片段需放在 `[pools.links]` 之前。
+
+```toml
+ledger = "/var/lib/example-billing/ledger.db"
+public_slug = "demo"
+public_name = "示例用量"
+public_models = ["example-lite", "example-pro"]
+public_quota = false
+public_ranking = false
+```
+
+- `public_slug` 是公开路径，格式和池 ID 相同，允许与管理 ID 不同。`public_name` 为独立公开名称。两项均须显式设置，且至少有账本，或启用了带 Keeper 的周额度。
+- 配置账本即会展示该池全部模型的汇总，包括历史请求、请求量、失败数、Token 数量和美元记账信息。`public_models` 控制可分组展示的模型名，不过滤汇总。不要把模型名、池名或路径当作私密信息。
+- `public_quota = true` 才展示周额度，按套餐分组，要求同组至少三个有效账号样本。仅纳入缓存时间在最近一小时内、尚未重置的支持窗口。公开的是平均剩余比例和覆盖数量。
+- `public_ranking = true` 才展示匿名排名。同一 Deck 成员的多把 Key 先合并。每个时间窗、每个模型单独要求至少三个活跃成员，列表只含当期的顺序号与统计。未匹配的历史记录只计入总量。未关联的多个原生 Key 可能属于同一实际使用者，样本门槛不能保证无法推断个人贡献。
+- 管理端成员信息、账号身份、原生密钥与其标识、面板链接、管理错误详情不会作为公开字段返回。少量使用者的汇总仍可能泄露行为模式。如有顾虑，保持关闭。
+
+公开访问 `https://usage.example.com/demo/`。数据来自后台定期生成的快照，访客请求不会触发上游查询。首次生成之前或超过 120 秒仍无有效快照，状态接口返回 503。确认公开域名访问 `/ops/` 和 `/ops-access` 均为 404。
+
+## 只读数据库
+
+Deck 对 Billing 和 Keeper 的 SQLite 使用只读连接。只给专用用户必要的目录遍历和文件读取权限。WAL 模式还涉及已有的 `-wal` 和 `-shm` 文件，文件轮换后需要再次核对权限。不要给服务写权限，也不要复制正在写入的单个主文件当作完整快照。若无法提供稳定的只读访问，可由原服务按 SQLite 备份方式生成一致的受限副本，明确同步频率和有效期。Keeper 账号库可能包含其他敏感列，授权读取整个文件前评估风险。
+
+## 修改配置
+
+先保留当前可用配置与凭据备份，按最小范围编辑。检查通过后再重启 Deck。变动域名、Access 策略或公开范围时，先关闭受影响入口。
+
+```bash
+sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck check
+sudo systemctl restart cpa-deck
+sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
+```
+
+systemd 可能在端口开始监听之前就报告运行中。若刚启动时连接被拒绝，先确认服务状态，稍候再运行仅访问本机的 `verify`。配置改动不会自动同步到 Cloudflare。
+
+## 上游异常
+
+- 429 后对相应客户端退避约 60 秒。401 或 403 后停止当前进程对该上游的认证尝试。检查防护策略、凭据和剩余尝试次数，消除原因后再重启 Deck。禁止用循环调用 `probe` 的方式排查。
+- CPA v8 写操作需要强 ETag。版本冲突会拒绝覆盖，请刷新目录。Billing 没有与 CPA 共用的事务，应避免同时从多个管理面板编辑相同对象。
+- 写操作已发出但无法确认结果时，页面会显示待核实。先按 [未决操作处理步骤](UPGRADE.md#未决操作) 核实，避免重复创建或误删。

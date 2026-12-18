@@ -1,0 +1,13 @@
+# Merge only these host rules above your existing fallback.
+# Set up an Access self-hosted application covering every path on the admin hostname first.
+ingress:
+  - hostname: deck.example.com
+    service: http://127.0.0.1:8740
+    originRequest:
+      httpHostHeader: deck.example.com
+  # Optional. Omit this block unless publication is explicitly configured.
+  # - hostname: usage.example.com
+  #   service: http://127.0.0.1:8740
+  #   originRequest:
+  #     httpHostHeader: usage.example.com
+  - service: http_status:404

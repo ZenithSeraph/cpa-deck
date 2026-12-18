@@ -1,0 +1,57 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-linux.txt
+          .venv/bin/python -m pip install -r requirements-dev.txt
+          .venv/bin/python -m pip check
+      - name: Check files and syntax
+        run: |
+          python tools/audit.py --source head
+          ruff check cpa_deck tests tools deploy
+          ruff format --check cpa_deck tests tools deploy
+          for file in cpa_deck/web/*/*.js; do node --check "$file"; done
+          bash -n deploy/stage.sh
+          bash -n deploy/activate.sh
+      - name: Test with synthetic accounts
+        run: python -m unittest discover -v
+      - name: Build and install in a clean environment
+        run: |
+          python tools/release.py
+          (cd dist && sha256sum --check SHA256SUMS)
+          python -m venv .venv-smoke
+          .venv-smoke/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-linux.txt
+          .venv-smoke/bin/python -m pip install --no-deps dist/*.whl
+          .venv-smoke/bin/python -m pip check
+          .venv-smoke/bin/cpa-deck --version
+          .venv-smoke/bin/python -I -c "from cpa_deck.http import page; assert page('internal','index.html').body and page('public','index.html').body"
+      - name: Test browser workflows
+        if: matrix.python == '3.13'
+        run: |
+          python -m playwright install --with-deps chromium
+          python tools/browser_check.py

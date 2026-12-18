@@ -1,0 +1,249 @@
+"""Static read-only examples for the UI. This module never loads an operator configuration."""
+
+from types import SimpleNamespace
+import time
+from .config import Pool
+from .http import router, public_page, admin_read, one
+from .ledger import known
+from .metrics import management_usage, publication, quotas
+from .state import Problem, version
+
+NAMES = ("Atlas", "Birch", "Coral", "Dune", "Ember", "Fern", "Glacier", "Harbor")
+MODELS = ("Example Lite", "Example Pro", "Example Vision")
+
+
+def fixtures(pool, n, now):
+    people = {}
+    stats = {}
+    models = {m: {} for m in MODELS}
+    for i, name in enumerate(NAMES[: 8 - n * 2]):
+        name += ("", " Blue", " Peak")[n]
+        kid = version([pool.id, name])[:18]
+        people[kid] = dict(
+            memberId="member-" + version([pool.id, name])[:32],
+            alias=name,
+            fullname="示例成员 " + str(i + 1).zfill(2),
+            version=1,
+            canEditMember=False,
+        )
+        stats[kid] = {}
+        for m in MODELS:
+            models[m][kid] = {}
+        for hours in (24, 72):
+            total = 0
+            cost = 0
+            for j, m in enumerate(MODELS):
+                requests = int(
+                    (2439 - i * 310) * (1 if hours == 24 else 2.8) * (3 - j) / (6 + n * 2)
+                )
+                amount = round(requests * (j + 1) * 0.012, 4)
+                total += requests
+                cost += amount
+                for row, num, usd in (
+                    (models[m][kid], requests, amount),
+                    (stats[kid], total, cost),
+                ):
+                    row[f"requests_{hours}h"] = num
+                    row[f"failures_{hours}h"] = 0
+                    row[f"total_tokens_{hours}h"] = num * 1743
+                    row[f"money_{hours}h"] = known(usd)
+    cache = []
+    for i in range(12):
+        plan = "plus" if i < 8 else "pro-200"
+        windows = [dict(windowSeconds=604800, usedPercent=(i * 8 + 5 + n * 9) % 100)]
+        if plan == "plus":
+            windows.append(dict(windowSeconds=18000, usedPercent=(i * 7 + n * 5) % 100))
+        cache.append(
+            dict(
+                auth_index=str(i),
+                refreshed_at=now - i * 21,
+                quota=dict(subscription=dict(plan=plan), quota=windows),
+            )
+        )
+    quota = quotas({str(i) for i in range(12)}, cache, now)
+    data = dict(
+        available=True,
+        stats=stats,
+        modelStats=models,
+        coverage={"fullWindow24h": True, "fullWindow72h": True},
+    )
+    usage = management_usage(data, people)
+    stack = dict(
+        name=pool.name,
+        publicSlug=pool.id,
+        id=pool.number,
+        ok=True,
+        statusText="管理接口在线",
+        apiKeyCount=len(people),
+        quotaSummary=quota,
+        keyUsage=usage,
+        httpHealth=dict(available=True, sampleSize=100, clientErrors=n, serverErrors=0),
+        recentHealth=dict(
+            available=True,
+            errorEvents=n,
+            windowMinutes=15,
+            categories=[dict(label="超时", count=n)],
+        ),
+        billingRefresh=dict(
+            ok=True,
+            catalogOk=True,
+            refreshedAt=now - 1500,
+            pending=["Example Render", "Example Studio"] if n == 0 else [],
+            protected=True,
+        ),
+        checks=[
+            dict(label=name, ok=True, detail="演示") for name in ("CPA v8", "Billing", "Keeper")
+        ],
+    )
+    public = publication(pool, data, quota, now, people)
+    rows = [
+        {**people[row["keyId"]], **row, "id": row["keyId"], "maskedKey": "•••• " + row["keyId"][:6]}
+        for row in usage["items"]
+    ]
+    limits = [
+        dict(
+            keyId=r["id"],
+            label=r["alias"],
+            maskedKey=r["maskedKey"],
+            state="active",
+            policy=dict(enabled=True, amount="100.00", period="daily"),
+            concurrencyLimit=4,
+            usage=dict(used="26.00", remaining="74.00"),
+        )
+        for r in rows
+    ]
+    return (
+        stack,
+        {**public, "demo": True},
+        dict(pool=pool.number, keys=rows, members=list(people.values())),
+        limits,
+    )
+
+
+class Examples:
+    def __init__(self, port):
+        self.host = f"127.0.0.1:{port}"
+        self.pools = [
+            Pool(
+                slug,
+                name,
+                8001 + i,
+                "",
+                public_slug=slug,
+                public_name=name,
+                public_models=MODELS,
+                public_quota=True,
+                public_ranking=True,
+            )
+            for i, (slug, name) in enumerate(
+                (("demo", "云杉"), ("ocean", "潮汐"), ("ridge", "山岚"))
+            )
+        ]
+        self.config = SimpleNamespace(pools={p.id: p for p in self.pools})
+        self.state = SimpleNamespace(enabled=lambda p: True)
+
+    def public(self, slug):
+        for i, p in enumerate(self.pools):
+            if slug == p.id:
+                return fixtures(p, i, int(time.time()))[1]
+        raise Problem("missing", 404)
+
+    def authorized(self, actor):
+        return True, self.pools
+
+    def read(self, actor, slug, route, params):
+        now = int(time.time())
+        pools = [
+            dict(
+                id=p.number,
+                slug=p.id,
+                role="admin",
+                name=p.name,
+                enabled=True,
+                links={"Public": "/" + p.id + "/"},
+                writable=False,
+                limits=False,
+            )
+            for p in self.pools
+        ]
+        if route == "access":
+            return dict(
+                role="full-admin",
+                sessionActor="example",
+                canManagePools=True,
+                accessMode="https",
+                pools=pools,
+                capabilities={"standalone": True, "demo": True},
+            )
+        if route == "admins":
+            return dict(
+                pools=pools,
+                accounts=[
+                    dict(
+                        email="owner@example.com",
+                        fullname="示例管理员",
+                        owner=True,
+                        enabled=True,
+                        pools=[],
+                    ),
+                    dict(
+                        email="editor@example.com",
+                        fullname="示例维护员",
+                        enabled=True,
+                        pools=["8001"],
+                    ),
+                ],
+            )
+        if route == "pools":
+            return dict(pools=pools)
+        chosen = [(i, p) for i, p in enumerate(self.pools) if not slug or slug == p.id]
+        if not chosen:
+            raise Problem("missing", 404)
+        events = [
+            dict(
+                pool=p.number,
+                title="额度缓存已读取",
+                createdAt=now - 120,
+                status="succeeded",
+                detail="演示记录",
+            )
+            for _, p in chosen
+        ]
+        ops = dict(ok=True, jobs=[], events=events, updatedAt=now)
+        if route == "operations":
+            return ops
+        if route == "status":
+            return dict(
+                generatedAt=now,
+                operations=ops,
+                role="pool-admin" if slug else "full-admin",
+                scope=dict(pool=chosen[0][1].number, name=chosen[0][1].name) if slug else {},
+                cliproxyStacks=[fixtures(p, i, now)[0] for i, p in chosen],
+            )
+        for i, p in chosen:
+            if params.get("pool") == p.number:
+                _, _, directory, limits = fixtures(p, i, now)
+                if route == "keys":
+                    return directory
+                if route == "keys/limits":
+                    return dict(pool=p.number, keys=limits, pluginHealth={"available": True})
+        raise Problem("missing", 404)
+
+
+def demo(port):
+    examples = Examples(port)
+
+    async def handle(req, path):
+        if one(req, "host") != examples.host:
+            raise Problem("host", 421)
+        if req.method != "GET":
+            raise Problem("demo", 405)
+        if (
+            path.startswith("/ops-public-api/")
+            or path in ("/styles.css", "/app.js")
+            or (not path.startswith("/ops") and path != "/")
+        ):
+            return public_page(path, examples)
+        return admin_read(path, examples, "example", dict(req.query_params))
+
+    return router(handle)

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta name="deck-zone" content="">
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:,">
+    <title>CPA Deck · 公开用量</title>
+    <meta name="color-scheme" content="dark" />
+    <link rel="stylesheet" href="/styles.css?v=0.1.0" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="page-heading">
+          <p class="eyebrow">CPA Deck / 公开用量</p>
+          <h1 id="pageTitle">用量</h1>
+          <p class="update-status" data-state="loading">
+            <span id="publicSyncState" role="status" aria-live="polite">同步中</span>
+            <span id="updatedAt">尚未读取</span>
+          </p>
+        </div>
+        <div class="public-controls">
+          <button class="btn" id="refreshBtn" type="button" aria-label="刷新当前号池用量" aria-busy="false" title="刷新当前号池用量"><span aria-hidden="true">↻</span><span class="sr-only" id="refreshLabel">刷新</span></button>
+        </div>
+      </header>
+
+      <section class="weekly-quota" id="weeklyQuota" aria-labelledby="weeklyTitle" hidden>
+        <div class="weekly-heading"><h2 id="weeklyTitle">周额度剩余</h2><span>Codex OAuth</span></div>
+        <div id="weeklyContent" aria-live="polite"><p class="weekly-empty">正在读取周剩余…</p></div>
+        <p class="weekly-note">按套餐统计账号平均余量，不含 API Key 供应商。</p>
+      </section>
+
+      <section class="usage-panel" aria-label="用量" id="usagePanel" hidden>
+        <div class="usage-controls">
+          <div class="usage-periods" role="group" aria-label="用量时间范围">
+            <button type="button" data-usage-period="usage24h" aria-pressed="true">近 24 小时</button>
+            <button type="button" data-usage-period="usage72h" aria-pressed="false">近 72 小时</button>
+          </div>
+          <label class="usage-model-filter">
+            <span>模型</span>
+            <select id="usageModel" data-usage-model aria-label="用量模型">
+              <option value="">全部模型</option>
+            </select>
+          </label>
+        </div>
+        <p class="notice" id="modelNotice" hidden></p>
+        <p class="notice error" id="loadError" role="alert" hidden></p>
+        <div id="usageContent" aria-live="polite"><p class="empty">正在读取用量…</p></div>
+      </section>
+
+      <footer class="footer" id="statusFooter" hidden>
+        <span>每 30 秒自动更新 · 浏览器本地时间</span>
+      </footer>
+    </main>
+    <script src="/app.js?v=0.1.0" defer></script>
+  </body>
+</html>

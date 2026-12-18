@@ -1,0 +1,64 @@
+# 兼容性与共享前端
+
+## 0.1.0 的范围
+
+| 组件 | 接入方式和已验证范围 |
+| --- | --- |
+| Deck | Python 3.11–3.14，systemd，单进程，SQLite 格式 1。离线演示可在其他支持的 Python 平台运行 |
+| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | 以 8.1.31 验证 `/v8/management/config/access/api-keys`。写入要求强 ETag、If-Match 和写后回读。不自动降级到其他写协议 |
+| [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立 HTTPS 入口。Deck 不托管管理密钥，目标面板自己鉴权 |
+| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证 `/v0/management/plugins` 下的 keys、sync、concurrency、plans 和 unbind。另可选只读 SQLite `request_events` |
+| [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | 以 2.2.3 验证登录、缓存、登出。按本地 `usage_identities` 中的有效 Codex OAuth 身份选择缓存。只使用登录密码，不支持需要交互式二次验证的 Keeper 登录 |
+| 浏览器 | 现代 Chromium 的桌面与移动视口。移动视口验证不等同于实体设备或 Safari 验证 |
+
+最小安装只依赖可用的 CPA 管理接口和 Cloudflare Access。生产服务单实例运行在回环地址，禁止用多个 worker 或多个 Deck 实例共写一套 CPA。API Key 的生成和撤销走原生 CPA 接口。服务不提供模型代理，不能保证撤销前已经开始的连接立即停止。
+
+## 统计口径
+
+- 使用账本中记录的币种、金额和价格来源，不按当前价格重算。24 小时与 72 小时窗口均含起点、不含采样时刻。时间戳按纳秒读取。只能部分计价时标明不完整，未知金额和已确认的零值分开。
+- 按 `billing_model` 分组，空值回退到 `upstream_model`。数据库缺表、字段不符、查询超时、记录异常或超过分组上限时，用量可能不可用。覆盖状态取决于配置的接入日期与保留期，不证明采集过程中从未中断。
+- Keeper 按套餐显示实际缓存窗口。按 [OpenAI 共享用量规则](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)，Pro 各档和 Business Premium 的通用额度只展示周窗口。Plus 和 Business Standard 可同时展示 5 小时与周窗口。独立模型或功能限制不折入通用额度。页面刷新只重新读取可用数据，不强制刷新供应商额度。网络错误、上游服务错误事件与账本失败记录代表不同的指标。
+- 预算周期按 Billing 处理，30 天不是自然月。独占单一美元窗口以外的复杂限制在原生插件处理。修改同一周期的金额需保留窗口 ID 和已有周期锚点。并发 0 表示不设上限。
+- 默认通过浏览器本地时区显示时间。统计窗口按绝对时刻计算，不随显示时区变化。
+
+## 导出共享页面
+
+有兼容管理后端时，可以只使用同一发行包内的页面。普通独立安装无需导出。使用 Python 3.11+。指定时区时系统需有 IANA 时区数据，Windows 缺少时可在专用虚拟环境安装 `tzdata`。
+
+```bash
+python3 tools/export_ui.py --output ./exported \
+  --public-origin https://usage.example.com \
+  --timezone Etc/UTC --timezone-label UTC \
+  --access-group "Example Team"
+```
+
+`--output` 必填，选择不存在或为空的目录。其余均可省略。`--public-origin` 是公开站点的 HTTPS 根地址，供管理页链接和预览使用。`--timezone` 使用 IANA 名称，`--timezone-label` 只改变文字。`--access-group` 只替换帮助文案，不向 Cloudflare 写策略。不要传入密码或令牌。
+
+导出结果包含 `internal/` 下 14 个文件、`public/` 下 3 个文件。版本参数按整体内容摘要生成，标准输出逐一列出 SHA-256 与相对路径。同一提交和同一组选项可重复导出。使用真实主机名、时区或分组导出的资源只供该部署使用，不要回传到公共仓库。
+
+升级时先在隔离目录导出新版本，校验两个站点的资源、接口协议与权限后整体替换，保留上一套完整目录供回滚。不要混用新旧 JS 和 HTML。不要把 `internal/` 作为允许匿名浏览的静态目录发布。源站和入口均须保护 HTML、静态资源、每次 API 访问及原生代理路径。
+
+## 接口约定
+
+应用版本 `0.1.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+
+| 路由 | 用途 |
+| --- | --- |
+| `/ops/`、`/ops/pools/`、`/ops/pools/<slug>/` | 全局管理、已授权池列表、单池管理 |
+| `GET /ops-access` | `role`、`sessionActor`、`accessMode`、`pools[]`、`canManagePools`。池对象含字符串 `id`、`slug`、`name`、`role` |
+| `/ops-api/`、`/ops-pool-api/<slug>/` | 总管理员与按池授权的两个 API 前缀。每次访问都由后端检查当前权限和实际目标 |
+| `GET status?compact=1`、`GET operations` | 当前授权范围的 `cliproxyStacks`、采样时间和事件，单池响应同时返回 `scope.pool` |
+| `GET keys?pool=…`、`GET keys/limits?pool=…` | 受限的成员与原生 Key 标识、版本、预算和并发 |
+| `POST members/update`、`keys/create`、`keys/delete`、`keys/limits` | 变更使用请求编号和当前版本。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
+| `GET/POST admins`、`GET/POST pools` | 仅全局前缀。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
+| `/<slug>/`、`/ops-public-api/<slug>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`，可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
+
+独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable` 控制显示。省略 `capabilities` 时保留原有兼容后端的入口与交互。托管后端还可提供主机指标、网关与上游事件、价格检查、自动保护、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
+
+`portal-native-scope.js` 仅供已有受保护代理集成，处理浏览器路径与存储前缀。脚本中的会话标记是公开常量，不能作为认证依据。代理必须自己验证 Access、实际身份、池权限和上游目标，并在服务端处理凭据。独立后端不提供该代理，不会用此标记登录。
+
+## 验证边界
+
+首版在隔离环境以合成身份、临时密钥和虚构数据测试。实测 Debian 13 x86-64、Python 3.13、systemd 的干净安装、受控安装中断、首次激活失败恢复、升级与自动回退、服务重启和关机后冷启动。升级使用同格式的合成旧版本验证，没有更早的公开版本可作历史迁移证明。
+
+使用真实组件二进制验证了空账本读取、生成和撤销原生 Key、同步、并发、设定与修改预算、解除绑定、Keeper 缓存接口。计费事件、套餐与大量用量在本地使用合成数据验证。未通过真实付费推理验证扣费、超限、并发拦截或供应商额度。Cloudflare 测试使用临时 RSA 签名和本地模拟公钥，部署者仍需在自己的域名测试 Access、Tunnel 和面板登录。其他架构或第三方版本需单独验证。

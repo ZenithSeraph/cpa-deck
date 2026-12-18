@@ -1,0 +1,42 @@
+[site]
+admin_host = "deck.example.com"
+# Enable only when you have configured a separate public hostname.
+# public_host = "usage.example.com"
+team = "your-team"
+audience = "REPLACE_WITH_YOUR_64_HEX_APPLICATION_AUD"
+state = "/var/lib/cpa-deck"
+port = 8740
+
+[[pools]]
+id = "spruce"
+name = "Spruce"
+port = 8317
+management_file = "/etc/cpa-deck/spruce.management"
+keys_write = false
+billing = false
+billing_write = false
+# api_url = "https://api.example.com/v1"
+# billing_namespace = "8317"
+# ledger = "/var/lib/example-billing/ledger.db"
+# history_start = "2026-01-01T00:00:00Z"
+# retention_days = 14
+# keeper_port = 8080
+# keeper_file = "/etc/cpa-deck/spruce.keeper"
+# keeper_db = "/var/lib/example-keeper/app.db"
+# public_slug = "demo"
+# public_name = "Example"
+# public_models = ["example-lite", "example-pro"]
+# public_quota = false
+# public_ranking = false
+
+# [pools.links]
+# CPAMC = "https://panel.example.com/management.html"
+# Billing = "https://panel.example.com/management.html#/plugin-pages/cpa-key-billing/0"
+# Keeper = "https://keeper.example.com/"
+
+# [[pools]]
+# id = "ocean"
+# name = "Ocean"
+# port = 8318
+# management_file = "/etc/cpa-deck/ocean.management"
+# enabled = false

@@ -1,0 +1,105 @@
+.fullname-alias-input { text-transform: uppercase; }
+.key-form > .member-choice, .member-edit-form > .member-choice { grid-column: 1 / -1; }
+.key-manager { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.key-manager > *, .key-form > label, .member-edit-form > label { min-width: 0; }
+.key-form select, .key-form input, .member-edit-form select, .member-edit-form input:not([type="checkbox"]) {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+.key-form select, .key-create-pool select {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  padding: 10px 12px;
+}
+#peerMembers {
+  --member-key-columns: minmax(130px,1.1fr) minmax(0,1fr) minmax(0,1fr) minmax(130px,.9fr) 68px;
+}
+#peerMembers .member-person { border: 0; border-bottom: 1px solid var(--line); }
+#peerMembers .member-person > .member-person-head {
+  grid-template-columns: 18px minmax(0,1fr) 32px; gap: 12px; min-height: 76px; padding: 16px 0;
+}
+#peerMembers .member-person-identity strong { font-size: 14px; line-height: 21px; }
+#peerMembers .member-person-identity > .member-person-note {
+  display: block; font-size: 13px; line-height: 20px; color: var(--muted); overflow-wrap: anywhere;
+  -webkit-line-clamp: unset;
+}
+#peerMembers .member-head-actions {
+  display: flex; grid-column: 3; grid-row: 1; width: 32px; min-height: 32px; justify-content: end;
+}
+#peerMembers .member-inventory { min-width: 0; padding: 0 0 20px 30px; }
+#peerMembers .member-access-panel { min-width: 0; margin: 0; padding: 0; border: 0; }
+#peerMembers .member-access-panel[hidden] { display: none !important; }
+#peerMembers .member-key-pool { min-width: 0; margin: 0; padding: 0; }
+#peerMembers .member-key-pool + .member-key-pool { margin-top: 22px; border: 0; }
+#peerMembers .member-key-pool-head, #peerMembers .member-pane-head {
+  display: flex; align-items: center; gap: 10px; min-height: 36px; margin-bottom: 8px; min-width: 0;
+}
+#peerMembers .member-key-pool-head > strong, #peerMembers .member-pane-head > h4 {
+  margin: 0; color: var(--text); font-size: 14px; line-height: 21px; font-weight: 600;
+}
+#peerMembers .member-key-pool-head > span { color: var(--muted); font-size: 13px; line-height: 20px; }
+#peerMembers .member-key-pool-head > .icon-btn, #peerMembers .member-pane-head > .icon-btn { margin-left: auto; }
+#peerMembers .member-key-column-head, #peerMembers .member-key-row {
+  display: grid; grid-template-columns: var(--member-key-columns); gap: 12px; align-items: center; min-width: 0;
+}
+#peerMembers .member-key-column-head {
+  padding: 8px 0; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; line-height: 20px;
+}
+#peerMembers .member-key-row { padding: 14px 0; }
+#peerMembers .member-key-row + .member-key-row { border-top: 1px solid var(--line); }
+#peerMembers .member-key-value, #peerMembers .member-key-usage, #peerMembers .member-key-budget {
+  display: grid; gap: 4px; min-width: 0; color: var(--text); font-size: 14px; line-height: 21px; overflow-wrap: anywhere;
+}
+#peerMembers .member-key-value > code { font-size: 14px; line-height: 21px; white-space: normal; overflow-wrap: anywhere; }
+#peerMembers .member-key-budget > strong { font-size: 14px; line-height: 21px; font-weight: 500; }
+#peerMembers .member-key-budget > span, #peerMembers .member-key-budget > em {
+  color: var(--muted); font-size: 13px; line-height: 20px; font-style: normal;
+}
+#peerMembers .member-key-actions { display: flex; gap: 4px; width: 68px; justify-self: end; }
+#peerMembers .member-key-actions > .icon-btn, #peerMembers .member-key-pool-head > .icon-btn,
+#peerMembers .member-pane-head > .icon-btn, #peerMembers .member-head-actions > .icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; min-height: 32px; padding: 6px; flex: 0 0 32px;
+  border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); box-shadow: none; cursor: pointer;
+}
+#peerMembers .icon-btn:hover:not(:disabled) { border-color: var(--text); }
+#peerMembers .icon-btn:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+#peerMembers .icon-btn .control-icon { width: 16px; height: 16px; }
+#peerMembers .member-disambiguator { margin-left: 8px; color: var(--muted); font-size: 13px; font-weight: 400; }
+#peerMembers .member-section-empty { margin: 10px 0 14px; color: var(--muted); font-size: 14px; line-height: 21px; }
+.key-create-pool { display: grid; gap: 6px; }
+.key-create-pool > span { font-size: 12px; font-weight: 700; color: var(--muted); }
+.key-create-pool select { width: 100%; min-width: 0; color: var(--text); }
+@media (max-width: 640px) {
+  .key-form { grid-template-columns: minmax(0, 1fr); }
+  #peerMembers .member-person > .member-person-head { grid-template-columns: 16px minmax(0,1fr) 32px; gap: 8px; }
+  #peerMembers .member-head-actions { grid-column: 3; grid-row: 1; }
+  #peerMembers .member-inventory { padding-left: 0; }
+}
+@media (max-width: 1099px) {
+  #peerMembers .member-key-column-head {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0);
+  }
+  #peerMembers .member-key-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr) 68px; gap: 12px; }
+  #peerMembers .member-key-row > [data-field-label]::before {
+    content: attr(data-field-label); display: block; color: var(--muted); font-size: 13px; line-height: 20px;
+  }
+  #peerMembers .member-key-value { grid-column: 1 / 3; grid-row: 1; }
+  #peerMembers .usage-24h { grid-column: 1; grid-row: 2; }
+  #peerMembers .usage-72h { grid-column: 2; grid-row: 2; }
+  #peerMembers .member-key-budget { grid-column: 1 / 3; grid-row: 3; }
+  #peerMembers .member-key-actions { grid-column: 3; grid-row: 1 / 4; align-self: center; }
+  #peerMembers .member-key-actions[data-field-label]::before { display: none; }
+}
+@media (max-width: 640px) {
+  #peerMembers .member-key-row { grid-template-columns: minmax(0,1fr) 68px; gap: 12px; }
+  #peerMembers .member-key-value { grid-column: 1; grid-row: 1; }
+  #peerMembers .usage-24h { grid-column: 1 / -1; grid-row: 2; }
+  #peerMembers .usage-72h { grid-column: 1 / -1; grid-row: 3; }
+  #peerMembers .member-key-budget { grid-column: 1 / -1; grid-row: 4; }
+  #peerMembers .member-key-actions { grid-column: 2; grid-row: 1; align-self: center; }
+}

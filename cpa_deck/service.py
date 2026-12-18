@@ -1,0 +1,422 @@
+"""Business API for the shared portal. Slugs bind requests, not caller-supplied URLs."""
+
+from concurrent.futures import ThreadPoolExecutor
+import secrets
+import threading
+import time
+from . import __version__
+from .config import check, email, label, strict
+from .metrics import collect, Keeper, summarize
+from .native import Native, budget, key_id
+from .state import State, Problem, expect, request_id, version
+
+PERIODS = {"daily": 86400, "weekly": 604800, "monthly": 2592000}
+
+
+def policy_row(pool, key, records, plans):
+    value = budget(pool, key, records, plans)
+    data = dict(
+        keyId=key_id(key),
+        state="unavailable",
+        version=None,
+        policy={},
+        usage={},
+        concurrencyLimit=None,
+        maskedKey="•••• " + key_id(key)[:6],
+    )
+    if value:
+        amount, used = value["amount"], value["used"]
+        state = (
+            "unlimited"
+            if amount is None
+            else ("unavailable" if used is None else "exhausted" if used >= amount else "active")
+        )
+        data.update(
+            state=state if value["managed"] else "unmanaged",
+            version=value["version"],
+            concurrencyLimit=value["concurrency"],
+            policy=dict(
+                enabled=amount is not None,
+                amount=f"{amount:.2f}" if amount is not None else None,
+                period=next((p for p, v in PERIODS.items() if v == value["period"]), None),
+            ),
+            usage=dict(
+                used=f"{used:.4f}" if used is not None else None,
+                remaining=f"{value['remaining']:.4f}"
+                if value.get("remaining") is not None
+                else None,
+                periodStart=value.get("start"),
+                periodEnd=value.get("end"),
+            ),
+        )
+    return data
+
+
+class Service:
+    def __init__(self, config):
+        self.config = config
+        self.state = State(config)
+        self.state.validate()
+        self.native = {p.id: Native(p) for p in config.pools.values()}
+        self.keeper = {p.id: Keeper(p) for p in config.pools.values()}
+        self.locks = {p: threading.Lock() for p in config.pools}
+        self.cache = {}
+        self.mutation = threading.Lock()
+        self.workers = ThreadPoolExecutor(max_workers=6)
+        self.stop = threading.Event()
+        self.salt = secrets.token_hex(16)
+
+    def shutdown(self):
+        self.stop.set()
+        self.workers.shutdown(wait=True, cancel_futures=True)
+
+    def scheduler(self):
+        while not self.stop.is_set():
+            for p in self.config.pools.values():
+                if p.public_slug and self.state.enabled(p) and not self.stop.is_set():
+                    try:
+                        self.workers.submit(self.snapshot, p)
+                    except RuntimeError:
+                        return
+            self.stop.wait(25)
+
+    def snapshot(self, pool, force=False):
+        with self.locks[pool.id]:
+            entry = self.cache.get(pool.id)
+            if entry and time.monotonic() - entry[0] < (3 if force else 20):
+                return entry[1]
+            try:
+                stack, public = collect(self.state, self.native[pool.id], self.keeper[pool.id])
+            except Exception:
+                stack, public = (
+                    dict(
+                        id=pool.number,
+                        name=pool.name,
+                        publicSlug=pool.id,
+                        unavailable=True,
+                        ok=False,
+                        statusText="数据不可用",
+                    ),
+                    None,
+                )
+            self.cache[pool.id] = (time.monotonic(), stack, public)
+            return stack
+
+    def public(self, slug):
+        for pool in self.config.pools.values():
+            if pool.public_slug == slug and self.state.enabled(pool):
+                cached = self.cache.get(pool.id)
+                if not cached or not cached[2] or time.monotonic() - cached[0] > 120:
+                    raise Problem("not-ready", 503)
+                return cached[2]
+        raise Problem("missing", 404)
+
+    def authorized(self, actor):
+        owner, allowed = self.state.role(actor)
+        return owner, [
+            p for p in self.config.pools.values() if p.id in allowed and self.state.enabled(p)
+        ]
+
+    def links(self, p):
+        links = dict(p.links)
+        if p.public_slug:
+            links["Public"] = f"https://{self.config.public_host}/{p.public_slug}/"
+        return links
+
+    def identity(self, actor, owner, allowed):
+        return dict(
+            role="full-admin" if owner else "pool-admin",
+            accessMode="https",
+            sessionActor=version([self.salt, actor]),
+            canManagePools=owner,
+            capabilities={"standalone": True, "version": __version__},
+            pools=[
+                dict(
+                    slug=p.id,
+                    id=p.number,
+                    name=p.name,
+                    role="admin",
+                    links=self.links(p),
+                    writable=p.keys_write,
+                    billing=p.billing,
+                    limits=p.billing_write,
+                )
+                for p in allowed
+            ],
+        )
+
+    def events(self, pools, owner):
+        events = []
+        names = {
+            "create": "新建 Key",
+            "revoke": "撤销 Key",
+            "budget": "更新预算",
+            "concurrency": "更新并发",
+            "rename": "更新成员资料",
+        }
+        for p in pools:
+            for row in self.state.recent(p.id, owner):
+                events.append(
+                    dict(
+                        pool=p.number,
+                        kind=row["action"],
+                        createdAt=row["at"],
+                        title=names.get(row["action"], row["action"]),
+                        detail=" · ".join(
+                            filter(None, [row.get("actor"), row["target"], row["request"]])
+                        ),
+                        status={
+                            "ok": "succeeded",
+                            "reviewed": "reviewed",
+                            "pending": "reconcile_required",
+                        }.get(row["status"], "failed"),
+                    )
+                )
+        return dict(
+            ok=True,
+            events=sorted(events, key=lambda e: -e["createdAt"]),
+            jobs=[],
+            updatedAt=int(time.time()),
+        )
+
+    def read(self, actor, slug, route, params):
+        owner, pools = self.authorized(actor)
+        if route == "access" and slug is None:
+            return self.identity(actor, owner, pools)
+        if slug is not None:
+            pools = [p for p in pools if p.id == slug]
+            if not pools:
+                raise Problem("forbidden", 403)
+        elif not owner:
+            raise Problem("forbidden", 403)
+        if route == "status":
+            jobs = [
+                self.workers.submit(self.snapshot, p, params.get("refresh") == "1") for p in pools
+            ]
+            stacks = [job.result() for job in jobs]
+            return dict(
+                role="pool-admin" if slug else "full-admin",
+                generatedAt=int(time.time()),
+                scope=dict(pool=pools[0].number, name=pools[0].name) if slug else {},
+                cliproxyStacks=stacks,
+                operations=self.events(pools, owner),
+            )
+        if route == "operations":
+            return self.events(pools, owner)
+        if route in ("keys", "keys/limits"):
+            pool = self.select(pools, params.get("pool"))
+            return self.directory(pool, route == "keys/limits")
+        if slug is None and owner and route in ("admins", "pools"):
+            return self.administration(route)
+        raise Problem("missing", 404)
+
+    @staticmethod
+    def select(pools, number):
+        for pool in pools:
+            if pool.number == number:
+                return pool
+        raise Problem("forbidden", 403)
+
+    def directory(self, p, limits=False):
+        client = self.native[p.id]
+        keys, etag = client.keys()
+        if limits:
+            if not p.billing:
+                return dict(pool=p.number, keys=[], pluginHealth=dict(available=False))
+            records, plans = client.policies()
+            return dict(
+                pool=p.number,
+                keys=[policy_row(p, k, records, plans) for k in keys],
+                pluginHealth=dict(available=True),
+            )
+        by_key = self.state.directory(p.id, keys)
+        members = {m["memberId"]: m for m in by_key.values()}
+        usage = self.cache.get(p.id, (None, {}))[1].get("keyUsage", {})
+        stats = {s["keyId"]: s for s in usage.get("items", [])}
+        rows = []
+        for kid, m in by_key.items():
+            windows = stats.get(kid) or (summarize([]) if usage.get("available") else {})
+            rows.append(
+                dict(
+                    **m,
+                    id=kid,
+                    label=m["alias"],
+                    maskedKey="•••• " + kid[:6],
+                    usage24h=windows.get("usage24h", {"available": False}),
+                    usage72h=windows.get("usage72h", {"available": False}),
+                )
+            )
+        return dict(
+            keys=rows,
+            pool=p.number,
+            members=list(members.values()),
+            configVersion=version([p.id, etag, self.state.labels(p.id)]) if etag else None,
+        )
+
+    def pool_view(self, p, roster):
+        return dict(
+            id=p.number,
+            name=p.name,
+            slug=p.id,
+            enabled=roster["enabled"][p.id],
+            summary="已配置 · " + ("允许管理 Key" if p.keys_write else "Key 只读"),
+            publicUrl=self.links(p).get("Public", ""),
+        )
+
+    def administration(self, route):
+        roster = self.state.roster()
+        pools = [self.pool_view(p, roster) for p in self.config.pools.values()]
+        result = dict(pools=pools, version=version(roster))
+        if route == "admins":
+            result["accounts"] = [
+                dict(email=roster["owner"], owner=True, enabled=True, fullname="总管理员", pools=[])
+            ]
+            for addr, ids in roster["admins"].items():
+                meta = roster["names"].get(addr, ["", "池管理员"])
+                result["accounts"].append(
+                    dict(
+                        email=addr,
+                        alias=meta[0],
+                        fullname=meta[1],
+                        enabled=True,
+                        pools=[self.config.pools[pid].number for pid in ids],
+                    )
+                )
+        return result
+
+    def admin_write(self, actor, route, body):
+        roster = self.state.roster()
+        expect(body["version"], version(roster))
+        cmd = dict(version=body["version"], request=secrets.token_hex(16))
+        if route == "admins":
+            remove = body["action"] == "Remove"
+            check(remove or body["action"] == "Set")
+            strict(
+                body,
+                {"action", "email", "version"}
+                if remove
+                else {"action", "email", "alias", "fullname", "version", "global", "pools"},
+            )
+            addr = email(body["email"])
+            previous = roster["names"].get(addr, ["", ""])
+            if not remove:
+                check(body["global"] is False and type(body["pools"]) is list and body["pools"])
+                if addr not in roster["admins"]:
+                    check("fullname" in body and "alias" in body)
+                cmd.update(
+                    alias=label(body.get("alias", previous[0])),
+                    fullname=label(body.get("fullname", previous[1])),
+                )
+            ids = (
+                []
+                if remove
+                else [self.select(self.config.pools.values(), n).id for n in body["pools"]]
+            )
+            cmd.update(action="grant", email=addr, pools=ids)
+        else:
+            strict(body, {"phase", "action", "slug", "version"})
+            check(body["action"] in ("enable", "disable"))
+            pid = body["slug"]
+            p = self.config.pools[pid]
+            enabled = body["action"] == "enable"
+            check(
+                roster["enabled"][pid] != enabled
+                and (enabled or sum(roster["enabled"].values()) > 1)
+            )
+            if body["phase"] == "preview":
+                return dict(
+                    version=cmd["version"],
+                    pool=self.pool_view(p, roster),
+                    message="仅改变 Deck 访问和公开展示，不启停 CPA。重新启用时原授权会恢复。",
+                )
+            check(body["phase"] == "apply")
+            cmd.update(action="enable", pool=pid, enabled=enabled)
+        self.state.change(actor, cmd)
+        if route == "pools":
+            with self.locks[pid]:
+                self.cache.pop(pid, None)
+            return dict(
+                job=dict(status="succeeded", action=body["action"], slug=pid, message="已保存")
+            )
+        return {}
+
+    def write(self, actor, slug, route, body):
+        with self.mutation:
+            owner, pools = self.authorized(actor)
+            if slug is None and not owner:
+                raise Problem("forbidden", 403)
+            if slug is None and owner and route in ("admins", "pools"):
+                return self.admin_write(actor, route, body)
+            if slug is not None:
+                pools = [p for p in pools if p.id == slug]
+            p = self.select(pools, body["pool"])
+            client = self.native[p.id]
+            cmd = dict(pool=p.id, request=body["requestId"].replace("-", ""))
+            request_id(cmd)
+            base = {"requestId", "pool"}
+            if route == "members/update":
+                strict(body, base | {"alias", "fullname", "expectedVersion", "memberId"})
+                check(type(body["expectedVersion"]) is int)
+                self.state.update_member(actor, p.id, client.keys()[0], {**body, **cmd})
+                result = {}
+            else:
+                if route == "keys/create":
+                    strict(
+                        body,
+                        base | {"configVersion", "memberMode", "alias", "fullname", "memberId"},
+                    )
+                    check(
+                        body["memberMode"] in ("new", "existing")
+                        and (body["memberMode"] == "new") == ("memberId" not in body)
+                    )
+                    if "memberId" in body:
+                        check(type(body["memberId"]) is str)
+                    cmd.update(
+                        action="create",
+                        alias=body["alias"],
+                        fullname=body["fullname"],
+                        member=body.get("memberId"),
+                        version=body["configVersion"],
+                    )
+                elif route == "keys/delete":
+                    strict(body, base | {"keyId", "configVersion"})
+                    cmd.update(action="revoke", kid=body["keyId"], version=body["configVersion"])
+                elif route == "keys/limits":
+                    strict(body, base | {"keyId", "expectedVersion", "policy"})
+                    policy = body["policy"]
+                    if "concurrency" in policy:
+                        strict(policy, {"concurrency"})
+                        cmd.update(action="concurrency", concurrency=policy["concurrency"])
+                    else:
+                        strict(policy, {"enabled", "amount", "period"})
+                        check(type(policy["enabled"]) is bool)
+                        enabled = policy["enabled"]
+                        if enabled:
+                            check(policy["period"] in PERIODS and type(policy["amount"]) is str)
+                        else:
+                            check(policy["amount"] is None and policy["period"] is None)
+                        cmd.update(
+                            action="budget",
+                            amount=policy["amount"],
+                            period=PERIODS.get(policy["period"]),
+                        )
+                    _, tag = client.keys()
+                    cmd.update(
+                        kid=body["keyId"],
+                        version=version([p.id, tag, self.state.labels(p.id)]),
+                        policy=body["expectedVersion"],
+                    )
+                else:
+                    raise Problem("missing", 404)
+                native = client.change(self.state, actor, cmd)
+                result = dict(operationStatus="succeeded", pool=p.number, keyId=native["kid"])
+                if route == "keys/create":
+                    result.update(
+                        apiKey=native["key"],
+                        baseUrl=p.api_url,
+                        poolName=p.name,
+                        alias=body["alias"],
+                    )
+            with self.locks[p.id]:
+                self.cache.pop(p.id, None)
+            return result

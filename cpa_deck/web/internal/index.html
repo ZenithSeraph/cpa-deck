@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta name="deck-public" content="">
+  <meta name="deck-zone" content="">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <link rel="icon" href="data:,">
+  <title>CPA Deck · 管理控制台</title>
+  <script>
+    // Start the single Access read alongside the page assets. Status waits for verification.
+    if (AbortSignal.timeout) window.opsInitialAccess = fetch('/ops-access', {
+      cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(8000)
+    }).catch(() => null);
+  </script>
+  <link rel="stylesheet" href="./styles.css?v=0.1.0" />
+  <link rel="stylesheet" href="./workspace.css?v=0.1.0" />
+  <link rel="stylesheet" href="./fullname-forms.css?v=0.1.0" />
+  <link rel="stylesheet" href="./portal-workspace.css?v=0.1.0" />
+</head>
+<body class="portal-console">
+  <div class="shell">
+    <aside class="workspace-rail" aria-label="工作区">
+      <div class="brand">
+        <svg width="24" height="24" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 7h16M4 12h16M4 17h16"/>
+          <path d="M7 4v16M17 4v16"/>
+        </svg>
+        <div>
+          <strong>CPA Deck</strong>
+          <span>管理控制台</span>
+        </div>
+      </div>
+      <button type="button" id="navToggle" aria-expanded="false" aria-controls="workspaceLinks">菜单</button>
+      <div id="workspaceLinks">
+        <nav class="workspace-nav" id="workspaceNav" aria-label="工作区导航">
+          <label class="pool-switch">当前号池<select id="workspacePool" disabled aria-label="切换号池"><option>载入中</option></select></label>
+          <a href="#pools" data-workspace-view="pools"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 10 12 3l9 7v10H3z M9 20v-7h6v7"/></svg>号池概览</a>
+          <a href="#usage" data-workspace-view="usage"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M4 20V10 M10 20V4 M16 20v-6 M22 20H2"/></svg>用量统计</a>
+          <a href="#members" data-workspace-view="members"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M14 7a5 5 0 1 0 3 5l4-4V3h-5l-3 3 M7 16h.1"/></svg>成员与密钥</a>
+          <small class="nav-section" data-global-view>系统</small>
+          <a href="#host" data-global-view data-workspace-view="host" hidden><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 3h18v7H3z M3 14h18v7H3z M6 6h1M6 17h1"/></svg>服务器状态</a>
+          <a href="#registry" data-global-view data-workspace-view="registry" id="opsRegistryLink" hidden><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>号池管理</a>
+          <a href="#admins" data-global-view data-workspace-view="admins" id="opsAdministratorsLink" hidden><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M12 3 4 6v6q0 6 8 10 8-4 8-10V6z M9 12l2 2 4-4"/></svg>管理员权限</a>
+          <div class="workspace-tools" id="officialTools" hidden>
+            <small>当前号池</small>
+            <a id="nativeConsole" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 4h18v16H3z M6 9l3 3-3 3 M12 15h5"/></svg>CPA 官方管理 <span>↗</span></a>
+            <a id="nativeKeeper" target="_blank" rel="noopener noreferrer" title="本池用量、账号和价格管理"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M4 20V9h4v11z M10 20V4h4v16z M16 20V12h4v8z"/></svg>Usage Keeper <span>↗</span></a>
+            <a id="nativeBilling" hidden target="_blank" rel="noopener noreferrer">Billing <span>↗</span></a>
+            <a id="publicConsole" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M3 12h18 M12 3q-8 9 0 18 8-9 0-18"/></svg>公开用量页 <span>↗</span></a>
+          </div>
+        </nav>
+        <div class="workspace-account">
+          <p class="workspace-scope" id="workspaceScope">全局管理</p>
+          <a class="portal-login-help" id="opsLoginHelp" hidden href="/ops-api/account-security" target="_blank" rel="noopener noreferrer"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="5"/><path d="m12 11 9-9m-5 5 3 3m-1-6 3 3"/></svg>管理个人认证<span aria-hidden="true">↗</span></a>
+          <a class="portal-logout" href="/cdn-cgi/access/logout"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M9 12h12m-5-5 5 5-5 5"/></svg>退出登录</a>
+        </div>
+      </div>
+    </aside>
+    <header class="topbar">
+      <div class="overview-heading"><div><p class="eyebrow">管理控制台</p><h1 id="overviewTitle">号池概览</h1></div><p class="sync-status" id="syncStatus" role="status">正在读取状态…</p><p class="sync-status" id="peerStatus" role="status" hidden></p></div>
+      <div class="top-controls">
+        <div class="top-actions">
+          <button class="btn" type="button" id="refreshBtn" aria-label="刷新号池概览" title="刷新号池概览" aria-busy="false">
+            <svg width="16" height="16" class="control-icon" data-icon="refresh-cw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+    <section class="panel operations-panel" id="operationsPanel" aria-labelledby="operationsTitle" hidden>
+      <div class="panel-header"><div><h2 id="operationsTitle">操作记录</h2></div><span class="operations-status" id="operationsStatus" role="status">正在读取记录…</span></div>
+      <div class="operations-body">
+        <div class="operation-jobs" id="operationJobs"><p class="operations-empty">尚未读取到操作记录。</p></div>
+        <details class="operation-history" id="diagnosticHistory" hidden><summary>历史检查记录 <span id="diagnosticHistoryCount"></span><svg class="control-icon" data-icon="chevron-down" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></summary><p class="operations-empty">仅代表检查当时的结果。展开记录不会重新执行，也不代表当前服务状态。</p><div class="operation-jobs" id="operationHistoryJobs"></div></details>
+        <details class="operation-history"><summary>告警与其他操作 <span id="operationEventCount"></span><svg class="control-icon" data-icon="chevron-down" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></summary><div id="operationEvents"></div></details>
+      </div>
+    </section>
+
+
+    <section data-workspace-section="registry" id="registryView" class="workspace-view admin-page" aria-label="号池管理" hidden>
+      <header class="admin-header">
+        <p id="registry-count"></p>
+        <button class="btn btn-primary" type="button" id="registry-add" disabled>新建号池</button>
+      </header>
+      <p id="registry-status" class="admin-message" role="status">正在读取号池…</p>
+      <div id="registry-list" class="admin-list"></div>
+      <p class="registry-note">停用后保留账号、密钥和账本，恢复时原有授权重新生效。</p>
+      <dialog id="registry-dialog" aria-labelledby="registry-title">
+        <form id="registry-form">
+          <h2 id="registry-title">新建号池</h2>
+          <fieldset id="registry-fields">
+            <label>号池标识<input name="slug" required minlength="2" maxlength="20" pattern="[a-z][a-z0-9]{1,19}" autocapitalize="none" autocomplete="off" spellcheck="false" aria-describedby="slug-help" placeholder="例如 demo2"></label>
+            <small id="slug-help">用小写字母开头，限 2–20 位小写字母和数字。标识用于访问地址，创建后无法更改。</small>
+            <label>说明（选填）<input name="summary" maxlength="100" autocomplete="off"></label>
+          </fieldset>
+          <div id="registry-preview" hidden>
+            <p id="registry-impact"></p>
+            <dl id="registry-details"></dl>
+          </div>
+          <p class="admin-message" id="registry-feedback" role="status"></p>
+          <div class="admin-actions">
+            <button class="btn" type="button" id="registry-cancel">取消</button>
+            <button class="btn btn-primary" type="submit" id="registry-confirm">预览</button>
+          </div>
+        </form>
+      </dialog>
+    </section>
+
+    <section data-workspace-section="admins" id="adminView" class="workspace-view admin-page" aria-label="管理员权限" hidden>
+    <header class="admin-header">
+      <div><p>新增或撤销管理员后，请同步更新 Cloudflare 登录名单。只调整号池权限时，在此页保存即可。</p></div>
+      <div class="admin-actions">
+        <a class="btn" href="https://one.dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare 控制台 ↗</a>
+        <button type="button" class="btn btn-primary" id="add-admin" disabled>新增管理员</button>
+      </div>
+    </header>
+    <details class="admin-help">
+      <summary>如何更新 Cloudflare 登录名单</summary>
+      <p>在 Cloudflare Zero Trust 中找到管理域名对应的应用，检查<strong>本应用的 Access 规则</strong>。</p>
+      <p>如果使用邮箱名单，在关联的允许策略或规则组中更新 <strong>Include → Emails</strong>。CPA Deck 不会自动同步这份名单。</p>
+      <p>如使用其他登录策略，请同步检查相应的允许规则。撤销权限后还应撤销 Access 会话。</p>
+    </details>
+    <p class="admin-message" id="page-message" role="status" aria-live="polite">正在读取管理员名单…</p>
+    <section id="admin-list" class="admin-list" aria-label="管理员名单"></section>
+  <dialog id="admin-dialog" aria-labelledby="editor-title">
+    <form id="admin-form">
+      <h2 id="editor-title">新增管理员</h2>
+      <label>登录邮箱<input type="email" name="email" maxlength="254" placeholder="name@example.com" autocomplete="off" required></label>
+      <div class="admin-grid" id="identity-fields">
+        <label>简称<input name="alias" maxlength="48" autocomplete="off" required></label>
+        <label>姓名<input name="fullname" maxlength="128" autocomplete="off" required></label>
+      </div>
+      <label>角色<select name="role"><option value="pool">池管理员</option><option value="global">全局管理员</option></select></label>
+      <fieldset id="pool-options"><legend>可管理的池</legend><div id="pool-list"></div></fieldset>
+      <p class="admin-message" id="form-message" role="status" aria-live="polite"></p>
+      <div class="admin-actions">
+        <button type="button" class="btn" id="close-editor">取消</button>
+        <button type="submit" class="btn btn-primary" id="save-admin">保存权限</button>
+      </div>
+    </form>
+  </dialog>
+    </section>
+
+    <section class="panel peer-panel workspace-view" data-workspace-section="members" aria-labelledby="peerTitle" hidden>
+      <h2 class="sr-only" id="peerTitle">成员与密钥</h2>
+      <div class="member-toolbar">
+        <label class="member-search">
+          <span class="sr-only">搜索成员与密钥</span>
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+          <input id="peerSearch" type="search" placeholder="搜索成员或 Key" title="搜索简称、姓名或 Key" autocomplete="off">
+        </label>
+        <label class="member-pool" data-global-view>
+          <select id="peerPoolFilter" aria-label="成员号池筛选"></select>
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </label>
+        <button class="btn btn-primary" id="createCpaKey" type="button" disabled><span>新建 CPA Key</span></button>
+      </div>
+      <div class="pending-key-list" id="pendingKeyList"></div>
+      <div id="peerMembers" class="peer-members" aria-live="polite">
+        <p class="operations-empty">正在读取成员…</p>
+      </div>
+    </section>
+
+    <section class="dashboard-grid workspace-view" id="poolsView" data-workspace-section="pools">
+      <main class="primary-column">
+        <div class="overview-grid" id="overviewGrid"><div class="loading-state">正在读取号池…</div></div>
+        <section class="panel">
+          <div class="panel-header sr-only">
+            <div>
+              <h2>号池概览</h2>
+              <p>账号额度与当前使用量</p>
+            </div>
+          </div>
+          <div class="stack-list" id="stackList"><div class="loading-state">正在载入号池…</div></div>
+          <section id="operationsView" aria-label="本池检查与记录" hidden>
+            <div id="workspacePoolSummary" aria-live="polite"></div>
+          </section>
+        </section>
+      </main>
+
+      <aside class="side-column">
+        <section class="panel">
+          <div class="panel-header compact">
+            <div>
+              <h2>主机资源与健康</h2>
+            </div>
+          </div>
+          <div class="host-telemetry-body">
+            <div class="resource-list resource-primary">
+              <div class="resource-item">
+                <div class="resource-top"><span>CPU</span><strong id="cpuText">--</strong></div>
+                <div class="meter"><i id="cpuBar"></i></div>
+                <div class="resource-msg" id="cpuMsg">--</div>
+              </div>
+              <div class="resource-item">
+                <div class="resource-top"><span>可用内存</span><strong id="memText">--</strong></div>
+                <div class="meter" title="内存已用比例"><i id="memBar"></i></div>
+                <div class="resource-msg" id="memMsg">--</div>
+              </div>
+              <div class="resource-item">
+                <div class="resource-top"><span>磁盘</span><strong id="diskText">--</strong></div>
+                <div class="meter"><i id="diskBar"></i></div>
+                <div class="resource-msg" id="diskMsg">--</div>
+              </div>
+            </div>
+            <section class="host-details" id="hostDetails">
+              <h3 class="host-detail-heading">主机与网络指标 <span id="hostDetailStatus">当前指标</span></h3>
+              <div class="telemetry-info">
+                <div class="telemetry-item"><span>主机名</span><strong id="topHost">--</strong></div>
+                <div class="telemetry-item"><span>公网 IP</span><strong id="topIp">--</strong></div>
+                <div class="telemetry-item"><span>公网出口</span><strong id="topRoute">--</strong></div>
+                <div class="telemetry-item"><span>运行时间</span><strong id="topUptime">--</strong></div>
+                <div class="telemetry-item"><span>更新时间</span><strong id="updatedAt">--</strong></div>
+              </div>
+              <div class="resource-list resource-secondary">
+              <div class="resource-item" title="索引节点是文件系统用于记录文件和目录的编号资源；inode 用尽后，即使磁盘还有空间也可能无法新建文件。">
+                <div class="resource-top"><span>inode</span><strong id="inodeText">--</strong></div>
+                <div class="meter"><i id="inodeBar"></i></div>
+                <div class="resource-msg" id="inodeMsg">--</div>
+              </div>
+              <div class="resource-item">
+                <div class="resource-top"><span>Swap</span><strong id="swapText">--</strong></div>
+                <div class="meter"><i id="swapBar"></i></div>
+                <div class="resource-msg" id="swapMsg">--</div>
+              </div>
+              <div class="resource-item" title="单核负载 = Linux 1 分钟 load average ÷ CPU 核心数；接近 1 表示平均每个核心接近满载。">
+                <div class="resource-top"><span>单核负载</span><strong id="loadText">--</strong></div>
+                <div class="meter"><i id="loadBar"></i></div>
+                <div class="resource-msg" id="loadMsg">--</div>
+              </div>
+              <div class="resource-item" title="当前主机 TCP 连接总数；用于观察 API 服务与上游/客户端连接压力。">
+                <div class="resource-top"><span>TCP 连接</span><strong id="serviceText">--</strong></div>
+                <div class="meter"><i id="serviceBar"></i></div>
+                <div class="resource-msg" id="serviceMsg">--</div>
+              </div>
+              <div class="resource-item">
+                <div class="resource-top"><span>日志计数</span><strong id="riskText">--</strong></div>
+                <div class="meter"><i id="riskBar"></i></div>
+                <div class="resource-msg" id="riskMsg">--</div>
+              </div>
+              </div>
+              <p class="host-detail-note">日志与防火墙拦截次数不等于业务故障；实际异常请查看告警。</p>
+            </section>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header compact">
+            <div>
+              <h2>告警与修复建议</h2>
+            </div>
+          </div>
+          <div class="alert-list" id="alertList"></div>
+        </section>
+
+
+
+      </aside>
+    </section>
+    <section class="host-view workspace-view" id="hostView" data-workspace-section="host" data-global-view hidden></section>
+    <footer class="footer">运行状态每 15 秒自动更新 · 按 R 刷新当前页</footer>
+  </div>
+
+  <div class="modal-backdrop" id="modalBackdrop" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
+      <div class="modal-head">
+        <div>
+          <h2 id="modalTitle">Key 管理</h2>
+          <p id="modalSubtitle">新增 Key、修改 fullname 或撤销 Key。</p>
+        </div>
+        <button class="icon-btn" id="modalClose" type="button" title="关闭弹窗" aria-label="关闭弹窗"><svg class="control-icon" data-icon="x" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <script defer src="./app.js?v=0.1.0"></script>
+  <script defer src="./members.js?v=0.1.0"></script>
+  <script defer src="./workspace.js?v=0.1.0"></script>
+</body>
+</html>

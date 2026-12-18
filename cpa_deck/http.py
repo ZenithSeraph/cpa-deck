@@ -1,0 +1,257 @@
+"""Separate authority and path allowlists for the portal and opt-in public snapshots."""
+
+from contextlib import asynccontextmanager
+from functools import lru_cache
+import hashlib
+import base64
+from pathlib import Path
+import re
+from threading import Thread
+
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse, Response, RedirectResponse
+from starlette.routing import Route
+
+from .auth import Access, parse
+from . import __version__
+from .config import check
+from .service import Service
+from .state import Problem
+
+WEB = Path(__file__).parent / "web"
+UI = "2.0.0-portal"
+NAME = r"[a-z][a-z0-9-]{0,35}"
+ASSETS = {
+    "styles.css",
+    "app.js",
+    "workspace.css",
+    "workspace.js",
+    "admins.js",
+    "admins.css",
+    "portal-workspace.css",
+    "fullname-forms.css",
+    "members.js",
+    "pool-select.js",
+}
+MESSAGES = {
+    "changed": "内容已变化，请刷新后再操作。",
+    "last-key": "请保留至少一把有效 Key。",
+    "alias-in-use": "该池已有同名成员，请选择已有成员。",
+    "pending": "写入结果待核实，已暂停本池变更，请联系总管理员。",
+    "duplicate": "请求已登记，请先查阅操作记录。新密钥仅在首次成功时返回。",
+    "upstream-auth": "上游拒绝认证，已暂停访问。请检查凭据及访问策略。",
+    "limited": "上游限流，请稍后重试。",
+    "external-plan": "此预算由外部管理或尚未同步。",
+    "demo": "离线演示不保存修改。",
+    "read-only": "此项未启用写入。",
+}
+
+
+def answer(value, code=200):
+    return JSONResponse({"ok": code == 200, "uiRevision": UI, **value}, status_code=code)
+
+
+def error(problem):
+    return answer(
+        dict(
+            code=problem.code,
+            version=__version__,
+            error=MESSAGES.get(problem.code, "无法完成请求，请核对权限和配置。"),
+            operationStatus="reconcile_required" if problem.code == "pending" else "failed",
+        ),
+        problem.status,
+    )
+
+
+@lru_cache(maxsize=24)
+def asset(kind, name):
+    # Both arguments must come from static allowlists.
+    data = (WEB / kind / name).read_bytes()
+    media = {"css": "text/css", "html": "text/html", "js": "text/javascript"}[name.split(".")[-1]]
+    return data, media
+
+
+def page(kind, name):
+    data, media = asset(kind, name)
+    return Response(data, media_type=media)
+
+
+def protect(response):
+    hashes = []
+    if response.media_type == "text/html":
+        for fragment in re.findall(b"<script>(.*?)</script>", response.body, re.S):
+            digest = base64.b64encode(hashlib.sha256(fragment).digest()).decode()
+            hashes.append("'sha256-" + digest + "'")
+    response.headers.update(
+        {
+            "Content-Security-Policy": "default-src 'none'; script-src 'self' "
+            + " ".join(hashes)
+            + "; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+            "Cache-Control": "private, no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        }
+    )
+    return response
+
+
+def one(req, name):
+    values = req.headers.getlist(name)
+    if len(values) > 1:
+        raise Problem("ambiguous", 400)
+    return values[0] if values else ""
+
+
+async def body(req, host):
+    if (
+        one(req, "origin") != "https://" + host
+        or one(req, "x-deck-request") != "1"
+        or one(req, "sec-fetch-site") not in ("", "same-origin")
+    ):
+        raise Problem("origin", 403)
+    if one(req, "content-type").split(";")[0].strip().lower() != "application/json":
+        raise Problem("type", 415)
+    raw = bytearray()
+    async for chunk in req.stream():
+        raw.extend(chunk)
+        if len(raw) > 16384:
+            raise Problem("size", 413)
+    return parse(bytes(raw))
+
+
+def public_page(path, service):
+    if path in ("/styles.css", "/app.js"):
+        return page("public", path[1:])
+    stats = re.fullmatch(r"/ops-public-api/(" + NAME + r")/status", path)
+    if stats:
+        return answer(service.public(stats[1]))
+    home = re.fullmatch(r"/(" + NAME + r")/(?:index\.html)?", path)
+    if home and any(
+        p.public_slug == home[1] and service.state.enabled(p) for p in service.config.pools.values()
+    ):
+        return page("public", "index.html")
+    raise Problem("missing", 404)
+
+
+def admin_read(path, service, actor, params):
+    if path == "/ops-access":
+        return answer(service.read(actor, None, "access", params))
+    owner, allowed = service.authorized(actor)
+    if path in ("/", "/ops"):
+        return RedirectResponse("/ops/" if owner else "/ops/pools/", 303)
+    if path in ("/ops/", "/ops/index.html"):
+        if not owner:
+            return RedirectResponse("/ops/pools/", 303)
+        return page("internal", "index.html")
+    if path == "/ops/pools/":
+        return page("internal", "pool-select.html")
+    page_match = re.fullmatch(
+        r"/ops/(?:pools/(?:(?P<slug>" + NAME + r")/)?)?(?P<file>[a-z.-]*)", path
+    )
+    if page_match:
+        slug = page_match["slug"]
+        if slug and not any(p.id == slug for p in allowed):
+            raise Problem("forbidden", 403)
+        if slug and page_match["file"] in ("", "index.html"):
+            return page("internal", "index.html")
+        if page_match["file"] in ASSETS:
+            return page("internal", page_match["file"])
+    slug, route = api_route(path)
+    allowed_params = {
+        "status": {"compact", "t", "refresh", "since"},
+        "keys": {"pool", "t"},
+        "keys/limits": {"pool", "t"},
+    }
+    check(params.keys() <= allowed_params.get(route, set()))
+    return answer(service.read(actor, slug, route, params))
+
+
+def api_route(path):
+    m = re.fullmatch(
+        r"/(?:ops-api|ops-pool-api/("
+        + NAME
+        + r"))/(status|keys(?:/limits|/create|/delete)?|members/update|operations|admins|pools)",
+        path,
+    )
+    if not m:
+        raise Problem("missing", 404)
+    return m[1], m[2]
+
+
+def application(config):
+    service = Service(config)
+    access = Access(config)
+
+    @asynccontextmanager
+    async def lifecycle(app):
+        task = Thread(target=service.scheduler, daemon=True)
+        task.start()
+        try:
+            yield
+        finally:
+            service.shutdown()
+            task.join(timeout=2)
+
+    async def handle(req, path):
+        host = one(req, "host")
+        if host == config.public_host:
+            if req.method != "GET":
+                raise Problem("read-only", 405)
+            return await run_in_threadpool(public_page, path, service)
+        if host != config.admin_host:
+            raise Problem("host", 421)
+        try:
+            actor = await run_in_threadpool(access.verify, one(req, "cf-access-jwt-assertion"))
+        except Exception:
+            raise Problem("access", 401) from None
+        if req.method == "GET":
+            params = dict(req.query_params)
+            check(len(params) == len(req.query_params.multi_items()))
+            return await run_in_threadpool(admin_read, path, service, actor, params)
+        slug, route = api_route(path)
+        check(not req.url.query)
+        command = await body(req, host)
+        result = await run_in_threadpool(service.write, actor, slug, route, command)
+        return answer(result)
+
+    return router(handle, lifecycle)
+
+
+def router(handle, lifecycle=None):
+    async def endpoint(req):
+        try:
+            raw = req.scope.get("raw_path", b"")
+            check(
+                len(raw) <= 256
+                and re.fullmatch(rb"/[a-z0-9/.-]*", raw)
+                and b"//" not in raw
+                and b".." not in raw
+                and raw.decode() == req.scope["path"]
+            )
+            if req.method not in ("GET", "POST"):
+                raise Problem("method", 405)
+            response = await handle(req, raw.decode())
+        except Problem as exc:
+            response = error(exc)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            response = error(Problem("invalid", 400))
+        except Exception:
+            response = error(Problem("unavailable", 503))
+        return protect(response)
+
+    app = Starlette(
+        routes=[
+            Route(
+                "/{path:path}",
+                endpoint,
+                methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"],
+            )
+        ],
+        lifespan=lifecycle,
+    )
+    app.router.redirect_slashes = False
+    return app

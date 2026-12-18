@@ -1,0 +1,60 @@
+'use strict';
+async function loadAccess() {
+  const status = document.getElementById('accessStatus');
+  const list = document.getElementById('authorizedPools');
+  try {
+    const response = await fetch('/ops-access', {
+      cache: 'no-store', credentials: 'same-origin', redirect: 'manual',
+    });
+    if (response.type === 'opaqueredirect') {
+      list.replaceChildren();
+      document.getElementById('globalLink').hidden = true;
+      try {
+        if (!sessionStorage.getItem('cpa-ops-access-redirect')) {
+          sessionStorage.setItem('cpa-ops-access-redirect', '1');
+          location.reload();
+          return;
+        }
+      } catch { /* Allow manual navigation without storage. */ }
+      const login = document.createElement('a');
+      login.href = location.href;
+      login.textContent = '重新登录';
+      status.replaceChildren(login);
+      return;
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    if (data.ok !== true || !['full-admin', 'pool-admin'].includes(data.role) || !Array.isArray(data.pools)) throw new Error('权限未确认');
+    if (data.capabilities?.standalone) document.querySelector('.portal-login-help').hidden = true;
+    const pools = [];
+    const seen = new Set();
+    for (const pool of data.pools) {
+      if (typeof pool?.slug !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(pool.slug) ||
+          typeof pool.name !== 'string' || !pool.name.trim() || pool.name.length > 120 ||
+          pool.role !== 'admin' || seen.has(pool.slug)) throw new Error('权限未确认');
+      seen.add(pool.slug);
+      pools.push(pool);
+    }
+    try { sessionStorage.removeItem('cpa-ops-access-redirect'); } catch { /* Storage is optional. */ }
+    list.replaceChildren();
+    for (const pool of pools) {
+      const heading = document.createElement('h2'); heading.textContent = pool.name;
+      const link = document.createElement('a'); link.className = 'pool-choice-link';
+      link.href = `/ops/pools/${pool.slug}/`;
+      const action = document.createElement('span'); action.textContent = '进入管理 →';
+      link.append(heading, action); list.append(link);
+    }
+    document.getElementById('globalLink').hidden = data.role !== 'full-admin';
+    status.classList.remove('bad');
+    status.textContent = pools.length ? '' : '没有可管理的号池。';
+  } catch (error) {
+    list.replaceChildren();
+    document.getElementById('globalLink').hidden = true;
+    status.textContent = `无法读取权限：${error.message}`;
+    status.classList.add('bad');
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void loadAccess();
+});
+void loadAccess();

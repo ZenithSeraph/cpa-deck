@@ -1,0 +1,34 @@
+# Local builds, isolated runs, browser reports
+.work/
+/AGENTS.md
+.venv*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.ruff_cache/
+.pytest_cache/
+.coverage*
+playwright-report/
+test-results/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Deployment inputs and state must stay outside source control
+.env*
+secrets/
+state/
+deck.toml
+!examples/deck.toml
+wheelhouse/
+*.pem
+*.key
+*.sqlite*
+*.db*
+*.log
+*.bak
+*.tar*
+*.zip
+*.whl

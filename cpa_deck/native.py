@@ -1,0 +1,303 @@
+"""Fixed loopback API clients. A browser never chooses a network destination."""
+
+from datetime import datetime
+from decimal import Decimal
+import hashlib
+from http.client import HTTPConnection
+import json
+import re
+import secrets
+import time
+from threading import RLock
+
+from .auth import unique
+from .config import check, strict
+from .state import Problem, expect, version
+
+KEYS = "/v8/management/config/access/api-keys"
+PLUGINS = "/v0/management/plugins"
+BILLING = PLUGINS + "/cpa-key-billing"
+PERIODS = (86400, 604800, 2592000)
+HEX = re.compile("[0-9a-f]{64}")
+
+
+def key_id(key):
+    return hashlib.sha256(key.encode()).hexdigest()[:18]
+
+
+def scope(key):
+    return hashlib.sha256(b"cli-proxy-api:caller-scope:v1\0" + key.encode()).hexdigest()
+
+
+def exchange(port, path, headers, method="GET", body=None):
+    connection = HTTPConnection("127.0.0.1", port, timeout=4)
+    try:
+        data = json.dumps(body, allow_nan=False).encode() if body is not None else None
+        connection.request(method, path, data, {"Content-Type": "application/json", **headers})
+        with connection.getresponse() as response:
+            if response.status in (409, 412):
+                raise Problem("changed")
+            if response.status == 429:
+                raise Problem("limited", 503)
+            if response.status in (401, 403):
+                raise Problem("upstream-auth", 503)
+            if response.status not in (200, 201, 204):
+                raise Problem("upstream", 503)
+            raw = response.read(2097153)
+            check(len(raw) <= 2097152)
+            return json.loads(raw or b"{}", object_pairs_hook=unique), response.headers
+    finally:
+        connection.close()
+
+
+def index(rows, field):
+    check(isinstance(rows, list))
+    result = {}
+    for row in rows:
+        name = row[field]
+        check(type(name) is str and name and name not in result)
+        result[name] = row
+    return result
+
+
+def money(value):
+    check(type(value) in (str, int, float))
+    num = Decimal(str(value))
+    check(num.is_finite() and 0 <= num <= 1_000_000_000)
+    return float(num)
+
+
+def cycle_time(value):
+    if value in (None, ""):
+        return None
+    check(isinstance(value, str) and len(value) <= 40)
+    stamp = datetime.fromisoformat(value)
+    check(stamp.tzinfo is not None and stamp.year >= 1970)
+    return value
+
+
+def budget(pool, key, records, plans):
+    sid = scope(key)
+    rid = "ops-key-" + (pool.billing_namespace or pool.id) + "-" + sid
+    record = records.get(sid)
+    if not record or record.get("in_config") is False or record.get("deleted_at"):
+        return None
+    bound = record.get("plan_id") or ""
+    plan = plans.get(rid)
+    concurrency = record.get("concurrency_limit", 0)
+    check(type(concurrency) is int and 0 <= concurrency <= 10000)
+    owners = sorted(s for s, r in records.items() if r.get("plan_id") == rid)
+    output = {
+        "concurrency": concurrency,
+        "amount": None,
+        "period": None,
+        "used": None,
+        "version": version([pool.id, sid, concurrency, bound, plan, owners]),
+        "managed": False,
+    }
+    if (bound and bound != rid) or (bound and not plan) or any(s != sid for s in owners):
+        return output
+    if plan is not None:
+        windows = plan.get("windows", [])
+        if (
+            plan.get("shared_quota", False) is not False
+            or plan.get("currency") != "USD"
+            or plan.get("scopes") not in (None, [], [sid])
+            or len(windows) != 1
+        ):
+            return output
+        win = windows[0]
+        if (
+            win.get("period_seconds") not in PERIODS
+            or not win.get("id")
+            or win.get("token_limit", 0) != 0
+            or win.get("request_limit", 0) != 0
+        ):
+            return output
+        if bound:
+            output.update(amount=money(win["amount"]), period=win["period_seconds"])
+            views = record.get("windows") or []
+            if len(views) == 1 and views[0].get("id") == win["id"]:
+                view = views[0]
+                balances = [
+                    d
+                    for d in view.get("dimensions") or []
+                    if d.get("currency") == "USD" and d.get("metric") == "amount"
+                ]
+                if len(balances) == 1 and money(balances[0]["limit"]) == output["amount"]:
+                    balance = balances[0]
+                    output["used"] = money(balance["used"])
+                    output["remaining"] = money(
+                        balance.get("remaining", max(0, output["amount"] - output["used"]))
+                    )
+                    output["start"] = cycle_time(view.get("start_at"))
+                    output["end"] = cycle_time(view.get("end_at"))
+    output["managed"] = True
+    return output
+
+
+class Native:
+    def __init__(self, pool):
+        self.pool = pool
+        self.blocked = False
+        self.retry = 0
+        self.lock = RLock()
+
+    def call(self, path, method="GET", body=None, etag=None):
+        headers = {"Authorization": "Bearer " + self.pool.secret}
+        if etag:
+            headers["If-Match"] = etag
+        with self.lock:
+            if self.retry > time.monotonic():
+                raise Problem("limited", 503)
+            if self.blocked:
+                raise Problem("upstream-auth", 503)
+            try:
+                return exchange(self.pool.port, path, headers, method, body)
+            except Problem as err:
+                if err.code == "limited":
+                    self.retry = time.monotonic() + 60
+                if err.code == "upstream-auth":
+                    self.blocked = True
+                raise
+
+    def keys(self):
+        rows, headers = self.call(KEYS)
+        check(isinstance(rows, list) and all(type(k) is str and k.strip() for k in rows))
+        check(len(set(map(key_id, rows))) == len(rows))
+        tag = headers.get("ETag", "")
+        return rows, tag if re.fullmatch(r'"[a-f0-9]{64}"', tag) else None
+
+    def policies(self):
+        check(self.pool.billing)
+        status = self.call(PLUGINS)[0]
+        entry = index(status["plugins"], "id")["cpa-key-billing"]
+        check(
+            status["plugins_enabled"] is True
+            and all(entry.get(k) is True for k in ("registered", "enabled", "effective_enabled"))
+        )
+        records = index(self.call(BILLING + "/keys")[0]["keys"], "scope")
+        check(all(HEX.fullmatch(s) for s in records))
+        return records, index(self.call(BILLING + "/plans")[0]["plans"], "id")
+
+    def change(self, state, actor, cmd):
+        pid = self.pool.id
+        action = cmd["action"]
+        common = {"request", "action", "pool", "version"}
+        extra = {
+            "create": {"alias", "fullname", "member"},
+            "revoke": {"kid"},
+            "budget": {"kid", "policy", "period", "amount"},
+            "concurrency": {"kid", "policy", "concurrency"},
+        }
+        strict(cmd, common | extra[action], common | extra[action])
+        if action in ("create", "revoke") and not self.pool.keys_write:
+            raise Problem("read-only", 403)
+        if action in ("budget", "concurrency") and not self.pool.billing_write:
+            raise Problem("read-only", 403)
+        with self.lock:
+            keys, tag = self.keys()
+            check(tag, "no strong configuration version")
+            expect(cmd["version"], version([pid, tag, state.labels(pid)]))
+            profile = state.proposal(pid, keys, cmd) if action == "create" else None
+            if action == "create":
+                key = "sk-" + secrets.token_urlsafe(32)
+                check(key not in keys)
+            else:
+                key = next((k for k in keys if key_id(k) == cmd["kid"]), None)
+                if not key:
+                    raise Problem("changed")
+            kid = key_id(key)
+            if action == "revoke" and len(keys) <= 1:
+                raise Problem("last-key")
+            policy = None
+            if action in ("create", "revoke") and self.pool.billing_write:
+                self.policies()
+            if action in ("budget", "concurrency"):
+                policy = self.policy_edit(key, cmd)
+                expect(self.keys(), (keys, tag))
+            state.prepare(actor, pid, cmd, kid)
+            writing_keys = False
+            try:
+                if action in ("create", "revoke"):
+                    updated = keys + [key] if action == "create" else [k for k in keys if k != key]
+                    writing_keys = True
+                    self.call(KEYS, "PUT", updated, tag)
+                    writing_keys = False
+                    after, after_tag = self.keys()
+                    check(after == updated and after_tag and after_tag != tag)
+                    if self.pool.billing_write:
+                        self.sync(after, after_tag)
+                elif policy:
+                    path, method, body, verify = policy
+                    self.call(BILLING + path, method, body)
+                    records, plans = self.policies()
+                    verify(budget(self.pool, key, records, plans), plans)
+                    check(self.keys() == (keys, tag))
+                state.finish(cmd["request"], pid, kid, profile)
+            except Exception as err:
+                # An unconfirmed write is never automatically repeated or undone.
+                if writing_keys and isinstance(err, Problem) and err.code == "changed":
+                    state.finish(cmd["request"], pid, kid, status="conflict")
+                    raise
+                raise Problem("pending") from None
+            return {"key": key, "kid": kid} if action == "create" else {"kid": kid}
+
+    def sync(self, keys, tag):
+        check(self.pool.billing_write and keys and tag)
+        check(self.keys() == (keys, tag))
+        self.call(BILLING + "/keys/sync", "POST", {"keys": keys, "allow_empty": False})
+        records, _ = self.policies()
+        live = {
+            sid
+            for sid, row in records.items()
+            if not row.get("deleted_at") and row.get("in_config") is not False
+        }
+        check(live == set(map(scope, keys)) and self.keys() == (keys, tag))
+
+    def policy_edit(self, key, cmd):
+        records, plans = self.policies()
+        current = budget(self.pool, key, records, plans)
+        if not current or (cmd["action"] == "budget" and not current["managed"]):
+            raise Problem("external-plan")
+        expect(current["version"], cmd["policy"])
+        sid = scope(key)
+        rid = "ops-key-" + (self.pool.billing_namespace or self.pool.id) + "-" + sid
+        plan = plans.get(rid)
+        if cmd["action"] == "concurrency":
+            value = cmd["concurrency"]
+            check(type(value) is int and 0 <= value <= 10000)
+
+            def verify(row, _):
+                check(row and row["concurrency"] == value and row["amount"] == current["amount"])
+
+            return "/keys/concurrency", "POST", {"scope": sid, "concurrency_limit": value}, verify
+
+        check(current["amount"] is None or current["used"] is not None)
+        old = plan["windows"][0] if plan else None
+
+        def verify_budget(row, new_plans):
+            check(row and row["managed"] and row["amount"] == amount and row["period"] == period)
+            check(row["concurrency"] == current["concurrency"])
+            if old and amount is not None:
+                saved = new_plans[rid]["windows"][0]
+                check(saved["id"] == old["id"])
+                if old["period_seconds"] == period and old.get("cycle_anchor_at"):
+                    check(saved["cycle_anchor_at"] == old["cycle_anchor_at"])
+
+        if cmd["amount"] is None:
+            check(cmd["period"] is None and current["amount"] is not None)
+            amount = period = None
+            return "/keys/unbind", "POST", {"scope": sid}, verify_budget
+        check(type(cmd["amount"]) is str and re.fullmatch(r"\d{1,8}(?:\.\d{1,4})?", cmd["amount"]))
+        amount, period = money(cmd["amount"]), cmd["period"]
+        check(amount > 0 and type(period) is int and period in PERIODS)
+        window = {"name": "USD", "amount": amount, "period_seconds": period}
+        body = {"id": rid, "currency": "USD", "windows": [window], "scopes": [sid]}
+        if old:
+            window["id"] = old["id"]
+            if old["period_seconds"] == period and old.get("cycle_anchor_at"):
+                window["cycle_anchor_at"] = old["cycle_anchor_at"]
+        else:
+            body["name"] = "Deck " + key_id(key)
+        return "/plans", "PATCH" if plan else "POST", body, verify_budget

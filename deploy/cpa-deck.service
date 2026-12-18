@@ -1,0 +1,41 @@
+[Unit]
+Description=CPA Deck management console
+After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=cpa-deck
+Group=cpa-deck
+WorkingDirectory=/var/lib/cpa-deck
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUTF8=1
+ExecStartPre=/opt/cpa-deck/current/bin/cpa-deck check
+ExecStart=/opt/cpa-deck/current/bin/cpa-deck serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+StateDirectory=cpa-deck
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
