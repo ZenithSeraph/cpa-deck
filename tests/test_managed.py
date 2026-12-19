@@ -132,6 +132,34 @@ class SettingsTests(unittest.TestCase):
             )
         )
 
+    def test_system_health_excludes_unit_names_and_separates_maintenance(self):
+        from dataclasses import replace
+
+        names = ["example-background.service", "example-worker.service"]
+        summary = server.build_service_summary([], [], names)
+        with patch.object(server, "run_cmd", return_value=(True, "", "", "")):
+            risks = server.get_recent_risk_summary(names)
+        self.assertEqual(summary["failedUnits"], 2)
+        self.assertNotIn("failedUnitNames", risks)
+        self.assertNotIn("failedUnitNames", summary)
+        row = dict(title="Billing", detail="Update check failed")
+        with (
+            patch.object(server, "P", replace(cfg.paths, maintenance_alerts="example")),
+            patch.object(server, "read_text", return_value=json.dumps([row, row])),
+        ):
+            result = server.build_system_alerts(
+                dict(
+                    services=summary,
+                    risks=risks,
+                    network=dict(ok=True),
+                    maintenance=dict(rebootRequired=True),
+                )
+            )
+        self.assertEqual(
+            [item["kind"] for item in result], ["host-note", "host-note", "maintenance"]
+        )
+        self.assertNotIn("example-worker", json.dumps(result))
+
     def test_credential_includes_are_private_new_and_independent(self):
         from contextlib import redirect_stdout
         from io import StringIO

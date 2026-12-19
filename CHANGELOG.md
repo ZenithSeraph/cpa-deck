@@ -2,9 +2,10 @@
 
 ## 0.5.0
 
-- [初始引导](docs/GUIDE.md)支持两种起点。已有 CPA 可只读接入，新主机可确认安装 Deck、CPA、CPAMC、Billing 与 Keeper。
-- 总管理员可按目标启用[每日备份与自动升级](docs/DAILY.md)。升级前复核恢复点，自动轮转保护当前备份、回退源和在途任务。已有部署默认不接管旧定时器。
-- [Guided setup](docs/GUIDE_EN.md) connects to existing CPA instances or installs the full stack. [Scheduled maintenance](docs/DAILY_EN.md) adds opt-in backups, CPA and Keeper updates, and verified recovery point rotation.
+- [初始引导](docs/GUIDE.md)支持只读接入已有 CPA，或在新主机上安装 Deck、CPA、CPAMC、Billing 与 Keeper。逐项确认权限、额度策略和维护选项。
+- 总管理员可按目标启用[每日备份与自动升级](docs/DAILY.md)，按站点时区给三个组件分别排期。升级前复核恢复点，轮转保留最新备份、回退源和在途任务。已有部署不自动接管原定时器。
+- 重排号池概览和维护页，分开展示组件告警与主机提示。补齐 Billing 图标，统一语言和刷新按钮。
+- [Guided setup](docs/GUIDE_EN.md) connects to existing CPA instances or installs the full stack with explicit permissions. [Scheduled maintenance](docs/DAILY_EN.md) adds independent backups, staggered updates for CPA, Keeper and compatible Billing adapters, and verified recovery point rotation. Pool details, component controls and alerts now have separate sections.
 
 ## 0.4.0
 

@@ -1,6 +1,7 @@
-"""One opt-in UTC run per target. The timer never accepts a command or a target."""
+"""One opt-in run per target and site day. Timers can select only a component."""
 
 from contextlib import ExitStack, closing, contextmanager
+from datetime import date, datetime
 from hashlib import sha256
 import hmac
 import json
@@ -8,23 +9,40 @@ import re
 import secrets
 import sqlite3
 import time
+from zoneinfo import ZoneInfo
 
 from . import maintenance as m
 from .maintenance import Rejected, encode, ensure, trusted
 
+COMPONENTS = ("cpa", "keeper", "billing")
 CONTROLS = ("enable_daily", "disable_daily", "enable_backup", "disable_backup")
 
 
-def units(python, config):
+def units(python, config, *, times=None, timezone="Etc/UTC"):
+    """Without explicit times preserve the existing single UTC timer."""
+    from .settings import validate_times
+
+    times = {} if times is None else times
+    validate_times(times)
+    ensure(re.fullmatch(r"[A-Za-z0-9_+./-]{1,64}", timezone), "invalid")
+    ZoneInfo(timezone)
+    zone = "UTC" if timezone == "Etc/UTC" else timezone
     for value in (python, config):
         ensure(
             re.fullmatch(r"/[A-Za-z0-9_+./-]+", value) and ".." not in value.split("/"), "invalid"
         )
-    return {
-        "cpa-deck-daily.service": f"""[Unit]
+    rendered = {}
+    order = sorted(times, key=times.get) if times else [""]
+    after = ["network-online.target"]
+    for component in order:
+        name = "cpa-deck-daily" + ("-" + component if component else "")
+        command = "maintenance-daily" + (" " + component if component else "")
+        clock = f"{times[component]} {zone}" if component else "03:30:00 UTC"
+        jitter = "AccuracySec=1s\nRandomizedDelaySec=0" if component else "RandomizedDelaySec=300"
+        rendered[name + ".service"] = f"""[Unit]
 Description=CPA Deck daily maintenance
 Wants=network-online.target
-After=network-online.target
+After={" ".join(after)}
 
 [Service]
 Type=oneshot
@@ -33,21 +51,22 @@ WorkingDirectory=/
 LimitCORE=0
 TimeoutStartSec=infinity
 KillMode=control-group
-ExecStart={python} -I -B -m cpa_deck.managed --config {config} maintenance-daily
-""",
-        "cpa-deck-daily.timer": """[Unit]
+ExecStart={python} -I -B -m cpa_deck.managed --config {config} {command}
+"""
+        after.append(name + ".service")
+        rendered[name + ".timer"] = f"""[Unit]
 Description=Check opted-in CPA Deck components daily
 
 [Timer]
-OnCalendar=*-*-* 03:30:00 UTC
+OnCalendar=*-*-* {clock}
 Persistent=true
-RandomizedDelaySec=300
-Unit=cpa-deck-daily.service
+{jitter}
+Unit={name}.service
 
 [Install]
 WantedBy=timers.target
-""",
-    }
+"""
+    return rendered
 
 
 def active(rule):
@@ -102,9 +121,31 @@ def rules(cfg):
         return result
 
 
-def save(cfg, key, rule):
+def write_rule(db, key, rule, *, source=None):
+    target = "/".join(key)
+    db.execute("INSERT OR REPLACE INTO daily VALUES (?,?)", (target, encode(rule)))
+    if source:
+        db.execute("CREATE TABLE IF NOT EXISTS daily_audit (target TEXT, body BLOB NOT NULL)")
+        event = dict(
+            source=source,
+            updated=rule["changed"],
+            actor=rule["changedBy"],
+            backups=bool(rule.get("backups")),
+            updates=bool(rule.get("updates")),
+        )
+        db.execute("INSERT INTO daily_audit VALUES (?,?)", (target, encode(event)))
+
+
+def save(cfg, key, rule, *, source=None):
     with database(cfg, write=True) as db:
-        db.execute("INSERT OR REPLACE INTO daily VALUES (?,?)", ("/".join(key), encode(rule)))
+        write_rule(db, key, rule, source=source)
+
+
+def check_capability(target, field):
+    capability, action = ("automatic", "check") if field == "updates" else ("snapshots", "backup")
+    ensure(
+        target.get(capability) and target["healthy"] and action in target["actions"], "unavailable"
+    )
 
 
 def suspend(cfg, job):
@@ -112,7 +153,18 @@ def suspend(cfg, job):
     key = job["component"], job["scope"]
     rule = rules(cfg).get(key)
     if rule and rule.get("updates"):
-        save(cfg, key, dict(rule, updates=None, nonce=secrets.token_hex(16)))
+        save(
+            cfg,
+            key,
+            dict(
+                rule,
+                updates=None,
+                nonce=secrets.token_hex(16),
+                changed=int(time.time()),
+                changedBy=job.get("actor", "system"),
+            ),
+            source="rollback",
+        )
 
 
 def mapping(key):
@@ -150,13 +202,18 @@ def view(cfg, pools):
         rule = policies.get(key, {})
         if not (row.get("automatic") or row.get("snapshots") or active(rule) or rule.get("reason")):
             continue
-        token = sha256(encode([key, rule])).hexdigest()
+        site = getattr(cfg, "site", None)
+        at = getattr(site, "maintenance_times", {}).get(key[0], "")
+        timezone = getattr(site, "timezone", "Etc/UTC")
+        token = sha256(encode([key, rule, at, timezone])).hexdigest()
         context = (
             sha256(encode([token, row["expected"], mapping(key)])).hexdigest()
             if "expected" in row
             else ""
         )
         row["daily"] = dict(
+            at=at,
+            timezone=timezone,
             updates=bool(rule.get("updates")),
             backups=bool(rule.get("backups")),
             expected=context,
@@ -194,7 +251,7 @@ def control(cfg, pools, actor, data, authorize):
         phase in ("preview", "apply")
         and set(data) == fields | {"phase"} | ({"ticket"} if phase == "apply" else set())
         and all(type(v) is str for v in data.values())
-        and data["component"] in ("cpa", "keeper", "billing")
+        and data["component"] in COMPONENTS
         and data["action"] in CONTROLS
         and re.fullmatch("[0-9a-f]{64}", data["expected"]),
         "invalid",
@@ -202,7 +259,6 @@ def control(cfg, pools, actor, data, authorize):
     key = data["component"], data["scope"]
     enable = data["action"].startswith("enable_")
     field = "updates" if data["action"].endswith("_daily") else "backups"
-    ensure(field == "backups" or key[0] != "billing", "invalid")
     request = {k: data[k] for k in fields}
     now = int(time.time())
     with exclusive(cfg):
@@ -216,13 +272,7 @@ def control(cfg, pools, actor, data, authorize):
             "changed",
         )
         if enable:
-            capability, action = (
-                ("automatic", "check") if field == "updates" else ("snapshots", "backup")
-            )
-            ensure(
-                target.get(capability) and target["healthy"] and action in target["actions"],
-                "unavailable",
-            )
+            check_capability(target, field)
         if phase == "preview":
             prefix = str(now) + "." + secrets.token_hex(16)
             return 200, dict(
@@ -243,7 +293,7 @@ def control(cfg, pools, actor, data, authorize):
         ensure(authorize() and m.allowed(actor), "forbidden")
         rule[field] = dict(actor=actor, mapping=mapping(key)) if enable else None
         rule.update(changedBy=actor, nonce=prefix[11:], changed=now, day=rule.get("day", -1))
-        save(cfg, key, rule)
+        save(cfg, key, rule, source="access")
     return 200, dict(ok=True, changed=True)
 
 
@@ -264,6 +314,10 @@ def process(cfg, key, rule, day):
     def perform(action, grant, checked=None):
         def confirm():
             ensure(m.allowed(grant["actor"]), "forbidden")
+            if grant.get("source") == "local-root":
+                from .owner_policy import verify_owner
+
+                verify_owner(cfg, grant["actor"])
             ensure(mapping(key) == grant["mapping"], "changed")
             ensure(cfg.features.scheduled_updates and cfg.features.maintenance, "unavailable")
 
@@ -282,6 +336,7 @@ def process(cfg, key, rule, day):
             expected=row["expected"],
             proof="",
             scheduled=True,
+            source=grant.get("source", "access"),
         )
         m.record(cfg, job, "running")
         try:
@@ -307,7 +362,7 @@ def process(cfg, key, rule, day):
     save(cfg, key, rule)
     if rule.get("updates"):
         try:
-            ensure(key[0] in ("cpa", "keeper"), "forbidden")
+            ensure(key[0] in COMPONENTS, "forbidden")
             row = perform("check", rule["updates"])
             if row["candidate"] and row["candidate"] != row["current"]:
                 ensure(newer(row["current"], row["candidate"]), "incompatible")
@@ -339,18 +394,20 @@ def process(cfg, key, rule, day):
     return not reason
 
 
-def run(cfg):
+def run(cfg, component=None):
     """Synchronous oneshot. Only retry an unclaimed lock, never an adapter action."""
     ensure(cfg.features.maintenance and cfg.features.scheduled_updates)
-    day = int(time.time()) // 86400
+    ensure(component is None or component in COMPONENTS, "invalid")
+    zone = ZoneInfo(getattr(getattr(cfg, "site", None), "timezone", "Etc/UTC"))
     for delay in (0, 5, 15, 30):
         if delay:
             time.sleep(delay)
         try:
             with exclusive(cfg):
+                day = (datetime.fromtimestamp(time.time(), zone).date() - date(1970, 1, 1)).days
                 outcomes = []
                 for key, rule in sorted(rules(cfg).items()):
-                    if not active(rule):
+                    if (component and key[0] != component) or not active(rule):
                         continue
                     if rule.get("status") == "running":
                         rule.update(

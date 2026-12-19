@@ -99,8 +99,14 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
 .portal-console #hostView { display: flex; flex-direction: column; gap: 18px; }
 .portal-console #hostView > .panel,.portal-console #operationsPanel { margin: 0; width: 100%; }
 #hostView > .panel > .panel-header { margin-bottom: 12px; align-items: center; }
-#hostView .alert-list { gap: 8px; }
-#hostView .alert-row { padding: 10px 14px; gap: 10px; background: #191919; border: 0; border-radius: 8px; }
+#hostView .alert-list { display:grid; grid-template-columns:minmax(0,1fr); gap:0; }
+#hostView .alert-row { padding:14px 0; gap:12px; background:none; border:0; border-radius:0; }
+#hostView .alert-row + .alert-row, #hostView .alert-row + .host-notes { border-top:1px solid var(--line); }
+#hostView .alert-row > div { min-width:0; }
+#hostView .alert-row strong { font-size:15px; line-height:1.5; }
+#hostView .host-notes { margin:0; }
+#hostView .host-notes summary { width:100%; justify-content:space-between; min-height:44px; color:var(--muted); }
+#hostView .host-notes .alert-row { padding-block:8px; }
 #hostView .alert-row .status-dot.warn { width: 6px; height: 6px; margin: 8px 1px 0; }
 #hostView .alert-row p { margin-top: 2px; }
 #hostView .quiet-state, #hostView .operations-status { padding: 0; }
@@ -453,7 +459,7 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
   outline:2px solid var(--text); outline-offset:2px; border-radius:5px;
 }
 
-.deck-language {
+.top-actions #refreshBtn, .deck-language {
   display: inline-flex; align-items: center; justify-content: center;
   padding: 0 9px; min-width: 44px; height: 40px; flex: none;
   border: 1px solid #38383a; border-radius: 9px; background: transparent;
@@ -461,17 +467,67 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
   line-height: 1; cursor: pointer; touch-action: manipulation;
 }
 .deck-language:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
-@media (hover: hover) { .deck-language:hover { background: #222; color: #fff; } }
+@media (hover: hover) { .top-actions #refreshBtn:hover:not(:disabled), .deck-language:hover { background: #222; color: #fff; } }
 @media (prefers-reduced-motion: no-preference) {
   .deck-language { transition: background-color .14s ease, color .14s ease; }
 }
-@media (pointer: coarse) { .deck-language { height: 44px; } }
+@media (pointer: coarse) { .top-actions #refreshBtn, .deck-language { height: 44px; } }
+.topbar .top-actions { gap:6px; align-items:center; }
+.top-actions #refreshBtn { width:44px; padding:0; }
+.top-actions #refreshBtn:disabled { cursor:progress; }
 .pool-choice header { flex-wrap: wrap; align-items: center; }
 .pool-choice .deck-language { margin-left: auto; }
 :lang(en) .topbar .overview-heading { overflow-wrap: anywhere; }
 
-.quota-account-credit .account-reset { margin-top: 6px; font-size: 14px; white-space: normal; max-width: 100%; }
-.quota-account-row.native-only { grid-template-columns:minmax(0,1fr) auto; align-items:center; }
+/* The account, its quota windows and a single action share a row. */
+.portal-console .quota-guard { padding-block:8px; }
+.portal-console .quota-guard + .quota-account-details { margin-top:2px; }
+.portal-console .quota-account-details summary { display:flex; align-items:center; justify-content:space-between; gap:8px; list-style:none; }
+.portal-console .quota-account-list { gap:0; margin-top:3px; container-type:inline-size; }
+.portal-console .quota-account-row {
+  grid-template-columns:minmax(0,1.05fr) minmax(0,1.75fr) minmax(104px,auto);
+  gap:12px 24px; align-items:center; font-variant-numeric:tabular-nums;
+}
+.portal-console .quota-account-main { grid-column:auto; }
+.portal-console .quota-account-main strong { white-space:normal; overflow-wrap:anywhere; font-size:15px; }
+.portal-console .quota-account-windows { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(144px,100%),1fr)); gap:12px; min-width:0; }
+.portal-console .quota-account-row :is(span,strong) { font-family:inherit; }
+.portal-console .quota-account-row span { font-size:14px; }
+.portal-console .quota-account-row .quota-account-cache { color:var(--muted); }
+.portal-console .quota-account-window strong { font-size:16px; line-height:1.45; font-weight:600; }
+.portal-console .quota-account-credit { align-items:end; text-align:end; }
+.portal-console .quota-account-credit strong { font-size:15px; font-weight:550; }
+.portal-console .quota-account-row .account-reset { margin:0; font-size:14px; white-space:normal; width:auto; max-width:100%; min-height:38px; }
+@container (max-width: 740px) {
+  .portal-console .quota-account-row { grid-template-columns:minmax(0,1fr) auto; gap:12px; }
+  .portal-console .quota-account-windows { grid-column:1 / -1; grid-row:2; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .portal-console .quota-account-windows:has(:only-child) { grid-template-columns:1fr; }
+  .portal-console .quota-account-credit { grid-column:2; grid-row:1; }
+}
+@container (max-width: 355px) {
+  .portal-console .quota-account-row:not(.native-only) { grid-template-columns:minmax(0,1fr); }
+  .portal-console .quota-account-credit { grid-area:auto; flex-direction:row; align-items:center; gap:8px; }
+}
+#operationsView .compatibility-head > div { display:flex; align-items:baseline; flex-wrap:wrap; gap:3px 12px; }
+#operationsView .compatibility-head :is(.eyebrow,h4) { margin:0; line-height:1.5; }
+#operationsView .compatibility-head { align-items:center; }
+#operationsView .compatibility-source { margin:6px 0; }
+#operationsView .model-compatibility .deck-notes { margin-top:4px; }
+#operationsView .model-compatibility { margin-top:10px; padding:16px 0 12px; }
+#operationsView .service-count { margin-inline-start:auto; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums; }
+#operationsView .service-count.bad { color:var(--error); }
+#operationsView .service-count + .control-icon { margin-left:0; }
+#operationsView .service-details .stack-meta { color:var(--muted); margin:0; font-size:14px; }
+#operationsView .map-checks { container-type:inline-size; }
+#operationsView .map-checks li { display:grid; grid-template-columns:6em minmax(0,1fr); gap:12px; padding-block:12px; align-items:baseline; font-size:14px; line-height:1.55; }
+#operationsView .map-checks li > div { display:grid; grid-template-columns:minmax(128px,1fr) minmax(0,2.5fr); align-items:baseline; gap:3px 12px; overflow-wrap:anywhere; }
+#operationsView .map-checks strong { font-weight:550; }
+@container (max-width:520px) {
+  #operationsView .map-checks li { grid-template-columns:minmax(0,1fr) auto; }
+  #operationsView .map-checks li > div { grid-template-columns:minmax(0,1fr); grid-area:1/1; }
+  #operationsView .map-check-state { grid-area:1/2; }
+}
+.portal-console .quota-account-row.native-only { grid-template-columns:minmax(0,1fr) auto; align-items:center; }
 .quota-account-row.native-only strong { overflow-wrap:anywhere; }
 .reset-confirm p { line-height:1.65; }
 .reset-confirm label { display:grid; gap:8px; }

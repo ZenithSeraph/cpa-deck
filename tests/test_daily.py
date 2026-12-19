@@ -1,6 +1,8 @@
 """Daily actions use a synthetic adapter and never start services."""
 
+from dataclasses import replace
 from pathlib import Path
+import json
 import tempfile
 import time
 from types import SimpleNamespace as NS
@@ -8,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from cpa_deck import managed
-from cpa_deck.managed import daily as d, maintenance as m, settings
+from cpa_deck.managed import daily as d, maintenance as m, settings, owner_policy as policy
 from tests.managed_support import config_text, registry_row
 
 
@@ -46,7 +48,7 @@ class DailyTests(unittest.TestCase):
                 pointVersion="",
                 revision="a" * 64,
                 reason="",
-                automatic=True,
+                automatic=cmp != "billing",
                 snapshots=True,
             )
 
@@ -186,6 +188,207 @@ class DailyTests(unittest.TestCase):
         self.enable(self.bill, "enable_backup")
         self.assertEqual(d.run(self.cfg), 0)
         self.assertEqual(self.actions, [(*self.bill, "backup")])
+
+    def test_staggered_dispatch_and_verified_billing_upgrades(self):
+        self.cfg.site = NS(timezone="Etc/UTC", maintenance_times=settings.DEFAULT_MAINTENANCE_TIMES)
+        self.rows[self.bill].update(automatic=True, snapshots=False)
+        self.assertFalse(
+            any(
+                row.get("automatic") for row in self.api()["items"] if row["component"] == "billing"
+            )
+        )
+        self.rows[self.bill]["snapshots"] = True
+        for key in (self.cpa, self.keeper, self.bill):
+            self.enable(key)
+        self.enable(self.bill, "enable_backup")
+        self.assertEqual(self.api()["items"][0]["daily"]["at"], "03:30:00")
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(self.actions, [(*self.keeper, "check")])
+        self.offer = "1.2"
+        self.assertEqual(d.run(self.cfg, "billing"), 0)
+        self.assertEqual(d.run(self.cfg, "billing"), 0)
+        self.assertEqual(self.actions[1:], [(*self.bill, "check"), (*self.bill, "upgrade")])
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertEqual(len(self.actions), 5)
+        self.assertEqual(self.actions[-1], (*self.cpa, "upgrade"))
+        with self.assertRaises(m.Rejected):
+            d.run(self.cfg, "all")
+
+    def test_site_midnight_and_repeated_hour(self):
+        self.cfg.site = NS(timezone="Asia/Tokyo")
+        self.enable(self.cpa)
+        # Cross Tokyo midnight, then UTC midnight on the same site date.
+        self.t.return_value = 1735743599
+        self.assertEqual(d.run(self.cfg, "cpa"), 0)
+        self.t.return_value += 2
+        self.assertEqual(d.run(self.cfg, "cpa"), 0)
+        self.t.return_value += 10 * 3600
+        self.assertEqual(d.run(self.cfg, "cpa"), 0)
+        self.assertEqual(len(self.actions), 2)
+        self.cfg.site.timezone = "America/New_York"
+        self.t.return_value = 1762061400
+        self.assertEqual(d.run(self.cfg, "cpa"), 0)
+        self.t.return_value += 3600
+        self.assertEqual(d.run(self.cfg, "cpa"), 0)
+        self.assertEqual(len(self.actions), 3)
+
+    def test_explicit_schedule_invalidates_stale_confirmation(self):
+        self.cfg.site = NS(
+            timezone="Etc/UTC", maintenance_times=dict(settings.DEFAULT_MAINTENANCE_TIMES)
+        )
+        plan = self.draft(self.cpa)
+        self.cfg.site.maintenance_times["cpa"] = "03:35:00"
+        with self.assertRaises(m.Rejected):
+            self.api(plan)
+        self.assertFalse(d.rules(self.cfg))
+
+    def owner_request(self):
+        original = settings.parse(config_text().encode(), "example")
+        self.cfg = replace(
+            original,
+            paths=replace(original.paths, jobs=self.cfg.paths.jobs),
+            features=replace(original.features, maintenance=True, scheduled_updates=True),
+        )
+        self.admin = "member-" + "a" * 32
+        self.roster = dict(
+            ownerMemberId=self.admin,
+            accounts={
+                "admin@example.com": dict(memberId=self.admin, enabled=True, globalAdmin=True)
+            },
+        )
+        self.enterContext(
+            patch.object(
+                managed,
+                "portal_admin_roster",
+                NS(
+                    ROSTER=Path(self.cfg.paths.jobs) / "admins.json",
+                    read_roster=lambda: (json.dumps(self.roster).encode(), self.roster["accounts"]),
+                    owner_member_id=lambda data: data["ownerMemberId"],
+                ),
+                create=True,
+            )
+        )
+        self.enterContext(patch.object(settings, "trusted"))
+        self.reload = self.enterContext(patch.object(settings, "load", return_value=self.cfg))
+        self.enterContext(
+            patch.object(policy, "os", NS(name="posix", geteuid=lambda: 0, getuid=lambda: 0))
+        )
+        return dict(
+            schema=1,
+            ownerMemberId=self.admin,
+            targets=[
+                dict(component=c, scope=s, updates=False, backups=True)
+                for c, s in (self.cpa, self.keeper, self.bill)
+            ],
+        )
+
+    def test_local_preview_apply_atomic_and_once(self):
+        request = self.owner_request()
+        preview = policy.manage(self.cfg, "preview", request)
+        self.assertEqual(preview["changed"], 3)
+        self.assertEqual(preview["expires"], int(time.time()) + 120)
+        self.assertNotIn(self.admin, json.dumps(preview))
+        self.assertEqual(d.rules(self.cfg), {})
+        self.assertEqual(self.actions, [])
+        confirm = dict(request, ticket=preview["ticket"])
+        self.assertEqual(policy.manage(self.cfg, "apply", confirm)["changed"], 3)
+        with self.assertRaises(m.Rejected):
+            policy.manage(self.cfg, "apply", confirm)
+        with d.database(self.cfg) as db:
+            audit = [json.loads(row[0]) for row in db.execute("SELECT body FROM daily_audit")]
+        self.assertEqual(len(audit), 3)
+        self.assertTrue(all(a["source"] == a["actor"] == "local-root" for a in audit))
+        self.assertEqual(self.actions, [])
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(self.actions, [(*self.keeper, "backup")])
+        request["targets"][1]["updates"] = True
+        p = policy.manage(self.cfg, "preview", request)
+        self.assertEqual(
+            policy.manage(self.cfg, "apply", dict(request, ticket=p["ticket"]))["changed"], 1
+        )
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(len(self.actions), 1)
+        self.roster["ownerMemberId"] = "member-" + "b" * 32
+        self.t.return_value += 86400
+        self.assertEqual(d.run(self.cfg, "keeper"), 1)
+        self.assertEqual(len(self.actions), 1)
+        self.assertFalse(d.active(d.rules(self.cfg)[self.keeper]))
+
+    def test_local_policy_rejects_replay_drift_and_forgeries(self):
+        request = self.owner_request()
+        target = request["targets"][0]
+        for invalid in (
+            dict(request, schema=True),
+            dict(request, ownerMemberId="member-" + "b" * 32),
+            dict(request, targets=[target, target]),
+            dict(request, targets=[dict(target, backups=1)]),
+            dict(request, targets=[dict(target, component="keeper", scope="ridge")]),
+            dict(request, targets=[dict(target, scope="spruce")]),
+            dict(request, targets=[dict(target, command="check")]),
+            dict(request, targets=[dict(request["targets"][2], updates=True)]),
+        ):
+            with self.assertRaises(m.Rejected):
+                policy.manage(self.cfg, "preview", invalid)
+        with patch.object(policy.os, "getuid", return_value=500), self.assertRaises(m.Rejected):
+            policy.manage(self.cfg, "preview", request)
+
+        def fresh():
+            return dict(request, ticket=policy.manage(self.cfg, "preview", request)["ticket"])
+
+        confirm = fresh()
+        with self.assertRaises(m.Rejected):
+            policy.manage(self.cfg, "apply", dict(confirm, targets=[target]))
+        self.t.return_value += 121
+        with self.assertRaises(m.Rejected):
+            policy.manage(self.cfg, "apply", confirm)
+        for change in (
+            lambda: self.rows[self.cpa].update(revision="e" * 64),
+            lambda: self.registry[0].update(port=8401),
+            lambda: self.roster.update(revision=2),
+            lambda: setattr(self.reload, "return_value", None),
+        ):
+            confirm = fresh()
+            change()
+            with self.assertRaises(m.Rejected):
+                policy.manage(self.cfg, "apply", confirm)
+        self.assertEqual(d.rules(self.cfg), {})
+        self.assertEqual(self.actions, [])
+
+    def test_first_install_only_enrolls_explicit_choices_after_final_approval(self):
+        from cpa_deck.managed import first_install
+
+        self.owner_request()
+        schedule = {
+            "keeper": dict(updates=True, backups=False),
+            "billing": dict(updates=False, backups=True),
+        }
+        args = self.cfg, "spruce", "admin@example.com", schedule
+        with self.assertRaises(settings.ValidationError):
+            first_install.enroll(*args, Mock(side_effect=[True, False]))
+        self.assertEqual(d.rules(self.cfg), {})
+        first_install.enroll(*args, lambda: True)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(set(d.rules(self.cfg)), {self.keeper, self.bill})
+        with self.assertRaises(settings.ValidationError):
+            first_install.enroll(*args, lambda: True)
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertCountEqual(self.actions, [(*self.keeper, "check"), (*self.bill, "backup")])
+
+    def test_local_policy_rolls_back_partial_writes(self):
+        request = self.owner_request()
+        confirm = dict(request, ticket=policy.manage(self.cfg, "preview", request)["ticket"])
+        save = d.write_rule
+
+        def fail(db, key, rule, **kwargs):
+            save(db, key, rule, **kwargs)
+            if key == self.keeper:
+                raise OSError("simulated")
+
+        with patch.object(d, "write_rule", side_effect=fail), self.assertRaises(OSError):
+            policy.manage(self.cfg, "apply", confirm)
+        self.assertEqual(d.rules(self.cfg), {})
+        self.assertEqual(policy.manage(self.cfg, "apply", confirm)["changed"], 3)
+        self.assertEqual(policy.manage(self.cfg, "preview", request)["changed"], 0)
 
     def test_rollback_suspends_only_updates(self):
         self.enable(self.cpa)

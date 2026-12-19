@@ -16,6 +16,12 @@ NAME = "cpa-key-billing"
 PORT = 17899
 
 
+def valid_version(value):
+    return isinstance(value, str) and (
+        value == "installed" or re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){2}", value)
+    )
+
+
 def require(value, phase):
     if not value:
         raise RuntimeError(phase)
@@ -89,7 +95,9 @@ def main():
     if (
         not hasattr(os, "geteuid")
         or os.geteuid() == 0
-        or sys.argv[1:] != ["--isolated", "installed"]
+        or len(sys.argv) != 3
+        or sys.argv[1] != "--isolated"
+        or not valid_version(sys.argv[2])
     ):
         return 2
     try:
@@ -101,7 +109,7 @@ def main():
             set(expected) == set(POLICIES) and all(type(v) is bool for v in expected.values()),
             "policy",
         )
-        sandbox("installed", key, expected)
+        sandbox(sys.argv[2], key, expected)
     except Exception as exc:
         print("probe-error", type(exc).__name__)
         return 1

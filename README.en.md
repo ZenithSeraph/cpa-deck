@@ -41,6 +41,8 @@ Try switching between pools, expanding the health details and filtering 72-hour 
 
 Standalone needs only CPA for native keys and optional per-account Codex resets. Add Billing for budgets, concurrency and ledger reports. Add Keeper for bulk quota data and history. Managed pool creation uses the full stack.
 
+Choose permissions and quota protection during setup. Global administrators can stagger CPA, Keeper and Billing maintenance in the site time zone. Daily backups and automatic upgrades are separate options and start off.
+
 Global admins manage roles, pools and components. Pool admins can manage credentials, change protection, resume automatically paused accounts and confirm one reset on one account within their own pools. Every operation requires the corresponding server-side grant and feature.
 
 [Check offline installation files](docs/OFFLINE_EN.md) before switching releases. Verify Deck, pinned dependencies and optional files without starting a service.

@@ -1132,18 +1132,14 @@ function renderQuotaAccounts(stack, quota) {
           <div class="quota-account-main">
             <strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
             <span>${deckT("套餐 {0}{1}", escapeHtml(account.planLabel || account.plan || deckT("类型未知")), account.autoPaused ? ` ${deckT("· 额度耗尽，已自动暂停")}` : '')}</span>
+            <span class="quota-account-cache">${account.refreshedAt ? deckT("缓存于 {0}", escapeHtml(cacheText)) : escapeHtml(cacheText)}</span>
           </div>
-          ${(visible.length ? visible : [null]).map(item => `<div class="quota-account-window">
+          <div class="quota-account-windows">${(visible.length ? visible : [null]).map(item => `<div class="quota-account-window">
             <span>${escapeHtml(item?.label || deckT("额度窗口"))}</span>
             ${quotaWindowText(item, account.cached)}
-          </div>`).join('')}
-          <div class="quota-account-cache">
-            <span>${deckT("缓存")}</span>
-            <strong>${escapeHtml(cacheText)}</strong>
-          </div>
+          </div>`).join('')}</div>
           <div class="quota-account-credit">
-            <span>${deckT("主动重置")}</span>
-            ${resetControl(stack, account) || resetCreditText(account)}
+            ${resetControl(stack, account) || `<span>${deckT("主动重置")}</span>${resetCreditText(account)}`}
           </div>
         </div>`;
       }).join('')}
@@ -2046,12 +2042,12 @@ function renderCompatibility(stack) {
   const advertised = card.advertised === true ? deckT("模型目录已收录") : card.advertised === false ? deckT("模型目录未收录") : deckT("目录状态待确认");
   const historyLabel = card.historyAvailable === false ? deckT("实测记录暂不可读")
     : card.historyScopeVerified === true && card.lastCheckedAt ? deckT("上次检查 {0}", fmtShortTs(card.lastCheckedAt))
-      : deckT("当前模型尚无已标注范围的实测记录");
+      : deckT("当前模型尚未实测");
   const diagnosticButton = `<button class="btn btn-ghost btn-sm" type="button" data-diagnostic="${escapeHtml(stack.id)}" ${running ? 'disabled aria-busy="true"' : ''} title="${deckT("手动检查本池服务器接口的模型目录、普通请求、流式输出与工具调用")}">${controlContent('activity', running ? deckT("检查中") : deckT("检查接口"))}</button>`;
   const noHistory = card.historyAvailable === false ? deckT("实测历史暂不可用，请稍后同步确认。")
     : card.legacyHistoryAvailable ? deckT("旧检查保留在历史记录中，尚不能对应到当前模型和范围。")
       : deckT("点击「检查接口」后显示本池服务器的检查结果。");
-  return `<div class="model-compatibility"><div class="compatibility-head"><div><span class="eyebrow">${deckT("接口检查")}</span><h4>${escapeHtml(card.model || deckT("未指定模型"))}</h4></div>${diagnosticButton}</div><p class="compatibility-source">${advertised} · ${historyLabel}${card.historyScopeVerified === true && card.lastCheckedAt ? deckT("（检查当时的结果）") : ''}</p><div class="compatibility-checks">${checks.map(check => { const state = operationStatus(check.status); return `<span class="compatibility-check ${state.tone}" title="${escapeHtml(operationDetail(check.detail))}"><i class="status-dot ${state.tone}"></i>${escapeHtml(check.label)} <b>${state.label}</b></span>`; }).join('') || `<span class="compatibility-empty">${noHistory}</span>`}</div><details class="deck-notes" data-detail-id="checks-${escapeHtml(stack.id)}"><summary>${deckT("最多 3 次检查，会消耗本池用量{0}", controlIcon('chevron-down'))}</summary><p>${deckT("先确认目录收录，再用上方模型做低推理强度检查。缺少该模型时跳过，不切换到高价模型。")}</p><p>${deckT("检查仅覆盖本池服务器接口。查看历史记录不会调用模型。")}</p></details></div>`;
+  return `<div class="model-compatibility"><div class="compatibility-head"><div><span class="eyebrow">${deckT("接口检查")}</span><h4>${escapeHtml(card.model || deckT("未指定模型"))}</h4></div>${diagnosticButton}</div><p class="compatibility-source">${advertised} · ${historyLabel}${card.historyScopeVerified === true && card.lastCheckedAt ? deckT("（检查当时的结果）") : ''}</p>${checks.length ? `<div class="compatibility-checks">${checks.map(check => { const state = operationStatus(check.status); return `<span class="compatibility-check ${state.tone}" title="${escapeHtml(operationDetail(check.detail))}"><i class="status-dot ${state.tone}"></i>${escapeHtml(check.label)} <b>${state.label}</b></span>`; }).join('')}</div>` : ''}<details class="deck-notes" data-detail-id="checks-${escapeHtml(stack.id)}"><summary>${deckT("最多 3 次检查，会消耗本池用量{0}", controlIcon('chevron-down'))}</summary>${checks.length ? '' : `<p class="compatibility-empty">${noHistory}</p>`}<p>${deckT("先确认目录收录，再用上方模型做低推理强度检查。缺少该模型时跳过，不切换到高价模型。")}</p><p>${deckT("检查仅覆盖本池服务器接口。查看历史记录不会调用模型。")}</p></details></div>`;
 }
 
 async function triggerDiagnostic(pool) {
@@ -2158,9 +2154,11 @@ function renderPoolOperations(stacks) {
       let label = stackActionLabel(action);
       return actionButton(key, label, true);
     }).join('');
-    const serviceActions = scopedAdmin ? '' : `<details class="service-details" data-detail-id="service-${escapeHtml(stack.id)}"><summary>${!actionHtml ? deckT("服务检查") : deckT("服务检查与操作")}${controlIcon('chevron-down')}</summary>
-          <div class="stack-meta"><span>${escapeHtml(stack.name)}</span><span>${escapeHtml(stack.publicSlug || poolSlugById[String(stack.id)] || '')}</span></div>
-          <ul class="map-checks">${(stack.checks || []).map(check => `<li><span class="map-check-state ${check.ok === true ? 'ok' : check.ok === false ? 'bad' : 'neutral'}">${check.ok === true ? deckT("通过") : check.ok === false ? deckT("未通过") : deckT("待确认")}</span><div><strong>${escapeHtml(check.label || deckT("本池检查"))}</strong><p>${escapeHtml(check.detail || deckT("未提供明细"))}</p></div></li>`).join('')}</ul>
+    const slug = stack.publicSlug || poolSlugById[String(stack.id)] || '';
+    const checks = stack.checks || [];
+    const serviceActions = scopedAdmin ? '' : `<details class="service-details" data-detail-id="service-${escapeHtml(stack.id)}"><summary><span>${!actionHtml ? deckT("服务检查") : deckT("服务检查与操作")}</span>${checks.length ? `<span class="service-count ${checks.some(c => c.ok === false) ? 'bad' : ''}">${deckT("{0}/{1} 通过", fmtNumber(checks.filter(c => c.ok === true).length),fmtNumber(checks.length))}</span>` : ''}${controlIcon('chevron-down')}</summary>
+          ${slug && slug.toLowerCase() !== String(stack.name).toLowerCase() ? `<div class="stack-meta">${escapeHtml(stack.name)} · ${escapeHtml(slug)}</div>` : ''}
+          <ul class="map-checks">${checks.map(check => `<li><span class="map-check-state ${check.ok === true ? 'ok' : check.ok === false ? 'bad' : 'neutral'}">${check.ok === true ? deckT("通过") : check.ok === false ? deckT("未通过") : deckT("待确认")}</span><div><strong>${escapeHtml(check.label || deckT("本池检查"))}</strong>${check.detail ? `<p>${escapeHtml(check.detail)}</p>` : ''}</div></li>`).join('')}</ul>
           <div class="stack-actions">${actionHtml}</div>
         </details>`;
 
@@ -2224,13 +2222,20 @@ function renderAlerts(alerts) {
     return;
   }
 
-  els.alertList.innerHTML = alerts.map(alert => `<div class="alert-row ${escapeHtml(alert.severity)}">
-    <span class="status-dot ${alert.severity === 'bad' ? 'bad' : 'warn'}"></span>
-    <div>
-      <strong>${escapeHtml(alert.title)}</strong>
-      <p>${escapeHtml(alert.detail || '--')}</p>
-    </div>
-  </div>`).join('');
+  const rows = [...new Map(alerts.map(a => [JSON.stringify([a.target,a.severity,a.title,a.detail]),a])).values()];
+  const notices = rows.filter(a => a.kind === 'host-note' && a.severity !== 'bad');
+  const issues = rows.filter(a => !notices.includes(a)).sort((a,b) => Number(b.severity === 'bad') - Number(a.severity === 'bad'));
+  const render = alert => {
+    const tone = alert.severity === 'bad' ? 'bad' : 'warn';
+    return `<div class="alert-row ${tone}">
+      <span aria-hidden="true" class="status-dot ${tone}"></span>
+      <div><strong>${escapeHtml(alert.title)}</strong>${alert.detail ? `<p>${escapeHtml(alert.detail)}</p>` : ''}</div>
+    </div>`;
+  };
+  const opened = els.alertList.querySelector('.host-notes')?.open;
+  const noticesHtml = notices.length ? `<details class="host-notes deck-notes" ${opened ? 'open' : ''}><summary>
+    ${deckT("主机提醒 · {0} 项",fmtNumber(notices.length))}${controlIcon('chevron-down')}</summary>${notices.map(render).join('')}</details>` : '';
+  setMarkup(els.alertList, issues.map(render).join('') + noticesHtml);
 }
 
 function renderResources(data) {

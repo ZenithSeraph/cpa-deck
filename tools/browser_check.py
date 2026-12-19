@@ -43,6 +43,18 @@ def fits(page):
     assert not failures, (page.viewport_size, failures)
 
 
+def check_controls(page):
+    assert page.evaluate("""() => {
+        const refresh = document.getElementById('refreshBtn');
+        const lang = document.querySelector('[data-deck-language]');
+        const a = lang.getBoundingClientRect(), b = refresh.getBoundingClientRect();
+        const svg = refresh.querySelector('svg').getBoundingClientRect();
+        return a.width >= 40 && a.height >= 40 && Math.abs(a.height-b.height) < 1 &&
+               Math.abs(a.y-b.y) < 1 && Math.abs(2*svg.x+svg.width-2*b.x-b.width) < 1 &&
+               Math.abs(2*svg.y+svg.height-2*b.y-b.height) < 1;
+    }"""), page.viewport_size
+
+
 def watch(page, errors):
     page.set_default_timeout(6000)
     page.on("pageerror", lambda exc: errors.append(str(exc)[:120]))
@@ -215,6 +227,7 @@ def inspect_demo(browser, save):
             )
             expect(page.locator("#usageContent")).to_contain_text("10,821")
             fits(page)
+            check_controls(page)
             screenshot(page, "usage", save)
             page.locator('[data-usage-period="usage24h"]').press("ArrowRight")
             expect(page.locator("#usageContent")).to_contain_text("30,318")
@@ -343,6 +356,7 @@ def inspect_language(browser, save):
             content = page.locator("#usageContent")
             expect(content).to_contain_text("10,821")
             english_ui(page)
+            check_controls(page)
             if width == 390:
                 screenshot(page, "usage-en", save)
             period.click()
@@ -405,6 +419,8 @@ def inspect_managed_language(browser):
                     automatic=True,
                     snapshots=True,
                     daily=dict(
+                        at="03:30:00",
+                        timezone="Etc/UTC",
                         updates=False,
                         backups=True,
                         expected="preview",
@@ -417,8 +433,37 @@ def inspect_managed_language(browser):
                     healthy=True,
                     expected="test",
                 )
+                items = [item]
+                for scope in ("demo", "ocean"):
+                    for component, clock in (("keeper", "04:00:05"), ("billing", "04:30:00")):
+                        items.append(
+                            dict(
+                                component=component,
+                                scope=scope,
+                                current="2.0.0",
+                                candidate="",
+                                actions=["check", "backup"],
+                                automatic=component == "keeper",
+                                snapshots=True,
+                                daily=dict(
+                                    at=clock,
+                                    timezone="Etc/UTC",
+                                    updates=component == "keeper",
+                                    backups=True,
+                                    expected="test",
+                                    revoke="pause",
+                                ),
+                                latest=dict(version="2.0.0", created=1735689600)
+                                if scope == "demo"
+                                else None,
+                                healthy=True,
+                                expected="test",
+                            )
+                        )
                 return route.fulfill(
-                    json=dict(ok=True, items=[item], pools=["demo"], item=item, ticket="test")
+                    json=dict(
+                        ok=True, items=items, pools=["demo", "ocean"], item=item, ticket="test"
+                    )
                 )
             if url.startswith(address + "/") and path == "/ops-pool-api/demo/quota/reset":
                 payload = route.request.post_data_json
@@ -495,6 +540,22 @@ def inspect_managed_language(browser):
                                 secondary=dict(label="7 天", windowSeconds=604800, remainingPct=52),
                             )
                         ]
+                        if mode == "global":
+                            stack["checks"] = [
+                                dict(label="Billing", ok=True, detail="Ready"),
+                                dict(label="Usage Keeper", ok=True, detail="Ready"),
+                            ]
+                            quota["accounts"][0]["refreshedAt"] = 1735689600
+                            quota["accounts"].append(
+                                dict(
+                                    quota["accounts"][0],
+                                    label="example-user-with-a-long-name@example.com",
+                                    plan="plus",
+                                    planLabel="Plus",
+                                    resetRef="b" * 64,
+                                    autoPaused=False,
+                                )
+                            )
                         if mode == "standalone":
                             quota["sourceAvailable"] = False
                             quota["accounts"][0]["nativeOnly"] = True
@@ -508,6 +569,19 @@ def inspect_managed_language(browser):
                             detail="15 分钟内记录 3 条（含重试，非最终用户失败数）。",
                         )
                     ]
+                    if mode == "global":
+                        data["alerts"] += [
+                            dict(kind="host-note", severity="warn", title="系统更新等待维护重启"),
+                            *[
+                                dict(
+                                    kind="maintenance",
+                                    severity="bad",
+                                    title="Billing",
+                                    detail="Update failed",
+                                )
+                            ]
+                            * 2,
+                        ]
                     data["operations"]["jobs"] = [
                         dict(
                             pool="8001",
@@ -531,6 +605,7 @@ def inspect_managed_language(browser):
         watch(page, errors)
         page.route("**/*", respond)
         page.goto(address + "/ops/?lang=en")
+        expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         expect(page.locator("#nativeBilling")).to_have_attribute(
             "href", "/pool-native/demo/management.html#/plugin-pages/cpa-key-billing/0"
         )
@@ -541,8 +616,22 @@ def inspect_managed_language(browser):
         details = page.locator(".quota-account-details:visible").first
         details.locator("summary").click()
         expect(details).to_contain_text("7 days")
-        expect(details).not_to_contain_text("5 hours")
-        details.locator(".account-reset").click()
+        check_controls(page)
+        accounts = details.locator(".quota-account-row")
+        expect(accounts.first).not_to_contain_text("5 hours")
+        expect(accounts.nth(1)).to_contain_text("5 hours")
+        for width in (320, 390, 820, 1440):
+            page.set_viewport_size(dict(width=width, height=840))
+            fits(page)
+            check_controls(page)
+            assert accounts.first.evaluate("""e=>{
+                const button=e.querySelector('button').getBoundingClientRect();
+                const row=e.getBoundingClientRect(), user=e.querySelector('strong').getBoundingClientRect();
+                return button.width<180 && button.right<=row.right+1 &&
+                    (innerWidth<1200 || (user.top<button.bottom && user.right<button.left));
+            }""")
+        page.set_viewport_size(dict(width=360, height=820))
+        accounts.first.locator(".account-reset").click()
         expect(page.locator("#reset-apply")).to_be_visible()
         english_ui(page)
         page.locator("#reset-choice").select_option("1")
@@ -551,21 +640,41 @@ def inspect_managed_language(browser):
         page.keyboard.press("Escape")
         page.goto(address + "/ops/?lang=en#maintenance")
         expect(page.locator("#maintenance-view")).to_be_visible()
-        expect(page.locator('[data-maintenance="rollback"]')).to_be_disabled()
+        expect(page.locator(".maintenance-group")).to_have_count(3)
+        expect(page.locator(".maintenance-row")).to_have_count(5)
+        expect(page.locator(".maintenance-clock")).to_have_text(
+            ["Daily at 03:30 UTC", "Daily at 04:00:05 UTC", "Daily at 04:30 UTC"]
+        )
+        expect(page.locator(".maintenance-more:visible")).to_have_count(0)
+        expect(
+            page.locator('[data-target="billing-demo"] [data-maintenance="enable_daily"]')
+        ).to_have_count(0)
+        panel = page.locator('[data-target="cpa-all"]')
+        panel.locator(".maintenance-toggle").click()
+        expect(panel.locator('[data-maintenance="rollback"]')).to_be_disabled()
         expect(
             page.get_by_text("Update check failed. Separate backup completed.", exact=False).first
         ).to_be_visible()
-        page.locator('[data-maintenance="enable_daily"]').click()
+        panel.locator('[data-maintenance="enable_daily"]').click()
         expect(page.locator("#maintenance-dialog")).to_contain_text("Check daily")
         page.locator("#maintenance-cancel").click()
-        expect(page.locator('[data-maintenance="disable_backup"]')).to_be_visible()
-        page.locator('[data-maintenance="upgrade"]').click()
+        expect(panel.locator('[data-maintenance="disable_backup"]')).to_be_visible()
+        panel.locator('[data-maintenance="upgrade"]').click()
         expect(page.locator("#maintenance-dialog")).to_contain_text("1.1")
         english_ui(page)
         page.locator("#maintenance-cancel").click()
         english_ui(page)
+        for width in (320, 390, 820, 1280, 1440):
+            page.set_viewport_size(dict(width=width, height=840))
+            fits(page)
+        page.set_viewport_size(dict(width=360, height=820))
         page.goto(address + "/ops/?lang=en#host")
         expect(page.locator("#hostView")).to_be_visible()
+        expect(page.locator("#alertList > .alert-row.bad")).to_have_count(1)
+        expect(page.locator("#alertList .host-notes")).to_be_visible()
+        expect(page.locator("#alertList .host-notes .alert-row")).to_be_hidden()
+        page.locator("#alertList .host-notes summary").click()
+        expect(page.locator("#alertList .host-notes .alert-row")).to_be_visible()
         english_ui(page)
         page.goto(address + "/ops/?lang=en#registry")
         page.locator("#registry-list article").first.wait_for()
@@ -681,6 +790,7 @@ def exercise(browser, english=False):
         print("Admin grant and links OK", flush=True)
         page = authenticated(browser, server, MEMBER, 390, errors)
         page.goto(ORIGIN + "/ops/pools/spruce/" + suffix + "#members")
+        expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         expect(page.locator("#nativeBilling")).to_have_attribute("href", BILLING_LINK)
         expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
         expect(page.locator("body")).not_to_contain_text("Ocean")
@@ -750,6 +860,8 @@ def inspect_first_run(browser, screenshots=False):
             ("en", 360, "existing"),
             ("zh", 320, "existing"),
             ("en", 1280, "new"),
+            ("en", 320, "new"),
+            ("zh", 390, "new"),
         ):
             app = Preview(config(Path(temp)), OWNER, ())
             page = browser.new_page(viewport={"width": width, "height": 816})
@@ -780,13 +892,30 @@ def inspect_first_run(browser, screenshots=False):
             page.locator('[name="slug"]').fill("spruce")
             if mode == "new":
                 page.locator('[name="api"]').fill("api.example.com")
+                expect(page.locator("input:checked")).to_have_count(0)
                 page.locator('[name="writes"]').check()
+                page.select_option('[name="timezone"]', label="Europe/Paris")
+                page.locator('[name="maintenance"]').check()
+                page.locator('[name="billing_backups"]').check()
+                page.locator('[name="keeper_updates"]').check()
+                page.locator('[name="cpa"]').fill("02:40:01")
+                expect(page.locator('input[type="time"]')).to_have_count(3)
             fits(page)
             page.locator('button[value="review"]').click()
             expect(page.locator("h1")).to_have_text(
                 "Review and install" if lang == "en" else "核对后安装"
             )
             fits(page)
+            if mode == "new":
+                expect(page.locator("body")).to_contain_text("Europe/Paris")
+                assert app.times["cpa"] == "02:40:01" and set(app.schedule) == {"keeper", "billing"}
+            page.locator('button[value="back"]').click()
+            expect(page.locator('[name="slug"]')).to_have_value("spruce")
+            if mode == "new":
+                expect(page.locator('[name="keeper_updates"]')).to_be_checked()
+                expect(page.locator('[name="cpa"]')).to_have_value("02:40:01")
+            page.locator('button[value="review"]').click()
+            expect(page.locator('[name="confirm"]')).not_to_be_checked()
             page.locator('[name="confirm"]').check()
             page.locator('button[value="install"]').click()
             expect(page.locator("h1")).to_have_text(

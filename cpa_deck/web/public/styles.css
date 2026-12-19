@@ -160,8 +160,7 @@ progress::-moz-progress-bar { background: #f4f4f4; }
 .weekly-group:is(.low,.caution) strong { color:var(--fill); }
 .weekly-track progress::-webkit-progress-value { background:var(--fill); }
 .weekly-track progress::-moz-progress-bar { background:var(--fill); }
-#refreshBtn { font-size: 24px; }
-#refreshBtn .control-icon { display:inline-block; line-height:1; }
+#refreshBtn .control-icon { display:block; }
 .weekly-coverage,.weekly-note,.update-status,.usage-table-head > span,.money-note,.usage-share,.footer { font-size:14px; line-height:1.6; }
 .weekly-note,.money-note { margin-top:14px; }
 .usage-table :is(th,td) { font-size:15px; line-height:1.5; }
@@ -194,7 +193,7 @@ progress::-moz-progress-bar { background: #f4f4f4; }
   .weekly-groups { gap:18px; }
 }
 
-.deck-language {
+.public-controls #refreshBtn, .deck-language {
   display: inline-flex; align-items: center; justify-content: center;
   padding: 0 9px; min-width: 44px; height: 40px; flex: none;
   border: 1px solid #38383a; border-radius: 9px; background: transparent;
@@ -202,11 +201,13 @@ progress::-moz-progress-bar { background: #f4f4f4; }
   line-height: 1; cursor: pointer; touch-action: manipulation;
 }
 .deck-language:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
-@media (hover: hover) { .deck-language:hover { background: #222; color: #fff; } }
+@media (hover: hover) { .public-controls #refreshBtn:hover:not(:disabled), .deck-language:hover { background: #222; color: #fff; } }
 @media (prefers-reduced-motion: no-preference) {
   .deck-language { transition: background-color .14s ease, color .14s ease; }
 }
-@media (pointer: coarse) { .deck-language { height: 44px; } }
+@media (pointer: coarse) { .public-controls #refreshBtn, .deck-language { height: 44px; } }
+.public-controls #refreshBtn { width:44px; padding:0; }
+.public-controls #refreshBtn:disabled { cursor:progress; }
 .public-controls { display: flex; flex: none; align-items: center; gap: 6px; }
 :lang(en) .weekly-heading { flex-wrap: wrap; row-gap: 4px; }
 :lang(en) .page-heading { overflow-wrap: anywhere; }

@@ -20,6 +20,9 @@ from .recovery import Store, digest, sync, walk
 from .settings import trusted
 
 
+CATALOG_DIR = Path("/etc/cpa-deck")
+
+
 def checksum(value):
     return sha256(encode(value)).hexdigest()
 
@@ -80,6 +83,34 @@ def swap_compose(path, previous, updated):
             draft.unlink(missing_ok=True)
 
 
+def swap_plugin(live, previous, artifact, expected):
+    """Install a validated program only. Never move or restore a live ledger."""
+    trusted(live, private=True)
+    trusted(artifact)
+    with tempfile.NamedTemporaryFile(dir=live.parent, delete=False) as tmp:
+        draft = Path(tmp.name)
+        try:
+            with artifact.open("rb") as src:
+                shutil.copyfileobj(src, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            ensure(digest(draft) == expected and digest(live) == previous, "changed")
+            os.replace(draft, live)
+            sync(live.parent)
+        finally:
+            draft.unlink(missing_ok=True)
+
+
+def probe_plugin(pool, artifact, version):
+    from .ledger_probe import probe
+
+    try:
+        probe(pool.slug, artifact, version)
+    except Exception:
+        raise Rejected("incompatible") from None
+
+
 def path_hashes(files):
     return {key: digest(path) for key, path in files.items()}
 
@@ -97,6 +128,7 @@ class Target:
         self.p = selected[0]
         self.versions = catalog["versions"]
         self.candidate = catalog.get("candidate", "")
+        self.switchable = component != "billing" or catalog.get("verified_switch") is True
         self.link = Path(service.P.cpa_binary)
         self.db = None
         self.files = {}
@@ -138,7 +170,7 @@ class Target:
             self.files = {"compose.yaml": self.p.compose, "keeper.env": self.p.keeper / ".env"}
             self.db = self.p.keeper / "data/app.db"
         else:
-            ensure(component == "billing" and not self.candidate)
+            ensure(component == "billing" and (self.switchable or not self.candidate))
             trusted(self.p.binary)
             self.artifacts = self.ids.copy()
             live = digest(self.p.binary)
@@ -150,6 +182,25 @@ class Target:
         self.old = store.inspect(self.key, self.rollback, full=False) if self.rollback else {}
         self.catalog = catalog
 
+    def plugin_file(self, version, point=""):
+        ensure(
+            self.switchable and re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){2}", version),
+            "incompatible",
+        )
+        if point:
+            source = self.store.inspect(self.key, point)
+            ensure(
+                source["version"] == version and source["identity"] == self.ids[version],
+                "no_backup",
+            )
+            path = self.store.root / point / "plugin"
+        else:
+            path = Path(self.versions[version].get("file", ""))
+            ensure(path == CATALOG_DIR / f"billing-{version}.so", "protected")
+        trusted(path)
+        ensure(digest(path) == self.ids[version], "changed")
+        return path
+
     def program(self, version):
         value = self.artifacts[version]
         if self.component == "cpa":
@@ -160,6 +211,8 @@ class Target:
                 == value,
                 "unavailable",
             )
+        elif version != self.version:
+            return self.plugin_file(version)
         else:
             ensure(digest(self.p.binary) == value, "changed")
         return value
@@ -196,7 +249,8 @@ class Target:
                 reason = "candidate_incompatible"
         if self.old:
             if (
-                self.meta.get("successor") == self.identity
+                self.switchable
+                and self.meta.get("successor") == self.identity
                 and self.old["pools"] == self.mapping
                 and (self.ids.get(self.old["version"]) == self.old["identity"])
             ):
@@ -216,7 +270,7 @@ class Target:
             actions=actions,
             reason=reason,
             revision=checksum([self.mapping, self.catalog, self.meta, self.version, actions]),
-            automatic=self.component in ("cpa", "keeper"),
+            automatic=self.switchable,
             snapshots=True,
             point=self.rollback or self.meta.get("latest", ""),
             pointVersion=point.get("version", ""),
@@ -245,6 +299,10 @@ class Target:
 
     def state(self):
         state = dict(files=checksum(path_hashes(self.snapshot_files())), schema=self.schemas())
+        if self.component == "billing" and self.switchable:
+            settings_file = self.p.config / "config.yaml"
+            trusted(settings_file)
+            state["config"] = digest(settings_file)
         if self.db:
             # Include uncheckpointed writes, not only size and mtime.
             wal = Path(str(self.db) + "-wal")
@@ -308,7 +366,14 @@ class Target:
         elif self.component == "cpa":
             ensure(obj["objects"]["files"] == self.state()["files"], "changed")
 
-    def change(self, before, version):
+        elif self.component == "billing":
+            ensure(obj["objects"].get("config") == self.state().get("config"), "changed")
+
+    def change(self, before, version, point=""):
+        if self.component == "billing":
+            artifact = self.plugin_file(version, point)
+            swap_plugin(self.p.binary, self.ids[before], artifact, self.ids[version])
+            return
         old, new = self.program(before), self.program(version)
         if self.component == "cpa":
             switch(self.link, old, new)
@@ -320,7 +385,7 @@ class Target:
             )
 
     def activate(self, version):
-        if self.component == "cpa":
+        if self.component in ("cpa", "billing"):
             self.service._run("systemctl", "restart", *(pool.names[0] for pool in self.pools))
         else:
             self.service._run(
@@ -336,7 +401,11 @@ class Target:
                 "keeper",
             )
         for pool in self.pools:
-            self.service.verify_pool(pool)
+            if self.component == "billing":
+                self.service.verify_pool(pool, expected_billing=(version, self.ids[version]))
+                ensure(digest(pool.binary) == self.ids[version], "changed")
+            else:
+                self.service.verify_pool(pool)
         ensure(self.healthy(version), "unhealthy")
 
     def run(self, request):
@@ -357,7 +426,13 @@ class Target:
             self.compatible(self.store.inspect(self.key, source))
         target = self.old["version"] if source else self.candidate
         if action != "backup":
-            self.program(target)
+            if self.component == "billing":
+                # Require the same schema and a matching loaded version on an isolated copy.
+                probe_state = self.state()
+                probe_plugin(self.p, self.plugin_file(target, source), target)
+                ensure(self.state() == probe_state, "changed")
+            else:
+                self.program(target)
         estimate = sum(p.stat().st_size for p in self.snapshot_files().values())
         if self.db:
             estimate += self.db.stat().st_size
@@ -386,13 +461,15 @@ class Target:
         obj = self.store.inspect(self.key, pid)
         ensure(obj["objects"] == self.state(), "changed")
         self.store.begin(self.key, pid, source)
-        self.change(self.version, target)
+        self.change(self.version, target, source)
         try:
             self.activate(target)
         except Exception:
             # A schema change or a modified account prevents blind automatic recovery.
             self.compatible(self.store.inspect(self.key, pid))
-            self.change(target, self.version)
+            if self.component == "billing":
+                probe_plugin(self.p, self.plugin_file(self.version, pid), self.version)
+            self.change(target, self.version, pid)
             self.activate(self.version)
             self.store.finish(self.key, pid)
             raise
@@ -462,7 +539,7 @@ def main():
         settings.activate(cfg)
         from . import pool_registry, pool_service
 
-        path = Path("/etc/cpa-deck/releases.json")
+        path = CATALOG_DIR / "releases.json"
         trusted(path, private=True)
         catalog = json.loads(path.read_bytes(), object_pairs_hook=unique)
         store = Store(Path(cfg.paths.backups) / "components", **catalog.get("retention", {}))

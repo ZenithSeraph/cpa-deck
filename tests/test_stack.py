@@ -243,6 +243,82 @@ class SyntheticStack(unittest.TestCase):
                 self.request(payload)
         self.assertFalse(any(self.backups.iterdir()))
 
+    def enable_plugin(self):
+        self.key = ("billing", "spruce")
+        folder = self.p.binary.parent
+        self.enterContext(patch.object(a, "CATALOG_DIR", folder))
+        self.probe = self.enterContext(patch.object(a, "probe_plugin"))
+        candidate = folder / "billing-1.1.0.so"
+        candidate.write_bytes(b"approved")
+        self.catalog["billing"] = dict(
+            verified_switch=True,
+            candidate="1.1.0",
+            versions={
+                "1.0.0": dict(sha256=r.digest(self.p.binary)),
+                "1.1.0": dict(file=str(candidate), sha256=r.digest(candidate)),
+            },
+        )
+        return candidate
+
+    def test_billing_upgrade_and_verified_rollback_keep_live_events(self):
+        file = self.enable_plugin()
+        self.assertTrue(self.target()["automatic"])
+        self.act("check")
+        self.probe.assert_not_called()
+        offer = self.act("upgrade")
+        self.probe.assert_called_once_with(self.p, file, "1.1.0")
+        self.assertEqual(self.p.binary.read_bytes(), b"approved")
+        self.service.verify_pool.assert_called_with(
+            self.p, expected_billing=("1.1.0", r.digest(file))
+        )
+        self.assertIn("rollback", offer["actions"])
+        with closing(sqlite3.connect(self.p.ledger)) as db, db:
+            db.execute("INSERT INTO usage VALUES (3)")
+        self.act("backup")
+        self.assertEqual(self.act("rollback")["current"], "1.0.0")
+        self.assertEqual(self.p.binary.read_bytes(), b"fixture")
+        with closing(sqlite3.connect(self.p.ledger)) as db:
+            self.assertEqual(db.execute("SELECT sum(amount) FROM usage").fetchone(), (4,))
+        self.assertEqual(self.probe.call_args.args[2], "1.0.0")
+
+    def test_billing_artifact_and_probe_fail_closed(self):
+        path = self.enable_plugin()
+        old = path.read_bytes()
+        path.write_bytes(b"unexpected")
+        with self.assertRaises(Rejected):
+            self.act("upgrade")
+        path.write_bytes(old)
+        self.probe.side_effect = Rejected("incompatible")
+        with self.assertRaises(Rejected):
+            self.act("upgrade")
+        self.assertEqual(self.p.binary.read_bytes(), b"fixture")
+        self.assertFalse(self.target()["point"])
+
+    def test_billing_reverts_failed_activation_after_readback(self):
+        self.enable_plugin()
+        self.service.verify_pool.side_effect = [None, RuntimeError("activation"), None]
+        with self.assertRaises(RuntimeError):
+            self.act("upgrade")
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.p.binary.read_bytes(), b"fixture")
+        self.assertEqual(self.target()["current"], "1.0.0")
+        self.assertEqual(self.target()["reason"], "")
+
+    def test_billing_schema_or_config_drift_blocks_rollback(self):
+        self.enable_plugin()
+        self.act("upgrade")
+        config = self.p.config / "config.yaml"
+        old = config.read_bytes()
+        config.write_bytes(b"changed")
+        with self.assertRaises(Rejected):
+            self.act("rollback")
+        config.write_bytes(old)
+        with closing(sqlite3.connect(self.p.ledger)) as db, db:
+            db.execute("ALTER TABLE usage ADD next INTEGER")
+        with self.assertRaises(Rejected):
+            self.act("rollback")
+        self.assertEqual(self.p.binary.read_bytes(), b"approved")
+
     def test_ledger_only_snapshot_includes_wal_and_preserves_new_rows(self):
         self.key = ("billing", "spruce")
         with closing(sqlite3.connect(self.p.ledger)) as db:
@@ -264,8 +340,9 @@ class FirstInstall(unittest.TestCase):
         for writes in (False, True):
             body, result = first.managed(cfg.site, "api.example.com", "192.0.2.1", writes)
             self.assertEqual(result.site.portal_port, 18743)
-            self.assertEqual(result.features.scheduled_updates, writes)
-            self.assertEqual(result.features.native_write, writes)
+            self.assertEqual(result.features.keys, writes)
+            self.assertFalse(result.features.scheduled_updates)
+            self.assertFalse(result.features.native_write)
             self.assertFalse(result.features.banked_reset)
             self.assertNotIn("management_key", body)
         units = daily.units("/opt/example/bin/python", "/etc/example/managed.toml")
@@ -274,10 +351,59 @@ class FirstInstall(unittest.TestCase):
         with self.assertRaises(Rejected):
             daily.units("/bin/python", "/etc/example/file\nExecStart=example")
 
+    def test_guided_selections_are_independent(self):
+        cfg = settings.parse(config_text().encode(), "example")
+        args = cfg.site, "api.example.com", "192.0.2.1"
+        for option in ("host", "maintenance", "administrators", "banked_reset", "quota_refresh"):
+            _, installed = first.managed(*args, False, options={option})
+            self.assertTrue(getattr(installed.features, option))
+            self.assertEqual(installed.features.scheduled_updates, option == "maintenance")
+            self.assertFalse(installed.features.native_write or installed.features.billing_sync)
+        for invalid in ({"native_write"}, {"quota_guard"}, {"lifecycle"}):
+            with self.assertRaises(settings.ValidationError):
+                first.managed(*args, False, options=invalid)
+        _, installed = first.managed(*args, True, options=first.OPTIONS)
+        self.assertTrue(all(getattr(installed.features, f) for f in first.OPTIONS))
+        self.assertFalse(
+            installed.features.actions
+            or installed.features.prices
+            or installed.features.diagnostics
+        )
+        self.assertEqual(installed.site.maintenance_times, settings.DEFAULT_MAINTENANCE_TIMES)
+        self.assertEqual(len(first.timer_names(installed)), 3)
+
+    def test_split_timer_generation_and_validation(self):
+        paths = ("/opt/example/bin/python", "/etc/example/managed.toml")
+        times = dict(settings.DEFAULT_MAINTENANCE_TIMES, keeper="04:02:05")
+        units = daily.units(*paths, times=times, timezone="Europe/Paris")
+        self.assertEqual(len(units), 6)
+        for key, clock in times.items():
+            stem = "cpa-deck-daily-" + key
+            self.assertIn("OnCalendar=*-*-* " + clock + " Europe/Paris\n", units[stem + ".timer"])
+            self.assertIn("RandomizedDelaySec=0", units[stem + ".timer"])
+            self.assertIn("maintenance-daily " + key + "\n", units[stem + ".service"])
+        for wrong in (
+            {"keeper": "03:00:00"},
+            dict(times, billing=times["cpa"]),
+            dict(times, cpa=1),
+            dict(times, keeper="24:01:00"),
+            dict(times, billing="02:20:00\nExtra=1"),
+        ):
+            with self.assertRaises(settings.ValidationError):
+                daily.units(*paths, times=wrong)
+        with self.assertRaises(Rejected):
+            daily.units(*paths, times=times, timezone="UTC\nUnit=example")
+
     def test_failed_first_start_disables_only_new_deck_units(self):
         cfg = settings.parse(config_text().encode(), "example")
         for enabled in (True, False):
-            _, new = first.managed(cfg.site, "api.example.com", "192.0.2.1", enabled)
+            _, new = first.managed(
+                cfg.site,
+                "api.example.com",
+                "192.0.2.1",
+                enabled,
+                options={"maintenance"} if enabled else set(),
+            )
             with (
                 patch.object(first, "command") as command,
                 patch.object(first, "check_portal") as probe,
@@ -285,7 +411,7 @@ class FirstInstall(unittest.TestCase):
                 probe.side_effect = RuntimeError("simulated")
                 with self.assertRaises(RuntimeError):
                     first.start_portal(new, lambda: True)
-                args = ([first.DAILY] if enabled else []) + [first.PROXY, first.UNIT]
+                args = list(reversed(first.timer_names(new))) + [first.PROXY, first.UNIT]
                 command.assert_called_with("systemctl", "disable", "--now", *args)
                 self.assertFalse(any("enable" in c.args for c in command.call_args_list))
 

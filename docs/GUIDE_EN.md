@@ -36,14 +36,17 @@ The launcher downloads pinned dependencies and verifies the wheel in a temporary
 
 ## 2B. New host
 
-- Select **Start on a new host**. Enter a pool ID and planned API hostname distinct from the admin domain. Review the pinned versions, local ports and access level. The default is read-only.
-- The management option enables account, member, key, budget and administrator changes and provisions one daily trigger. Each backup and automatic update policy starts off and requires a global administrator. No banked resets or paid requests are submitted.
+- Select **Start on a new host**. Enter a pool ID and planned API hostname distinct from the admin domain. Select a site time zone and review pinned versions, local ports and permissions. Start with read-only access. Use the connection path above if CPA already exists.
+- **Access**. Member, key and budget changes enable Billing synchronization. Select native management writes separately to change accounts in native panels. Admin access and host status are separate global administrator options.
+- **Quotas**. Automatic refresh gets quota data from Keeper. Quota protection requires refresh and pauses exhausted accounts until recovery is confirmed. Banked Reset lets pool administrators confirm spending a reset credit for one account. Setup consumes no resets and sends no paid model requests.
+- **Maintenance**. Global administrators can select daily backups and automatic upgrades separately for CPA, Keeper and Billing. Suggested local times are half an hour apart and editable. With upgrades alone, a day without an update produces no new backup.
+- Review your selections on the confirmation screen or go back to edit them. Every optional control starts off. Only confirmed policies are enrolled before timers are started.
 - The installer checks the bridge and destination, stages managed Deck, initializes the owner and proxy proofs, verifies pinned upstream programs and image, creates services, checks CPA, Keeper and the ledger, then installs the portal. A dedicated loopback Nginx instance leaves existing gateways alone. Public API access remains private until configured.
 - On completion switch the Tunnel to `http://127.0.0.1:18743`. Keep the backend port 18741 private and preserve Access protection and Host. For public API, usage pages, pricing, additional pools and custom gateways consult [managed deployment](MANAGED_EN.md). Do not duplicate the private listener on another Nginx instance.
 
 ## 3. Verify and use Deck
 
-Open `/ops/` to verify identity, pool and grants. An anonymous visit should meet Access. For standalone, inspect existing keys. For managed with writes enabled, import credentials in the pool's CPA page, delegate members and pools in Deck and review [daily maintenance](DAILY_EN.md). The default adapter never installs an unreviewed Internet release.
+Open `/ops/` to verify identity, pool and grants. An anonymous visit should meet Access. With a read-only connection, inspect the existing keys. On a new host, import accounts and delegate members as authorized. If you selected [daily maintenance](DAILY_EN.md), verify the policies, time zone and system timers. The built-in adapter uses an approved local release catalog.
 
 Closing the tab does not cancel a task. The wizard exits about five minutes after completion, or exit in the terminal once the task ends. On failure preserve the stopped phase, files and data. Verify ports, Access, components and services. Avoid repeated authentication attempts or removing files. A portal activation failure may leave an installed pool, staged release and inactive units. Inspect `/etc/cpa-deck`, `cpa-deck.service` or `cpa-deck-managed.service` and `cpa-deck-portal.service` before recovery. Never share credentials, databases, configuration, cookies or full logs.
 

@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 from cpa_deck import __version__
 
 
+DEFAULT_MAINTENANCE_TIMES = {"cpa": "03:30:00", "keeper": "04:00:00", "billing": "04:30:00"}
+
 RESERVED_SLUGS = frozenset(
     """
     api ops opsapi portal public admin admins administrator assets static status health
@@ -49,6 +51,7 @@ class Site:
     new_port_first: int = 8400
     new_port_last: int = 8499
     existing_ports: dict[str, int] = field(default_factory=dict)
+    maintenance_times: dict[str, str] = field(default_factory=dict)
     price_source: str = ""
 
 
@@ -190,6 +193,33 @@ def trusted(path, *, private=False, directory=False):
     return info
 
 
+def validate_timezone(name):
+    require(type(name) is str and re.fullmatch(r"[A-Za-z0-9_+./-]{1,64}", name), "invalid timezone")
+    try:
+        ZoneInfo(name)
+    except (ValueError, LookupError):
+        raise ValidationError("invalid timezone") from None
+
+
+def validate_times(times):
+    require(
+        type(times) is dict
+        and (
+            not times
+            or (
+                times.keys() == DEFAULT_MAINTENANCE_TIMES.keys()
+                and all(
+                    type(value) is str
+                    and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", value)
+                    for value in times.values()
+                )
+                and len(set(times.values())) == len(times)
+            )
+        ),
+        "expected distinct cpa, keeper and billing maintenance times (HH:MM:SS)",
+    )
+
+
 def parse(raw: bytes, source: str) -> Config:
     body = tomllib.loads(raw.decode())
     require(
@@ -212,6 +242,7 @@ def parse(raw: bytes, source: str) -> Config:
                 "int": int,
                 "list[str]": list,
                 "dict[str, int]": dict,
+                "dict[str, str]": dict,
             }[item.type]
             require(type(value) is required, "invalid " + name + "." + item.name)
         return result
@@ -272,8 +303,8 @@ def parse(raw: bytes, source: str) -> Config:
         and site.poll_interval <= site.refresh_timeout <= 3600,
         "invalid refresh schedule",
     )
-    require(re.fullmatch(r"[A-Za-z0-9_+./-]{1,64}", site.timezone), "invalid timezone")
-    ZoneInfo(site.timezone)
+    validate_timezone(site.timezone)
+    validate_times(site.maintenance_times)
     if site.maintenance_host:
         require(
             re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,252}", site.maintenance_host),

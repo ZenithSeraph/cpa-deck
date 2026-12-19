@@ -3847,7 +3847,7 @@ def get_failed_units():
         parts = line.split()
         if parts and parts[0] not in IGNORED_FAILED_UNITS:
             units.append(parts[0])
-    return units[:8]
+    return units
 
 
 def get_recent_risk_summary(failed_units=None):
@@ -3863,7 +3863,6 @@ def get_recent_risk_summary(failed_units=None):
         "ufwBlocked": sum(1 for line in lines if "[UFW BLOCK]" in line),
         "sshWarnings": sum(1 for line in lines if "sshd[" in line or "kex_exchange" in line),
         "failedUnits": len(failed_units),
-        "failedUnitNames": failed_units[:4],
     }
 
 
@@ -3904,7 +3903,6 @@ def build_service_summary(stacks, infrastructure, failed_units=None):
         "total": total,
         "badCount": total - ok_count,
         "failedUnits": len(failed_units),
-        "failedUnitNames": failed_units[:4],
     }
 
 
@@ -4011,8 +4009,9 @@ def build_system_alerts(system):
             {
                 "severity": "warn",
                 "scope": "system",
-                "title": "存在 failed systemd unit",
-                "detail": ", ".join(services.get("failedUnitNames") or []),
+                "kind": "host-note",
+                "title": "主机有服务未正常运行",
+                "detail": "请在主机上核对失败单元，可能包含其他服务。",
                 "target": "host-health",
             }
         )
@@ -4031,6 +4030,7 @@ def build_system_alerts(system):
             {
                 "severity": "warn",
                 "scope": "system",
+                "kind": "host-note",
                 "title": "系统更新等待维护重启",
                 "detail": "安排维护窗口使已安装的更新生效；服务当前可继续运行。",
                 "target": "host-health",
@@ -4063,12 +4063,15 @@ def build_system_alerts(system):
                     {
                         "severity": "bad",
                         "scope": "system",
+                        "kind": "maintenance",
                         "title": row["title"],
                         "detail": row["detail"],
                         "target": "host-health",
                     }
                 )
-    return alerts
+    # A projection may report the same incident more than once. Never send
+    # unrelated host unit names or infer a failed CPA component from host counts.
+    return list({(a["severity"], a["title"], a["detail"]): a for a in alerts}.values())
 
 
 def snapshot_action_state():

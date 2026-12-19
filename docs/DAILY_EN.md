@@ -4,13 +4,13 @@
 
 ## Use the portal
 
-Under **Maintenance** in managed mode, only global administrators can view and change policies. Confirmation binds the administrator, target, active pools and plan. The guided management option provisions one daily trigger. Each policy starts off. Existing installations should complete the handover below first. Standalone Deck does not own host operations.
+Open **Maintenance** in managed mode. Only global administrators can view and change individual backup and upgrade policies. Confirmation binds the administrator, target, active pools and plan. All optional features start off. A new installation enrolls only the choices you explicitly confirm. Existing installations should complete the handover below. Standalone Deck does not take control of the host.
 
 | Target | Daily backup | Automatic upgrade | Guided installation contents |
 | --- | --- | --- | --- |
 | CPA | All active pools together | One shared program | Binary, configurations, account files, CPAMC pages and service units. Records Billing schemas |
 | Usage Keeper | Each active pool | Each active pool | Image export, Compose, environment and consistent SQLite copy |
-| Key Billing | Each active pool | No automatic upgrades | Plugin and ledger including committed WAL transactions |
+| Key Billing | Each active pool | Per pool with verified switching support | Plugin and ledger including committed WAL transactions |
 
 **Enable the backup policy for each component that needs daily coverage.** Updates alone skip backup when there is no change. Upgrading prepares its own verified point, so a separate backup is skipped for that target. A failed check never switches to a stale candidate. An independent backup can still succeed. An uncertain switch suspends updates for review. Manual rollback pauses automatic upgrades for that target.
 
@@ -18,14 +18,26 @@ Points contain sensitive material. Protect their directories and offline copies.
 
 ## Guided hosts
 
-The management option prepares a root-only `/etc/cpa-deck/releases.json`, an adapter and `cpa-deck-daily.timer`. The default runs at 03:30 UTC with up to five minutes of jitter. Adjust the timer for a different schedule. A target is claimed once per UTC day. Lock contention gets three short retries. Continued contention fails the unit without replaying an action. Inspect the global portal and the systemd result.
+Selecting maintenance installs a private catalog at `/etc/cpa-deck/releases.json`, the adapter and three timers. Adjust the suggested times to quiet local hours, allowing enough time for each job. Choose an IANA time zone. For an existing configuration, edit the corresponding settings inside `[site]`.
+
+```toml
+[site]
+timezone = "Europe/Paris"
+maintenance_times = { cpa = "03:30:00", keeper = "04:00:00", billing = "04:30:00" }
+```
+
+Supply three distinct `HH:MM:SS` values. Split timers use one-second accuracy without jitter. Each target is claimed once per site calendar day. Avoid local times that may be skipped or repeated at daylight saving transitions. `Persistent=true` can catch up after downtime. Jobs share locks. Three short retries are allowed on contention before the unit fails without replaying an action. Inspect the portal, next runs and service results. The commands below use Bash.
+
+Without `maintenance_times` the single `cpa-deck-daily.timer` still runs `maintenance-daily` without a component, by default at 03:30 UTC with up to five minutes of jitter. After changing the time zone or schedule, regenerate or synchronize the timers, reload the units and have Deck read the new configuration. Verify actual calendars and recent claims before crossing a day boundary.
 
 ```bash
-sudo systemctl list-timers cpa-deck-daily.timer
-sudo systemctl show cpa-deck-daily.service -p ActiveState -p Result -p ExecMainStatus
+sudo systemctl list-timers 'cpa-deck-daily-*.timer'
+sudo systemctl show cpa-deck-daily-{cpa,keeper,billing}.service -p ActiveState -p Result -p ExecMainStatus
 ```
 
 The built-in adapter checks a **local catalog of approved versions** initialized with the first installation. It will not execute an unreviewed Internet release as root. Stage approved candidates through a trusted channel. A CPA `versions` entry needs the version, its `file` next to the stable link with the link name followed by a hyphen, and its file `sha256`. For Keeper, use the verified local image ID without the sha256 prefix. The remote manifest digest is different. Set the component's `candidate` to a registered version and retain the current and fallback records, files and images. Test data compatibility in isolation before publishing the catalog atomically. Only newer numeric releases in the same major series can auto-upgrade. No candidate means check only. Sites with a trusted upstream checker can use the adapter protocol below without running a separate upgrade timer.
+
+New Billing catalogs include `verified_switch: true`. Older catalogs without this opt-in support backups only. Test the candidate plugin and ledger in isolation first. Register its version under `billing.versions` with `file` set to `/etc/cpa-deck/billing-X.Y.Z.so` and its `sha256`. Keep verifiable artifacts for current and fallback versions. A probe must confirm compatibility with a ledger copy at the exact candidate version. A switch replaces only that pool's plugin and verifies the loaded version, digest and health. Automatic upgrades always require a successful fresh check.
 
 ## Capacity and reuse
 
@@ -42,35 +54,48 @@ Suggested `retention` defaults follow. The 5 GiB budget is shared across compone
 
 ## Takeover and withdrawal
 
-1. Inventory the existing CPA and Keeper schedules, updaters, failure notifications, locks, fallback sources and unfinished tasks. Check for host-wide snapshot calls before switching. Keep the old configuration and points. The new adapter must not invoke the old updater, a shared backup or locks already held by Deck.
+1. Inventory the existing CPA, Keeper and Billing schedules, updaters, failure notifications, locks, fallback sources and unfinished tasks. Check for host-wide snapshot calls before switching. Keep the old configuration and points. The new adapter must not invoke the old updater, a shared backup or locks already held by Deck.
 2. Set `features.maintenance=true`, `features.scheduled_updates=true` and a protected `paths.maintenance_adapter` in the existing managed settings. In isolation, test synthetic changes, failures and rotation. Run the read-only deployment checks. An older adapter without capability flags will not offer schedule controls.
-3. Generate units without starting them. Use your real interpreter and configuration. The output directory must be new. Use a stable interpreter path or regenerate when upgrading. Verify the timezone, precision, jitter, missed-run behavior and failure notification wiring. Keep sensitive logs off the browser.
-4. **One trigger only.** Drain and disable previous CPA and Keeper jobs. Confirm that processes and locks are gone and catch-up runs are accounted for. Avoid repeating work already done that day. Install and enable the new pair or point one existing trigger to the same `maintenance-daily` command. Enable individual targets in the portal. Check versions, health, backups and any failures after the first cycle.
+3. Set the site time zone and three times as shown above. Generate units without starting them. Use your real interpreter and configuration. The output directory must be new. Use a stable interpreter path or regenerate when upgrading. Verify the timezone, precision, jitter, missed-run behavior and failure notification wiring. Keep sensitive logs off the browser.
+4. **One trigger per component.** Drain and disable previous jobs. Confirm that processes and locks are gone and account for missed runs and jobs already completed that day. Install the three unit pairs or keep the existing calendars and change the service commands to `maintenance-daily cpa`, `maintenance-daily keeper` and `maintenance-daily billing` respectively. Never run an additional all-component timer. Confirm policies per target, then verify versions, health, backups and failures after the first cycle.
 
 ```bash
 VENV=/opt/cpa-deck/managed-current
 CONFIG=/etc/cpa-deck/managed.toml
 sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" check
 sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-units /root/deck-units
-sudo systemd-analyze verify /root/deck-units/cpa-deck-daily.{service,timer}
+sudo systemd-analyze verify /root/deck-units/cpa-deck-daily-{cpa,keeper,billing}.{service,timer}
 ```
 
-Run the following only when the old trigger has stopped and no same-named units exist. Skip this step when the guide already installed the units.
+Only run this for a split schedule with all old triggers stopped and no same-named units present. Skip it if the guide installed the units or if retaining existing calendars.
 
 ```bash
-sudo install -m 0644 /root/deck-units/cpa-deck-daily.{service,timer} /etc/systemd/system/
+sudo install -m 0644 /root/deck-units/cpa-deck-daily-{cpa,keeper,billing}.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now cpa-deck-daily.timer
+sudo systemctl enable --now cpa-deck-daily-{cpa,keeper,billing}.timer
 ```
 
-To withdraw, disable portal policies first and stop and disable `cpa-deck-daily.timer`. Drain services, workers and writes. Verify live versions and data, then restore the old configuration and its single trigger. Check its backup dependencies first. Never delete history, clear locks, rewrite live databases or replay uncertain actions.
+To withdraw, disable policies first and stop and disable the corresponding timers. Drain services, workers and writes. Verify live versions and data, then restore the old configuration with a single trigger per component. Check its backup dependencies first. Never delete history, clear locks, rewrite live databases or replay uncertain actions.
+
+### Local owner enrollment
+
+Prefer the portal for routine changes. On a trusted host, root can use isolated Python to enroll policies for the unique active owner. This is audited separately and creates no web session. Prepare the inputs in a root-only directory with mode 0600 on both files. Keep credentials and tickets out of logs.
+
+```bash
+sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-policy preview < request.json
+sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-policy apply < confirmed.json
+```
+
+- `request.json` is a JSON object up to 64 KiB. Supply numeric `schema` 1, `ownerMemberId` from the existing owner and a nonempty `targets` array. Each entry has exactly `component`, `scope`, `updates` and `backups`. Use `cpa` with `all` and `keeper` or `billing` with an active pool slug. Both switches must be booleans. List each target once. Omitted targets stay unchanged.
+- Verify `targets`, `previous`, `changed` (number of changed targets) and `expires`. For `confirmed.json` add only the returned `ticket` to the original request. It expires in 120 seconds. A new preview replaces the previous one. Preview again after any change to authority, configuration, pool mapping or policy. Expect `ok=true`, `schema=1`, `changed` and exit code 0 on success. Stop and investigate nonzero exits. Enrollment itself runs no component actions.
+- For a backup-only first run, prevent other triggers and concurrent policy changes. Confirm `updates=false` on **all** targets of the component and select `backups=true` for the intended targets. Invoke `maintenance-daily <component>`. This consumes the day's claim. Verify exit status, `daily` and the latest successful point before separately authorizing upgrades. The daily command executes any authorized upgrades too.
 
 ## Adapter contract
 
-Keep the [existing protocol](MAINTENANCE_EN.md). Optional per-target `status` fields are `automatic: true` for CPA and Keeper, `snapshots: true` for independent backups and `latest` with `version, created, verifiedAt, bytes, reused`. Both times are Unix seconds. Preserve original creation time on reuse. Keep `point, pointVersion, backupAt` bound to the actual rollback source. A program-only point cannot certify data protection.
+Keep the [existing protocol](MAINTENANCE_EN.md). Optional per-target `status` fields are `automatic: true` (Billing also requires snapshots), `snapshots: true` for independent backups and `latest` with `version, created, verifiedAt, bytes, reused`. Both times are Unix seconds. Preserve original creation time on reuse. Keep `point, pointVersion, backupAt` bound to the actual rollback source. A program-only point cannot certify data protection.
 
 Under the maintenance and pricing locks, run `status → run/check → status → run/upgrade → status`. Each run gets a fresh ID, current revision and full active pool list. Status is local and read-only. Publish a candidate only after a successful check. Recheck artifacts, data and recovery eligibility before switching. Additional reasons include `capacity protected review forbidden candidate_incompatible`. Fail if the switch, expected version or health cannot be verified.
 
 Custom adapters can call [recovery.Store](../cpa_deck/managed/recovery.py) in their own process. Use `writer()` only on a new dedicated component directory. Provide complete state fingerprints, creation and verification callbacks to `capture`. Identities and successors are 64 lowercase hexadecimal characters. For image IDs, validate the `sha256:` prefix and full digest before removing the prefix. Pass `switching=True` for a switch. Call `begin` before and `finish` after read-back. Keep old directories and pointers protected separately until a replacement is verified. The symlink adapter accepts an optional top-level `[recovery]` with a dedicated `directory` and the four budget options above. Each target needs `coverage` and `snapshot_bytes`. The `fingerprint` hook returns a JSON map of all mutable object names to SHA-256 digests. Never mix legacy pointers with the new store.
 
-`paths.jobs/maintenance.sqlite3` contains the action journal, `daily` policies and daily claims. Preserve the operations database and `deck_resets` as well. Stopping the web service does not stop independent jobs. After recovery, verify services, locks, actual versions, recent actions and pending points. An unfinished action older than 990 seconds appears interrupted. That does not prove it did nothing. Unconfirmed daily work pauses for review. Never reset claims or remove files to retry.
+`paths.jobs/maintenance.sqlite3` contains the action journal, `daily` policies and daily claims. Preserve the operations database and `deck_resets` as well. Stopping the web service does not stop independent jobs. After recovery, verify services, locks, actual versions, recent actions and pending points. An unfinished action older than 990 seconds appears interrupted. That does not prove it did nothing. Unconfirmed daily work pauses for review. Never reset claims or remove files to retry. `daily_audit` records the source and time of policy changes. `daily_preview` stores only the pending proof digest and timestamp.

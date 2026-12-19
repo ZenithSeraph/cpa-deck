@@ -113,6 +113,12 @@ class ProbeTests(TestCase):
             self.assertEqual(process.terminate.call_count, 2)
             self.assertEqual(start.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
+    def test_worker_accepts_only_exact_release_versions_or_installed(self):
+        for value in ("1.0.0", "12.42.4", "installed"):
+            self.assertTrue(worker.valid_version(value))
+        for value in ("", None, "0", "1.1", "1.1.0-beta", "1.0.0\\n", "v1.0.0"):
+            self.assertFalse(worker.valid_version(value))
+
     def test_copy_and_sandbox_never_depend_on_the_private_release(self):
         root = self.root
         pool = root / "spruce"
@@ -162,12 +168,13 @@ class ProbeTests(TestCase):
         )
         self.enterContext(patch.object(probe.bcrypt, "hashpw", return_value=b"fixture"))
         change = False
+        expected = "installed"
 
         def simulate(command, *, input, **kwargs):
             archive = Path(command[-3])
             self.assertEqual(
                 command[-7:],
-                ["/usr/bin/python3", "-I", "-S", "-B", str(archive), "--isolated", "installed"],
+                ["/usr/bin/python3", "-I", "-S", "-B", str(archive), "--isolated", expected],
             )
             self.assertNotIn(str(Path(probe.__file__).parent), " ".join(command))
             self.assertNotIn(json.loads(input)["key"], " ".join(command))
@@ -184,13 +191,24 @@ class ProbeTests(TestCase):
             ):
                 self.assertIn(rule, command)
             with closing(sqlite3.connect(work / probe.DB)) as copy:
-                if change:
+                if change == "schema":
+                    copy.execute("CREATE TABLE added (n INTEGER)")
+                    copy.commit()
+                elif change:
                     copy.execute("DELETE FROM request_events")
                     copy.commit()
             return subprocess.CompletedProcess(command, 0, "", "")
 
         self.enterContext(patch.object(probe.subprocess, "run", side_effect=simulate))
         probe.probe("spruce", binary, "installed")
+        expected = "1.1.0"
+        probe.probe("spruce", binary, expected)
+        change = "schema"
+        with self.assertRaisesRegex(RuntimeError, "schema-change"):
+            probe.probe("spruce", binary, expected)
+        with self.assertRaisesRegex(RuntimeError, "input"):
+            probe.probe("spruce", binary, "1.1.0 --flag")
+        expected = "installed"
         change = True
         with self.assertRaisesRegex(RuntimeError, "changed-request_events"):
             probe.probe("spruce", binary, "installed")

@@ -1,5 +1,6 @@
 """Linux installer for new Deck hosts. Only the short-lived guide imports these operations."""
 
+from dataclasses import replace
 from getpass import getpass
 import http.client
 import json
@@ -26,6 +27,18 @@ MANAGED = ROOT / "managed-releases" / __version__
 UNIT = "cpa-deck-managed.service"
 PROXY = "cpa-deck-portal.service"
 DAILY = "cpa-deck-daily.timer"
+OPTIONS = frozenset(
+    (
+        "administrators",
+        "native_write",
+        "quota_refresh",
+        "quota_guard",
+        "banked_reset",
+        "maintenance",
+        "host",
+    )
+)
+SPLIT_TIMERS = tuple(f"cpa-deck-daily-{key}.timer" for key in settings.DEFAULT_MAINTENANCE_TIMES)
 ENV = dict(
     PATH="/usr/sbin:/usr/bin:/sbin:/bin",
     LANG="C.UTF-8",
@@ -76,7 +89,12 @@ def check_empty(fresh):
         Path("/var/backups/cpa-deck-managed"),
     ):
         unused(path)
-    for name in (UNIT, PROXY, "cpa-deck.service", DAILY, "cpa-deck-daily.service"):
+    daily_units = [
+        t.removesuffix(".timer") + ext
+        for t in (DAILY, *SPLIT_TIMERS)
+        for ext in (".timer", ".service")
+    ]
+    for name in (UNIT, PROXY, "cpa-deck.service", *daily_units):
         unused(SYSTEM / name)
         unused(SYSTEM / (name + ".d"))
         require(
@@ -149,12 +167,33 @@ billing_write = false
 """
 
 
-def managed(site, api, bridge, writes):
+def managed(site, api, bridge, writes, times=None, options=frozenset()):
+    require(options <= OPTIONS and type(writes) is bool, "invalid feature selection")
+    require(
+        "native_write" not in options or writes, "native writes require key and budget management"
+    )
+    require(
+        "quota_guard" not in options or "quota_refresh" in options, "guard requires quota refresh"
+    )
+    settings.validate_timezone(site.timezone)
     require(
         re.fullmatch(r"[a-z0-9.-]{3,253}", api) and re.fullmatch(r"[0-9.]{7,15}", bridge),
         "invalid host",
     )
     enabled = "true" if writes else "false"
+    times = (
+        (settings.DEFAULT_MAINTENANCE_TIMES if times is None else times)
+        if "maintenance" in options
+        else {}
+    )
+
+    def selected(name):
+        return "true" if name in options else "false"
+
+    settings.validate_times(times)
+    schedule = ", ".join(
+        f'{key} = "{times[key]}"' for key in settings.DEFAULT_MAINTENANCE_TIMES if key in times
+    )
     body = f"""[site]
 portal_host = "{site.portal_host}"
 api_host = "{api}"
@@ -162,6 +201,8 @@ issuer = "{site.issuer}"
 audience = "{site.audience}"
 portal_port = 18743
 bridge = "{bridge}"
+timezone = "{site.timezone}"
+maintenance_times = {{ {schedule} }}
 
 [paths]
 maintenance_adapter = "/etc/cpa-deck/adapter"
@@ -172,16 +213,19 @@ gzip_config = "/etc/cpa-deck/includes/compress.conf"
 
 [features]
 native = true
-quota_refresh = true
+quota_refresh = {selected("quota_refresh")}
+quota_guard = {selected("quota_guard")}
+banked_reset = {selected("banked_reset")}
+host = {selected("host")}
 monitor = true
-administrators = {enabled}
+administrators = {selected("administrators")}
 members = {enabled}
 billing_sync = {enabled}
 keys = {enabled}
 billing = {enabled}
-native_write = {enabled}
-maintenance = {enabled}
-scheduled_updates = {enabled}
+native_write = {selected("native_write")}
+maintenance = {selected("maintenance")}
+scheduled_updates = {selected("maintenance")}
 """
     return body, settings.parse(body.encode(), str(CONF / "managed.toml"))
 
@@ -281,7 +325,9 @@ def install_maintenance(cfg, registry):
     catalog = dict(
         cpa=dict(versions={seed.CPA.version: dict(file=str(program), sha256=digest(program))}),
         keeper=dict(versions={seed.KEEPER_VERSION: dict(sha256=ensure_id.removeprefix("sha256:"))}),
-        billing=dict(versions={seed.BILLING.version: dict(sha256=digest(pool.binary))}),
+        billing=dict(
+            verified_switch=True, versions={seed.BILLING.version: dict(sha256=digest(pool.binary))}
+        ),
         retention=dict(keep=3, limit_bytes=5 << 30, free_bytes=1 << 30, reuse_seconds=21600),
     )
     (Path(cfg.paths.backups) / "components").mkdir(mode=0o700)
@@ -292,11 +338,42 @@ def install_maintenance(cfg, registry):
         mode=0o700,
     )
     if cfg.features.scheduled_updates:
-        for name, content in units("/opt/cpa-deck/managed-current/bin/python", cfg.source).items():
+        for name, content in units(
+            "/opt/cpa-deck/managed-current/bin/python",
+            cfg.source,
+            times=cfg.site.maintenance_times,
+            timezone=cfg.site.timezone,
+        ).items():
             put(SYSTEM / name, content, mode=0o644)
 
 
-def activate_portal(src, cfg, registry, approve):
+def enroll(cfg, slug, owner, schedule, approve):
+    """Enroll only explicitly confirmed targets before the new timers are enabled."""
+    if not schedule:
+        return
+    from . import owner_policy, portal_admin_roster as roster
+
+    require(approve(), "grant changed")
+    data, accounts = roster.read_roster()
+    actor = roster.owner_member_id(json.loads(data))
+    require(set(accounts) == {owner} and accounts[owner]["memberId"] == actor, "unexpected owner")
+    targets = [
+        dict(component=component, scope="all" if component == "cpa" else slug, **flags)
+        for component, flags in schedule.items()
+    ]
+    request = dict(schema=1, ownerMemberId=actor, targets=targets)
+    preview = owner_policy.manage(cfg, "preview", request)
+    require(
+        preview["changed"] == len(targets)
+        and not any(row["updates"] or row["backups"] for row in preview["previous"])
+        and approve(),
+        "unexpected previous policy",
+    )
+    result = owner_policy.manage(cfg, "apply", dict(request, ticket=preview["ticket"]))
+    require(result["changed"] == len(targets), "schedule unavailable")
+
+
+def activate_portal(src, cfg, registry, approve, owner, schedule):
     from . import gateway
 
     require(approve(), "grant changed")
@@ -340,22 +417,28 @@ def activate_portal(src, cfg, registry, approve):
     (ROOT / "managed-current").symlink_to(MANAGED)
     put(SYSTEM / UNIT, (MANAGED / UNIT).read_bytes(), mode=0o644)
     put(SYSTEM / PROXY, NGINX_UNIT, mode=0o644)
+    enroll(cfg, registry["pools"][0]["slug"], owner, schedule, approve)
     start_portal(cfg, approve)
+
+
+def timer_names(cfg):
+    if not cfg.features.scheduled_updates:
+        return ()
+    return SPLIT_TIMERS if cfg.site.maintenance_times else (DAILY,)
 
 
 def start_portal(cfg, approve):
     # Only units newly created by this installer may be touched on failure.
     command("systemctl", "daemon-reload")
-    units = [UNIT, PROXY]
-    if cfg.features.scheduled_updates:
-        units.append(DAILY)
+    timers = timer_names(cfg)
+    units = [UNIT, PROXY, *timers]
     try:
         command("systemctl", "start", UNIT, PROXY)
         check_portal(cfg.site)
         require(approve(), "grant changed")
         command("systemctl", "enable", UNIT, PROXY)
-        if cfg.features.scheduled_updates:
-            command("systemctl", "enable", "--now", DAILY)
+        if timers:
+            command("systemctl", "enable", "--now", *timers)
     except BaseException:
         command("systemctl", "disable", "--now", *reversed(units))
         raise
@@ -379,7 +462,8 @@ def install(app, approve, progress):
             "{{(index .IPAM.Config 0).Gateway}}",
             "bridge",
         )
-        body, cfg = managed(app.cfg.site, api, bridge, writes)
+        site = replace(app.cfg.site, timezone=app.timezone)
+        body, cfg = managed(site, api, bridge, writes, app.times, app.options)
         settings.activate(cfg)
         from . import pool_service
 
@@ -415,4 +499,4 @@ def install(app, approve, progress):
 
     seed.install(cfg, registry, authorized, progress)
     progress("portal")
-    activate_portal(src, cfg, registry, authorized)
+    activate_portal(src, cfg, registry, authorized, app.owner, app.schedule)

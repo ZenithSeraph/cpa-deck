@@ -186,7 +186,7 @@ def targets(cfg, pools):
             }
         if (
             item.get("automatic") is True
-            and component in ("cpa", "keeper")
+            and (component != "billing" or item.get("snapshots") is True)
             and getattr(cfg.features, "scheduled_updates", False)
         ):
             public["automatic"] = True
@@ -331,6 +331,9 @@ def api(cfg, pools, actor, data, authorize):
     row, _, _ = plan(cfg, pools, request)
     ensure(authorize(), "forbidden")
     if phase == "preview":
+        if request["action"] == "rollback" and getattr(cfg.features, "scheduled_updates", False):
+            policy = daily.rules(cfg).get((request["component"], request["scope"]), {})
+            row = dict(row, daily=dict(updates=bool(policy.get("updates"))))
         prefix = str(int(time.time())) + "." + secrets.token_hex(16)
         return 200, dict(
             ok=True,

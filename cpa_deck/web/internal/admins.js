@@ -407,9 +407,95 @@ function clearMaintenance() {
   maint('list').replaceChildren();
   for (const key of ['target','title','impact','status']) maint(key).textContent = '';
 }
+function targetScope(item) {
+  return item.component === 'cpa' ? deckT("全部启用池") : poolDefinitions[item.scope]?.name || item.scope;
+}
 function targetTitle(item) {
-  const scope = item.component === 'cpa' ? deckT("全部启用池") : poolDefinitions[item.scope]?.name || item.scope;
-  return components[item.component] + ' · ' + scope;
+  return components[item.component] + ' · ' + targetScope(item);
+}
+function scheduleTime(daily) {
+  if (!daily?.at) return '';
+  const zone = daily.timezone === 'Etc/UTC' ? 'UTC' : daily.timezone;
+  const clock = daily.at.endsWith(':00') ? daily.at.slice(0,5) : daily.at;
+  return deckT("每日 {0}", [clock,zone].filter(Boolean).join(' '));
+}
+function maintenanceRow(item, opened) {
+  const key = item.component + '-' + item.scope;
+  const row = label('', 'article','maintenance-row');
+  row.dataset.target = key;
+  const main = label('', 'div', 'maintenance-main');
+  const name = label('', 'div','maintenance-name');
+  const version = item.current ? 'v' + item.current.replace(/^v/,'') : '—';
+  name.append(label(targetScope(item),'strong'), label(version, 'span','maintenance-version'));
+  const upgrade = item.actions.includes('upgrade');
+  if (upgrade) name.append(label('→ ' + item.candidate, 'span', 'maintenance-update'));
+  const latest = item.latest?.created || item.backupAt;
+  const daily = item.daily;
+  const policy = [daily?.backups && deckT("每日备份"), daily?.updates && deckT("自动升级")].filter(Boolean);
+  const plan = label(policy.join(' · ') || (daily ? deckT("手动") : ''),'span','maintenance-plan');
+  const time = label(latest ? deckT("最近备份") + ' ' + fmtShortTs(latest) : '', 'span','maintenance-time');
+  if (latest) time.title = fmtTs(latest);
+  const controls = label('', 'div', 'admin-actions');
+  const more = label('', 'div','maintenance-more');
+  more.id = 'maintenance-' + key;
+  const toggle = button(deckT("管理"), () => expand(more.hidden));
+  toggle.setAttribute('aria-controls', more.id);
+  toggle.classList.add('maintenance-toggle');
+  function expand(show) {
+    more.hidden = !show;
+    toggle.setAttribute('aria-expanded',String(show));
+    toggle.textContent = show ? deckT("收起") : deckT("管理");
+    toggle.setAttribute('aria-label', toggle.textContent + ' · ' + targetTitle(item));
+  }
+  expand(opened.has(key));
+  function manual(action) {
+    const b = button(verbs[action], () => previewMaintenance(item, action));
+    b.disabled = !item.actions.includes(action);
+    b.dataset.maintenance = action;
+    b.setAttribute('aria-label',verbs[action] + ' · ' + targetTitle(item));
+    if (action === 'upgrade' && !b.disabled) b.classList.add('btn-primary');
+    return b;
+  }
+  controls.append(manual('check'),toggle);
+  main.append(name,time,plan,controls);
+  row.append(main);
+  const failed = ['failed','interrupted'].includes(daily?.status);
+  const state = failed && daily.backupSucceeded ? deckT("升级检查失败，独立备份已完成") : phases[daily?.status];
+  const warnings = [failed && state, reasons[daily?.reason], reasons[item.reason], !item.healthy && !item.reason && deckT("异常")];
+  const issue = [...new Set(warnings.filter(Boolean))].join(' · ');
+  if (issue) row.append(label(issue,'p','maintenance-issue'));
+  const manualActions = label('', 'div','admin-actions');
+  manualActions.append(manual('backup'),manual('upgrade'),manual('rollback'));
+  const details = label('', 'div','maintenance-info');
+  const facts = [];
+  if (item.latest) facts.push(deckT("最新备份 · {0} · {1}",item.latest.version,fmtTs(item.latest.created)),
+    item.latest.reused && deckT("已复核并复用"));
+  else if (latest) facts.push(deckT("备份 {0} · {1}",item.pointVersion,fmtTs(latest)));
+  else facts.push(deckT("暂无备份记录"));
+  if (item.actions.includes('rollback')) facts.push(deckT("回退版本 · {0}",item.pointVersion));
+  else if (!item.reason) facts.push(deckT("暂无回退点"));
+  if (!upgrade && !item.reason) facts.push(deckT("暂无候选版本"));
+  details.append(label(facts.filter(Boolean).join(' · '),'p'));
+  if (daily?.status) details.append(label([deckT("最近定时任务"), state, fmtTs(daily.updated)].filter(Boolean).join(' · '),'p'));
+  more.append(details,manualActions);
+  if (daily) {
+    const scheduled = label('', 'div','admin-actions maintenance-schedule');
+    for (const [supported, enabled, type] of [[item.automatic,daily.updates,'daily'],[item.snapshots,daily.backups,'backup']]) {
+      if (!supported && !enabled) continue;
+      const action = (enabled ? 'disable_' : 'enable_') + type;
+      const target = {...item, expected:enabled ? daily.revoke : daily.expected};
+      const b = button(schedules[action], () => previewMaintenance(target, action));
+      b.dataset.maintenance = action;
+      b.disabled = !enabled && (!item.healthy || !item.actions.includes(type === 'daily' ? 'check' : 'backup'));
+      scheduled.append(b);
+    }
+    if (scheduled.childElementCount) {
+      scheduled.prepend(label(deckT("维护计划"),'strong'));
+      more.append(scheduled);
+    }
+  }
+  row.append(more);
+  return row;
 }
 function drawMaintenance({items,job}) {
   const status = maint('status'), list = maint('list');
@@ -422,52 +508,23 @@ function drawMaintenance({items,job}) {
     maintenanceTimer = setTimeout(refreshMaintenance, 3500);
     return;
   }
-  list.replaceChildren(...items.map(item => {
-    const row = label('', 'section','maintenance-row');
-    const summary = label('','div');
-    summary.append(label(targetTitle(item),'strong'));
-    const versions = [item.current || '—', item.candidate && item.candidate !== item.current && ('→ ' + item.candidate),
-      !item.healthy && deckT("异常")].filter(Boolean).join(' ');
-    summary.append(label(versions,'p','maintenance-version'));
-    if (item.latest) {
-      const latest = item.latest;
-      summary.append(label([deckT("最新备份 · {0} · {1}",latest.version,fmtTs(latest.created)),
-        latest.reused && deckT("已复核并复用")].filter(Boolean).join(' · '),'p'));
-      if (item.actions.includes('rollback')) summary.append(label(deckT("回退版本 · {0}",item.pointVersion),'p'));
-    } else if (item.backupAt) summary.append(label(deckT("备份 {0} · {1}",item.pointVersion,fmtTs(item.backupAt)),'p'));
-    if (item.reason) summary.append(label(reasons[item.reason],'p'));
-    else {
-      const missing = [];
-      if (!item.candidate && !item.actions.includes('upgrade')) missing.push(deckT("暂无候选版本"));
-      if (!item.backupAt && !item.actions.includes('rollback')) missing.push(deckT("暂无回退点"));
-      if (missing.length) summary.append(label(missing.join(' · '),'p'));
-    }
-    const controls = label('', 'div', 'admin-actions');
-    for (const action of Object.keys(verbs)) {
-      const b = button(verbs[action], () => previewMaintenance(item, action));
-      b.disabled = !item.actions.includes(action);
-      b.dataset.maintenance = action;
-      if (!b.disabled && action === 'upgrade') b.classList.add('btn-primary');
-      controls.append(b);
-    }
-    const daily = item.daily;
-    if (daily) {
-      if (daily.status) summary.append(label([deckT("最近定时任务"),
-        daily.status === "failed" && daily.backupSucceeded ? deckT("升级检查失败，独立备份已完成") : phases[daily.status],
-        fmtTs(daily.updated), reasons[daily.reason]].filter(Boolean).join(' · '),'p'));
-      for (const [supported, enabled, type] of [[item.automatic,daily.updates,'daily'],[item.snapshots,daily.backups,'backup']]) {
-        if (!supported && !enabled) continue;
-        const action = (enabled ? 'disable_' : 'enable_') + type;
-        const target = {...item, expected:enabled ? daily.revoke : daily.expected};
-        const b = button(schedules[action], () => previewMaintenance(target, action));
-        b.dataset.maintenance = action;
-        b.disabled = !enabled && (!item.healthy || !item.actions.includes(type === 'daily' ? 'check' : 'backup'));
-        controls.append(b);
-      }
-    }
-    row.append(summary,controls);
-    return row;
-  }));
+  const opened = new Set([...list.querySelectorAll('.maintenance-row:has([aria-expanded="true"])')].map(row => row.dataset.target));
+  const groups = [];
+  for (const [id,title] of Object.entries(components)) {
+    const targets = items.filter(item => item.component === id);
+    if (!targets.length) continue;
+    const group = label('', 'section','maintenance-group');
+    const heading = label('', 'div','maintenance-heading');
+    const name = label(title,'h2');
+    name.id = 'maintenance-heading-' + id;
+    group.setAttribute('aria-labelledby',name.id);
+    heading.append(name);
+    const clock = scheduleTime(targets.find(item => item.daily?.at)?.daily);
+    if (clock) heading.append(label(clock,'span','maintenance-clock'));
+    group.append(heading,...targets.map(item => maintenanceRow(item,opened)));
+    groups.push(group);
+  }
+  list.replaceChildren(...groups);
 }
 function maintenanceError(error) {
   maint('status').hidden = false;
@@ -509,6 +566,7 @@ async function previewMaintenance({component, scope, expected},action) {
       action === 'check' ? deckT("检查当前组件状态。") :
       action === 'backup' ? deckT("创建并验证此组件的专用备份。") :
       deckT("切换程序可能短暂中断服务。保留当前数据，兼容性检查失败时停止。");
+    if (action.startsWith('enable_') && item.daily?.at) maint('impact').textContent += ' ' + scheduleTime(item.daily);
     if (action === 'rollback' && item.daily?.updates) maint('impact').textContent += ' ' + deckT("回退将暂停此目标的自动升级。");
     confirm.textContent = deckT("确认{0}",title);
     confirm.onclick = async () => {

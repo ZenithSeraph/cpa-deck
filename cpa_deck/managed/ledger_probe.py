@@ -15,7 +15,7 @@ from zipfile import ZipFile
 import bcrypt
 import yaml
 
-from .ledger_worker import NAME, POLICIES, PORT, require
+from .ledger_worker import NAME, POLICIES, PORT, require, valid_version
 
 DB = "key-billing-v1.db"
 SYSTEM_PYTHON = "/usr/bin/python3"
@@ -110,7 +110,7 @@ def fingerprint(file):
 
 def probe(pool, candidate, version):
     require(
-        re.fullmatch("[a-z][a-z0-9]{1,19}", pool) and version == "installed",
+        re.fullmatch("[a-z][a-z0-9]{1,19}", pool) and valid_version(version),
         "input",
     )
     from .settings import current
@@ -152,6 +152,10 @@ def probe(pool, candidate, version):
         source.close()
         copy.close()
         old_version, before = fingerprint(file)
+        if version != "installed":
+            from .stack_adapter import schema
+
+            old_schema = schema(file)
         shutil.copyfile(paths.cpa_binary, work / "cliproxy")
         (work / "plugins").mkdir()
         (work / "auth").mkdir()
@@ -224,5 +228,7 @@ def probe(pool, candidate, version):
         require(file.is_file() and not file.is_symlink(), "database")
         new_version, after = fingerprint(file)
         require(new_version >= old_version, "schema-downgrade")
+        if version != "installed":
+            require(new_version == old_version and old_schema == schema(file), "schema-change")
         for table in before:
             require(before[table] == after[table], "changed-" + table)

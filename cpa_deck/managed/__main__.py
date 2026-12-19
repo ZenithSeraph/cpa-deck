@@ -29,6 +29,7 @@ def run(args=None):
             "pool-worker",
             "maintenance-worker",
             "maintenance-daily",
+            "maintenance-policy",
             "maintenance-units",
         ],
     )
@@ -60,17 +61,30 @@ def run(args=None):
             cfg.features.scheduled_updates and len(ns.args) == 1, "supply a new output directory"
         )
         target = Path(ns.args[0])
-        rendered = units(sys.executable, cfg.source)
+        rendered = units(
+            sys.executable, cfg.source, times=cfg.site.maintenance_times, timezone=cfg.site.timezone
+        )
         target.mkdir(mode=0o700)
         for name, text in rendered.items():
             with (target / name).open("x", encoding="utf8") as handle:
                 handle.write(text)
         return 0
-    if ns.action == "maintenance-daily":
-        require(not ns.args and cfg.features.scheduled_updates, "daily maintenance unavailable")
-        from .daily import run as daily_run
+    if ns.action == "maintenance-policy":
+        from .owner_policy import command
 
-        return daily_run(cfg)
+        require(
+            len(ns.args) == 1 and sys.flags.isolated, "use isolated Python and preview or apply"
+        )
+        return command(cfg, ns.args[0])
+    if ns.action == "maintenance-daily":
+        from .daily import COMPONENTS, run as daily_run
+
+        require(
+            cfg.features.scheduled_updates
+            and (not ns.args or (len(ns.args) == 1 and ns.args[0] in COMPONENTS)),
+            "daily maintenance unavailable",
+        )
+        return daily_run(cfg, *ns.args)
     if ns.action == "maintenance-worker":
         require(cfg.features.maintenance and len(ns.args) == 1, "maintenance is unavailable")
         from .maintenance import worker

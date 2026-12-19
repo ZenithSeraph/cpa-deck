@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import hmac
 import os
 import secrets
+import socket
 from threading import Thread
 import time
 
@@ -181,6 +182,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
+        if code in (403, 404) and self.command == "POST":
+            # A late form packet can reset an early refusal on close. Finish sending
+            # the refusal first, then discard at most one bounded read without parsing.
+            self.close_connection = True
+            self.wfile.flush()
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(0.1)
+                self.rfile.read1(self.server.app.max_body)
+            except OSError:
+                pass
 
     def handle_setup(self):
         app = self.server.app
@@ -214,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             values("Origin") != ["https://" + host]
             or values("Content-Type") != ["application/x-www-form-urlencoded"]
             or len(sizes) != 1
-            or len(sizes[0]) > 3
+            or len(sizes[0]) > len(str(app.max_body))
             or not sizes[0].isascii()
             or not sizes[0].isdigit()
             or not 0 < int(sizes[0]) <= app.max_body

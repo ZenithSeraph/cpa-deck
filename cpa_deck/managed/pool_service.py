@@ -512,7 +512,7 @@ def health(pool):
     verify_pool(_Pool(pool))
 
 
-def verify_pool(p):
+def verify_pool(p, *, expected_billing=None):
     _ready(p)
     for unit in p.names:
         _run("systemctl", "is-enabled", "--quiet", unit)
@@ -535,6 +535,14 @@ def verify_pool(p):
             and plugin.get("path") == str(p.binary)
             and plugin.get("configured") is True
         )
+        if ok and expected_billing is not None:
+            version, checksum = expected_billing
+            ok = (
+                plugin.get("registered") is True
+                and plugin.get("fused") is False
+                and plugin.get("artifact_sha256") == checksum
+                and plugin.get("metadata", {}).get("version", "").removeprefix("v") == version
+            )
         if ok:
             _check_keys(p, keys[0])
     except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError, TypeError):

@@ -8,6 +8,8 @@ audience = "replace-with-the-64-character-application-audience"
 port = 18741
 portal_port = 18742
 timezone = "Etc/UTC"
+# Suggested local times. Edit before generating the split timers in docs/DAILY_EN.md.
+# maintenance_times = { cpa = "03:30:00", keeper = "04:00:00", billing = "04:30:00" }
 # unit = "cpa-deck-managed"
 # tunnel_unit = "cloudflared"
 # maintenance_host = "usage.example.com"
@@ -28,7 +30,7 @@ native_write = false
 maintenance_checks = false
 # Optional, independent of read-only health checks. See docs/MAINTENANCE_EN.md.
 maintenance = false
-# Allow global administrators to opt targets into a separately installed daily timer.
+# Allow global administrators to enroll targets. Requires the corresponding system timers.
 scheduled_updates = false
 # Allow individual Codex redemptions by administrators of the selected pool.
 banked_reset = false

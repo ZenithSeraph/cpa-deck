@@ -57,12 +57,44 @@
   #registry-list .admin-actions { grid-column: auto; margin: 0; }
 }
 
-.maintenance-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px; border-top:1px solid var(--line); padding:20px 0; }
-.maintenance-row strong { font-size:17px; }
-.maintenance-row p { margin:6px 0 0; color:var(--muted); font-size:15px; }
-.maintenance-version { font-variant-numeric:tabular-nums; }
-.maintenance-row > div,#maintenance-dialog { overflow-wrap:anywhere; }
+#maintenance-list { display:grid; gap:20px; container-type:inline-size; min-width:0; }
+.maintenance-group {
+  min-width:0; color:var(--text); background:var(--panel);
+  border:1px solid var(--line); border-radius:12px; padding:0 clamp(14px,2vw,24px);
+}
+.maintenance-heading, .maintenance-name { display:flex; flex-wrap:wrap; align-items:baseline; min-width:0; gap:4px 12px; }
+.maintenance-heading { justify-content:space-between; padding:16px 0; }
+.maintenance-heading h2 { margin:0; font-size:18px; font-weight:600; line-height:1.4; }
+.maintenance-row { border-top:1px solid var(--line); padding:14px 0; }
+.maintenance-main { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr) minmax(0,1fr) auto; align-items:center; gap:6px 16px; }
+.maintenance-row, .maintenance-heading, #maintenance-dialog { overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.maintenance-clock, .maintenance-row { font-size:14px; line-height:1.55; color:var(--muted); }
+.maintenance-name strong { font-size:16px; font-weight:550; color:var(--text); }
+.maintenance-update { color:var(--accent); font-weight:550; }
+.maintenance-row .btn { min-height:38px; min-width:0; padding-inline:13px; font-size:14px; white-space:normal; }
+.maintenance-toggle::after { content:""; width:7px; height:7px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg); margin-left:4px; }
+.maintenance-toggle[aria-expanded="true"]::after { transform:translateY(2px) rotate(225deg); }
+.maintenance-row p { margin:0; }
+.maintenance-row .maintenance-issue { margin-top:6px; color:var(--error); }
+.maintenance-more { display:grid; gap:14px; margin-top:14px; padding:14px 0 2px; border-top:1px solid var(--line); }
+.maintenance-info { display:grid; gap:4px; }
+.maintenance-schedule strong { margin-right:6px; color:var(--text); font-weight:550; }
+.maintenance-main > .admin-actions { justify-content:end; }
 #maintenance-dialog .admin-actions { justify-content:flex-end; margin-top:20px; }
-@media(max-width:520px) {
-  .maintenance-row .admin-actions { display:grid; grid-template-columns:repeat(2,1fr); width:100%; }
+@container (max-width:850px) {
+  .maintenance-main { grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; }
+  .maintenance-main > .admin-actions { grid-area:1 / 2 / span 3; }
+  .maintenance-main > :is(.maintenance-time,.maintenance-plan):empty { display:none; }
+}
+@container (max-width:540px) {
+  #maintenance-list .maintenance-main { display:flex; flex-wrap:wrap; gap:5px 10px; }
+  .maintenance-name { width:100%; }
+  .maintenance-main > .admin-actions { width:100%; justify-content:start; margin-top:7px; }
+  .maintenance-heading { padding:14px 0 12px; }
+  .maintenance-row .btn { min-height:40px; padding-inline:12px; }
+  .maintenance-schedule strong { width:100%; }
+  .maintenance-more .admin-actions .btn { flex:auto; }
+}
+@media(prefers-reduced-motion:no-preference) {
+  .maintenance-toggle::after { transition:transform .16s var(--ease); }
 }

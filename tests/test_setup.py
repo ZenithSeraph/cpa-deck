@@ -136,6 +136,71 @@ class PortalTests(unittest.TestCase):
         self.assertIn("CPAMC", page)
         self.assertIn("127.0.0.1:18743", self.http()[1])
 
+    def test_distinct_setup_and_guide_post_limits(self):
+        for limit in (256, 1536):
+            self.assertEqual(self.app.max_body, limit)
+            self.assertEqual(self.http(body="x" * limit)[0], 409)
+            self.assertEqual(self.http(body="x" * (limit + 1))[0], 403)
+            self.assertEqual(self.http(body="x" * limit, who=None)[0], 403)
+            self.use_guide()
+        self.install.assert_not_called()
+
+    def test_new_defaults_and_invalid_schedule(self):
+        self.use_guide()
+        self.step("go=new")
+        self.assertNotIn('value="yes" checked', self.http()[1])
+        review = "go=review&slug=spruce&api=api.example.com"
+        self.step(review + "&timezone=Bad%2FZone")
+        self.assertEqual(self.app.invalid, "zone")
+        self.step(review + "&native_write=yes")
+        self.assertEqual(self.app.invalid, "requires")
+        self.step(review + "&quota_guard=yes")
+        self.assertEqual(self.app.invalid, "requires")
+        self.step(review + "&maintenance=yes&billing_updates=no", 409)
+        self.step(review + "&maintenance=yes&cpa=03:10", 409)
+        self.step(review + "&maintenance=yes&cpa=03:10&keeper=03:10:00&billing=04:00")
+        self.assertEqual(self.app.invalid, "times")
+        self.assertIn("不同的有效时间", self.http()[1])
+        self.step(review)
+        self.assertFalse(self.app.options or self.app.schedule)
+        self.assertFalse(self.app.plan[3])
+
+    def test_confirm_time_zone_and_explicit_daily_tasks(self):
+        self.use_guide()
+        self.step("go=new")
+        self.step(
+            "go=review&slug=spruce&api=api.example.com&timezone=Europe%2FParis"
+            "&maintenance=yes&cpa=02:20:05&keeper=03:10&billing=04:00"
+            "&cpa_backups=yes&keeper_updates=yes&billing_backups=yes&billing_updates=yes"
+        )
+        self.assertEqual(self.app.timezone, "Europe/Paris")
+        self.assertEqual(self.app.options, {"maintenance"})
+        self.assertEqual(
+            self.app.times, dict(cpa="02:20:05", keeper="03:10:00", billing="04:00:00")
+        )
+        self.assertEqual(
+            self.app.schedule,
+            dict(
+                cpa=dict(backups=True, updates=False),
+                keeper=dict(backups=False, updates=True),
+                billing=dict(backups=True, updates=True),
+            ),
+        )
+        self.assertIn("04:00:00 · 每日备份 · 自动升级", self.http()[1])
+        self.assertIn('<h1 role="status">核对后安装</h1>', self.http()[1])
+        self.assertIn("Europe/Paris", self.http()[1])
+        self.step("go=install&confirm=yes&cpa_updates=yes", 409)
+        self.step("go=back")
+        self.assertFalse(self.app.options or self.app.schedule)
+        self.assertIsNone(self.app.plan)
+        self.assertEqual(self.app.state, "new")
+        self.assertIn('value="api.example.com"', self.http()[1])
+        self.assertIn('name="keeper_updates" value="yes" checked', self.http()[1])
+        self.step("go=install&confirm=yes", 409)
+        self.step("go=review&slug=spruce&api=api.example.com")
+        self.assertFalse(self.app.options or self.app.schedule)
+        self.assertNotIn("02:20:05", self.http()[1])
+
     def test_guide_existing_rejects_port_secret_and_switch(self):
         self.use_guide()
         self.step("go=new")
@@ -144,6 +209,7 @@ class PortalTests(unittest.TestCase):
         self.step("go=review&slug=spruce&port=8443", 409)
         self.step("go=review&slug=spruce&writes=yes", 409)
         self.step("go=review&slug=spruce&key=example", 409)
+        self.step("go=review&slug=spruce&maintenance=yes&cpa_updates=yes", 409)
         self.step("go=review&slug=spruce")
         self.assertEqual(self.app.plan, ("existing", "spruce", "", False))
         self.step("go=new", 409)
