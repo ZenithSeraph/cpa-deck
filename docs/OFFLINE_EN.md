@@ -12,7 +12,7 @@ Follow the installation layout. Download dependencies for the target platform in
 
 ```bash
 python3 -I -S -B tools/verify_release.py wheelhouse \
-  --wheel ../cpa_deck-0.6.0-py3-none-any.whl --checksums ../SHA256SUMS
+  --wheel ../cpa_deck-0.6.1-py3-none-any.whl --checksums ../SHA256SUMS
 ```
 
 For a managed installation append `--managed`. The tool reads `requirements-managed.txt` and the included `requirements-linux.txt`. It checks pinned names, versions and allowed hashes, including pip. Use a separate directory for each target and keep exactly one wheel per dependency. Extra packages, wrong versions, duplicates and missing dependencies fail verification.

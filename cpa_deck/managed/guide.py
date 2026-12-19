@@ -15,7 +15,7 @@ from threading import Thread
 import time
 from urllib.parse import parse_qsl
 
-from .. import __version__, update_setup
+from .. import __version__, schedules, update_setup
 from ..config import email, HOST, LABEL
 from . import first_install, seed, settings, setup
 from .settings import require
@@ -78,8 +78,8 @@ def timezones():
     return tuple(
         sorted(
             name
-            for name in available_timezones()
-            if re.fullmatch(r"(?:UTC|[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)+)", name)
+            for name in {schedules.canonical_zone(z) for z in available_timezones()}
+            if re.fullmatch(r"[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)+", name)
             and not name.startswith(("posix/", "right/"))
         )
     )
@@ -95,8 +95,9 @@ def default_zone():
                 .relative_to("/usr/share/zoneinfo")
                 .as_posix()
             )
-            if name in timezones():
-                return name
+            zone = schedules.canonical_zone(name)
+            if zone in timezones():
+                return zone
         except (OSError, ValueError):
             pass
     return "Etc/UTC"
@@ -205,7 +206,8 @@ class Guide(setup.Setup):
                 else t("连接本机 CPA", "Connect local CPA")
             )
             zones = "".join(
-                f"<option {'selected' if zone == self.timezone else ''}>{escape(zone)}</option>"
+                f"<option {'selected' if zone == self.timezone else ''}>"
+                f"{'UTC' if zone == 'Etc/UTC' else escape(zone)}</option>"
                 for zone in timezones()
             )
             zone_field = f'<label class="field">{t("任务时区", "Schedule time zone")}<select name="timezone">{zones}</select></label>'
@@ -466,11 +468,11 @@ class Guide(setup.Setup):
                     self.invalid = "times"
                 else:
                     self.deck_time = clock
-            proposed_zone = fields.pop("timezone", self.timezone)
+            proposed_zone = schedules.canonical_zone(fields.pop("timezone", self.timezone))
             if proposed_zone not in timezones():
                 self.invalid = "zone"
             else:
-                self.timezone = "Etc/UTC" if proposed_zone == "UTC" else proposed_zone
+                self.timezone = proposed_zone
             if self.state == "new":
                 options = first_install.OPTIONS | {"writes"}
                 choices = {

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools.export_ui import export  # noqa: E402
+from cpa_deck import __version__  # noqa: E402
 from cpa_deck.demo import demo  # noqa: E402
 from cpa_deck.native import scope  # noqa: E402
 from tests.support import (  # noqa: E402
@@ -428,6 +429,9 @@ def inspect_managed_language(browser):
         mode = "global"
         guard_calls = []
         deck_updates, schedule_edits, maintenance_reads = [], [], []
+        prefix, patch = __version__.rsplit(".", 1)
+        candidate = f"{prefix}.{int(patch) + 1}"
+        stale_offer = False
 
         def respond(route):
             url = route.request.url
@@ -465,8 +469,8 @@ def inspect_managed_language(browser):
                 deck = dict(
                     component="deck",
                     scope="all",
-                    current="0.6.0",
-                    candidate="0.6.1",
+                    current=__version__,
+                    candidate=candidate,
                     actions=["schedule", "check", "upgrade", "enable_daily", "enable_check"],
                     healthy=True,
                     daily=dict(at="05:00:00", timezone="Etc/UTC", updates=False),
@@ -510,8 +514,12 @@ def inspect_managed_language(browser):
                     deck.update(
                         current=deck["candidate"],
                         candidate="",
-                        actions=[a for a in deck["actions"] if a != "upgrade"],
+                        actions=["schedule", "check", "enable_daily", "disable_daily"],
                     )
+                    deck["daily"]["checkOnly"] = True
+                if stale_offer:
+                    deck["candidate"] = ""
+                    deck["actions"] = [a for a in deck["actions"] if a != "upgrade"]
                 times = {entry["component"]: entry["daily"]["at"] for entry in items}
                 schedule = dict(
                     timezone="Etc/UTC",
@@ -582,6 +590,16 @@ def inspect_managed_language(browser):
                             status="succeeded",
                             updated=1735689600,
                         )
+                    )
+                if stale_offer:
+                    result["deckJob"] = dict(
+                        id="changed",
+                        component="deck",
+                        scope="all",
+                        action="upgrade",
+                        status="failed",
+                        reason="changed",
+                        updated=1735689600,
                     )
                 return route.fulfill(json=result)
             if url.startswith(address + "/") and path == "/ops-pool-api/demo/quota/reset":
@@ -802,6 +820,8 @@ def inspect_managed_language(browser):
         page.keyboard.press("Escape")
         keeper.locator(".maintenance-toggle").click()
         page.locator("#maintenance-clock-edit").click()
+        expect(page.locator('[name="timezone"]')).to_have_value("UTC")
+        expect(page.locator('[name="timezone"] option[value="Etc/UTC"]')).to_have_count(0)
         expect(page.locator('[name="cpa-minute"] option')).to_have_count(12)
         expect(page.locator('[data-component="keeper"] .clock-keep')).to_contain_text("04:00:05")
         expect(page.locator("#maintenance-confirm")).to_be_disabled()
@@ -817,8 +837,15 @@ def inspect_managed_language(browser):
         page.locator("#maintenance-clock-edit").wait_for()
         assert len(schedule_edits) == 1
         deck = page.locator('[data-target="deck-all"]')
+        stale_offer = True
+        page.locator("#refreshBtn").click()
+        expect(page.locator("#maintenance-status")).to_contain_text("Check for updates again")
+        expect(deck.locator('[data-maintenance="upgrade"]')).to_have_count(0)
+        expect(deck.locator('[data-maintenance="check"]')).to_be_enabled()
+        stale_offer = False
+        page.locator("#refreshBtn").click()
         deck.locator('[data-maintenance="upgrade"]').click()
-        expect(page.locator("#maintenance-target")).to_contain_text("0.6.1")
+        expect(page.locator("#maintenance-target")).to_contain_text(candidate)
         page.clock.install()
         page.locator("#maintenance-confirm").click()
         expect(page.locator("#maintenance-list")).to_have_attribute("aria-busy", "true")
@@ -835,10 +862,17 @@ def inspect_managed_language(browser):
         }""")
         expect(page.locator("#maintenance-status")).to_contain_text("Completed", timeout=10000)
         assert len(deck_updates) == 1 and len(maintenance_reads) == reads + 1
-        expect(deck).to_contain_text("v0.6.1")
+        expect(deck).to_contain_text("v" + candidate)
         expect(deck.locator('[data-maintenance="upgrade"]')).to_have_count(0)
-        expect(page.locator(".maintenance-clock").first).to_contain_text("03:40 Europe/Paris")
+        deck.locator(".maintenance-toggle").click()
+        manual = deck.get_by_role("button", name="Switch to manual · CPA Deck")
+        expect(manual).to_have_text("Switch to manual")
+        manual.click()
+        expect(page.locator("#maintenance-title")).to_have_text("Switch to manual · CPA Deck")
+        page.locator("#maintenance-cancel").click()
+        deck.locator(".maintenance-toggle").click()
         panel = page.locator('[data-target="cpa-all"]')
+        expect(panel.locator(".maintenance-clock")).to_contain_text("03:40 Europe/Paris")
         panel.locator(".maintenance-toggle").click()
         expect(panel.locator('[data-maintenance="rollback"]')).to_be_disabled()
         expect(
@@ -979,6 +1013,9 @@ def exercise(browser, english=False):
         print("Admin grant and links OK", flush=True)
         page = authenticated(browser, server, MEMBER, 390, errors)
         page.goto(ORIGIN + "/ops/pools/spruce/" + suffix + "#members")
+        expect(page.locator('#workspaceNav a[href="#members"] .nav-icon')).to_have_attribute(
+            "aria-hidden", "true"
+        )
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         expect(page.locator("#maintenance-view")).to_have_count(0)
         expect(page.locator("#maintenance-link")).to_be_hidden()

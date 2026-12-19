@@ -223,6 +223,17 @@ class PortalTests(unittest.TestCase):
         self.assertFalse(self.app.options or self.app.schedule)
         self.assertNotIn("02:20:00", self.http()[1])
 
+    def test_utc_appears_once_and_accepts_both_spellings(self):
+        self.use_guide()
+        self.step("go=new")
+        for zone in ("UTC", "Etc%2FUTC"):
+            page = self.step("go=review&slug=spruce&api=api.example.com&timezone=" + zone)
+            self.assertEqual(page.count(">UTC</option>"), 1)
+            self.assertNotIn(">Etc/UTC</option>", page)
+            self.assertEqual(self.app.timezone, "Etc/UTC")
+            self.assertFalse(self.app.schedule)
+            self.step("go=back")
+
     def test_guide_existing_rejects_port_secret_and_switch(self):
         self.use_guide()
         self.step("go=new")

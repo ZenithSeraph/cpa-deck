@@ -4,6 +4,8 @@
 
 Sign in as a global administrator and open **Global access → Updates & maintenance**. Pool administrators still manage accounts, quotas and keys within their grants. Public usage pages have no maintenance controls.
 
+**How do I update Deck?** With the updater enabled, select **Check** in the **CPA Deck** row. When an update is available, choose **Upgrade** and confirm. Deck uses the project's GitHub Releases. A manual update needs no active timer. Standard installations include the switcher.
+
 ![Check versions and schedules, with the Keeper release and backups expanded for each pool](images/maintenance-en.png)
 
 ## Check before you install
@@ -16,8 +18,10 @@ Sign in as a global administrator and open **Global access → Updates & mainten
 | --- | --- | --- |
 | CPA Deck | This installation | Switch the program and matching assets. Restart Deck only. |
 | CLIProxyAPI | All active pools | Switch the shared program once and verify every active pool. |
-| Usage Keeper | All active pools | Each pool keeps its database and recovery point. Switch images one at a time. |
+| Usage Keeper | All active pools | Each pool keeps its database and recovery point. Switch images one at a time. Some deployments also briefly stop the corresponding CPA service. |
 | Key Billing | All active pools | Check a ledger copy first, then switch each plugin. The corresponding CPA service may briefly restart. |
+
+All active pools share one version decision. The actual restart sequence depends on the deployment. Component changes can interrupt long requests in the affected pool. Choose a quiet window. Model requests sent directly to CPA bypass the management service during a Deck upgrade.
 
 Standalone installations can update Deck. Managing CPA, Keeper or Billing requires a managed installation and a compatible adapter. Connecting to the native API alone grants no host control.
 
@@ -29,6 +33,7 @@ At the top of the page, choose **Edit schedule**. Pick an IANA time zone and loc
 - Editing times never enrolls a policy. Approve daily backups and auto-updates separately for each component. Updates alone create no point on a day without an upgrade. With both selected, a verified pre-switch point covers that run. An independent backup is still attempted when a check fails.
 - Deck updates start off. Manual mode provides checks and installs from the console. Daily checks show a candidate in the console. Automatic installation also allows switching to a compatible release. Manual mode leaves Deck's timer disabled. A local socket wakes the updater as needed.
 - If the timer state and the update mode disagree, check the service and select a mode again under **Manage** for Deck. Viewing the page never starts a timer.
+- If a scheduled Deck run cannot confirm its grant, it withdraws the grant and tries to stop Deck's own timer. A restored admin role requires fresh approval. Even if the timer cannot stop, it cannot check or install without a grant.
 - **Server-managed times** indicates that a compatible schedule binding is missing. A legacy combined timer still works. Follow the [handover procedure](DAILY_EN.md) before binding three separate timers. Keep only one trigger for each component.
 
 **All-pool approval.** Check the complete active set, grants, versions and candidates before any switch. Skip pools already on target. Stop on a missing pool, conflicting release, changed revision or failed verification. If a sequential switch fails, keep completed changes and stop switching the remaining pools. Verify the actual releases in each pool before allowing automatic updates to resume. New pools never inherit previous maintenance grants. A program rollback preserves live databases.
@@ -60,14 +65,18 @@ The updater runs outside the service being replaced. It checks the socket peer, 
 
 ## Release verification and custom hosts
 
+An external activator is useful for custom service names, configurations, runtime paths or web layouts. It backs up, switches and restores files according to the host layout. Both options use the same UI and release checks. Keep existing bindings until you have tested both installation and failure recovery in isolation.
+
 - Accept stable numeric versions only. Skip prereleases and drafts. Automatic switches stay in the same major series. Offers expire after 24 hours. Recheck the release and assets before downloading. Deck uses its fixed GitHub project ID. It verifies asset SHA-256 values, `SHA256SUMS`, source and wheel contents, RECORD, pinned dependencies and the [compatibility contract](../deploy/update-contract.json). These checks trust the upstream release account and hosting channel. They are not independent publisher signatures. Sites requiring offline approval can keep using [manual verification](OFFLINE_EN.md).
 - Built-in activation requires the standard layout, release service unit and protected files. Managed mode also requires the standard static directories with matching assets. Preserve the previous release. The updater takes a private configuration and consistent state backup. Keep independent [offline recovery materials](OFFLINE_EN.md) and protect local bindings separately. Deck activation does not duplicate component ledgers or container images.
 - Custom hosts can pass `--config`, `--runtime`, `--hook`, `--binding` and `--state`. Use absolute, root-controlled paths and prepare private parents first. The stable `--runtime` must invoke the active Deck Python environment and requires `--hook`. To bind existing timers, supply `--cpa-timer`, `--keeper-timer` and `--billing-timer` together. Each timer needs a matching service name, one daily calendar and a common effective zone. First confirm that these services only dispatch the corresponding Deck job.
 - The external activation program reads one JSON object from standard input. Fields are `schema=1`, `op=activate`, `id`, `current`, `version`, `expected`, `directory` and `hashes`. See the [activation protocol](../cpa_deck/update_install.py). The request directory contains verified release assets, `source` and `wheelhouse`. The activator takes the deployment locks itself, rechecks the current job, permissions, artifacts, idle state and disk capacity, then backs up and switches the installation as a unit. If health checks fail, restore the program, assets and bindings together. Success requires exit code zero and one JSON object up to 4096 bytes with the same `id`, target `version` and the booleans `ok`, `healthy` and `backupVerified` all true. Keep logs and secrets out of this response.
 - For versioned managed configurations, the activator can call `cpa_deck.update_setup.rebind_config(binding_path, previous_config, next_config)` under the same deployment locks. Retain both configurations. Identity, service, database and locking settings must match. Reverse the last two arguments to restore the previous pointer. Check the running and exported versions before declaring success.
+- **External activation checks.** Call `cpa_deck.update_agent.load(binding_path)` once per process. Before switching, reuse the object for each `authorize(actor)` call to recheck the binding, configuration and grant. Match the running job ID, actor and artifact digest in `state()`. During activation the progress view returns `schedule=None`. Read actual calendars with `effective()` and compare time zone, times and enabled state. After rebinding, load the new version in a fresh process to verify the current grant, job and calendars without claiming the job again.
 
 ## Troubleshooting and withdrawal
 
+- **Changed offer.** Select **Check** again and review the new offer. Existing confirmations cannot install different assets. A failed download or verification removes only this attempt's temporary files before handoff. After activation starts, keep recovery materials and inspect the protected receipt if the process exits unexpectedly.
 - **No update button.** Verify the global administrator role, local updater binding, last check and version compatibility. Review any local service or asset differences before replacing a release. Retain working rollback files.
 - **Failure or disconnection.** Review the latest job in the console and the local systemd result. Default binding and protected receipt paths are `/etc/cpa-deck/update-agent.json` and `/var/lib/cpa-deck-updater/state.json`. Component jobs live in `paths.jobs/maintenance.sqlite3`. Keep them private. Reconcile live versions, backups and health before recovery. Do not replay an unclear job or clear the journal.
 - **Schedule mismatch.** Compare effective calendars, `90-cpa-deck-clock.conf` and `clocks.json`. Clock records use `paths.jobs` with all three component timers bound, otherwise the updater state directory. A remaining `clocks.pending` requires reconciliation of both calendar sets and actual files. Do not remove it blindly or submit another change.

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import sys
 import time
@@ -152,6 +153,24 @@ def held(folder):
         return True
 
 
+@contextmanager
+def preparing(folder, job_id):
+    """Discard only this attempt's incomplete download before handing it to an installer."""
+    ensure(re.fullmatch(r"[0-9a-f]{32}", job_id), "invalid")
+    target = folder / job_id
+    target.mkdir(mode=0o700)
+    created = target.lstat()
+    try:
+        yield target
+    except Exception:
+        try:
+            ensure(os.path.samestat(created, target.lstat()), "review")
+            shutil.rmtree(target)
+        except OSError:
+            raise Rejected("review") from None
+        raise
+
+
 def parse_request(data):
     ensure(type(data) is dict, "invalid")
     phase, action = data.get("phase"), data.get("action")
@@ -228,7 +247,7 @@ class Agent:
         # A service stopped outside Deck must not look like an active upgrade policy.
         # Keep the stored grant intact until an administrator confirms a change.
         drift = clock is not None and clock["deckActive"] != bool(mode)
-        effective_mode = "" if drift else mode
+        effective_mode = "" if drift or problem else mode
         if drift:
             problem = "timer_mismatch"
         release = state.get("release")
@@ -261,6 +280,8 @@ class Agent:
         if state.get("review"):
             problem = "review"
             enabled = []
+        if problem == "review":
+            effective_mode = ""
         times = clock and {k: clock[k] for k in ("timezone", "times", "deckActive")}
         expected = feed.fingerprint(
             [__version__, self.binding, self.config_hash, state, times, candidate]
@@ -276,7 +297,7 @@ class Agent:
             checked=checked,
             automatic=True,
             reason=problem,
-            healthy=not state.get("review"),
+            healthy=problem != "review",
             daily=dict(
                 updates=effective_mode == "upgrade",
                 checkOnly=effective_mode == "check",
@@ -323,10 +344,21 @@ class Agent:
             job.pop("result", None)
         if job.get("scheduled"):
             state["scheduled"] = m.public_job(job)
-        if error and job.get("activation"):
-            state["mode"] = ""
+        revoked = job.get("scheduled") and error == "forbidden"
+        if error and (job.get("activation") or (error == "review" and job["action"] == "upgrade")):
             state["review"] = True
+        if revoked or state.get("review"):
+            state.update(mode="", grant="")
+        if revoked:
+            state.pop("release", None)
         self.persist(state)
+        if revoked:
+            # Withdraw authority first. A failed timer stop is visible as a mismatch,
+            # and even a later role restoration cannot silently restart this grant.
+            try:
+                schedules.set_deck_timer(self.binding["timers"], None, False)
+            except Exception:
+                print("Deck grant withdrawn. Check the local update timer.", file=sys.stderr)
         return not error
 
     def execute(self, state, actor, action, scheduled=False, reply=None):
@@ -351,15 +383,16 @@ class Agent:
                     ensure(new[0] == current[0], "candidate_incompatible")
                 ensure(not state.get("review"), "review")
                 release = state["release"]
-                target = self.folder / job["id"]
-                target.mkdir(mode=0o700)
-                prepared = install.fetch(release, target, self.managed)
-                self.authorize(actor)
-                hook = self.binding.get("hook")
-                if self.managed:
-                    from .managed import lifecycle
+                with preparing(self.folder, job["id"]) as target:
+                    prepared = install.fetch(release, target, self.managed)
+                    self.authorize(actor)
+                    hook = self.binding.get("hook")
+                    if self.managed:
+                        from .managed import lifecycle
 
-                    lifecycle.idle()
+                        lifecycle.idle()
+                # From this point the directory may contain a backup or a live
+                # handoff. Preserve it even if activation cannot be confirmed.
                 job.update(
                     activation=True, version=release["version"], digest=feed.fingerprint(release)
                 )
@@ -382,6 +415,8 @@ class Agent:
             return self.finish(state)
         except Exception as exc:
             issue = reason(exc)
+            if action == "upgrade" and not job.get("activation"):
+                state.pop("release", None)
             self.finish(state, issue)
             if reply and not announced:
                 reply(403 if issue == "forbidden" else 409, dict(ok=False, error=issue))

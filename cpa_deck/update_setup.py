@@ -165,7 +165,7 @@ def provision(
     trusted(config)
     if managed:
         cfg = settings.load(config)
-        zone = zone or cfg.site.timezone
+        zone = schedules.canonical_zone(zone or cfg.site.timezone)
         if timers is None:
             timers = (
                 {key: f"cpa-deck-daily-{key}.timer" for key in daily.COMPONENTS}
@@ -186,7 +186,7 @@ def provision(
             jobs.mkdir(mode=0o700, exist_ok=True)
             trusted(jobs, directory=True)
     else:
-        zone = zone or "Etc/UTC"
+        zone = schedules.canonical_zone(zone or "Etc/UTC")
         timers = {}
     profiles = dict(
         profile="managed" if managed else "standalone",

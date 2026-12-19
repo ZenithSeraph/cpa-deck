@@ -6,14 +6,14 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.md)
 
-## 0.6.0 的范围
+## 0.6.1 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
 | Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。服务端仅支持 Linux |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | 以 8.1.31 验证 `/v8/management/config/access/api-keys`。写入要求强 ETag、If-Match 和写后回读。不自动降级到其他写协议 |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立模式为 HTTPS 链接，由目标面板鉴权。托管模式可选按池代理与服务端鉴权 |
-| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证 插件自有路径 `/v0/management/plugins/cpa-key-billing/*` 下的 keys、sync、concurrency、plans 和 unbind。另可选只读 SQLite `request_events` |
+| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证插件自有路径 `/v0/management/plugins/cpa-key-billing/*` 下的 keys、sync、concurrency、plans 和 unbind。支持 `credentials/sync` 仅发送 `config_ref` 的格式。另可选只读 SQLite `request_events` |
 | [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | 以 2.2.3 验证登录、缓存、登出。按本地 `usage_identities` 中的有效 Codex OAuth 身份选择缓存。只使用登录密码，不支持需要交互式二次验证的 Keeper 登录 |
 | 浏览器 | 现代 Chromium 的桌面与移动视口。移动视口验证不等同于实体设备或 Safari 验证 |
 
@@ -54,7 +54,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.6.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.6.1` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -67,7 +67,7 @@ python3 tools/export_ui.py --output ./exported \
 | `GET/POST admins`、`GET/POST pools` | 仅全局前缀。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
 | `POST quota/reset` | 仅按池前缀。两个模式都支持，需启用 `banked_reset` |
 | `POST quota/guard` | 托管模式。总管理员和本池管理员均可切换保护或确认恢复 |
-| `GET/POST /ops-api/maintenance` | 托管模式，仅总管理员。仅限 CPA、Keeper、Billing |
+| `GET/POST /ops-api/maintenance` | 仅总管理员。两种模式绑定本机更新服务后均可更新 Deck。托管模式另可启用 CPA、Keeper、Billing 维护 |
 | `/<slug>/`、`/ops-public-api/<slug>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`，可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
 
 独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable`、`bankedReset` 控制显示。省略 `capabilities` 时保留原有兼容后端的入口与交互。托管后端还可提供主机指标、网关与上游事件、价格检查、自动保护、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
@@ -76,7 +76,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 验证边界
 
-0.6.0 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.6.1 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

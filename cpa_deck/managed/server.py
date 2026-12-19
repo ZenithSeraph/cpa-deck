@@ -7219,6 +7219,11 @@ class Handler(RequestBoundary, LegacyHandler):
                             ),
                             provider_source=provider_source,
                         )
+                        # Source reads can outlive the grant that authorized the request.
+                        if not self._can_admin_pool(cfg["slug"]):
+                            raise native_management.NativeError(
+                                403, "pool administrator access revoked"
+                            )
                     return native_management._forward(
                         method,
                         target,

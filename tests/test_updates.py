@@ -36,6 +36,7 @@ def offer():
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
+        self.real_fetch = install.fetch
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.config = self.root / "deck.toml"
         self.config.write_text("sample", encoding="utf8")
@@ -185,6 +186,134 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(self.perform("upgrade"))
         self.assertEqual(self.view()["job"]["reason"], "forbidden")
         self.switch.assert_not_called()
+        self.assertFalse((self.root / self.agent.state()["job"]["id"]).exists())
+
+    def test_changed_release_requires_new_check_and_confirmation(self):
+        self.perform("check")
+        request = self.preview("upgrade")
+        # Replacing an asset on the same tag also invalidates the approved offer.
+        self.latest.return_value = dict(offer(), id=2)
+        self.fetch.side_effect = self.real_fetch
+        with (
+            patch.object(install.shutil, "disk_usage", return_value=NS(free=900 << 20)),
+            patch.object(feed, "download") as download,
+        ):
+            self.assertFalse(self.apply(request))
+            download.assert_not_called()
+        self.assertEqual(self.view()["job"]["reason"], "changed")
+        self.assertNotIn("release", self.agent.state())
+        self.assertFalse(self.view()["item"]["candidate"])
+        self.assertNotIn("upgrade", self.view()["item"]["actions"])
+        self.assertTrue(self.apply(request))  # duplicate returns the original failure receipt
+        self.assertEqual(self.calls[-1][1]["job"]["status"], "failed")
+        self.perform("check")
+        self.assertEqual(self.agent.state()["release"]["id"], 2)
+        self.assertIn("upgrade", self.view()["item"]["actions"])
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.apply(request)
+        self.switch.assert_not_called()
+
+    def test_failed_daily_preparation_discards_only_this_attempt(self):
+        retained = self.root / secrets.token_hex(16)
+        retained.mkdir()
+        (retained / "snapshot").write_bytes(b"retain")
+
+        def partially_download(_, directory, managed):
+            (directory / "wheelhouse").mkdir()
+            (directory / "wheelhouse" / "partial.whl").write_bytes(b"temporary")
+            raise TimeoutError("private download log")
+
+        self.fetch.side_effect = partially_download
+        self.perform("enable_daily")
+        for day in range(3):
+            with patch.object(a.time, "time", return_value=1800000000 + 86400 * day):
+                self.assertFalse(self.agent.scheduled())
+                self.assertFalse(self.agent.scheduled())
+            self.assertEqual([p for p in self.root.iterdir() if p.is_dir()], [retained])
+            self.assertEqual((retained / "snapshot").read_bytes(), b"retain")
+            self.assertNotIn("private download log", self.agent.file.read_text(encoding="utf8"))
+            self.assertEqual(self.view()["job"]["status"], "failed")
+        self.assertEqual(self.fetch.call_count, 3)
+        self.switch.assert_not_called()
+
+    def test_preexisting_job_directory_is_never_used_or_cleaned(self):
+        self.perform("check")
+        request = self.preview("upgrade")
+        existing = self.root / request["ticket"].split(".")[1]
+        existing.mkdir()
+        (existing / "backup").write_bytes(b"retain")
+        self.assertFalse(self.apply(request))
+        self.fetch.assert_not_called()
+        self.assertEqual((existing / "backup").read_bytes(), b"retain")
+
+    def test_preparation_never_removes_a_replacement_directory(self):
+        def replace(_, directory, managed):
+            directory.rename(self.root / "original")
+            directory.mkdir()
+            (directory / "unrelated").write_bytes(b"retain")
+            raise TimeoutError
+
+        self.fetch.side_effect = replace
+        self.perform("enable_daily")
+        self.assertFalse(self.agent.scheduled())
+        state = self.agent.state()
+        self.assertTrue(state["review"])
+        self.assertFalse(state["grant"])
+        self.assertEqual(self.view()["job"]["reason"], "review")
+        self.assertEqual((self.root / state["job"]["id"] / "unrelated").read_bytes(), b"retain")
+        self.assertTrue((self.root / "original").is_dir())
+        self.switch.assert_not_called()
+
+    def test_revoked_scheduled_grant_does_not_return_with_the_role(self):
+        for mode in ("enable_check", "enable_daily"):
+            with self.subTest(mode=mode):
+                self.perform(mode)
+                self.auth.side_effect = Rejected("forbidden")
+                now = self.agent.state().get("claimedAt", 1800000000) + 86400
+                with patch.object(a.time, "time", return_value=now):
+                    self.assertFalse(self.agent.scheduled())
+                self.assertFalse(self.clock["deckActive"])
+                self.assertFalse(self.agent.state()["grant"])
+                self.assertFalse(self.agent.state()["mode"])
+                self.assertEqual(self.view()["item"]["daily"]["reason"], "forbidden")
+                self.auth.side_effect = None
+                with patch.object(a.time, "time", return_value=now + 86400):
+                    self.assertTrue(self.agent.scheduled())
+                self.latest.assert_not_called()
+                self.switch.assert_not_called()
+
+    def test_revocation_after_fetch_survives_timer_failure(self):
+        self.perform("enable_daily")
+        self.fetch.side_effect = lambda *_: setattr(self.auth, "side_effect", Rejected("forbidden"))
+        stopped = []
+
+        def fail_disable(timers, preview, enable):
+            state = self.agent.state()
+            stopped.append((timers, enable, state["mode"], state["grant"]))
+            raise OSError("manager failed")
+
+        self.toggle.side_effect = fail_disable
+        with patch.object(a.sys, "stderr") as stderr:
+            self.assertFalse(self.agent.scheduled())
+        self.assertEqual(stopped, [(self.binding["timers"], False, "", "")])
+        self.assertNotIn("manager failed", str(stderr.write.call_args_list))
+        self.assertEqual(self.view()["job"]["reason"], "forbidden")
+        self.assertEqual(self.view()["item"]["reason"], "timer_mismatch")
+        self.assertFalse(self.view()["item"]["daily"]["updates"])
+        self.assertNotIn("upgrade", self.view()["item"]["actions"])
+        self.auth.side_effect = None
+        self.assertTrue(self.agent.scheduled())
+        self.switch.assert_not_called()
+
+    def test_clock_read_failure_is_not_reported_as_an_active_policy(self):
+        self.perform("enable_check")
+        with patch.object(self.agent, "effective", side_effect=Rejected("unavailable")):
+            item = self.view()["item"]
+        self.assertEqual(item["reason"], "schedule_unavailable")
+        self.assertIn("disable_daily", item["actions"])
+        self.assertFalse(item["daily"]["checkOnly"])
+        self.assertEqual(self.agent.state()["grant"], self.actor)
+        self.assertTrue(self.view()["item"]["daily"]["checkOnly"])
 
     def test_independent_automatic_modes_and_same_day_dedup(self):
         self.assertTrue(self.agent.scheduled())
@@ -261,6 +390,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(view["item"]["actions"], [])
         self.assertFalse(view["item"]["daily"]["updates"])
         self.assertEqual(self.agent.state()["job"]["digest"], feed.fingerprint(offer()))
+        self.assertTrue((self.root / self.agent.state()["job"]["id"]).is_dir())
         self.switch.assert_called_once()
 
     def test_failed_check_forgets_offer_and_never_discloses_exception(self):
@@ -271,9 +401,12 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("private detail", self.agent.file.read_text(encoding="utf8"))
 
     def test_interrupted_unit_requires_review(self):
-        self.agent.operation({}, self.actor, "upgrade", secrets.token_hex(16))
+        self.perform("enable_daily")
+        self.agent.operation(self.agent.state(), self.actor, "upgrade", secrets.token_hex(16))
         self.assertEqual(self.view()["job"]["status"], "interrupted")
         self.assertFalse(self.view()["item"]["actions"])
+        self.assertFalse(self.view()["item"]["daily"]["updates"])
+        self.assertFalse(self.view()["item"]["healthy"])
         with self.assertRaisesRegex(Rejected, "review"):
             self.agent.scheduled()
 

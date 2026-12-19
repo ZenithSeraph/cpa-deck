@@ -415,6 +415,8 @@ const schedules = {
   enable_backup:deckT("启用每日备份"), disable_backup:deckT("暂停每日备份")
 };
 const components = {deck:'CPA Deck', cpa:'CLIProxyAPI', keeper:'Usage Keeper', billing:'Billing'};
+const actionName = (component,action) => component === 'deck' && action === 'disable_daily'
+  ? deckT("改为手动") : verbs[action] || schedules[action];
 const reasons = {
   incomplete:deckT("部分号池未接入，请核对后再操作。"), versions:deckT("未找到全部号池都能使用的版本。"),
   restored:deckT("更新未通过验证，已恢复上一版。"),
@@ -474,8 +476,9 @@ function showSchedule(item, clock) {
   const time = clock?.times?.[id] || daily?.at;
   const planned = {...daily,at:time, timezone:clock?.times?.[id] ? clock.timezone : daily?.timezone};
   const next = active.length && nextTime(clock,id);
-  const off = ['unbound','disabled','unavailable'].includes(item.reason) && id==='deck';
-  block.append(label(off ? deckT("未开启") : title, 'span'));
+  const off = id==='deck' && ['unbound','disabled'].includes(item.reason);
+  const uncertain = id==='deck' && ['review','timer_mismatch','schedule_unavailable','unavailable'].includes(item.reason);
+  block.append(label(off ? deckT("未开启") : uncertain ? deckT("待核对") : title, 'span'));
   if (time && active.length && !item.actions.includes('enable_manual')) {
     const at = label(scheduleTime(planned),'span','maintenance-clock');
     if (next) at.title = deckT("下次执行 {0}",next);
@@ -484,7 +487,7 @@ function showSchedule(item, clock) {
   return block;
 }
 function taskButton(item,action) {
-  const title = verbs[action] || schedules[action];
+  const title = actionName(item.component,action);
   const control = button(title, () => previewMaintenance(item, action));
   control.dataset.maintenance = action;
   control.disabled = !item.actions.includes(action);
@@ -499,9 +502,7 @@ function showPolicy(item) {
   if (item.component === 'deck') {
     for (const mode of ['enable_manual','enable_check','enable_daily','disable_daily']) {
       if (!item.actions.includes(mode)) continue;
-      const toggle = taskButton(item,mode);
-      if (mode === 'disable_daily') toggle.textContent = deckT("改为手动");
-      box.append(toggle);
+      box.append(taskButton(item,mode));
     }
   } else {
     for (const [supported,field,type] of [[item.automatic,'updates','daily'],[item.snapshots,'backups','backup']]) {
@@ -637,9 +638,9 @@ function editClock(item,clock) {
   maint('impact').textContent='';
   editor.hidden=false;
   const timezone=label(deckT("时区"),'label','clock-zone');
-  const zones = new Set([clock.timezone,'Etc/UTC',Intl.DateTimeFormat().resolvedOptions().timeZone]);
-  try { Intl.supportedValuesOf('timeZone').forEach(zone=>zones.add(zone)); } catch {}
-  const zone=timeSelect(deckT("时区"),[...zones].filter(Boolean).sort(),clock.timezone);
+  const zones = new Set([displayZone(clock.timezone),'UTC',displayZone(Intl.DateTimeFormat().resolvedOptions().timeZone)]);
+  try { Intl.supportedValuesOf('timeZone').forEach(zone=>zones.add(displayZone(zone))); } catch {}
+  const zone=timeSelect(deckT("时区"),[...zones].filter(Boolean).sort(),displayZone(clock.timezone));
   zone.name='timezone';
   timezone.append(zone);
   editor.append(timezone);
@@ -676,7 +677,8 @@ function editClock(item,clock) {
   }
   const hint = label('','p','clock-hint');
   editor.append(hint);
-  const timing=()=>({timezone:zone.value,times:Object.fromEntries(Object.entries(choices).map(([k,get])=>[k,get()]))});
+  const timing=()=>({timezone:zone.value==='UTC' ? 'Etc/UTC' : zone.value,
+    times:Object.fromEntries(Object.entries(choices).map(([k,get])=>[k,get()]))});
   function changed() {
     const draft=timing();
     const ticks=Object.values(draft.times).map(v=>{
@@ -723,7 +725,7 @@ function maintenanceHeader(items,clock,pools) {
 }
 function jobNote(job) {
   if (!job) return '';
-  const verb=job.component==='deck' && job.action==='disable_daily' ? deckT("改为手动") : verbs[job.action] || schedules[job.action];
+  const verb=actionName(job.component,job.action);
   const parts = [targetTitle(job), verb, phases[job.result] || phases[job.status]];
   if (job.total) {
     parts.push(deckT("已完成 {0}/{1}",fmtNumber((job.completed?.length||0)+(job.skipped?.length||0)),fmtNumber(job.total)));
@@ -733,7 +735,8 @@ function jobNote(job) {
     if (job.updatesPaused) parts.push(deckT("已暂停本组件的自动升级，请核对各池版本。"));
   }
   if (job.updated) parts.push(fmtShortTs(job.updated));
-  parts.push(reasons[job.reason]);
+  parts.push(job.component==='deck' && job.action==='upgrade' && job.reason==='changed'
+    ? deckT("更新条件已变化，请重新检查版本。") : reasons[job.reason]);
   return parts.filter(Boolean).join(' · ');
 }
 let watchingJob=null, reconnects=0;
@@ -828,7 +831,7 @@ async function previewMaintenance({component, scope, expected},action,timing) {
     if (!valid()) return;
     const dialog=maint('dialog'), confirm=maint('confirm');
     resetEditor();
-    const title=component==='deck' && action==='disable_daily' ? deckT("改为手动") : verbs[action] || schedules[action];
+    const title=actionName(component,action);
     maint('title').textContent=timing ? deckT("核对自动任务时间") : title+' · '+targetTitle(item);
     const version=action==='upgrade' ? item.candidate : action==='rollback' ? item.pointVersion : '';
     const names=component==='deck' ? '' : scope==='all' ? pools.map(poolName).join(', ') : poolName(scope);

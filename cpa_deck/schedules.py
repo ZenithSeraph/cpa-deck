@@ -21,6 +21,11 @@ HHMM = r"(?:[01]\d|2[0-3]):[0-5]\d"
 STAMP = HHMM + r":[0-5]\d"
 
 
+def canonical_zone(zone):
+    """Match systemd's UTC spelling to the IANA name used in saved schedules."""
+    return "Etc/UTC" if zone == "UTC" else zone
+
+
 def atomic(path, body, mode=0o600):
     trusted(path.parent, directory=True)
     if os.path.lexists(path):
@@ -85,7 +90,7 @@ def validate(body, current):
         validate_timezone(zone)
     except ValueError:
         ensure(False, "invalid")
-    zone = "Etc/UTC" if zone == "UTC" else zone
+    zone = canonical_zone(zone)
     ensure(type(raw) is dict and raw.keys() == current["times"].keys() and raw, "invalid")
     times = {}
     for key, value in raw.items():
@@ -132,7 +137,7 @@ def calendars(units):
             if local_zone is None:
                 local_zone = run("timedatectl", "show", "--property=Timezone", "--value")
             zone = local_zone
-        zone = "Etc/UTC" if zone == "UTC" else zone
+        zone = canonical_zone(zone)
         validate_timezone(zone)
         records[unit] = (clock, zone, nxt, data["ActiveState"] == "active")
     ensure(set(records) == set(units), "unavailable")

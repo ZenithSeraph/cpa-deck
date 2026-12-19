@@ -6,11 +6,15 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ## Choose the right procedure
 
-**Standalone 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.4.0 and 0.5.0 can upgrade directly to 0.6.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.4.0, 0.5.0 and 0.6.0 can upgrade directly to 0.6.1.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
-### Upgrading to 0.6.0
+### Upgrading to 0.6.1
+
+If **0.6.0** already has a bound updater, a global admin can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.6.1 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
+
+The database format, dependency locks and 17 asset names are unchanged. Back up configuration and state and record update modes and next runs. After upgrading, verify the service version, UI and permissions, then check that each task has a single trigger. For rollback restore the old program and matching UI together, preserving later data and task records.
 
 From 0.5.0, use the installation procedure below or the [managed cutover](MANAGED_EN.md) for the wheel and 17 matching assets. Preserve the adapter, time zone, exact timer values, grants and job records. No first-run wizard, new timers, automatic updates or release feeds are enabled by upgrading.
 

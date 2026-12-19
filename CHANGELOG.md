@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.6.1
+
+- 修复托管模式下池管理员使用 Billing 1.5.6 同步供应商配置时的误拒。同步仍以本池 CPA 的完整配置为准，写入前再次核对本池权限。
+- 自更新下载或校验失败时移除本次未交付的临时文件。候选变化后须重新检查，已进入切换的文件和回退材料保留。
+- 定时任务发现授权失效时撤销此次授权。恢复管理员身份不会自动恢复计划。更新界面区分需核对的任务与手动模式。
+- 修复 [UTC 时区绑定](docs/UPDATES.md)，已有时刻和秒数保持不变。补充标准安装与自定义部署的升级、授权复核和回退说明。
+- [Upgrade guidance](docs/UPGRADE_EN.md) covers standard and custom Linux installations. This patch fixes Billing 1.5.6 metadata sync for pool admins, clears stale Deck offers and failed downloads, stops revoked update policies and accepts both UTC spellings.
+
 ## 0.6.0
 
 - [更新与维护](docs/UPDATES.md)统一显示版本、每日任务和恢复情况。总管理员一次确认全部启用池，逐池核验和切换。新号池不会自动继承旧授权，已有部分授权须复核。

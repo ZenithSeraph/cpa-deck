@@ -6,6 +6,7 @@ redirects, honors environment proxies, or accepts a local login password.
 """
 
 import base64
+from collections import defaultdict, deque
 import contextlib
 import http.client
 import json
@@ -871,55 +872,57 @@ def billing_plugin_list(value):
 
 
 def _billing_provider_sources(groups):
-    if not isinstance(groups, dict):
+    if not isinstance(groups, dict) or (groups and _FAMILIES.isdisjoint(groups)):
         raise NativeError(503, "Current pool provider metadata is unavailable")
     result = []
     for kind, providers in groups.items():
-        if kind not in _FAMILIES or not isinstance(providers, list):
+        if kind not in _FAMILIES or providers is None:
             continue
+        if not isinstance(providers, list):
+            raise NativeError(503, "Current pool provider metadata is unavailable")
         for group in providers:
-            if not isinstance(group, dict) or not isinstance(group.get("keys", []), list):
+            if not isinstance(group, dict):
                 raise NativeError(503, "Current pool provider metadata is unavailable")
-            for entry in group.get("keys") or [{}]:
+            compatible = kind == "openai-compatibility"
+            entries = group.get("keys")
+            if compatible and (entries is None or entries == []):
+                # Keyless compatible providers are credentials in their own right.
+                entries = [group]
+            if not isinstance(entries, list):
+                raise NativeError(503, "Current pool provider metadata is unavailable")
+            for entry in entries:
                 if not isinstance(entry, dict):
                     raise NativeError(503, "Current pool provider metadata is unavailable")
-                key = str(entry.get("api-key") or "").strip()
-                base = str(
-                    entry.get("base-url", entry.get("base_url"))
-                    or group.get("base-url", group.get("base_url"))
-                    or ""
-                ).strip()
-                if kind != "openai-compatibility" and not key and not base:
+                # A key may explicitly clear a group default. Only null inherits it.
+                fields = {**group, **{k: v for k, v in entry.items() if v is not None}}
+                key = str(fields.get("api-key") or "").strip()
+                base = str(fields.get("base-url", fields.get("base_url")) or "").strip()
+                if not compatible and not key and not base:
                     continue
                 name = str(group.get("name") or "").strip()
                 provider = "gemini-interactions" if kind == "interactions" else kind
-                if kind == "openai-compatibility":
+                if compatible:
                     provider = name.lower() or kind
                     if provider != kind and not provider.startswith("openai-compatible-"):
                         provider = "openai-compatible-" + provider
                 preview = "*" * len(key) if len(key) <= 12 else key[:6] + "\u2026" + key[-4:]
-                excluded = entry.get("excluded-models", group.get("excluded-models", [])) or []
+                excluded = fields.get("excluded-models") or []
+                weight = fields.get("weight")
                 result.append(
                     {
                         "type": kind,
                         "provider": provider,
                         "name": name,
                         "base_url": base,
-                        "auth_index": str(
-                            entry.get("auth_index")
-                            or entry.get("auth-index")
-                            or group.get("auth_index")
-                            or group.get("auth-index")
-                            or ""
-                        ),
+                        "auth_index": str(entry.get("auth_index") or entry.get("auth-index") or ""),
                         "key_preview": preview,
                         "disabled": group.get("disabled") is True
                         or entry.get("disabled") is True
                         or any(
                             isinstance(model, str) and model.strip() == "*" for model in excluded
                         ),
-                        "priority": entry.get("priority", group.get("priority", 0)) or 0,
-                        "weight": entry.get("weight", 1) if entry.get("weight") is not None else 1,
+                        "priority": (group if compatible else fields).get("priority") or 0,
+                        "weight": max(0, weight) if type(weight) is int else 1,
                     }
                 )
     return result
@@ -952,7 +955,7 @@ def guarded_billing_body(method, target, raw, *, key_source, provider_source):
         if set(data) != {"credentials"} or not isinstance(data["credentials"], list):
             _deny("Invalid Billing credential synchronization")
         sources = _billing_provider_sources(provider_source())
-        if len(data["credentials"]) != len(sources):
+        if len(data["credentials"]) != len(sources) or len(sources) > 4096:
             _deny("Billing credentials differ from the current pool")
         expected_fields = {
             "ref",
@@ -967,35 +970,32 @@ def guarded_billing_body(method, target, raw, *, key_source, provider_source):
             "priority",
             "weight",
         }
-        used, refs, rows = set(), set(), []
+        selectors = ("auth_index", "type", "base_url", "key_preview")
+        available = defaultdict(deque)
+        for source in sources:
+            available[tuple(source[k] for k in selectors)].append(source)
+        seen = {"ref": set(), "config_ref": set()}
+        rows = []
         for item in data["credentials"]:
             if not isinstance(item, dict) or set(item) - expected_fields:
                 _deny("Unreviewed Billing credential metadata")
-            if (
-                not re.fullmatch(r"sha256:[0-9a-f]{64}", str(item.get("ref", "")))
-                or item["ref"] in refs
-            ):
+            # New Billing clients send only config_ref. Runtime refs belong to the
+            # plugin. Preserve the wire format of older clients without inventing one.
+            references = {k: item[k] for k in seen if k in item}
+            if not references:
                 _deny("Invalid Billing credential reference")
-            matches = [
-                number
-                for number, source in enumerate(sources)
-                if number not in used
-                and all(
-                    item.get(key, "") == source[key]
-                    for key in ("auth_index", "type", "base_url", "key_preview")
-                )
-            ]
-            if not matches:
+            for field, ref in references.items():
+                if (
+                    not isinstance(ref, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", ref)
+                    or ref in seen[field]
+                ):
+                    _deny("Invalid Billing credential reference")
+                seen[field].add(ref)
+            identity = tuple(item.get(k, "") for k in selectors)
+            if not all(isinstance(v, str) for v in identity) or not available.get(identity):
                 _deny("A Billing credential is not from the current pool")
-            number = matches[0]
-            used.add(number)
-            refs.add(item["ref"])
-            row = {**sources[number], "ref": item["ref"]}
-            if item.get("config_ref"):
-                if not re.fullmatch(r"sha256:[0-9a-f]{64}", item["config_ref"]):
-                    _deny("Invalid Billing configured credential reference")
-                row["config_ref"] = item["config_ref"]
-            rows.append(row)
+            rows.append({**available[identity].popleft(), **references})
         data = {"credentials": rows}
     elif path.endswith("/api-call"):
         if (

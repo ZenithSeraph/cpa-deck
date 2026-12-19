@@ -54,13 +54,13 @@ class AgentBindingTests(unittest.TestCase):
             )
         )
 
-    def bind(self, **options):
+    def bind(self, *, managed=False, **options):
         def info(p, **kwargs):
             return NS(st_mode=0o700) if p == str(self.executable) else Path(p).stat()
 
         with patch.object(setup, "trusted", side_effect=info):
             setup.provision(
-                False,
+                managed,
                 "06:15",
                 config=str(self.config),
                 runtime=str(self.runner),
@@ -78,6 +78,31 @@ class AgentBindingTests(unittest.TestCase):
         self.assertEqual(agent.read(self.binding)["owner"], self.actor)
         with self.assertRaises(settings.ValidationError):
             self.bind()
+
+    def test_explicit_utc_matches_systemd_normalized_zone(self):
+        self.bind(zone="UTC")
+        self.assertIn("06:15:00 UTC", (self.units / setup.TIMER).read_text(encoding="utf8"))
+        self.manager.assert_called_with("systemctl", "enable", "--now", setup.SOCKET)
+
+    def test_managed_utc_keeps_existing_second_precision_clocks(self):
+        timers = {key: key + ".timer" for key in setup.daily.COMPONENTS}
+        legacy = dict(cpa="02:00:22", keeper="02:30:15", billing="03:00:00")
+        self.view["times"].update(legacy)
+        config = NS(
+            paths=NS(jobs=str(self.root / "jobs")),
+            site=NS(timezone="UTC"),
+            features=NS(scheduled_updates=True),
+        )
+        with (
+            patch.object(settings, "load", return_value=config),
+            patch.object(
+                schedules, "actual", side_effect=[dict(self.view, times=legacy), self.view]
+            ),
+        ):
+            self.bind(managed=True, timers=timers)
+        self.manager.assert_called_with("systemctl", "enable", "--now", setup.SOCKET)
+        self.assertEqual(agent.read(self.binding)["timers"], {**timers, "deck": setup.TIMER})
+        self.assertEqual({p.name for p in self.units.iterdir()}, set(setup.NAMES))
 
     def test_missing_parent_and_existing_local_file_never_publish(self):
         path = self.binding
@@ -143,6 +168,35 @@ class AgentBindingTests(unittest.TestCase):
             setup.rebind_config(self.binding, old, new)
         setup.rebind_config(self.binding, new, old)
         self.assertEqual(agent.read(self.binding), before)
+
+    def test_external_activation_rechecks_one_binding_and_reads_the_actual_timer(self):
+        self.bind(managed=True, timers={})
+        with (
+            patch.object(settings, "_active", None),
+            patch.object(maintenance, "allowed", return_value=True) as grant,
+        ):
+            client = agent.load(self.binding)
+            state = client.state()
+            client.operation(state, self.actor, "upgrade", secrets.token_hex(16), activation=True)
+            # The updater still owns its job lock until the external process exits.
+            for _ in range(2):
+                client.authorize(self.actor)
+                progress = client.view(client.state(), locked=True)
+                self.assertEqual(progress["job"]["status"], "running")
+                self.assertIsNone(progress["schedule"])
+                self.assertEqual(client.effective()["times"]["deck"], "06:15:00")
+            self.assertEqual(grant.call_count, 2)
+            grant.return_value = False
+            with self.assertRaisesRegex(Rejected, "forbidden"):
+                client.authorize(self.actor)
+            grant.return_value = True
+            new = self.root / "next.toml"
+            new.write_bytes(self.config.read_bytes())
+            setup.rebind_config(self.binding, self.config, new)
+            with self.assertRaisesRegex(Rejected, "changed"):
+                client.authorize(self.actor)
+            setup.rebind_config(self.binding, new, self.config)
+            client.authorize(self.actor)
 
 
 class AgentAuthorityTests(unittest.TestCase):

@@ -698,6 +698,57 @@ class AccessTests(unittest.TestCase):
                 self.assertEqual(self.request(path, h, "POST", command)[0], 403)
                 self.assertTrue(guard.policy(target)["enabled"])
 
+    def test_pool_admin_sync_checks_the_selected_pool_again_after_reading_metadata(self):
+        from cpa_deck.cpa_api import BILLING
+
+        route = BILLING + "/credentials/sync"
+        path = "/pool-native/spruce" + route
+        headers = {**self.headers("single"), "X-Ops-Pool": "spruce", "X-Real-IP": "192.0.2.2"}
+        ref = "sha256:" + secrets.token_hex(32)
+        body = dict(
+            credentials=[
+                dict(
+                    config_ref=ref, type="codex", auth_index="demo", base_url="", key_preview="****"
+                )
+            ]
+        )
+        groups = {"codex": [{"keys": [{"auth_index": "demo", "api-key": "mask"}]}]}
+        calls = []
+        revoke = False
+
+        def local(method, target, raw, *args, upstream_port):
+            calls.append((method, target, upstream_port))
+            if method == "GET":
+                if revoke:
+                    self.accounts["single@example.com"]["poolRoles"].clear()
+                return 200, {}, json.dumps(groups).encode()
+            return 200, {}, raw
+
+        with (
+            patch.object(server, "read_env_value", return_value="synthetic-management"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(server.native_management, "_exchange", side_effect=local),
+        ):
+            other = {**headers, "X-Ops-Pool": "ocean"}
+            self.assertEqual(self.request(path, other, "POST", body)[0], 403)
+            self.assertEqual(
+                self.request(path.replace("spruce", "ocean"), other, "POST", body)[0], 403
+            )
+            self.assertFalse(calls)
+            code, response = self.request(path, headers, "POST", body)
+            self.assertEqual(code, 200, response)
+            (row,) = response["credentials"]
+            self.assertEqual(row["config_ref"], ref)
+            self.assertNotIn("ref", row)
+            self.assertNotIn("mask", json.dumps(row))
+            port = server.stack_by_id("spruce")["port"]
+            read = ("GET", "/v8/management/config/api-keys", port)
+            self.assertEqual(calls, [read, ("POST", route, port)])
+            calls.clear()
+            revoke = True
+            self.assertEqual(self.request(path, headers, "POST", body)[0], 403)
+            self.assertEqual(calls, [read])
+
     def test_pool_admin_manual_status_overrides_only_its_own_pause(self):
         from cpa_deck.managed import codex_quota_guard as guard
 
@@ -1383,6 +1434,114 @@ class ManagementContractTests(unittest.TestCase):
         with self.assertRaises(native.NativeError):
             self.bridge(self.call, body, serve)
         self.assertEqual(calls.count(self.call), 1)
+
+    def sync_credentials(self, groups, rows):
+        from cpa_deck.managed import native_management as native
+
+        body = native.guarded_billing_body(
+            "POST",
+            self.billing + "/credentials/sync",
+            json.dumps(dict(credentials=rows)).encode(),
+            key_source=None,
+            provider_source=lambda: groups,
+        )
+        return json.loads(body)["credentials"]
+
+    def test_billing_config_refs_survive_sync_without_inventing_runtime_refs(self):
+        secret = secrets.token_hex(14)
+        url = "https://api.example.com"
+        groups = {
+            "codex": [
+                dict(
+                    name="Configured",
+                    priority=6,
+                    keys=[{"auth_index": "demo", "api-key": secret, "base-url": url}],
+                )
+            ],
+            "openai-compatibility": [
+                {"name": "Sample", "base-url": url, "disabled": True, "keys": []}
+            ],
+        }
+        rows = [
+            dict(
+                config_ref="sha256:" + secrets.token_hex(32),
+                auth_index="demo",
+                type="codex",
+                name="Configured",
+                provider="codex",
+                base_url=url,
+                priority=6,
+                key_preview=secret[:6] + "…" + secret[-4:],
+                weight=1,
+                disabled=False,
+            ),
+            dict(
+                config_ref="sha256:" + secrets.token_hex(32),
+                auth_index="",
+                type="openai-compatibility",
+                name="Sample",
+                provider="openai-compatible-sample",
+                base_url=url,
+                priority=0,
+                key_preview="",
+                weight=1,
+                disabled=True,
+            ),
+        ]
+        # A strict plugin rejects an unexpected "ref". Only the plugin knows its runtime ID.
+        self.assertEqual(self.sync_credentials(groups, rows), rows)
+        spoofed = [dict(r, priority=999, weight=55, disabled=False, name="spoof") for r in rows]
+        self.assertEqual(self.sync_credentials(groups, spoofed), rows)
+        self.assertNotIn(secret, json.dumps(self.sync_credentials(groups, rows)))
+        for both in (True, False):
+            old = [dict(row, ref="sha256:" + secrets.token_hex(32)) for row in rows]
+            if not both:
+                for row in old:
+                    del row["config_ref"]
+            self.assertEqual(self.sync_credentials(groups, old), old)
+        self.assertEqual(self.sync_credentials({}, []), [])
+
+    def test_billing_config_refs_require_unique_complete_current_pool_metadata(self):
+        from cpa_deck.managed import native_management as native
+
+        keys = [{"auth_index": name, "api-key": "mask"} for name in ("one", "two")]
+        groups = {"codex": [dict(keys=keys)]}
+        first, second = [
+            dict(
+                config_ref="sha256:" + secrets.token_hex(32),
+                auth_index=k["auth_index"],
+                type="codex",
+                base_url="",
+                key_preview="****",
+            )
+            for k in keys
+        ]
+        missing = {key: value for key, value in second.items() if key != "config_ref"}
+        self.assertEqual(len(self.sync_credentials(groups, [second, first])), 2)
+        for rows in (
+            [],
+            [first],
+            [first, first],
+            [first, second, first],
+            [first, missing],
+            [first, dict(second, auth_index="other")],
+            [first, dict(second, auth_index="one")],
+            [first, dict(second, type="claude")],
+            [first, dict(second, base_url="https://other.example.com")],
+            [first, dict(second, key_preview="different")],
+            [first, dict(second, pool="other")],
+            [first, dict(second, config_ref=first["config_ref"])],
+            [dict(first, ref=first["config_ref"]), dict(second, ref=first["config_ref"])],
+        ):
+            with self.subTest(rows=rows), self.assertRaises(native.NativeError):
+                self.sync_credentials(groups, rows)
+        for field in ("ref", "config_ref"):
+            for bad in (None, False, [], {}, "", "sha256:invalid", "sha256:" + "0" * 65):
+                with self.subTest(field=field, bad=bad), self.assertRaises(native.NativeError):
+                    self.sync_credentials(groups, [first, dict(second, **{field: bad})])
+        for invalid in (None, {"error": "unavailable"}, {"codex": {}}, {"codex": ["bad"]}):
+            with self.subTest(invalid=invalid), self.assertRaises(native.NativeError):
+                self.sync_credentials(invalid, [])
 
     def test_balance_and_quota_keep_separate_pool_and_url_checks(self):
         from cpa_deck.managed import native_management as native

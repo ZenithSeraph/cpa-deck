@@ -1160,6 +1160,7 @@
     "更新未通过验证，已恢复上一版。": "Update checks failed. The previous version was restored.",
     "无法读取定时器，请核对本机服务。": "Cannot read the timers. Check the local services.",
     "定时器与更新设置不一致，请重新选择更新方式。": "The timer and update settings disagree. Select an update mode again.",
+    "更新条件已变化，请重新检查版本。": "The update changed. Check for updates again.",
     "Deck 自身更新已关闭。": "Deck updates are disabled.",
     "尚未连接本机更新服务。": "The local update service is not connected.",
     "部分号池已开启": "Enabled for some pools",
