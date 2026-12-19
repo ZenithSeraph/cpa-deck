@@ -53,6 +53,9 @@ class Site:
     existing_ports: dict[str, int] = field(default_factory=dict)
     maintenance_times: dict[str, str] = field(default_factory=dict)
     price_source: str = ""
+    price_time: str = ""
+    maintenance_window: str = ""
+    maintenance_minutes: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -305,6 +308,35 @@ def parse(raw: bytes, source: str) -> Config:
     )
     validate_timezone(site.timezone)
     validate_times(site.maintenance_times)
+    from .. import maintenance_window as window
+
+    require(
+        window.valid(site.maintenance_window)
+        and not set(site.maintenance_minutes).difference(window.DEFAULT_MINUTES)
+        and all(type(v) is int and 1 <= v <= 180 for v in site.maintenance_minutes.values()),
+        "invalid maintenance window or reserve",
+    )
+    require(
+        not (site.maintenance_window or site.price_time)
+        or (ft.scheduled_updates and site.maintenance_times),
+        "bind split maintenance timers first",
+    )
+    require(
+        not site.price_time
+        or (
+            ft.prices
+            and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", site.price_time)
+            and site.price_time not in site.maintenance_times.values()
+            and site.price_unit
+            not in {
+                site.unit,
+                site.tunnel_unit,
+                "cpa-deck-update",
+                *("cpa-deck-daily-" + name for name in site.maintenance_times),
+            }
+        ),
+        "invalid independent price timer",
+    )
     if site.maintenance_host:
         require(
             re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,252}", site.maintenance_host),

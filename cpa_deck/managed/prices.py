@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..cpa_api import BILLING, BILLING_CONFIG, KEYS, PLUGINS, active_billing
 from .pool_registry import active_pools
+from .maintenance import Rejected
 from .settings import current
 
 POOLS = tuple((pool["slug"], pool["port"]) for pool in active_pools())
@@ -410,7 +411,9 @@ def check_coverage(models, prices, result, guard):
     return result
 
 
-def sync_usd_prices(port, *, catalog_ok, requester=price_request, read_credential=credential):
+def sync_usd_prices(
+    port, *, catalog_ok, requester=price_request, read_credential=credential, allow_overrides=True
+):
     result = {
         "port": port,
         "status": "incomplete",
@@ -470,6 +473,10 @@ def sync_usd_prices(port, *, catalog_ok, requester=price_request, read_credentia
     if bad_currency:
         result["nonUsdModels"] = list(dict.fromkeys(result["nonUsdModels"] + bad_currency))
         result.update(status="incomplete", reason="unexpected_custom_currency")
+    if not allow_overrides:
+        if not unpriced_guard(port, secret, requester):
+            result.update(status="incomplete", reason="unpriced_not_protected")
+        return result
     if not catalog_ok or result["status"] == "incomplete" or not custom:
         return result
 
@@ -564,6 +571,8 @@ def refresh_pool(
     refreshed = None
     try:
         refreshed = requester(port, "POST", BASE + "/refresh", secret)
+    except Rejected:
+        raise
     except Exception as error:
         result["reason"] = (
             "refresh_result_unknown"
@@ -598,7 +607,35 @@ def refresh_pool(
     return result
 
 
-def run_once(*, refresher=refresh_pool, price_sync=sync_usd_prices):
+def reference_only(authorize, on_row=None):
+    """Use the native catalog and read back current model coverage. Never PUT a custom rate."""
+
+    def fetch(slug, port):
+        authorize()
+        secret = credential(port)
+        if not unpriced_guard(port, secret, price_request):
+            raise RefreshError("unpriced_not_protected")
+
+        def guarded(port, method, route, secret):
+            if method == "POST":
+                authorize()
+            return request(port, method, route, secret)
+
+        return refresh_pool(slug, port, requester=guarded, read_credential=lambda _: secret)
+
+    def readback(port, *, catalog_ok):
+        return sync_usd_prices(
+            port,
+            catalog_ok=catalog_ok,
+            requester=price_request,
+            read_credential=credential,
+            allow_overrides=False,
+        )
+
+    return run_once(refresher=fetch, price_sync=readback, on_row=on_row)
+
+
+def run_once(*, refresher=refresh_pool, price_sync=sync_usd_prices, on_row=None):
     result = {
         "status": "incomplete",
         "startedAt": utcnow().isoformat(),
@@ -615,6 +652,8 @@ def run_once(*, refresher=refresh_pool, price_sync=sync_usd_prices):
     for slug, port in POOLS:
         try:
             row = refresher(slug, port)
+        except Rejected:
+            raise
         except Exception as error:
             row = {
                 "pool": slug,
@@ -644,6 +683,8 @@ def run_once(*, refresher=refresh_pool, price_sync=sync_usd_prices):
                 "reason": (str(error) if isinstance(error, RefreshError) else "price_sync_failed"),
             }
         result["pools"].append(row)
+        if on_row:
+            on_row(row)
     verified_write_counts = [row["priceSync"].get("usdOverridesUpdated") for row in result["pools"]]
     # A sync error can follow a PUT, so a missing count makes the total unknown.
     result["customPriceWrites"] = (

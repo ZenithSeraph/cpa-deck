@@ -97,6 +97,7 @@ class Pool:
     billing_namespace: str = ""
     api_url: str = ""
     banked_reset: bool = False
+    codex_login: bool = False
 
     @property
     def number(self):
@@ -119,6 +120,7 @@ def pool_config(row):
     bools = {
         "keys_write",
         "banked_reset",
+        "codex_login",
         "billing",
         "billing_write",
         "public_quota",

@@ -35,7 +35,8 @@ h2 { font-size: 18px; font-weight: 600; line-height: 1.4; }
 .usage-table-head > span, .usage-share, .usage-overview article > span, .notice, .footer {
   color: var(--muted); font-size: 13px;
 }
-.eyebrow { margin-bottom: 6px; font-weight: 550; }
+.eyebrow { display:flex; align-items:center; gap:7px; margin-bottom:8px; font-weight:550; }
+.eyebrow .deck-mark { width:18px; height:18px; flex:none; color:var(--text); }
 .update-status { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 2px 10px; }
 #publicSyncState { color: var(--text); }
 #updatedAt { display: inline-flex; align-items: center; gap: 10px; }

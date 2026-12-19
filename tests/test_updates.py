@@ -101,6 +101,17 @@ class AgentTests(unittest.TestCase):
     def perform(self, action, **kwargs):
         return self.apply(self.preview(action, **kwargs))
 
+    def test_unstarted_deck_conflict_only_blocks_daily_activation(self):
+        self.clock["times"]["billing"] = self.clock["times"]["deck"]
+        row = self.view()["item"]
+        self.assertIn("schedule", row["actions"])
+        self.assertIn("check", row["actions"])
+        self.assertNotIn("enable_check", row["actions"])
+        self.assertNotIn("enable_daily", row["actions"])
+        self.assertEqual(row["reason"], "clock_conflict")
+        self.clock["times"]["deck"] = "06:00:00"
+        self.assertIn("enable_daily", self.view()["item"]["actions"])
+
     def test_preview_and_disconnect_do_not_repeat_upgrade(self):
         self.assertNotIn("upgrade", self.view()["item"]["actions"])
         self.latest.assert_not_called()
@@ -262,6 +273,17 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.view()["job"]["reason"], "review")
         self.assertEqual((self.root / state["job"]["id"] / "unrelated").read_bytes(), b"retain")
         self.assertTrue((self.root / "original").is_dir())
+        self.switch.assert_not_called()
+
+    def test_scheduled_window_expiry_is_a_skip_not_a_service_failure(self):
+        self.perform("enable_daily")
+        with patch.object(a.window, "guard", side_effect=Rejected("window")):
+            self.assertTrue(self.agent.scheduled())
+            self.assertTrue(self.agent.scheduled())
+        receipt = self.agent.state()["scheduled"]
+        self.assertEqual((receipt["status"], receipt["reason"]), ("skipped", "window"))
+        self.assertTrue(self.agent.state()["grant"])
+        self.latest.assert_not_called()
         self.switch.assert_not_called()
 
     def test_revoked_scheduled_grant_does_not_return_with_the_role(self):

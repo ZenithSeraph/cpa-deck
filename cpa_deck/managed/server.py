@@ -38,6 +38,7 @@ from ..plans import shared_windows, subscription
 from .upstream import gate
 from . import (
     billing_usage,
+    codex_login,
     keeper_native,
     keeper_scope,
     member_identity,
@@ -85,6 +86,7 @@ IGNORED_FAILED_UNITS = {"fwupd-refresh.service"}
 
 def stack_from_pool(pool):
     slug, port = pool["slug"], pool["port"]
+    code = pool.get("code", slug)
     api = f"http://127.0.0.1:{port}"
     origin = f"https://{PORTAL_HOST}" if PORTAL_HOST else PUBLIC_BASE
     management = f"{origin}/pool-native/{slug}/management.html"
@@ -93,14 +95,15 @@ def stack_from_pool(pool):
     native_path = f"/cpa-usage-{port}/"
     pool = dict(pool)
     pool.pop("enabled", None)
+    pool.pop("retiredCodes", None)
     return {
         **pool,
         "id": str(port),
         "publicSlug": slug,
-        "publicPath": f"/{slug}/",
+        "publicPath": f"/{code}/",
         "userApiHost": USER_API_HOST,
         "userNetworkReady": True,
-        "apiExternalUrl": f"{USER_API_ORIGIN}/api/{slug}/v1",
+        "apiExternalUrl": f"{USER_API_ORIGIN}/api/{code}/v1",
         "role": f"{port} / {pool['summary'] or pool['name']}",
         "unit": slug,
         "apiBase": api,
@@ -495,7 +498,6 @@ def stack_by_id(pool_id):
     for cfg in CLIPROXY_STACKS:
         if pool_id.casefold() in (
             cfg["id"],
-            cfg["name"].casefold(),
             cfg["unit"],
             cfg.get("publicSlug", ""),
         ):
@@ -2840,7 +2842,10 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
     }
 
 
-def reset_client(cfg):
+CODEX_LOGINS = codex_login.Logins()
+
+
+def pool_cpa_call(cfg):
     def call(path, method, data):
         key = read_env_value(
             os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"), "CPA_MANAGEMENT_KEY"
@@ -2860,9 +2865,13 @@ def reset_client(cfg):
             raise RuntimeError("CPA management request failed")
         return json.loads(raw, object_pairs_hook=peer_policy.unique_object)
 
+    return call
+
+
+def reset_client(cfg):
     return banked.Resets(
         cfg,
-        call,
+        pool_cpa_call(cfg),
         ops_runtime.db,
         MUTATION_LOCK,
         quota_guard.verified_pauses,
@@ -4333,7 +4342,7 @@ def build_cliproxy_stack(
         "configCounts": config_counts,
         "identitySummary": identities,
         "keyUsage": key_usage,
-        "httpHealth": recent_http_health(cfg["publicSlug"]),
+        "httpHealth": recent_http_health(cfg.get("code", cfg["publicSlug"])),
         "recentHealth": recent_upstream_health(cfg["keeperDataDir"]),
         "quotaSummary": quota_summary,
         "ui": management_page,
@@ -4546,6 +4555,13 @@ def get_pool_usage(cfg, context, *, key_state=None, key_meta=None):
 
 def read_billing_refresh():
     """Read the latest completed worker or systemd failure without starting a refresh."""
+    from . import price_jobs
+
+    if price_jobs.configured(CONFIG):
+        try:
+            return price_jobs.results(CONFIG)
+        except Exception:
+            return {}
     unit_failed = "d9b373ed55a64feb8242e02dbe79a49c"
     ok, raw, _, _ = run_cmd(
         [
@@ -4616,16 +4632,9 @@ def read_billing_refresh():
         return result
     try:
         for row in job["pools"]:
-            prices = row.get("priceSync") or {}
-            result[row["pool"]] = {
-                "ok": row.get("status") == "passed",
-                "refreshedAt": parse_time_to_epoch((row.get("after") or {}).get("fetched_at")),
-                "checkedAt": parse_time_to_epoch(job.get("finishedAt")) or at,
-                "protected": prices.get("unpricedProtected") is True,
-                "pending": pool_strings(prices.get("unpricedModels")),
-                "catalogOk": row.get("refreshStatus", row.get("status")) == "passed",
-                "currencyError": bool(prices.get("nonUsdModels")),
-            }
+            result[row["pool"]] = price_jobs.report(
+                row, parse_time_to_epoch(job.get("finishedAt")) or at, managed=False
+            )
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         pass
     return result
@@ -5065,7 +5074,7 @@ def public_stack_status(stack):
     cfg = stack_by_id(stack.get("id"))
     if cfg is None:
         raise ValueError("unknown public pool")
-    public_slug = cfg["publicSlug"]
+    public_slug = cfg.get("code", cfg["slug"])
     key_usage = stack.get("keyUsage")
     key_usage = key_usage if isinstance(key_usage, dict) else {}
     available = key_usage.get("available") is True
@@ -5085,7 +5094,7 @@ def public_stack_status(stack):
                     "available": model_available,
                     "usage24h": public_usage_window(model.get("usage24h"), 24, model_available),
                     "usage72h": public_usage_window(model.get("usage72h"), 72, model_available),
-                    **public_usage_rankings(model, public_slug, model_available),
+                    **public_usage_rankings(model, cfg["slug"], model_available),
                     "billingCoverage": public_billing_coverage(model.get("billingCoverage")),
                 }
             )
@@ -5100,7 +5109,7 @@ def public_stack_status(stack):
             "usage24h": public_usage_window(key_usage.get("usage24h"), 24, available),
             "usage72h": public_usage_window(key_usage.get("usage72h"), 72, available),
         },
-        **public_usage_rankings(key_usage, public_slug, available),
+        **public_usage_rankings(key_usage, cfg["slug"], available),
         "modelUsage": models,
         "billingCoverage": public_billing_coverage(key_usage.get("billingCoverage")),
         "weeklyQuota": published_quota(stack.get("quotaSummary")),
@@ -5115,9 +5124,9 @@ def public_pool_directory():
         "generatedAt": int(time.time()),
         "pools": [
             dict(
-                id=cfg["publicSlug"],
+                id=cfg.get("code", cfg["slug"]),
                 name=cfg["name"],
-                publicSlug=cfg["publicSlug"],
+                publicSlug=cfg.get("code", cfg["slug"]),
                 publicPath=cfg["publicPath"],
             )
             for cfg in CLIPROXY_STACKS
@@ -5129,8 +5138,10 @@ def public_pool_directory():
 def build_public_status_payload(pool_slug=None):
     if pool_slug is None:
         return public_pool_directory()
-    cfg = next((item for item in CLIPROXY_STACKS if item["publicSlug"] == pool_slug), None)
-    if cfg is None or not PUBLIC.includes(pool_slug):
+    cfg = next(
+        (item for item in CLIPROXY_STACKS if item.get("code", item["slug"]) == pool_slug), None
+    )
+    if cfg is None or not PUBLIC.includes(cfg["slug"]):
         raise ValueError("unknown public pool")
     context = get_status_collection(pool=cfg["id"])
     usage = get_pool_usage(cfg, context)
@@ -5822,7 +5833,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/ops-public-api/status", "/ops-public-api/pools"):
             self._send(200, public_pool_directory())
             return
-        public_match = re.fullmatch(rf"/ops-public-api/({POOL_PATH_PATTERN})/status", parsed.path)
+        public_match = re.fullmatch(r"/ops-public-api/([a-z][a-z0-9]{1,19})/status", parsed.path)
         if public_match:
             try:
                 payload = build_public_status_payload(public_match.group(1))
@@ -6166,6 +6177,9 @@ def pool_response_payload(payload, code, cfg):
             "requestId",
             "operationStatus",
             "resetStatus",
+            "loginStatus",
+            "loginSession",
+            "loginUrl",
             "resetAvailable",
             "resumed",
             "unconfirmed",
@@ -6423,7 +6437,7 @@ def pool_job_view(job):
     if (
         not isinstance(job, dict)
         or job.get("status") not in ("queued", "running", "succeeded", "failed")
-        or job.get("action") not in ("create", "disable", "enable")
+        or job.get("action") not in ("create", "disable", "enable", "edit")
     ):
         raise ValueError("invalid job")
     fields = ("id", "action", "slug", "status", "message")
@@ -6465,6 +6479,19 @@ def reload_pool_directory(expected_version):
             invalidate_status_cache()
 
 
+def pool_card(pool):
+    code = pool.get("code", pool["slug"])
+    return {
+        **{key: value for key, value in pool.items() if key != "retiredCodes"},
+        "name": pool_registry.display_name(pool),
+        "code": code,
+        "baseUrl": f"{USER_API_ORIGIN}/api/{code}/v1",
+        "publicUrl": f"https://{CONFIG.site.public_host}/{code}/"
+        if CONFIG.site.public_host and PUBLIC.includes(pool["slug"])
+        else "",
+    }
+
+
 def pool_management_state():
     try:
         with POOL_JOB.open("rb") as stream:
@@ -6482,15 +6509,24 @@ def pool_management_state():
     return {
         "ok": True,
         "version": pool_registry.registry_version(registry),
-        "pools": registry["pools"],
+        "pools": [pool_card(p) for p in registry["pools"]],
+        "editable": True,
         "job": job,
     }
 
 
-def pool_management_change(data):
+def pool_management_change(data, actor=""):
+    from .maintenance import signature
+
+    editing = isinstance(data, dict) and data.get("action") == "edit"
+    allowed = {"phase", "action", "slug", "summary", "version"}
+    if editing:
+        allowed.update(("displayName", "code"))
+        if data.get("phase") == "apply":
+            allowed.update(("expires", "ticket", "retire"))
     if (
         not isinstance(data, dict)
-        or set(data) - {"phase", "action", "slug", "summary", "version"}
+        or set(data) - allowed
         or data.get("phase") not in ("preview", "apply")
         or not isinstance(data.get("version"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", data["version"])
@@ -6500,12 +6536,34 @@ def pool_management_change(data):
     if data["version"] != pool_registry.registry_version(registry):
         return 409, {"ok": False, "error": "号池目录已有更新，请刷新后重试"}
     try:
-        _, pool = pool_registry.plan_change(
-            registry, data.get("action"), data.get("slug"), data.get("summary", "")
-        )
+        _, pool = pool_registry.plan_request(registry, data)
     except ValueError as error:
         return 400, {"ok": False, "error": str(error)}
     preview = data["phase"] == "preview"
+    confirmation = {}
+    if editing:
+        if not actor:
+            return 403, {"ok": False, "error": "需要全局管理员权限"}
+        previous = next(p for p in registry["pools"] if p["slug"] == pool["slug"])
+        old_code = previous.get("code", previous["slug"])
+        retire = old_code if old_code != data["code"] else ""
+        expires = int(time.time()) + 300 if preview else data.get("expires")
+        payload = {
+            key: data[key]
+            for key in ("action", "slug", "summary", "version", "displayName", "code")
+        }
+        if type(expires) is not int or not time.time() < expires <= time.time() + 300:
+            return 409, {"ok": False, "error": "请重新预览号池变更"}
+        ticket = signature("pool-edit", actor, payload, [expires, retire])
+        if not preview and (
+            data.get("retire") != retire
+            or not isinstance(data.get("ticket"), str)
+            or not re.fullmatch("[0-9a-f]{64}", data["ticket"])
+            or not hmac.compare_digest(ticket, data["ticket"])
+        ):
+            return 409, {"ok": False, "error": "请重新预览号池变更"}
+        data = {**payload, "phase": data["phase"], "actor": actor}
+        confirmation = dict(ticket=ticket, expires=expires, retire=retire)
     result = subprocess.run(
         CONFIG.command("pool-worker", "preview" if preview else "submit"),
         input=json.dumps(data),
@@ -6528,8 +6586,9 @@ def pool_management_change(data):
         return 200, {
             "ok": True,
             "version": data["version"],
-            "pool": pool,
+            "pool": pool_card(pool),
             "message": output["message"],
+            **confirmation,
         }
     return 202, {"ok": True, "job": pool_job_view(output["job"])}
 
@@ -6665,7 +6724,8 @@ class Handler(RequestBoundary, LegacyHandler):
                     "ok": True,
                     "role": "full-admin" if peer["globalAdmin"] else "pool-admin",
                     "pools": [
-                        {key: item[key] for key in ("id", "slug", "name")} | {"role": "admin"}
+                        {key: item[key] for key in ("id", "slug", "name", "code") if key in item}
+                        | {"role": "admin"}
                         for item in pools
                     ],
                 }
@@ -6952,7 +7012,26 @@ class Handler(RequestBoundary, LegacyHandler):
                     maintenance.ensure(data is None)
                     result = 200, dict(ok=True, items=[], pools=pools, job=None)
                 if data is None:
+                    if F.maintenance and F.prices and not maintenance.busy(result[1].get("job")):
+                        from . import price_jobs
+
+                        try:
+                            legacy = (
+                                None if price_jobs.configured(CONFIG) else read_billing_refresh()
+                            )
+                            prices = price_jobs.view(CONFIG, pools, legacy)
+                        except Exception:
+                            prices = dict(
+                                component="prices",
+                                scope="all",
+                                pools=[],
+                                actions=[],
+                                reason="unavailable",
+                                bound=False,
+                            )
+                        result[1]["items"].append(prices)
                     result = 200, updates.dashboard("managed", actor, result[1])
+                maintenance.ensure(authorized(), "forbidden")
         except maintenance.Rejected as exc:
             reason = str(exc)
             code = {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(reason, 409)
@@ -6985,7 +7064,17 @@ class Handler(RequestBoundary, LegacyHandler):
                 return
             data = self._read_json_body(max_bytes=4096)
             if data is not None:
-                code, payload = pool_management_change(data)
+                current = self._principal()
+                if (
+                    not current
+                    or not current.get("globalAdmin")
+                    or not current.get("enabled")
+                    or current.get("accessMode") != "https"
+                    or current.get("memberId") != actor.get("memberId")
+                ):
+                    self._send(403, {"ok": False, "error": "需要全局管理员权限"})
+                    return
+                code, payload = pool_management_change(data, actor["memberId"])
                 if code == 202:
                     job = payload["job"]
                     emit_event(
@@ -7135,6 +7224,47 @@ class Handler(RequestBoundary, LegacyHandler):
             return False
         self._pool_scope = cfg
         return True
+
+    def _connect_codex(self, cfg):
+        if (
+            not F.native
+            or not F.native_write
+            or self.path != f"/ops-pool-api/{cfg['slug']}/codex/connect"
+            or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
+        ):
+            self._send(403, {"ok": False})
+            return
+        actor = (self._principal() or {}).get("memberId")
+        data = self._read_json_body(max_bytes=10240)
+        if data is None:
+            return
+
+        def authorize():
+            peer = self._principal()
+            return bool(
+                peer
+                and peer.get("accessMode") == "https"
+                and peer.get("memberId") == actor
+                and peer_policy.can_admin(peer, cfg["slug"])
+                and stack_by_id(cfg["id"]) == cfg
+            )
+
+        try:
+            with MUTATION_LOCK:
+                reply = CODEX_LOGINS.perform(cfg, actor, data, authorize, pool_cpa_call(cfg))
+                if reply["loginStatus"] in ("connected", "review"):
+                    invalidate_status_cache()
+        except codex_login.Refused as exc:
+            reason = str(exc)
+            self._send(
+                {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(reason, 409),
+                {"ok": False, "loginStatus": reason},
+            )
+        except Exception:
+            reason = "unknown" if data.get("phase") == "callback" else "unavailable"
+            self._send(503, {"ok": False, "loginStatus": reason})
+        else:
+            self._send(200, {"ok": True, **reply})
 
     def _native_management(self):
         parsed = urlparse(self.path)
@@ -7565,6 +7695,9 @@ class Handler(RequestBoundary, LegacyHandler):
                 return
             status, result = update_quota_guard(data, authorize_guard)
             self._send(status, result)
+            return
+        if suffix == "codex/connect":
+            self._connect_codex(cfg)
             return
         if suffix == "quota/reset":
             if not F.banked_reset or self.path != "/ops-pool-api/" + cfg["slug"] + "/quota/reset":

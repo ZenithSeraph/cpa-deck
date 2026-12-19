@@ -10,6 +10,14 @@ Connect an existing CPA and keep its API endpoint and keys, or use the setup wiz
 
 ![Pool overview with account quotas](docs/images/console-en.png)
 
+## Who is Deck for?
+
+- **Friends sharing an instance** can each use a separate key with its own budget and concurrency limit. Revoke a lost key without interrupting everyone else.
+- **Research groups** can use one pool per project. Each lead manages their own members and can check usage by key and model after an experiment.
+- **Individuals and small teams** can separate day-to-day work from tests and check quotas, component updates and backups in one place.
+
+Members need only their own API key and endpoint. [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) enforces budgets and concurrency. [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) provides cached account quotas. Follow the access terms of each upstream service.
+
 ## Try it on Linux
 
 Download the source archive, extract it and run these commands in the project directory with Python 3.11–3.14.
@@ -37,9 +45,9 @@ Start [guided setup](docs/GUIDE_EN.md) with the release files or a fresh GitHub 
 - **Standalone** runs as an unprivileged service on Linux. Connect existing pools, optionally add CPA Key Billing and Usage Keeper, and configure separate HTTPS links for native panels. Start with the [installation guide](docs/INSTALL_EN.md).
 - **Managed** uses the same wheel and dashboard. Root access lets Deck create or operate local services. On a new Linux x86-64 host, [install Deck and the first pool](docs/GUIDE_EN.md) from a temporary, Access-protected page. For existing deployments, see [managed mode](docs/MANAGED_EN.md). Adding a pool reuses local artifacts. A normal Deck upgrade downloads no components.
 
-Standalone needs only CPA for native keys and optional per-account Codex resets. Add Billing for budgets and concurrency limits. Connect its ledger for 24/72-hour usage, costs and rankings. Add Usage Keeper for account quotas and summaries by plan. Managed pool creation uses the full stack.
+**CPA alone works.** In Pool overview, authorized admins can add a Codex account, review pool settings or confirm a per-account Banked Reset. Issue native API keys in Members & keys. Key Billing adds budgets and concurrency limits. Connect the same plugin's ledger for 24/72-hour usage, costs and rankings. Usage Keeper adds cached account quotas and totals by plan.
 
-Global administrators make one update decision per component for all active pools. Schedule backups and upgrades independently for CPA, Keeper and Billing. Set local times in five-minute steps. For Deck itself, choose manual updates, daily checks or automatic installation. The updater and automatic policies require explicit opt-in.
+Global administrators make one update decision per component for all active pools. Opt into backups, upgrades and Billing reference refresh separately. Set [local times and a maintenance window](docs/SCHEDULES_EN.md). Deck updates are off by default. Choose manual updates, daily checks or automatic installation.
 
 Global admins manage roles, pools and components. Pool admins can manage credentials, change protection, resume automatically paused accounts and confirm one reset on one account within their own pools. Every operation requires the corresponding server-side grant and feature.
 

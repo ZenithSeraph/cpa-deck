@@ -46,7 +46,12 @@
 #registry-preview { line-height: 1.6; }
 #registry-details { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 6px 18px; margin: 14px 0 0; padding: 12px 0 0; border-top: 1px solid var(--line); }
 #registry-details dt { color: var(--muted); }
-#registry-details dd { margin: 0; }
+#registry-details dd { margin:0; overflow-wrap:anywhere; }
+#registry-form #registry-retire { grid-template-columns:auto minmax(0,1fr); gap:10px; margin-top:16px; font-size:14px; color:var(--text); }
+#registry-retire input { width:18px; height:18px; margin-top:2px; }
+#registry-form #registry-details { grid-template-columns: minmax(60px,30%) minmax(0,1fr); gap:8px 12px; }
+#registry-list .pool-code { font:400 14px/1.5 var(--font); margin-inline-start:10px; color:var(--muted); overflow-wrap:anywhere; }
+.admin-row .admin-actions .btn { min-height:40px; }
 #registry-feedback:empty, #registry-status:empty { display: none; }
 @media (prefers-reduced-motion: no-preference) {
   #registry-dialog[open] { animation: portal-enter 180ms var(--ease); }
@@ -86,7 +91,7 @@
 .maintenance-members { list-style:none; margin:0; padding:0; }
 .maintenance-members li { display:grid; grid-template-columns:minmax(100px,1.1fr) minmax(80px,.7fr) minmax(160px,2fr); align-items:baseline; gap:4px 14px; padding:8px 0; }
 .maintenance-members li + li { border-top:1px solid var(--line); }
-.maintenance-members li .maintenance-issue { grid-column:1/-1; }
+.maintenance-members li .maintenance-issue, .maintenance-members li .maintenance-outcome { grid-column:1/-1; }
 .maintenance-schedule strong, .maintenance-members strong { color:var(--text); font-weight:550; }
 .maintenance-schedule strong { margin-right:6px; }
 #maintenance-dialog .admin-actions { justify-content:flex-end; margin-top:20px; }
@@ -106,6 +111,10 @@
 #maintenance-editor strong { font-size:15px; font-weight:550; }
 #maintenance-editor .clock-fields { display:flex; align-items:center; gap:7px; }
 #maintenance-editor .clock-fields select { width:4.25em; }
+#maintenance-editor .clock-window { border-top:1px solid var(--line); padding-top:14px; }
+#maintenance-editor .clock-limit { display:inline-flex; gap:10px; align-items:center; cursor:pointer; }
+#maintenance-editor .clock-limit input { margin:0; width:18px; height:18px; accent-color:var(--text); }
+#maintenance-editor .clock-period { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; margin-top:10px; }
 #maintenance-dialog .clock-change { display:block; margin-top:6px; }
 @container (min-width:890px) {
   .maintenance-main { grid-template-columns:minmax(0,1fr) minmax(0,1.24fr) minmax(0,.8fr) 260px; }

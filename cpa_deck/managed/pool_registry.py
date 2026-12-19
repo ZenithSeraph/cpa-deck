@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .settings import RESERVED_SLUGS, current
+from .projection import publishable_label
 
 REGISTRY_PATH = Path(current().paths.registry)
 _RESERVED = RESERVED_SLUGS
@@ -35,6 +36,36 @@ def _summary(value):
     return value.strip()
 
 
+def display_name(pool):
+    return pool.get("displayName", pool.get("code", pool["slug"]).upper())
+
+
+def _display(value):
+    if (
+        not publishable_label(value, 40)
+        or value.strip() != value
+        or value.isdecimal()
+        or any(c in value for c in "<>\"'/\\")
+    ):
+        raise ValueError("显示名称限 1–40 个可显示字符，请勿使用敏感信息或纯数字")
+    return value
+
+
+def _addresses(entry, slug):
+    code = _slug(entry.get("code", slug))
+    retired = entry.get("retiredCodes", [])
+    if (
+        not isinstance(retired, list)
+        or len(retired) > 256
+        or any(_slug(key) != key for key in retired)
+        or len(set(retired)) != len(retired)
+        or code in retired
+        or (code != slug and slug not in retired)
+    ):
+        raise ValueError("号池历史代号无效")
+    return {code, *retired}
+
+
 def validate_registry(data):
     if (
         not isinstance(data, dict)
@@ -45,6 +76,7 @@ def validate_registry(data):
     ):
         raise ValueError("号池目录格式或版本无效")
     slugs, ports, pools = set(), {current().site.portal_port, current().site.port}, []
+    names = {}
     for entry in data["pools"]:
         if not isinstance(entry, dict):
             raise ValueError("号池记录无效")
@@ -76,7 +108,22 @@ def validate_registry(data):
             datetime.fromisoformat(stamp[:-1] + "+00:00")
         except ValueError:
             raise ValueError("号池计费启用时间无效") from None
-        if set(entry) - {"slug", "name", "enabled", "billingIntroducedAt", "summary", *expected}:
+        addresses = _addresses(entry, slug)
+        title = _display(display_name(entry)) if "displayName" in entry else display_name(entry)
+        for key in addresses | {title.casefold()}:
+            if names.setdefault(key, slug) != slug or (key in pinned and key != slug):
+                raise ValueError("代号或显示名称已被其他号池使用或保留")
+        if set(entry) - {
+            "slug",
+            "name",
+            "enabled",
+            "billingIntroducedAt",
+            "summary",
+            *expected,
+            "code",
+            "displayName",
+            "retiredCodes",
+        }:
             raise ValueError("号池目录包含未知字段")
         pools.append({**entry, "summary": _summary(entry.get("summary", ""))})
         slugs.add(slug)
@@ -114,7 +161,24 @@ def registry_version(data):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def plan_change(data, action, slug, summary=""):
+def plan_request(data, request):
+    if request.get("action") == "edit":
+        if not {"summary", "displayName", "code"} <= request.keys():
+            raise ValueError("请填写显示名称和号池代号")
+        return plan_change(
+            data,
+            "edit",
+            request.get("slug"),
+            request["summary"],
+            code=request["code"],
+            display=request["displayName"],
+        )
+    if "displayName" in request or "code" in request:
+        raise ValueError("号池操作无效")
+    return plan_change(data, request.get("action"), request.get("slug"), request.get("summary", ""))
+
+
+def plan_change(data, action, slug, summary="", *, code=None, display=None):
     result = validate_registry(data)
     slug, summary = _slug(slug), _summary(summary)
     rows = result["pools"]
@@ -138,6 +202,27 @@ def plan_change(data, action, slug, summary=""):
             "billingIntroducedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
         rows.append(pool)
+    elif action == "edit":
+        if pool is None:
+            raise ValueError("未找到该号池")
+        code, display = _slug(code), _display(display)
+        previous = pool.get("code", slug)
+        if previous == code and display == display_name(pool) and pool["summary"] == summary:
+            raise ValueError("号池信息没有变化")
+        # Service identities, grants and data stay tied to the original slug.
+        # A retired address can only return to its original pool.
+        if previous != code:
+            retired = [x for x in pool.get("retiredCodes", []) if x != code]
+            pool["retiredCodes"] = [*retired, previous]
+            if code != slug:
+                pool["code"] = code
+            else:
+                pool.pop("code", None)
+        if display == code.upper():
+            pool.pop("displayName", None)
+        else:
+            pool["displayName"] = display
+        pool["summary"] = summary
     elif action in ("enable", "disable") and not summary:
         if pool is None:
             raise ValueError("未找到该号池")

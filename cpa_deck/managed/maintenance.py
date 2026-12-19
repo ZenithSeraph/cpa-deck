@@ -33,6 +33,12 @@ REASONS = (
     "forbidden",
     "review",
     "unhealthy",
+    "window",
+    "window_unsupported",
+    "price_failed",
+    "currency",
+    "protection",
+    "timeout",
     "failed",
 )
 VERSION = r"v?[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}(?:[-+][0-9A-Za-z.-]{1,24})?"
@@ -172,6 +178,9 @@ def targets(cfg, pools):
                 "reason",
             )
         }
+        if "timeGuard" in item:
+            ensure(type(item["timeGuard"]) is bool)
+            public["timeGuard"] = item["timeGuard"]
         if "candidateDigest" in item:
             ensure(re.fullmatch("[a-f0-9]{64}", item["candidateDigest"]))
             public["candidateDigest"] = item["candidateDigest"]
@@ -340,8 +349,13 @@ def api(cfg, pools, actor, data, authorize):
     )
     request = {k: data[k] for k in fields}
     ensure(
-        data["action"] in ACTIONS
-        and data["component"] in ("cpa", "keeper", "billing")
+        (
+            (data["action"] in ACTIONS and data["component"] in ("cpa", "keeper", "billing"))
+            or (
+                data["component"] == "prices"
+                and data["action"] in ("refresh", "enable_prices", "disable_prices")
+            )
+        )
         and data["scope"] == "all"
         and re.fullmatch("[a-f0-9]{64}", data["expected"]),
         "invalid",
@@ -365,7 +379,12 @@ def api(cfg, pools, actor, data, authorize):
             "changed",
         )
     ensure(not busy(job), "busy")
-    row, _ = batches.plan(cfg, pools, request)
+    if request["component"] == "prices":
+        from . import price_jobs
+
+        row = price_jobs.plan(cfg, pools, request)
+    else:
+        row, _ = batches.plan(cfg, pools, request)
     ensure(authorize(), "forbidden")
     if phase == "preview":
         if request["action"] == "rollback" and getattr(cfg.features, "scheduled_updates", False):
@@ -389,7 +408,7 @@ def api(cfg, pools, actor, data, authorize):
         id=nonce,
         proof=sha256(encode([actor, request, ticket])).hexdigest(),
     )
-    if job["component"] != "cpa":
+    if job["component"] not in ("cpa", "prices"):
         job["total"] = len(pools)
     submit(cfg, job, previous, authorize)
     return 202, dict(ok=True, job=public_job(job))
@@ -456,6 +475,10 @@ def allowed(actor):
 
 
 def execute(cfg, job, recheck=None):
+    if job["component"] == "prices":
+        from . import price_jobs
+
+        return price_jobs.execute(cfg, job)
     from . import pool_registry
 
     if job["scope"] == "all" and job["component"] != "cpa" and not job.get("scheduled"):
@@ -474,9 +497,21 @@ def execute_one(cfg, job, pools, rows, recheck=None):
         ensure(before.get("snapshots" if job["action"] == "backup" else "automatic"), "changed")
         recheck()
     ensure(allowed(job["actor"]), "forbidden")
+    bounds = {}
+    if "switchBy" in job:
+        ensure(
+            recheck
+            and job.get("scheduled")
+            and job["action"] == "upgrade"
+            and before.get("timeGuard"),
+            "window_unsupported",
+        )
+        ensure(type(job["switchBy"]) is int and time.time() < job["switchBy"], "window")
+        bounds["switchBy"] = job["switchBy"]
     reply = exchange(
         cfg,
         dict(
+            **bounds,
             schema=1,
             op="run",
             pools=pools,

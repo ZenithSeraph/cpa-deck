@@ -26,6 +26,7 @@ def run(args=None):
             "pools",
             "probe",
             "prices",
+            "price-daily",
             "pool-worker",
             "maintenance-worker",
             "maintenance-daily",
@@ -62,7 +63,12 @@ def run(args=None):
         )
         target = Path(ns.args[0])
         rendered = units(
-            sys.executable, cfg.source, times=cfg.site.maintenance_times, timezone=cfg.site.timezone
+            sys.executable,
+            cfg.source,
+            times=cfg.site.maintenance_times,
+            timezone=cfg.site.timezone,
+            price_time=cfg.site.price_time,
+            price_unit=cfg.site.price_unit,
         )
         target.mkdir(mode=0o700)
         for name, text in rendered.items():
@@ -112,8 +118,16 @@ def run(args=None):
     require(not ns.args, "unexpected arguments")
     if ns.action == "verify-gateway":
         return preflight.validate_gateway(pool_registry.load_registry())
+    if ns.action == "price-daily":
+        from .price_jobs import scheduled
+
+        require(
+            cfg.site.price_time and sys.flags.isolated and os.geteuid() == 0,
+            "price timer not bound",
+        )
+        return scheduled(cfg)
     if ns.action == "prices":
-        require(cfg.features.prices, "price updates are disabled")
+        require(cfg.features.prices and not cfg.site.price_time, "legacy price entry is disabled")
         from .prices import main
 
         return main()

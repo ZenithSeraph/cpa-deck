@@ -129,6 +129,10 @@ def manage(cfg, phase, payload):
             for field, enabled in current.items():
                 if target[field]:
                     daily.check_capability(row, field)
+                    if not enabled:
+                        daily.window.allow(cfg, key[0], len(pools))
+                        if field == "updates" and daily.window.policy(cfg):
+                            ensure(row.get("timeGuard"), "window_unsupported")
                 if enabled == target[field]:
                     if enabled:
                         ensure(

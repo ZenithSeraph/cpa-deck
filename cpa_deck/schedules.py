@@ -1,5 +1,6 @@
 """Read effective calendars. Only edit explicitly bound systemd timers, never config files."""
 
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -9,11 +10,13 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo
 
+from . import clock_guard, maintenance_window as window
 from .managed.settings import trusted, validate_timezone
 from .managed.maintenance import ensure, encode, unique
 from .managed.recovery import sync
 
 COMPONENTS = ("cpa", "keeper", "billing", "deck")
+CLOCKS = (*COMPONENTS, "prices")
 SYSTEM = Path("/etc/systemd/system")
 DECK_TIMER = "cpa-deck-update.timer"
 SUFFIX = "90-cpa-deck-clock.conf"
@@ -52,7 +55,8 @@ def saved(folder):
     data = json.loads(path.read_bytes(), object_pairs_hook=unique)
     validate_timezone(data["timezone"])
     ensure(
-        set(data["times"]) <= set(COMPONENTS)
+        set(data["times"]) <= set(CLOCKS)
+        and window.valid(data.get("window", ""))
         and all(re.fullmatch(STAMP, t, re.ASCII) for t in data["times"].values()),
         "review",
     )
@@ -64,15 +68,17 @@ def managed_clock(cfg):
     ensure(not os.path.lexists(folder / "clocks.pending"), "review")
     site = getattr(cfg, "site", None)
     data = saved(folder)
-    return data.get("timezone", getattr(site, "timezone", "Etc/UTC")), data.get(
-        "times", getattr(site, "maintenance_times", {})
-    )
+    times = dict(getattr(site, "maintenance_times", {}))
+    if getattr(site, "price_time", ""):
+        times["prices"] = site.price_time
+    times.update(data.get("times", {}))
+    return data.get("timezone", getattr(site, "timezone", "Etc/UTC")), times
 
 
 def proposed(times):
     """Keep untouched schedules. Resolve rounding collisions in five-minute steps."""
     result = {}
-    for key in COMPONENTS:
+    for key in CLOCKS:
         if key not in times:
             continue
         hour, minute, second = map(int, times[key].split(":"))
@@ -84,7 +90,12 @@ def proposed(times):
 
 
 def validate(body, current):
-    ensure(type(body) is dict and set(body) == {"timezone", "times"}, "invalid")
+    keys = {"timezone", "times"}
+    ensure(
+        type(body) is dict
+        and set(body) in (keys, keys | {"window"} if "window" in current else keys),
+        "invalid",
+    )
     zone, raw = body["timezone"], body["times"]
     try:
         validate_timezone(zone)
@@ -100,9 +111,23 @@ def validate(body, current):
         else:
             ensure(re.fullmatch(HHMM, value, re.ASCII) and int(value[3:]) % 5 == 0, "invalid")
             times[key] = value + ":00"
-    ensure(len(set(times.values())) == len(times), "invalid")
-    ensure(times != current["times"] or zone != current["timezone"], "changed")
-    return dict(timezone=zone, times=times)
+    active = {k: v for k, v in times.items() if k != "deck" or current.get("deckActive", True)}
+    ensure(len(set(active.values())) == len(active), "invalid")
+    desired = dict(timezone=zone, times=times)
+    period = body.get("window", current.get("window", ""))
+    ensure(window.valid(period), "invalid")
+    if "window" in current:
+        desired["window"] = period
+        for name, minutes in current["reserve"].items():
+            if name in active:
+                ensure(window.fits(period, active[name], minutes), "window")
+    ensure(
+        times != current["times"]
+        or zone != current["timezone"]
+        or period != current.get("window", ""),
+        "changed",
+    )
+    return desired
 
 
 def run(*args):
@@ -124,7 +149,7 @@ def calendars(units):
     units = tuple(units)
     for unit in units:
         ensure(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\.timer", unit), "protected")
-    fields = "Id,LoadState,ActiveState,UnitFileState,Unit,TimersCalendar,TimersMonotonic,NextElapseUSecRealtime"
+    fields = "Id,LoadState,ActiveState,UnitFileState,Unit,Job,TimersCalendar,TimersMonotonic,NextElapseUSecRealtime"
     text = run("systemctl", "show", "--no-pager", "--property=" + fields, *units)
     records = {}
     local_zone = None
@@ -146,6 +171,7 @@ def calendars(units):
 
 def parse_calendar(unit, data):
     ensure(data.get("LoadState") == "loaded" and not data.get("TimersMonotonic"), "unavailable")
+    ensure(data.get("Job", "") in ("", "0"), "busy")
     status = (data.get("ActiveState"), data.get("UnitFileState"))
     ensure(
         status[0] == "active" or unit == DECK_TIMER and status == ("inactive", "disabled"),
@@ -175,7 +201,7 @@ def parse_calendar(unit, data):
 
 def actual(timers):
     ensure(
-        timers and set(timers) <= set(COMPONENTS) and len(set(timers.values())) == len(timers),
+        timers and set(timers) <= set(CLOCKS) and len(set(timers.values())) == len(timers),
         "invalid",
     )
     records = calendars(timers.values())
@@ -193,6 +219,37 @@ def actual(timers):
     )
 
 
+def conflicts(clock):
+    """A disabled Deck slot is only a preference, not a running task."""
+    times = clock["times"]
+    return "deck" in times and any(v == times["deck"] for k, v in times.items() if k != "deck")
+
+
+def next_daily(zone, clock, now):
+    """Find the first real local occurrence, accounting for DST gaps and folds."""
+    hour, minute, second = map(int, clock.split(":"))
+    start = datetime.fromtimestamp(now, zone).replace(
+        tzinfo=None, hour=hour, minute=minute, second=second, microsecond=0
+    )
+    for offset in range(3):
+        local = start + timedelta(days=offset)
+        for fold in (0, 1):
+            stamp = int(local.replace(tzinfo=zone, fold=fold).timestamp())
+            if stamp > now and datetime.fromtimestamp(stamp, zone).replace(tzinfo=None) == local:
+                return stamp
+    return None
+
+
+def verified_future(status, keys):
+    zone = ZoneInfo(status["timezone"])
+    now = time.time()
+    for key in keys:
+        stamp = status["nextAt"].get(key, 0)
+        if stamp <= now + 5 or stamp != next_daily(zone, status["times"][key], now):
+            return None
+    return status
+
+
 def set_deck_timer(timers, preview, enable):
     """Only the package's own timer may follow a policy change."""
     ensure(timers.get("deck") == DECK_TIMER, "protected")
@@ -206,18 +263,28 @@ def set_deck_timer(timers, preview, enable):
         preview and all(before[k] == preview[k] for k in ("times", "timezone", "deckActive")),
         "changed",
     )
+    ensure(not conflicts(before), "invalid")
     if before["deckActive"]:
         return
-    try:
-        run("systemctl", "enable", "--now", DECK_TIMER)
+
+    def checked():
         after = actual(timers)
         ensure(
             after["deckActive"] and all(before[k] == after[k] for k in ("times", "timezone")),
             "changed",
         )
-    except Exception:
-        run("systemctl", "disable", "--now", DECK_TIMER)
-        raise
+        return verified_future(after, ("deck",))
+
+    with clock_guard.protected(run, [DECK_TIMER]) as (begin, settled):
+        begin()
+        try:
+            run("systemctl", "enable", "--now", DECK_TIMER)
+            settled(checked)
+        except Exception:
+            run("systemctl", "disable", "--now", DECK_TIMER)
+            settled(lambda: not calendars([DECK_TIMER])[DECK_TIMER][3])
+            raise
+    ensure(checked(), "review")
 
 
 def dropin(clock, zone):
@@ -258,55 +325,79 @@ def apply(timers, folder, preview, desired):
             previous = path.read_bytes()
             ensure(previous == dropin(before["times"][key], before["timezone"]), "changed")
         changes[name] = (path, previous, dropin(desired["times"][key], desired["timezone"]))
-    ensure(changes, "changed")
+    if not changes:
+        ensure("window" in desired and desired["window"] != preview.get("window"), "changed")
+        atomic(folder / "clocks.json", encode(desired))
+        return
 
-    def restart(plan):
-        run("systemctl", "daemon-reload")
-        active = [name for name in changes if name != DECK_TIMER or before["deckActive"]]
-        if active:
-            run("systemctl", "restart", *active)
+    active = {
+        k: name
+        for k, name in timers.items()
+        if name in changes and (k != "deck" or before["deckActive"])
+    }
+    # Leave the natural execution window alone, even on the original calendar.
+    ensure(all(before["nextAt"].get(k, 0) > time.time() + 60 for k in active), "busy")
+    next_file = folder / "clocks.json"
+    snapshot = encode(
+        dict(
+            previous=old,
+            before=before,
+            proposed=desired,
+            replaced=[k for k, (_, v, _) in changes.items() if v is not None],
+        )
+    )
+    written = []
+    failure = None
+
+    def readback(plan):
         after = actual(timers)
         ensure(after["deckActive"] == before["deckActive"], "changed")
         ensure(all(after[k] == plan[k] for k in ("times", "timezone")), "changed")
-        return after
+        return verified_future(after, active)
 
-    atomic(
-        pending,
-        encode(
-            dict(
-                previous=old,
-                before=before,
-                proposed=desired,
-                replaced=[k for k, (_, v, _) in changes.items() if v is not None],
-            )
-        ),
-    )
-    written = []
-    try:
-        for path, previous, content in changes.values():
-            atomic(path, content, 0o644)
-            written.append((path, previous, content))
-        after = restart(desired)
-        atomic(folder / "clocks.json", encode(dict(**desired, changed=int(time.time()))))
-    except Exception:
-        for path, previous, content in reversed(written):
-            trusted(path)
-            ensure(path.read_bytes() == content, "review")
-            if previous is None:
-                path.unlink()
-                sync(path.parent)
-            else:
-                atomic(path, previous, 0o644)
-        restart(before)
-        if old:
-            atomic(folder / "clocks.json", encode(old))
-        elif (folder / "clocks.json").exists():
-            (folder / "clocks.json").unlink()
-        pending.unlink()
-        sync(folder)
-        raise
+    def restart(plan):
+        run("systemctl", "daemon-reload")
+        if active:
+            run("systemctl", "restart", *active.values())
+        return settled(lambda: readback(plan))
+
+    with clock_guard.protected(run, list(active.values())) as (begin, settled):
+        atomic(pending, snapshot)
+        try:
+            begin()
+            for path, previous, content in changes.values():
+                try:
+                    atomic(path, content, 0o644)
+                finally:
+                    # A directory sync can fail after the new file is visible.
+                    if path.exists() and path.read_bytes() == content:
+                        written.append((path, previous, content))
+            restart(desired)
+            atomic(next_file, encode(dict(**desired, changed=int(time.time()))))
+        except Exception as exc:
+            failure = exc
+            begin()
+            for path, previous, content in reversed(written):
+                trusted(path)
+                ensure(path.read_bytes() == content, "review")
+                if previous is None:
+                    path.unlink()
+                    sync(path.parent)
+                else:
+                    atomic(path, previous, 0o644)
+            restart(before)
+            if old:
+                atomic(next_file, encode(old))
+            elif next_file.exists():
+                trusted(next_file, private=True)
+                next_file.unlink()
+                sync(folder)
+    after = readback(before if failure else desired)
+    ensure(after and pending.read_bytes() == snapshot, "review")
     pending.unlink()
     sync(folder)
+    if failure:
+        raise failure
     return after
 
 

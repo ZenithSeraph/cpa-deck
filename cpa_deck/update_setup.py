@@ -176,9 +176,28 @@ def provision(
             ensure(
                 cfg.features.scheduled_updates and set(timers) == set(daily.COMPONENTS), "invalid"
             )
-            legacy = schedules.actual(timers)
+            calendar_units = dict(timers)
+            if getattr(cfg.site, "price_time", ""):
+                from .managed import price_jobs
+
+                price_jobs.verify_service(cfg)
+                calendar_units["prices"] = cfg.site.price_unit + ".timer"
+            legacy = schedules.actual(calendar_units)
+            if mode in ("check", "upgrade"):
+                from . import maintenance_window as window
+
+                period = window.policy(cfg)
+                ensure(
+                    window.fits(period, validate_time(clock), window.reserve(cfg, "deck"))
+                    and not (hook and mode == "upgrade" and period),
+                    "invalid",
+                )
             ensure(
-                legacy["timezone"] == zone and validate_time(clock) not in legacy["times"].values(),
+                legacy["timezone"] == zone
+                and (
+                    mode in ("manual", "off")
+                    or validate_time(clock) not in legacy["times"].values()
+                ),
                 "invalid",
             )
             jobs = Path(cfg.paths.jobs)

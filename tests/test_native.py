@@ -4,7 +4,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from cpa_deck.native import BILLING, KEYS, Native, scope, key_id
 from cpa_deck.state import Problem
-from .support import site, rid, MEMBER
+from tests.support import site, rid, MEMBER
 
 
 class ClientTests(TestCase):

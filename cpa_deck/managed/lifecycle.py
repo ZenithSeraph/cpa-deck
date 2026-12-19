@@ -26,6 +26,7 @@ JOB = STATE / "job.json"
 ROSTER = Path(P.roster)
 LOCKS = (P.maintenance_lock, P.price_lock)
 IMPACT = {
+    "edit": "保留服务、端口、账号、密钥、账本和授权。显示名称也用于已开放的公开页。",
     "create": "将创建独立的空号池、管理凭据、初始化 Key、计费账本和 Keeper，并发布内外页。上游账号、成员和管理员授权均需另行添加。",
     "disable": "将关闭本池的 API、公开页、管理入口和后台服务。现有请求可能中断。保留密钥、账本、用量和管理员授权，恢复后继续使用。",
     "enable": "将检查账本兼容性，按保留的密钥、数据和管理员授权恢复本池服务及内外页。",
@@ -202,7 +203,14 @@ def plan(data):
     old = registry.load_registry()
     check(data["version"] == registry.registry_version(old), "号池目录已更新，请刷新后重试")
     action = data["action"]
-    new, pool = registry.plan_change(old, action, data["slug"], data.get("summary", ""))
+    new, pool = registry.plan_request(old, data)
+    if action == "edit":
+        from .maintenance import allowed
+
+        check(data.get("actor") and allowed(data["actor"]), "需要全局管理员权限")
+        current(old)
+        idle()
+        return old, new, pool
     if action == "create":
         accounts = json.loads(ROSTER.read_bytes())["accounts"]
         check(
@@ -221,6 +229,9 @@ def plan(data):
 def change(data):
     old, new, pool = plan(data)
     action = data["action"]
+    if action == "edit":
+        publish(old, new)
+        return
     if action == "enable":
         from .ledger_probe import NAME, probe
 

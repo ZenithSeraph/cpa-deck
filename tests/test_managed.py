@@ -202,6 +202,150 @@ class SettingsTests(unittest.TestCase):
                     if os.name == "posix":
                         self.assertEqual(include.stat().st_mode & 0o777, 0o600)
 
+    def test_public_code_is_not_a_new_service_or_another_grant(self):
+        from cpa_deck.managed import gateway, pool_registry as reg, peer_policy
+
+        old = reg.load_registry()
+        before = gateway.files(old)
+        current = reg.registry_version(old)
+        named, _ = reg.plan_change(old, "edit", "spruce", "Trial", display="North", code="spruce")
+        self.assertEqual(gateway.files(named), before)
+        new, item = reg.plan_change(
+            named, "edit", "spruce", "Example", display="North", code="brook"
+        )
+        self.assertEqual(reg.registry_version(old), current)
+        self.assertEqual(item["slug"], "spruce")
+        self.assertEqual(item["name"], "SPRUCE")
+        self.assertEqual(item["port"], 8317)
+        self.assertEqual(item["retiredCodes"], ["spruce"])
+        self.assertEqual(item["billingIntroducedAt"], old["pools"][0]["billingIntroducedAt"])
+        self.assertEqual(new["pools"][1], old["pools"][1])
+        after = gateway.files(new)
+        api = after[Path(cfg.paths.gateway_api)].decode()
+        self.assertIn("/api/brook/v1/", api)
+        self.assertNotIn("/api/spruce/", api)
+        self.assertIn('X-Ops-Pool "spruce"', api)
+        self.assertIn("127.0.0.1:8317", api)
+        self.assertEqual(
+            before[Path(cfg.paths.gateway_portal)], after[Path(cfg.paths.gateway_portal)]
+        )
+        public = after[Path(cfg.paths.gateway_public)].decode()
+        self.assertIn("/ops-public-api/brook/status", public)
+        self.assertNotIn("/spruce/", public)
+        self.assertNotIn("/ocean/", public)
+        pools = peer_policy.active_directory(new)
+        stacks, _, _ = server.pool_routes(pools)
+        with (
+            patch.object(peer_policy, "POOLS", pools),
+            patch.object(server, "CLIPROXY_STACKS", stacks),
+        ):
+            self.assertEqual(stacks[0]["name"], "North")
+            self.assertEqual(stacks[0]["unit"], "spruce")
+            self.assertIsNone(server.stack_by_id("North"))
+            self.assertIsNone(peer_policy.canonical_pool("brook"))
+            self.assertTrue(
+                peer_policy.can_admin(
+                    {"globalAdmin": False, "poolRoles": {"spruce": "admin"}, "enabled": True},
+                    "spruce",
+                )
+            )
+            self.assertEqual(stacks[0]["apiExternalUrl"], "https://api.example.com/api/brook/v1")
+            self.assertEqual(
+                [p["publicSlug"] for p in server.public_pool_directory()["pools"]], ["brook"]
+            )
+            shown = server.public_stack_status(dict(id="8317"))
+            self.assertEqual(shown["publicSlug"], "brook")
+            for missing in ("spruce", "ocean"):
+                with self.assertRaises(ValueError):
+                    server.build_public_status_payload(missing)
+            with (
+                patch.object(server, "get_status_collection", return_value={"generatedAt": 123}),
+                patch.object(server, "get_pool_usage", return_value={}),
+            ):
+                self.assertEqual(
+                    server.build_public_status_payload("brook")["stacks"][0]["id"], "brook"
+                )
+        again, _ = reg.plan_change(new, "edit", "spruce", "", display="North", code="bay")
+        for wrong in ("brook", "bay", "spruce", "admin", "x", "a/b", "https://example.com"):
+            with self.assertRaises(ValueError):
+                reg.plan_change(again, "edit", "ocean", "", display="South", code=wrong)
+            with self.assertRaises(ValueError):
+                reg.plan_change(again, "create", wrong)
+        for wrong in (
+            "North",
+            "spruce",
+            "8317",
+            "<tag>",
+            "contact@example.com",
+            "\\n",
+            "x" * 41,
+            None,
+        ):
+            with self.assertRaises(ValueError):
+                reg.plan_change(again, "edit", "ocean", "", display=wrong, code="lake")
+        off, _ = reg.plan_change(again, "disable", "spruce")
+        renamed, _ = reg.plan_change(off, "edit", "spruce", "", display="SPRUCE", code="spruce")
+        self.assertEqual(gateway.files(off), gateway.files(renamed))
+        on, _ = reg.plan_change(renamed, "enable", "spruce")
+        self.assertEqual(gateway.files(on), before)
+        self.assertEqual(on["pools"][0]["retiredCodes"], ["brook", "bay"])
+
+    @unittest.skipUnless(__import__("os").name == "posix", "Linux lifecycle")
+    def test_pool_edit_validates_owner_and_rolls_back_gateway_without_service_action(self):
+        from cpa_deck.managed import lifecycle as life, pool_registry as reg
+        from unittest.mock import Mock
+
+        data = reg.load_registry()
+        with TemporaryDirectory() as root:
+            original = Path(root) / "registry"
+            edge = Path(root) / "gateway"
+            original.write_bytes(life.encode(data))
+            edge.write_bytes(b"spruce")
+            request = dict(
+                slug="spruce",
+                phase="apply",
+                action="edit",
+                code="brook",
+                displayName="North",
+                actor="owner",
+                version=reg.registry_version(data),
+                summary="",
+            )
+
+            def generate(registry):
+                return {edge: registry["pools"][0].get("code", "spruce").encode()}
+
+            with (
+                patch.object(reg, "REGISTRY_PATH", original),
+                patch.object(
+                    reg,
+                    "load_registry",
+                    side_effect=lambda: reg.validate_registry(json.loads(original.read_bytes())),
+                ),
+                patch.object(life, "gateway", side_effect=generate),
+                patch.object(life, "idle"),
+                patch.object(life, "command") as cmd,
+                patch.object(life, "reload_ops") as reload,
+                patch.object(life, "service", Mock()) as service,
+                patch("cpa_deck.managed.maintenance.allowed", return_value=False) as granted,
+            ):
+                with self.assertRaises(life.Conflict):
+                    life.change(request)
+                cmd.assert_not_called()
+                granted.return_value = True
+                cmd.side_effect = [None, OSError("reload"), None, None]
+                with self.assertRaises(OSError):
+                    life.change(request)
+                self.assertEqual(reg.load_registry(), data)
+                self.assertEqual(edge.read_bytes(), b"spruce")
+                self.assertEqual(reload.call_args.args[0], data)
+                cmd.side_effect = None
+                life.change(request)
+                self.assertEqual(edge.read_bytes(), b"brook")
+                self.assertEqual(service.mock_calls, [])
+                with self.assertRaises(life.Conflict):
+                    life.change(request)
+
     def test_registry_and_rendering(self):
         from cpa_deck.managed import gateway, pool_registry as reg
 
@@ -518,6 +662,129 @@ class AccessTests(unittest.TestCase):
             payload = response.read().split(b"\r\n\r\n", 1)[1]
             self.assertFalse(json.loads(payload)["ok"])
             body.assert_not_called()
+
+    def test_edit_preview_binds_actor_code_and_registry_version(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        path = "/ops-api/pools"
+        owner = self.headers("owner")
+        features = replace(cfg.features, lifecycle=True)
+        config = replace(cfg, features=features)
+        request = dict(
+            action="edit",
+            slug="spruce",
+            summary="Notes",
+            displayName="North",
+            code="brook",
+            phase="preview",
+            version=server.pool_registry.registry_version(server.peer_policy.REGISTRY),
+        )
+        self.assertGreaterEqual(self.request(path, owner, "POST", request)[0], 400)
+
+        def command(*args, **kwargs):
+            data = json.loads(kwargs["input"])
+            self.assertEqual(data["actor"], self.accounts["owner@example.com"]["memberId"])
+            self.assertNotIn("ticket", data)
+            result = dict(
+                ok=True,
+                message="Review",
+                job=dict(
+                    status="queued", action="edit", id="sample", slug="spruce", message="Queued"
+                ),
+            )
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result))
+
+        with (
+            patch.object(server, "F", features),
+            patch.object(server, "CONFIG", config),
+            patch.object(settings, "_active", config),
+            patch.object(server.subprocess, "run", side_effect=command) as call,
+            patch.object(server, "emit_event"),
+        ):
+            for name in ("single", "multi", "viewer"):
+                self.assertGreaterEqual(
+                    self.request(path, self.headers(name), "POST", request)[0], 400
+                )
+            self.assertEqual(
+                self.request(path, owner, "POST", dict(request, baseUrl="https://example.com"))[0],
+                400,
+            )
+            call.assert_not_called()
+            code, preview = self.request(path, owner, "POST", request)
+            self.assertEqual(code, 200, preview)
+            self.assertEqual(preview["retire"], "spruce")
+            self.assertEqual(preview["pool"]["baseUrl"], "https://api.example.com/api/brook/v1")
+            apply = {
+                **request,
+                "phase": "apply",
+                **{k: preview[k] for k in ("retire", "expires", "ticket")},
+            }
+            for delta in (
+                dict(retire=""),
+                dict(expires=0),
+                dict(ticket="x"),
+                dict(code="lake"),
+                dict(summary="other"),
+                dict(version="1" * 64),
+            ):
+                self.assertEqual(self.request(path, owner, "POST", apply | delta)[0], 409)
+            self.assertEqual(server.pool_management_change(apply, "other-admin")[0], 409)
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(self.request(path, owner, "POST", apply)[0], 202)
+            self.assertEqual(call.call_count, 2)
+
+    def test_codex_connect_stays_with_one_actor_and_one_writable_pool(self):
+        from dataclasses import replace
+        from tests.test_codex_login import offer, CALLBACK
+        from unittest.mock import Mock
+
+        path = "/ops-pool-api/spruce/codex/connect"
+        pool = self.headers("single")
+        owner = self.headers("owner")
+        start = dict(phase="start", pool="8317")
+        self.assertGreaterEqual(self.request(path, pool, "POST", start)[0], 400)
+        features = replace(cfg.features, native=True, native_write=True, keys=True, billing=True)
+        config = replace(cfg, features=features)
+        call = Mock(return_value=offer())
+        with (
+            patch.object(server, "F", features),
+            patch.object(server, "CONFIG", config),
+            patch.object(settings, "_active", config),
+            patch.object(server, "CODEX_LOGINS", server.codex_login.Logins()),
+            patch.object(server, "pool_cpa_call", return_value=call) as bind,
+        ):
+            for url, actor, payload in (
+                (path.replace("spruce", "ocean"), pool, dict(start, pool="8402")),
+                (path, pool, dict(start, pool="8402")),
+                (path + "?provider=codex", pool, start),
+                (path.replace("/ops-pool-api/spruce", "/ops-api"), owner, start),
+                (path, {**pool, "Origin": "https://other.example.com"}, start),
+            ):
+                self.assertGreaterEqual(self.request(url, actor, "POST", payload)[0], 400)
+            call.assert_not_called()
+            code, data = self.request(path, pool, "POST", start)
+            self.assertEqual(code, 200, data)
+            self.assertEqual(data["loginUrl"], offer()["url"])
+            self.assertEqual(bind.call_args.args[0]["slug"], "spruce")
+            submit = dict(start, phase="callback", session=data["loginSession"], redirect=CALLBACK)
+            self.assertEqual(self.request(path, owner, "POST", submit)[0], 409)
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(self.request(path, pool, "POST", submit)[1]["loginStatus"], "pending")
+            call.return_value = dict(status="ok", saved=True, adopted=True, auth_id="internal")
+            result = self.request(
+                path, pool, "POST", dict(start, phase="status", session=data["loginSession"])
+            )
+            self.assertEqual(result[1]["loginStatus"], "connected")
+            self.assertNotIn("internal", json.dumps(result))
+            call.return_value = offer()
+            self.assertEqual(
+                self.request(
+                    path.replace("spruce", "ocean"), owner, "POST", dict(start, pool="8402")
+                )[0],
+                200,
+            )
+            self.assertEqual(bind.call_args.args[0]["slug"], "ocean")
 
     def test_maintenance_and_account_reset_are_separate_grants(self):
         from dataclasses import replace
@@ -1299,6 +1566,82 @@ class ManagementContractTests(unittest.TestCase):
                 api.reset_mock()
                 self.assertFalse(prices.unpriced_guard(8317, "example", api))
                 api.assert_called_once_with(8317, "GET", self.inventory, "example")
+
+    def test_reference_task_honors_last_second_denial_and_only_reads_rates(self):
+        from datetime import datetime, timezone, timedelta
+        from cpa_deck.managed import prices, maintenance as m
+
+        names = (("spruce", 8301), ("ocean", 8302), ("ash", 8303))
+        calls = []
+        checked = []
+        secret = "sample-control"
+        fixed = (datetime.now(timezone.utc) + timedelta(seconds=3)).isoformat()
+        meta = dict(
+            source_url=prices.SOURCE_URL or "https://example.com/price",
+            version=1,
+            model_count=500,
+            usable=True,
+            refreshing=False,
+            consecutive_failures=0,
+            content_hash="d" * 64,
+            fetched_at=fixed,
+            last_attempt_at=fixed,
+        )
+        custom = dict(
+            source="custom", model_id="glm-sample", currency="USD", input_per_1m=2, output_per_1m=4
+        )
+        protected = True
+
+        def serve(port, method, route, key):
+            calls.append((port, method, route))
+            if route == self.inventory:
+                return dict(plugins_enabled=True, plugins=[self.entry])
+            if route == self.config:
+                return dict(allow_unpriced_models=not protected)
+            if route == self.clients:
+                return ["sample-caller"]
+            if route == "/v1/models":
+                return dict(data=[dict(id="glm-sample")])
+            if route.startswith(prices.PRICES + "?"):
+                return [custom]
+            if route == prices.BASE + "/status":
+                checked.append(port)
+                return dict(metadata=meta)
+            if route == prices.BASE + "/refresh" and method == "POST":
+                return dict(metadata=meta, changed=False)
+            raise AssertionError(route)
+
+        with (
+            patch.object(prices, "credential", return_value=secret),
+            patch.object(prices, "SOURCE_URL", meta["source_url"]),
+            patch.object(prices, "price_request", side_effect=serve),
+            patch.object(prices, "request", side_effect=serve),
+            patch.object(prices, "POOLS", names),
+        ):
+            for allowed in (0, 1):
+                for reason in ("window", "forbidden", "changed"):
+                    calls.clear()
+                    checked.clear()
+                    saved = []
+
+                    def authorize():
+                        if len(checked) == allowed * 2 + 1:
+                            raise m.Rejected(reason)
+
+                    with self.assertRaisesRegex(m.Rejected, reason):
+                        prices.reference_only(authorize, saved.append)
+                    self.assertEqual(len(saved), allowed)
+                    self.assertTrue(all(row["status"] == "passed" for row in saved))
+                    self.assertEqual(sum(method == "POST" for _, method, _ in calls), allowed)
+                    self.assertNotIn(8303, [p for p, _, _ in calls])
+            calls.clear()
+            result = prices.reference_only(lambda: None)
+            self.assertEqual((result["status"], result["customPriceWrites"]), ("passed", 0))
+            self.assertEqual([method for _, method, _ in calls if method != "GET"], ["POST"] * 3)
+            protected = False
+            calls.clear()
+            self.assertEqual(prices.reference_only(lambda: None)["status"], "incomplete")
+            self.assertFalse([m for _, m, _ in calls if m != "GET"])
 
     def test_price_refresh_uses_a_caller_for_models_and_management_for_policy(self):
         from cpa_deck.managed import prices

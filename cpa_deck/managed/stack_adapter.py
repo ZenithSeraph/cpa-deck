@@ -348,6 +348,7 @@ class Target:
             revision=checksum([self.mapping, self.catalog, self.meta, self.version, actions]),
             **({"candidateDigest": checksum(self.offer)} if self.offer and offer else {}),
             automatic=self.switchable,
+            timeGuard=True,
             snapshots=True,
             point=self.rollback or self.meta.get("latest", ""),
             pointVersion=point.get("version", ""),
@@ -511,6 +512,7 @@ class Target:
             estimate += int(
                 self.service._run("docker", "image", "inspect", "--format", "{{.Size}}", current)
             )
+        check_time(request)
         pid = self.store.capture(
             self.key,
             self.version,
@@ -526,6 +528,7 @@ class Target:
             return
         obj = self.store.inspect(self.key, pid)
         ensure(obj["objects"] == self.state(), "changed")
+        check_time(request)
         self.store.begin(self.key, pid, source)
         self.change(self.version, target, source)
         try:
@@ -540,6 +543,12 @@ class Target:
             self.store.finish(self.key, pid)
             raise
         self.store.finish(self.key, pid, self.ids[target])
+
+
+def check_time(request):
+    if "switchBy" in request:
+        ensure(request["action"] == "upgrade" and type(request["switchBy"]) is int, "invalid")
+        ensure(time.time() < request["switchBy"], "window")
 
 
 def dispatch(cfg, request, catalog, store, service, pools):
@@ -582,11 +591,12 @@ def dispatch(cfg, request, catalog, store, service, pools):
         return dict(schema=1, items=items)
     ensure(
         request["op"] == "run"
-        and set(request)
+        and set(request) - {"switchBy"}
         == {"schema", "op", "pools", "component", "scope", "action", "expected", "point", "id"}
         and re.fullmatch("[a-f0-9]{32}", request["id"])
     )
     with store.writer():
+        check_time(request)
         name, scope = request["component"], request["scope"]
         target = get((name, scope))
         if target.online and request["action"] in ("check", "upgrade"):

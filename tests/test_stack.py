@@ -267,6 +267,43 @@ class SyntheticStack(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("SELECT sum(amount) FROM usage").fetchone(), (8,))
 
+    def test_switch_window_is_checked_after_preparing_recovery(self):
+        self.catalog["cpa"]["candidate"] = "1.1"
+        row = self.target()
+        self.assertIs(row["timeGuard"], True)
+        limit = int(a.time.time()) + 100
+        req = dict(
+            self.payload,
+            op="run",
+            component="cpa",
+            scope="all",
+            action="upgrade",
+            expected=row["revision"],
+            point="",
+            id="d" * 32,
+            switchBy=limit,
+        )
+        original = a.check_time
+        seen = []
+
+        def check(request):
+            seen.append(request)
+            with patch.object(a.time, "time", return_value=limit if len(seen) >= 3 else limit - 1):
+                original(request)
+
+        with (
+            patch.object(a, "check_time", side_effect=check),
+            patch.object(a.Store, "begin") as begin,
+        ):
+            with self.assertRaisesRegex(Rejected, "window"):
+                self.request(req)
+            begin.assert_not_called()
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(self.target()["current"], "1.0")
+        for bad in (dict(switchBy=True), dict(action="backup"), dict(extra=True)):
+            with self.assertRaises(Rejected):
+                self.request({**req, **bad})
+
     def test_cpa_activation_fails_then_recovers_without_database_restore(self):
         self.catalog["cpa"]["candidate"] = "1.1"
         self.service.verify_pool.side_effect = [None, RuntimeError("simulation"), None]
@@ -548,6 +585,141 @@ class FirstInstall(unittest.TestCase):
             first.verify_existing(8317, "synthetic")
         exchange.assert_called_once()
         self.assertEqual(exchange.call_args.args[:2], (8317, first.KEYS))
+
+    def test_existing_connection_choices_generate_only_the_selected_readers(self):
+        import tomllib
+
+        cfg = settings.parse(config_text().encode(), "example")
+        active = {
+            "plugins_enabled": True,
+            "plugins": [
+                dict(id="cpa-key-billing", registered=True, enabled=True, effective_enabled=True)
+            ],
+        }
+        for options in (set(), {"billing"}, {"keeper"}, {"billing", "keeper"}):
+            app = NS(
+                plan=("existing", "spruce", "", False),
+                deck_mode="off",
+                options=set(),
+                owner="owner@example.com",
+                cfg=cfg,
+                connections=frozenset(options),
+                bundle=(Path("example"), Path("wheel"), Path("house")),
+            )
+            with (
+                self.subTest(options=options),
+                patch.object(first, "check_empty"),
+                patch.object(first, "terminal_account", return_value=(8317, "synthetic")),
+                patch.object(first, "exchange", side_effect=[([], {}), (active, {})]) as request,
+                patch.object(
+                    first, "terminal_database", side_effect=lambda k: "/srv/data/" + k + ".db"
+                ) as db,
+                patch("builtins.input", return_value="8318"),
+                patch.object(first, "getpass", return_value="example password") as secret,
+                patch.object(first, "command") as command,
+                patch.object(first, "attach") as attach,
+                patch.object(first.seed, "install") as install,
+            ):
+                first.install(app, lambda: True, Mock())
+                install.assert_not_called()
+                command.assert_called_once()
+                calls = [req.args[1] for req in request.call_args_list]
+                self.assertEqual(
+                    calls, [first.KEYS] + ([first.PLUGINS] if "billing" in options else [])
+                )
+                attach.assert_called_once()
+                links = attach.call_args.args[-1]
+                text = first.standalone(cfg.site, "spruce", 8317, True, links)
+                self.assertNotIn("example password", text + repr(links))
+                row = tomllib.loads(text)["pools"][0]
+                self.assertEqual(row["billing"], "billing" in options)
+                self.assertEqual("ledger" in row, "billing" in options)
+                self.assertEqual("keeper_db" in row, "keeper" in options)
+                self.assertEqual("keeper_port" in row, "keeper" in options)
+                self.assertEqual("keeper_file" in row, "keeper" in options)
+                self.assertFalse(row["billing_write"] or row["keys_write"])
+                self.assertEqual(secret.call_count, 2 if "keeper" in options else 0)
+                self.assertEqual(db.call_count, len(options))
+
+    def test_skips_do_not_enable_missing_sources_or_store_credentials(self):
+        with (
+            patch.object(first, "exchange", return_value=({"plugins_enabled": False}, {})),
+            patch("builtins.input", return_value="SKIP"),
+        ):
+            self.assertEqual(
+                first.terminal_addons({"billing", "keeper"}, 8317, "synthetic"), first.Connections()
+            )
+        with (
+            patch.object(first, "exchange", return_value=({}, {})),
+            patch("builtins.input", return_value=""),
+            self.assertRaises(ValueError),
+        ):
+            first.terminal_addons({"billing"}, 8317, "synthetic")
+        with (
+            patch("builtins.input", return_value="8318"),
+            patch.object(first, "getpass", side_effect=["one", "two"]),
+            self.assertRaises(ValueError),
+        ):
+            first.terminal_addons({"keeper"}, 8317, "synthetic")
+        with patch("builtins.input", return_value="8317"), self.assertRaises(ValueError):
+            first.terminal_addons({"keeper"}, 8317, "synthetic")
+        with patch.object(first, "terminal_database", return_value=""):
+            links = first.terminal_connections(
+                first.Connections(True, keeper_port=8318, keeper_password="x")
+            )
+            self.assertEqual(links, first.Connections(billing=True))
+        with (
+            patch.object(first, "terminal_database", return_value="/srv/data/both"),
+            self.assertRaises(ValueError),
+        ):
+            first.terminal_connections(
+                first.Connections(True, keeper_port=8318, keeper_password="x")
+            )
+
+    def test_schema_checks_only_open_existing_tables_read_only(self):
+        from cpa_deck.ledger import REQUIRED_COLUMNS
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        db = root / "ledger #1.db"
+        with self.assertRaises((OSError, ValueError)):
+            first.check_database("ledger", str(db))
+        self.assertFalse(db.exists())
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("CREATE TABLE request_events (" + ",".join(sorted(REQUIRED_COLUMNS)) + ")")
+            con.execute("CREATE VIEW usage_identities AS SELECT 1 AS identity")
+            con.commit()
+        before = db.read_bytes()
+        first.check_database("ledger", str(db))
+        with self.assertRaises(ValueError):
+            first.check_database("keeper", str(db))
+        self.assertEqual(before, db.read_bytes())
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("DROP VIEW usage_identities")
+            con.execute(
+                "CREATE TABLE usage_identities(identity, type, auth_type_name, disabled, is_deleted)"
+            )
+            con.execute("DROP TABLE request_events")
+            con.execute("CREATE TABLE request_events(at)")
+            con.commit()
+        first.check_database("keeper", str(db))
+        with self.assertRaises(ValueError):
+            first.check_database("ledger", str(db))
+
+    def test_unreadable_database_can_be_skipped_without_privilege_fallback(self):
+        db = str(Path.cwd() / "test-only.db")
+        with (
+            patch.object(first, "command", side_effect=ValueError) as command,
+            patch("builtins.input", side_effect=["relative", db, "SKIP"]),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(first.terminal_database("keeper"), "")
+        if db.startswith(("/home/", "/root/", "/tmp/", "/var/tmp/", "/run/user/", "/dev/")):
+            command.assert_not_called()
+        else:
+            command.assert_called_once()
+            self.assertEqual(command.call_args.args[:4], ("runuser", "-u", "cpa-deck", "--"))
+            self.assertNotIn(db, command.call_args.args)
+            self.assertEqual(command.call_args.kwargs["data"], db.encode())
 
     def test_existing_reuses_one_port_only(self):
         cfg = settings.parse(config_text().encode(), "example")

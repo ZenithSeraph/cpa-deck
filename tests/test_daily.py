@@ -137,6 +137,110 @@ class DailyTests(unittest.TestCase):
     def enable(self, target, action="enable_daily"):
         self.assertTrue(self.api(self.draft(target, action))["changed"])
 
+    def with_window(self):
+        self.cfg.site = NS(
+            timezone="Etc/UTC",
+            maintenance_window="02:00-04:00",
+            maintenance_times={"keeper": "02:30:00"},
+        )
+        self.t.return_value = 21000 * 86400 + 9000
+        self.offer = "1.1"
+        for row in self.rows.values():
+            row["timeGuard"] = True
+
+    def test_expired_window_never_tries_a_switch_or_reclaims_that_day(self):
+        self.with_window()
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        self.t.return_value = 21000 * 86400 + 4 * 3600
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertFalse(self.actions)
+        row = d.rules(self.cfg)[self.keeper]
+        self.assertEqual((row["status"], row["reason"]), ("skipped", "window"))
+        self.assertTrue(row["updates"] and row["backups"])
+        self.t.return_value -= 3600
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertFalse(self.actions)
+
+    def test_window_includes_remaining_pools_and_pauses_partial_wave(self):
+        self.with_window()
+        self.enable(self.keeper)
+        observed = []
+
+        def bound(cfg, request):
+            if request.get("action") == "upgrade":
+                observed.append(request.pop("switchBy"))
+            return self.exchange(cfg, request)
+
+        m.exchange.side_effect = bound
+
+        def slow(key, action):
+            if action == "upgrade":
+                self.t.return_value = 21000 * 86400 + 3 * 3600 + 55 * 60
+
+        self.after_action = slow
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertEqual(observed, [21000 * 86400 + 4 * 3600 - 1200])
+        self.assertEqual(self.rows[self.keeper]["current"], "1.1")
+        self.assertEqual(self.rows[self.second]["current"], "1.0")
+        rules = d.rules(self.cfg)
+        self.assertFalse(rules[self.keeper]["updates"])
+        self.assertEqual(rules[self.keeper]["status"], "updated")
+        self.assertEqual(rules[self.second]["reason"], "window")
+        group = next(r for r in self.api()["items"] if r["component"] == "keeper")
+        self.assertEqual(group["daily"]["status"], "skipped")
+        self.assertEqual(
+            group["members"][0]["outcome"],
+            dict(check="succeeded", upgrade="succeeded", backup="protected"),
+        )
+        self.assertEqual(group["members"][1]["outcome"], dict(check="succeeded", upgrade="skipped"))
+
+    def test_adapter_timeout_refusal_is_pre_switch(self):
+        self.with_window()
+        self.enable(self.keeper)
+
+        def late(cfg, request):
+            if request.get("action") == "upgrade":
+                self.assertIn("switchBy", request)
+                return {"ok": False, "reason": "window"}
+            return self.exchange(cfg, request)
+
+        m.exchange.side_effect = late
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertTrue(d.rules(self.cfg)[self.keeper]["updates"])
+        self.assertEqual(m.last(self.cfg)["status"], "skipped")
+
+    def test_legacy_adapter_may_still_backup_but_cannot_switch_in_a_window(self):
+        self.with_window()
+        self.enable(self.keeper)
+        self.rows[self.keeper].pop("timeGuard")
+        self.enable(self.keeper, "enable_backup")
+        self.assertEqual(d.run(self.cfg), 1)
+        self.assertNotIn((*self.keeper, "upgrade"), self.actions)
+        self.assertIn((*self.second, "backup"), self.actions)
+        self.assertEqual(d.rules(self.cfg)[self.second]["reason"], "window_unsupported")
+        self.enable(self.keeper, "disable_daily")
+        with self.assertRaisesRegex(m.Rejected, "window_unsupported"):
+            self.draft(self.keeper)
+
+    def test_clock_change_checks_every_update_grant_even_before_a_candidate_exists(self):
+        self.enable(self.keeper)
+        desired = {"window": "02:00-04:00"}
+        for supported in ((), (self.keeper,)):
+            for key in supported:
+                self.rows[key]["timeGuard"] = True
+            with self.assertRaisesRegex(m.Rejected, "window_unsupported"):
+                d.window.verify_change(self.cfg, {}, desired)
+        self.rows[self.second]["timeGuard"] = True
+        d.window.verify_change(self.cfg, {}, desired)
+        self.rows[self.second].pop("timeGuard")
+        d.window.verify_change(self.cfg, desired, desired)
+        d.window.verify_change(self.cfg, desired, {"window": ""})
+        self.enable(self.keeper, "disable_daily")
+        self.enable(self.keeper, "enable_backup")
+        d.window.verify_change(self.cfg, {}, desired)
+        self.assertFalse(self.actions)
+
     def test_global_only_replay_and_expiry(self):
         plan = self.draft(self.cpa)
         for trial, actor, ok in (
@@ -201,7 +305,41 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.actions, [(*self.cpa, "check"), (*self.cpa, "backup")])
         daily = self.api()["items"][0]["daily"]
         self.assertTrue(daily["backupSucceeded"])
+        self.assertEqual(
+            daily["outcome"], dict(check="failed", upgrade="skipped", backup="succeeded")
+        )
         self.assertEqual(daily["status"], "failed")
+
+    def test_daily_backup_gap_and_recovery_have_distinct_receipts(self):
+        self.with_window()
+        self.cfg.site.maintenance_times["cpa"] = "02:00:00"
+        self.enable(self.cpa, "enable_backup")
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertFalse(self.api()["items"][0]["daily"]["backupStale"])
+        self.t.return_value += 28 * 3600
+        self.assertEqual(d.run(self.cfg), 0)
+        gap = self.api()["items"][0]["daily"]
+        self.assertTrue(gap["backupStale"])
+        self.assertEqual(gap["outcome"], {"backup": "skipped"})
+        self.t.return_value += 20 * 3600
+        self.assertEqual(d.run(self.cfg), 0)
+        restored = self.api()["items"][0]["daily"]
+        self.assertFalse(restored["backupStale"])
+        self.assertEqual(restored["outcome"], {"backup": "succeeded"})
+
+    def test_backup_gap_survives_access_policy_changes_and_legacy_rules(self):
+        self.enable(self.cpa, "enable_backup")
+        old = d.rules(self.cfg)[self.cpa]
+        start = old.pop("backupsSince")
+        d.save(self.cfg, self.cpa, old)
+        self.t.return_value += 28 * 3600
+        self.enable(self.cpa)
+        self.enable(self.cpa, "disable_daily")
+        self.assertEqual(d.rules(self.cfg)[self.cpa]["backupsSince"], start)
+        self.assertTrue(self.api()["items"][0]["daily"]["backupStale"])
+        self.enable(self.cpa, "disable_backup")
+        self.enable(self.cpa, "enable_backup")
+        self.assertFalse(self.api()["items"][0]["daily"]["backupStale"])
 
     def test_billing_is_backup_only(self):
         with self.assertRaises(m.Rejected):
@@ -315,6 +453,17 @@ class DailyTests(unittest.TestCase):
                 for c, s in (self.cpa, self.keeper, self.bill)
             ],
         )
+
+    def test_backup_gap_survives_owner_policy_changes(self):
+        request = self.owner_request()
+        start = self.t.return_value
+        for updates in (False, True, False):
+            request["targets"][0]["updates"] = updates
+            preview = policy.manage(self.cfg, "preview", request)
+            policy.manage(self.cfg, "apply", dict(request, ticket=preview["ticket"]))
+            self.t.return_value += 28 * 3600 if self.t.return_value == start else 1
+            self.assertEqual(d.rules(self.cfg)[self.cpa]["backupsSince"], start)
+            self.assertTrue(self.api()["items"][0]["daily"]["backupStale"])
 
     def test_local_preview_apply_atomic_and_once(self):
         request = self.owner_request()

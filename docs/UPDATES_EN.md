@@ -27,6 +27,8 @@ Standalone installations can update Deck. Managing CPA, Keeper or Billing requir
 
 ## Change a schedule
 
+See [Schedules and maintenance windows](SCHEDULES_EN.md) for time budgets, reference prices, old timers and recovery after an interrupted edit.
+
 At the top of the page, choose **Edit schedule**. Pick an IANA time zone and local times. Preview the changes before saving. New times use five-minute steps. Existing seconds remain exact until you change that entry. Changing the zone affects every bound timer. Review actual next runs, especially near daylight saving transitions.
 
 - Start with local off-peak slots about half an hour apart, with Deck last. Adjust the gaps to allow for downloads and snapshots on the actual host. Heavy work shares maintenance locks. Only acquisition of a busy lock is retried, with bounded delays.

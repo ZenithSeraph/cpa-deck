@@ -155,7 +155,9 @@ class Examples:
         from .managed.settings import DEFAULT_MAINTENANCE_TIMES
         from .update_setup import DEFAULT_TIME
 
-        times = {**DEFAULT_MAINTENANCE_TIMES, "deck": DEFAULT_TIME + ":00"}
+        from .maintenance_window import reserve
+
+        times = {**DEFAULT_MAINTENANCE_TIMES, "prices": "04:50:00", "deck": DEFAULT_TIME + ":00"}
         pools = [p.id for p in self.pools]
         items = []
         tomorrow = now // 86400 * 86400
@@ -195,8 +197,39 @@ class Examples:
                         ]
                     )
             items.append(row)
+        price_at = tomorrow + 4 * 3600 + 50 * 60
+        next_at["prices"] = price_at if price_at > now else price_at + 86400
+        valid_at = next_at["prices"] - 86400
+        items.append(
+            dict(
+                component="prices",
+                scope="all",
+                actions=["refresh", "disable_prices"],
+                automatic=True,
+                bound=True,
+                at=times["prices"],
+                timezone="Etc/UTC",
+                nextAt=next_at["prices"],
+                last=dict(status="succeeded", updated=valid_at),
+                pools=[
+                    dict(
+                        scope=s,
+                        ok=True,
+                        checkedAt=valid_at,
+                        refreshedAt=valid_at,
+                        covered=17 if i == 0 else 18,
+                        available=18,
+                        pending=int(i == 0),
+                    )
+                    for i, s in enumerate(pools)
+                ],
+            )
+        )
         schedule = dict(
             timezone="Etc/UTC",
+            deckActive=True,
+            window="",
+            reserve={k: reserve(None, k, len(pools)) for k in times},
             times=times,
             nextAt=next_at,
             suggested={k: v[:5] for k, v in times.items()},

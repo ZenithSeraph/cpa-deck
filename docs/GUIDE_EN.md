@@ -8,7 +8,7 @@ Use this flow on a Linux host **without Deck**. The browser handles the two inst
 
 | Choice | What gets installed | What stays under your control |
 | --- | --- | --- |
-| Existing CPA | Unprivileged Deck, one read-only pool and an owner | Local CPA v8, keys, accounts, services, plugins and gateways stay in place. No plugins required |
+| Existing CPA | Unprivileged Deck, one pool with read-only defaults and an owner | Keeps local CPA v8, keys, accounts, services and gateway. Add-ons are optional. |
 | New host | Managed Deck, CPA, CPAMC, Billing, Keeper, a local relay and a dedicated portal | Opt in to management writes and the daily trigger. Provide your own domains, TLS and upstream accounts |
 
 ## 1. Establish a trusted entry
@@ -24,8 +24,8 @@ Place the source tarball, wheel and `SHA256SUMS` from one release together. Veri
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.1.tar.gz &&
-cd cpa-deck-0.6.1 &&
+tar -xzf cpa-deck-0.6.2.tar.gz &&
+cd cpa-deck-0.6.2 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -50,12 +50,14 @@ The launcher downloads pinned dependencies and verifies the wheel in a temporary
 
 Both paths offer **Deck updates**, off by default. Select **Manual only** for future updates from the console, **Check daily and ask before installing** for notifications in the console, or **Check and install daily** for automatic switching. Choose a local time in five-minute steps. See [updater setup](UPDATES_EN.md).
 
-- Choose **Connect an existing CPA** and name your pool, for example `spruce`. This name is local to Deck.
-- Review read-only access. After confirmation enter the local port and type the verified management key twice at the hidden terminal prompt. Client keys, hashes and Access tokens do not work here. The browser receives no secret and cannot choose an arbitrary upstream host.
-- The installer reads the loopback CPA v8 key listing once. It stops on failure. Success stages standalone Deck, writes a protected credential file, initializes the administrator and starts, verifies and enables Deck. An older, short credential is accepted only for the corresponding pool in compatibility mode. The upstream key stays untouched.
-- Switch the Tunnel to `http://127.0.0.1:8740`. Inspect native keys first. Enable `keys_write` or `banked_reset` per pool for key management or individual Codex resets. Neither requires additional components. This connection does not take over upgrades, backups or automatic account suspension.
+1. Choose **Connect an existing CPA** and give this local instance an ID such as `spruce`. CPA is required. Both **Key Billing** and **Usage Keeper** start selected. Uncheck either or both if absent. This path never installs add-ons into an existing service.
+2. Optionally allow adding Codex accounts. Off by default, this grants global and assigned administrators native sign-in for this pool. It does not grant key writes, resets or host access.
+3. Confirm and return to the original terminal for the local CPA port and the verified management secret. Enter the secret twice at the hidden prompts. Never use a client key, hash or Access token. Deck reads the CPA v8 key list once and stops on authentication failure.
+4. Selecting Billing checks the active CPA plugin. Type `SKIP` if inactive. For Keeper enter its local port and login password or type `SKIP` at the port prompt. Check existing secrets first. They stay out of the browser and are never changed upstream.
+5. After staging, enter absolute paths to the requested SQLite files. Deck verifies read access and schema as its service user. Correct the path or permissions without exposing whole data directories. Enter `SKIP` for the ledger to keep Billing limits only. Skipping Keeper's database omits Keeper.
+6. Review the connected features and point the Tunnel at `http://127.0.0.1:8740`. Key management and per-account Banked Reset require separate `keys_write` and `banked_reset` grants. Standalone does not take over host maintenance, backups or automatic account protection.
 
-**Recommended add-ons are optional.** Read-only setup does not probe plugins, ask for additional passwords or change existing services. Connect any existing add-ons explicitly in the [Deck pool settings](CONFIGURATION_EN.md).
+**Connect more later.** See [pool configuration](CONFIGURATION_EN.md) to add these features while retaining your services, grants and client keys.
 
 | Feature | Connection |
 | --- | --- |
@@ -65,17 +67,20 @@ Both paths offer **Deck updates**, off by default. Select **Manual only** for fu
 
 ## 2B. New host
 
-- Select **Start on a new host**. Enter a pool ID and planned API hostname distinct from the admin domain. Select a site time zone and review pinned versions, local ports and permissions. Start with read-only access. Use the connection path above if CPA already exists.
-- **Access**. Member, key and budget changes enable Billing synchronization. Select native management writes separately to change accounts in native panels. Admin access and host status are separate global administrator options.
+- Select **Start on a new host**. Enter a pool ID and separate API hostname. Review the timezone, versions and ports. The installer sets up the complete stack and generates independent random CPA and Keeper management secrets for each pool. Use the native links in Deck with Access and pool permissions.
+- **Access**. To add your first Codex account and issue keys in Deck, enable member and key writes plus native management writes. Writes also allow budgets and Billing sync. Administrator assignments and host status are separate global-only options.
 - **Quotas**. Automatic refresh gets quota data from Keeper. Quota protection requires refresh and pauses exhausted accounts until recovery is confirmed. Banked Reset lets pool administrators confirm spending a reset credit for one account. Setup consumes no resets and sends no paid model requests.
-- **Maintenance**. Global administrators can select daily backups and automatic upgrades separately for CPA, Keeper and Billing. Suggested local times are half an hour apart and editable. With upgrades alone, a day without an update produces no new backup. Each component action covers every active pool.
+- **Maintenance**. Global administrators can choose backups, automatic upgrades and local times per component. Upgrades alone create no new recovery point without a candidate. Daily Billing reference prices are optional and independent. See [Schedules and maintenance windows](SCHEDULES_EN.md).
 - Review your selections on the confirmation screen or go back to edit them. Every optional control starts off. Only confirmed policies are enrolled before timers are started.
 - The installer checks the bridge and destination, stages managed Deck, initializes the owner and proxy proofs, verifies pinned upstream programs and image, creates services, checks CPA, Keeper and the ledger, then installs the portal. A dedicated loopback Nginx instance leaves existing gateways alone. Public API access remains private until configured.
 - On completion switch the Tunnel to `http://127.0.0.1:18743`. Keep the backend port 18741 private and preserve Access protection and Host. For public API, usage pages, pricing, additional pools and custom gateways consult [managed deployment](MANAGED_EN.md). Do not duplicate the private listener on another Nginx instance.
 
 ## 3. Verify and use Deck
 
-Open `/ops/` to verify identity, pool and grants. An anonymous visit should meet Access. With a read-only connection, inspect the existing keys. On a new host, import accounts and delegate members as authorized. If you selected [daily maintenance](DAILY_EN.md), verify the policies, time zone and system timers. The built-in adapter on new installations queries the official stable channels during a check. Upgrades preserve existing sources.
+1. Open `/ops/` to verify your login, pool and grants. Confirm an anonymous visitor is intercepted by Access.
+2. A new pool needs an upstream account. Choose **Pool overview → Add first Codex account**, check the pool, sign in with OpenAI and consent. Paste the entire local callback URL from your address bar into the original dialog, even if the local page cannot connect. Never share the URL. Wait for CPA to confirm readiness. You can also add upstream accounts in the native CPA panel. Existing accounts need no new sign-in.
+3. Issue a key in **Members & keys**. Set a budget and concurrency limit as needed. Configure the API hostname, TLS and routing before securely handing the pool Base URL and key to a user. After the first requests, review **Usage** for pools with a ledger.
+4. Check selected policies and times using [Daily maintenance](DAILY_EN.md). See [Managed mode](MANAGED_EN.md) before adding pools or changing public codes.
 
 Closing the tab does not cancel a task. The wizard exits about five minutes after completion, or exit in the terminal once the task ends. On failure preserve the stopped phase, files and data. Verify ports, Access, components and services. Avoid repeated authentication attempts or removing files. A portal activation failure may leave an installed pool, staged release and inactive units. Inspect `/etc/cpa-deck`, `cpa-deck.service` or `cpa-deck-managed.service` and `cpa-deck-portal.service` before recovery. Never share credentials, databases, configuration, cookies or full logs.
 

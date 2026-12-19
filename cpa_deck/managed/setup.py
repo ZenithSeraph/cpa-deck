@@ -2,7 +2,7 @@
 
 from html import escape
 import json
-from ..assets import LOCALES
+from ..assets import LOCALES, MARK, FAVICON
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import hmac
 import os
@@ -31,7 +31,8 @@ STYLE = """
 *{box-sizing:border-box} body{margin:0;background:#0c0f11;color:#edf0ef;font:16px/1.6 system-ui,sans-serif}
 main{margin:clamp(24px,8vh,100px) auto;padding:0 22px;max-width:640px}
 header,li{display:flex;align-items:center;justify-content:space-between;gap:12px}
-header{color:#bdc7c8;font-weight:600}a{color:#8fd6c3}h1{font-size:clamp(25px,5vw,36px);line-height:1.25;
+header{color:#bdc7c8;font-weight:600}
+.wordmark{display:inline-flex;align-items:center;gap:9px;font-size:20px;letter-spacing:-.03em;color:#fff;font-weight:700}a{color:#8fd6c3}h1{font-size:clamp(25px,5vw,36px);line-height:1.25;
 margin:42px 0 10px;letter-spacing:-.02em}p{margin:12px 0;color:#b8c1c4}
 strong{overflow-wrap:anywhere}ul{padding:2px 18px;margin:28px 0;background:#151a1d;border-radius:14px}
 li{min-height:52px;border-bottom:1px solid #2c3539}li:last-child{border:0}span{font-variant-numeric:tabular-nums;color:#bcc7cc}
@@ -87,8 +88,8 @@ def page(english, pool, state, ticket="", failed_at=""):
         body = "<p>" + t("请保持终端运行。可以离开页面，稍后再查看。") + "</p>"
     return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">{status}
-    <title>{title} · CPA Deck</title><style>{STYLE}</style></head><body>
-    <main><header>CPA Deck<a href="{other}">{t("English", "中文")}</a></header>
+    <link rel="icon" href="{FAVICON}"><title>{title} · CPA Deck</title><style>{STYLE}</style></head><body>
+    <main><header><span class="wordmark">{MARK}CPA Deck</span><a href="{other}">{t("English", "中文")}</a></header>
     <h1 role="status">{title}</h1><strong>{escape(pool["name"])} · {pool["port"]}</strong>
     <ul>{versions}</ul>{body}</main></body></html>""".encode()
 
@@ -173,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         )
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
@@ -234,7 +235,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403)
         raw = self.rfile.read(int(sizes[0]))
         if len(raw) != int(sizes[0]) or not app.start(actor, tokens[0], raw):
-            return self.reply(409)
+            message = getattr(app, "conflict", None)
+            return self.reply(409, message(self.path.endswith("lang=en")) if message else b"")
         self.reply(303)
 
     do_GET = do_POST = handle_setup

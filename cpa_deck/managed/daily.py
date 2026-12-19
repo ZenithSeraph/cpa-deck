@@ -11,7 +11,7 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
-from .. import schedules
+from .. import schedules, maintenance_window as window
 from . import maintenance as m
 from .maintenance import Rejected, encode, ensure, trusted
 
@@ -19,7 +19,7 @@ COMPONENTS = ("cpa", "keeper", "billing")
 CONTROLS = ("enable_daily", "disable_daily", "enable_backup", "disable_backup")
 
 
-def units(python, config, *, times=None, timezone="Etc/UTC"):
+def units(python, config, *, times=None, timezone="Etc/UTC", price_time="", price_unit=""):
     """Without explicit times preserve the existing single UTC timer."""
     from .settings import validate_times
 
@@ -33,11 +33,23 @@ def units(python, config, *, times=None, timezone="Etc/UTC"):
             re.fullmatch(r"/[A-Za-z0-9_+./-]+", value) and ".." not in value.split("/"), "invalid"
         )
     rendered = {}
+    if price_time:
+        ensure(
+            times
+            and re.fullmatch(schedules.STAMP, price_time, re.ASCII)
+            and price_time not in times.values()
+            and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}", price_unit)
+            and price_unit not in {"cpa-deck-update", *("cpa-deck-daily-" + key for key in times)},
+            "invalid",
+        )
+        times = dict(times, prices=price_time)
     order = sorted(times, key=times.get) if times else [""]
     after = ["network-online.target"]
     for component in order:
         name = "cpa-deck-daily" + ("-" + component if component else "")
         command = "maintenance-daily" + (" " + component if component else "")
+        if component == "prices":
+            name, command = price_unit, "price-daily"
         clock = f"{times[component]} {zone}" if component else "03:30:00 UTC"
         jitter = "AccuracySec=1s\nRandomizedDelaySec=0" if component else "RandomizedDelaySec=300"
         rendered[name + ".service"] = f"""[Unit]
@@ -50,7 +62,7 @@ Type=oneshot
 UMask=0077
 WorkingDirectory=/
 LimitCORE=0
-TimeoutStartSec=infinity
+TimeoutStartSec={"300" if component == "prices" else "infinity"}
 KillMode=control-group
 ExecStart={python} -I -B -m cpa_deck.managed --config {config} {command}
 """
@@ -60,7 +72,7 @@ Description=Check opted-in CPA Deck components daily
 
 [Timer]
 OnCalendar=*-*-* {clock}
-Persistent=true
+Persistent={"false" if component else "true"}
 {jitter}
 Unit={name}.service
 
@@ -124,6 +136,17 @@ def rules(cfg):
 
 def write_rule(db, key, rule, *, source=None):
     target = "/".join(key)
+    if not rule.get("backups"):
+        rule.pop("backupsSince", None)
+    elif source:
+        # Infer the start of a legacy grant before a different policy changes its timestamp.
+        prior = db.execute("SELECT body FROM daily WHERE target=?", (target,)).fetchone()
+        before = json.loads(prior[0], object_pairs_hook=m.unique) if prior else {}
+        rule["backupsSince"] = (
+            before.get("backupsSince") or before.get("changed", rule["changed"])
+            if before.get("backups")
+            else rule["changed"]
+        )
     db.execute("INSERT OR REPLACE INTO daily VALUES (?,?)", (target, encode(rule)))
     if source:
         db.execute("CREATE TABLE IF NOT EXISTS daily_audit (target TEXT, body BLOB NOT NULL)")
@@ -189,9 +212,29 @@ def mapping(key):
     return sha256(encode(rows)).hexdigest()
 
 
+def outcomes(rule):
+    # Receipts are local. Only expose the finite set of results the UI understands.
+    return {
+        key: value
+        for key, value in rule.get("outcome", {}).items()
+        if key in {"check", "upgrade", "backup"}
+        and value in {"succeeded", "unchanged", "skipped", "failed", "protected", "review"}
+    }
+
+
+def backup_overdue(rule, row):
+    if not rule.get("backups"):
+        return False
+    verified = row.get("latest", {}).get("verifiedAt") or row.get("backupAt") or 0
+    # New grants have one full daily cycle plus headroom for an offset change.
+    since = verified or rule.get("backupsSince") or rule.get("changed", 0)
+    return bool(since and time.time() - since > 27 * 3600)
+
+
 def view(cfg, pools):
     policies = rules(cfg)
     zone, times = schedules.managed_clock(cfg)
+    period = window.policy(cfg)
     try:
         rows = {key: item[0] for key, item in m.targets(cfg, pools).items()}
     except Exception:
@@ -215,7 +258,7 @@ def view(cfg, pools):
             continue
         at = times.get(key[0], "")
         timezone = zone
-        token = sha256(encode([key, rule, at, timezone])).hexdigest()
+        token = sha256(encode([key, rule, at, timezone, period])).hexdigest()
         context = (
             sha256(encode([token, row["expected"], mapping(key)])).hexdigest()
             if "expected" in row
@@ -231,6 +274,8 @@ def view(cfg, pools):
             updated=rule.get("updated", 0),
             status=rule.get("status", ""),
             backupSucceeded=rule.get("backupSucceeded") is True,
+            backupStale=backup_overdue(rule, row),
+            outcome=outcomes(rule),
             reason=rule.get("reason", ""),
         )
     return list(rows.values())
@@ -288,6 +333,9 @@ def control(cfg, pools, actor, data, authorize):
         )
         if enable:
             check_capability(target, field)
+            window.allow(cfg, component, len(pools))
+            if field == "updates" and window.policy(cfg):
+                ensure(target.get("timeGuard"), "window_unsupported")
         if phase == "preview":
             prefix = str(now) + "." + secrets.token_hex(16)
             return 200, dict(
@@ -352,13 +400,15 @@ def authorized(cfg, key, grant):
     ensure(cfg.features.scheduled_updates and cfg.features.maintenance, "unavailable")
 
 
-def perform(cfg, key, action, grant, checked=None, revalidate=None):
+def perform(cfg, key, action, grant, checked=None, revalidate=None, *, switch_by=None):
     from . import lifecycle as life, pool_registry
 
     def confirm():
         authorized(cfg, key, grant)
         if revalidate:
             revalidate()
+        # Repeat immediately before dispatch, after any slow status/role read.
+        window.guard(cfg, key[0])
 
     confirm()
     life.idle()
@@ -377,11 +427,13 @@ def perform(cfg, key, action, grant, checked=None, revalidate=None):
         scheduled=True,
         source=grant.get("source", "access"),
     )
+    if switch_by is not None:
+        job["switchBy"] = switch_by
     m.record(cfg, job, "running")
     try:
         result = m.execute(cfg, job, confirm)
     except Exception as exc:
-        m.record(cfg, job, "failed", failure(exc))
+        m.record(cfg, job, "skipped" if failure(exc) == "window" else "failed", failure(exc))
         raise
     m.record(cfg, job, "succeeded")
     return result
@@ -405,6 +457,15 @@ def process_component(cfg, component, due, day):
                 claimedAt=int(time.time()),
                 status="running",
                 backupSucceeded=False,
+                outcome={
+                    action: "skipped"
+                    for action, enabled in (
+                        ("check", rule.get("updates")),
+                        ("upgrade", rule.get("updates")),
+                        ("backup", rule.get("backups")),
+                    )
+                    if enabled
+                },
                 updated=int(time.time()),
                 reason="",
             )
@@ -422,12 +483,16 @@ def process_component(cfg, component, due, day):
             for key, grant in updating.items():
                 authorized(cfg, key, grant)
             confirm_all()
+            window.guard(cfg, component, len(keys))
             checked = {}
             for key in keys:
                 try:
                     checked[key] = perform(cfg, key, "check", updating[key])
+                    due[key]["outcome"]["check"] = "succeeded"
                 except Exception as exc:
                     reasons[key] = failure(exc)
+                    if reasons[key] != "window":
+                        due[key]["outcome"]["check"] = "failed"
             ensure(not reasons, next(iter(reasons.values()), "failed"))
             offers = []
             for key in keys:
@@ -439,6 +504,8 @@ def process_component(cfg, component, due, day):
             goal = batches.common(offers)
             if not offers:
                 ensure(len({r["current"] for r in checked.values()}) == 1, "versions")
+                for key in checked:
+                    due[key]["outcome"]["upgrade"] = "unchanged"
             else:
                 ensure(batches.consistent(checked.values()), "versions")
                 ensure(
@@ -449,18 +516,35 @@ def process_component(cfg, component, due, day):
                     "versions",
                 )
                 confirm_all()
+                if window.policy(cfg):
+                    ensure(
+                        all(row.get("timeGuard") for row in checked.values()), "window_unsupported"
+                    )
                 live = m.targets(cfg, pools)
                 for key in keys:
                     ensure(
                         live.get(key, ({},))[0].get("expected") == checked[key]["expected"],
                         "changed",
                     )
-                for key in keys:
-                    if checked[key]["current"] == goal:
-                        continue
+                pending = [k for k in keys if checked[k]["current"] != goal]
+                for key in checked:
+                    if key not in pending:
+                        due[key]["outcome"]["upgrade"] = "unchanged"
+                for index, key in enumerate(pending):
+                    limit = window.guard(cfg, component, len(pending) - index)
+                    bounds = {"switch_by": limit} if limit is not None else {}
                     attempted.add(key)
-                    perform(cfg, key, "upgrade", updating[key], checked[key], confirm_all)
+                    try:
+                        perform(
+                            cfg, key, "upgrade", updating[key], checked[key], confirm_all, **bounds
+                        )
+                    except Rejected as exc:
+                        # A window refusal guarantees that the adapter did not switch.
+                        if str(exc) in ("window", "window_unsupported"):
+                            attempted.discard(key)
+                        raise
                     results[key] = "updated"
+                    due[key]["outcome"].update(upgrade="succeeded", backup="protected")
                 live = m.targets(cfg, pools)
                 ensure(
                     all(live[k][0]["current"] == goal and live[k][0]["healthy"] for k in keys),
@@ -471,9 +555,12 @@ def process_component(cfg, component, due, day):
             for key in updating:
                 if key not in results:
                     reasons.setdefault(key, reason)
+                    if key in attempted:
+                        # A missing post-switch receipt cannot prove a usable snapshot.
+                        due[key]["outcome"].update(upgrade="review", backup="review")
                 if attempted or reason in ("forbidden", "changed", "incomplete"):
                     due[key]["updates"] = None
-            if attempted and len(results) == len(attempted):
+            if attempted and len(results) == len(attempted) and reason != "window":
                 for key in results:
                     reasons.setdefault(key, reason)
     # Missing, revoked or inconsistent update grants never cancel other authorized snapshots.
@@ -483,19 +570,28 @@ def process_component(cfg, component, due, day):
             try:
                 perform(cfg, key, "backup", rule["backups"])
                 results[key] = "backed_up"
+                rule["outcome"]["backup"] = "succeeded"
             except Exception as exc:
                 issue = failure(exc)
+                if issue != "window":
+                    rule["outcome"]["backup"] = "failed"
+                    if reasons.get(key) == "window":
+                        reasons[key] = issue
                 if issue in ("forbidden", "changed"):
                     rule["backups"] = None
                 reasons.setdefault(key, issue)
         rule.update(
-            status="failed" if key in reasons else results.get(key, "unchanged"),
+            status="skipped"
+            if reasons.get(key) == "window"
+            else "failed"
+            if key in reasons
+            else results.get(key, "unchanged"),
             backupSucceeded=results.get(key) == "backed_up",
             reason=reasons.get(key, ""),
             updated=int(time.time()),
         )
         save(cfg, key, rule)
-    return not reasons
+    return not any(r != "window" for r in reasons.values())
 
 
 def run(cfg, component=None):

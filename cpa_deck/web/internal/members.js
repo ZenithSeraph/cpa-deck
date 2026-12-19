@@ -45,7 +45,9 @@ function selectedMemberPool() {
 function updateCreateKeyControl() {
   const slug = selectedMemberPool();
   const button = document.getElementById('createCpaKey');
-  button.hidden = !deckFeature('keys') || !!deckOptions.demo;
+  const canCreate = !deckOptions.standalone || (slug ? poolDefinitions[slug]?.writable :
+    Object.values(poolDefinitions).some(pool => pool.writable));
+  button.hidden = !deckFeature('keys') || !!deckOptions.demo || !canCreate;
   button.disabled = button.hidden || Boolean(directoryPromise) ||
     !availableKeyPools().some(stack => !slug || stack.publicSlug === slug);
 }
@@ -180,23 +182,29 @@ function memberKeyRows(member, keys) {
   return slugs.map(slug => {
     const pool = poolDefinitions[slug];
     const values = keys.filter(key => key.slug === slug);
-    const create = deckFeature('keys') && member.selectable && (!deckOptions.standalone || pool.writable) ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
+    const usage = !deckOptions.standalone || pool.ledger !== false;
+    const limits = !deckOptions.standalone || pool.billing !== false;
+    const writable = deckFeature('keys') && (!deckOptions.standalone || pool.writable);
+    const actions = limits || writable;
+    const columns = ['API Key', ...(usage ? [deckT("近 24h 用量"), deckT("近 72h 用量")] : []),
+      ...(limits ? [deckT("使用限制")] : []), ...(actions ? [deckT("操作")] : [])];
+    const create = writable && member.selectable ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
       data-member-pool="${pool.id}" title="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}" aria-label="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}">${controlIcon('plus')}</button>` : '';
     return `<div class="member-key-pool" data-member-key-pool="${slug}">
       <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong><span>${deckT("{0} 把 Key", values.length)}</span>${create}</div>
-      <div class="member-key-rows" role="table" aria-label="${escapeHtml(pool.name)} CPA Key">
-      <div class="member-key-column-head" role="row"><span role="columnheader">API Key</span><span role="columnheader">${deckT("近 24h 用量")}</span><span role="columnheader">${deckT("近 72h 用量")}</span><span role="columnheader">${deckT("使用限制")}</span><span role="columnheader">${deckT("操作")}</span></div>
+      <div class="member-key-rows${usage ? '' : ' no-usage'}${limits ? '' : ' no-limits'}${actions ? '' : ' no-actions'}" role="table" aria-label="${escapeHtml(pool.name)} CPA Key">
+      <div class="member-key-column-head" role="row">${columns.map(title=>`<span role="columnheader">${title}</span>`).join('')}</div>
       ${values.map(key => `<div class="member-key-row" role="row" data-member-key="${escapeHtml(key.id)}" data-member-key-scope="${slug}">
         <div class="member-key-value" role="cell" data-field-label="API Key"><code>${escapeHtml(key.maskedKey)}</code></div>
-        <div class="member-key-usage usage-24h" role="cell" data-field-label="${deckT("近 24h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage24h', 24)))}</div>
-        <div class="member-key-usage usage-72h" role="cell" data-field-label="${deckT("近 72h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage72h', 72)))}</div>
-        <div class="member-key-budget" role="cell" data-field-label="${deckT("使用限制")}" data-key-limit-pool="${pool.id}" data-key-limit-cell="${escapeHtml(key.id)}">${renderKeyLimitCell(pool.id,key.id)}</div>
-        <div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}">
-          <button ${deckOptions.standalone && pool.billing === false ? "hidden" : ""} class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
-            title="${deckT("使用限制")}" aria-label="${deckT("使用限制")}">${controlIcon('sliders-horizontal')}</button>
-          <button ${!deckFeature('keys') || (deckOptions.standalone && !pool.writable) ? "hidden" : ""} class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
-            title="${deckT("删除 CPA Key")}" aria-label="${deckT("删除 CPA Key")}">${controlIcon('trash-2')}</button>
-        </div></div>`).join('')}</div></div>`;
+        ${usage ? `<div class="member-key-usage usage-24h" role="cell" data-field-label="${deckT("近 24h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage24h', 24)))}</div>
+        <div class="member-key-usage usage-72h" role="cell" data-field-label="${deckT("近 72h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage72h', 72)))}</div>` : ''}
+        ${limits ? `<div class="member-key-budget" role="cell" data-field-label="${deckT("使用限制")}" data-key-limit-pool="${pool.id}" data-key-limit-cell="${escapeHtml(key.id)}">${renderKeyLimitCell(pool.id,key.id)}</div>` : ''}
+        ${actions ? `<div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}">
+          ${limits ? `<button class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+            title="${deckT("使用限制")}" aria-label="${deckT("使用限制")}">${controlIcon('sliders-horizontal')}</button>` : ''}
+          ${writable ? `<button class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+            title="${deckT("删除 CPA Key")}" aria-label="${deckT("删除 CPA Key")}">${controlIcon('trash-2')}</button>` : ''}
+        </div>` : ''}</div>`).join('')}</div></div>`;
   }).join('');
 }
 

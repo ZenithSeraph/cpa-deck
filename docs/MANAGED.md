@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.6.1 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.6.2 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.6.1.tar.gz
-cd cpa-deck-0.6.1
+tar -xzf cpa-deck-0.6.2.tar.gz
+cd cpa-deck-0.6.2
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.6.1-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.6.1-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.6.1
+  --wheel ../cpa_deck-0.6.2-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.6.2-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.6.2
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.6.1`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.6.2`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -140,12 +140,26 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 | `banked_reset` | 允许管理员通过 CPA 查询并使用本池单个账号的 Banked Reset，独立于额度保护 |
 | `maintenance` | 总管理员维护三个组件，须设置 `paths.maintenance_adapter`，见[权限与适配器](MAINTENANCE.md) |
 | `maintenance_checks` | 为本机维护工具开放有限健康信息，见下节 |
-| `prices` | 允许通过 `deck_managed prices` 更新价格。需指定受信的 HTTPS `site.price_source`。先核对计价与未定价模型策略，外部定时器由部署者维护 |
-| `lifecycle` | 建池、启用或停用池。依赖 `host`、`prices` 和私有 Docker 网桥 `site.bridge`，会变更系统服务、Docker、网关和本机数据。确认可回退后再开 |
+| `prices` | 需指定可信的 HTTPS `site.price_source`。未绑定时可用 `deck_managed prices`。接管[独立刷价](SCHEDULES.md)后只保留 `price-daily` 入口，旧命令会拒绝执行 |
+| `lifecycle` | 建池、编辑、启用或停用池。依赖 `host`、`prices` 和私有 Docker 网桥 `site.bridge`。先核实网关、服务和恢复材料 |
 
 池管理员只能操作已获授权、仍启用的池。一个身份可以管理多个池。一个成员跨池共享时，受限管理员不能借修改其公共资料影响未授权池。配置中的功能开关决定服务器能接受的请求，浏览器隐藏按钮只是为了简化操作。
 
 **生命周期的额外要求**　已有至少一个验收过的参考池，插件与原生页面是本机可信文件，Keeper 的 `compose.yaml` 使用 JSON 格式且 `services.keeper.image` 为已安装的 `sha256` 镜像 ID。需要 Docker Compose、`systemd-run`、`socat`、Nginx 以及可用的端口和受保护的工作目录。检查 `<slug>.service`、`<slug>-relay.service` 和 `cpa-usage-keeper-<port>` 命名。新池使用独立凭据。`gateway.disable_fast` 与 `filter_image_tools` 用于新池配置，既有池保留各自的设置。池变更会检查目录版本、网关漂移与并行任务，应用后可能重载 Nginx。没有完整测试主机时保持关闭。
+
+### 添加账号与设置
+
+每个新池由服务器分别生成随机的 CPA 管理密钥和 Keeper 登录密码。管理员从 Deck 进入官方管理页时，由后端检查 Access 身份、池授权和允许的操作，按池代理认证。不要公开原生管理端口。独立模式的外部链接仍需目标站点自行鉴权。
+
+- **号池概览 → 号池设置** 可复制当前 Base URL，按权限切换额度保护或恢复自动暂停的账号。保护只处理 Deck 记录的暂停，不会把人工停用变成自动启用。
+- **添加 Codex 账号** 需要 `native` 和 `native_write` 及其依赖。先核对池名，在 OpenAI 完成认证，将浏览器地址栏的本机回调地址粘回原对话框。流程绑定发起人和池，五分钟有效。关窗后如已在 CPA 保存，先核对账号再重试。不要分享登录链接、回调地址或凭据文件。
+- 中继是 Keeper 容器访问本机 CPA 的桥梁。重启它可能暂时中断同步。正常模型请求直接访问对应池的 CPA。
+
+### 编辑号池
+
+只有开启生命周期的总管理员可在**号池管理 → 编辑**修改显示名、说明和公开代号。系统自动按已验证的域名生成地址，端口、内部 `slug`、服务、授权、数据和恢复点归属保持不变。编辑不会旋转 Key。
+
+修改代号前通知使用者。确认后，原 `/api/<旧代号>/v1` 和原公开用量地址不再接受新请求，**没有转发期**。通知使用者替换 Base URL。使用新地址验证模型目录、原生入口和已授权的公开用量。历史代号仅原池可以再次使用。已有自定义网关检查、部署脚本或备份还原工具须在首次编辑前支持 `code`、`displayName` 和 `retiredCodes`。管理路由与权限仍按内部 `slug`。降级先看[兼容要求](UPGRADE.md)。
 
 ### 公开数据
 
@@ -165,7 +179,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.6.1",
+  "venv": "/opt/cpa-deck/managed-releases/0.6.2",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

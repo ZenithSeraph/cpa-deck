@@ -249,11 +249,16 @@ def snapshot(cfg, folder):
         "members": p.key_meta,
     }
     jobs = Path(p.jobs)
-    for name in ("clocks.json", "job.json"):
+    for name in ("clocks.json", "job.json", "prices.json"):
         items[name] = jobs / name
     for name, raw in items.items():
         src = Path(raw)
-        if not os.path.lexists(src) and name in ("members", "clocks.json", "job.json"):
+        if not os.path.lexists(src) and name in (
+            "members",
+            "clocks.json",
+            "job.json",
+            "prices.json",
+        ):
             continue
         trusted(src)
         target = folder / name
@@ -290,7 +295,7 @@ def ready(site, version):
         conn.close()
 
 
-def activate_managed(cfg, folder, old, new, staged_web, authorize):
+def activate_managed(cfg, folder, old, new, staged_web, authorize, before_stop=None):
     from .managed import lifecycle
 
     unit = cfg.site.unit + ".service"
@@ -301,6 +306,8 @@ def activate_managed(cfg, folder, old, new, staged_web, authorize):
     package_link(live, old)
     lifecycle.idle()
     authorize()
+    if before_stop:
+        before_stop()
     moved = switched = published = False
     try:
         run("systemctl", "stop", unit)
@@ -352,7 +359,7 @@ def upgrade_lock():
         yield
 
 
-def builtin(binding, cfg, folder, prepared, release, authorize):
+def builtin(binding, cfg, folder, prepared, release, authorize, *, before_stop=None):
     source, wheel, house = prepared
     managed = binding["profile"] == "managed"
     number = release["version"]
@@ -422,5 +429,5 @@ def builtin(binding, cfg, folder, prepared, release, authorize):
         for path in (preview, *preview.rglob("*")):
             trusted(path, directory=path.is_dir())
             path.chmod(0o755 if path.is_dir() else 0o644)
-        activate_managed(cfg, folder, old, new, preview, authorize)
+        activate_managed(cfg, folder, old, new, preview, authorize, before_stop)
         return web_hash(WEB)

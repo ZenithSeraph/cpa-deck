@@ -45,7 +45,8 @@ def policy(items, hidden, pools):
     token = sha256(m.encode([pools, context])).hexdigest()
     expected = sha256(m.encode([token, [r.get("expected", "") for r in rules]])).hexdigest()
     problems = [r for r in rules if r.get("status") in ("failed", "interrupted")]
-    last = max(problems or rules, key=lambda r: r.get("updated", 0))
+    skipped = [r for r in rules if r.get("status") == "skipped"]
+    last = max(problems or skipped or rules, key=lambda r: r.get("updated", 0))
     value = dict(
         at=at,
         timezone=timezone,
@@ -55,6 +56,7 @@ def policy(items, hidden, pools):
         status=last.get("status", ""),
         reason=last.get("reason", ""),
         backupSucceeded=all(r.get("backupSucceeded") for r in rules),
+        backupStale=any(r.get("backupStale") for r in rules),
     )
     for field in ("updates", "backups"):
         flags = [bool(r.get(field)) for r in rules]
@@ -127,6 +129,8 @@ def component(name, rows, pools):
                 rollbackReason=r.get("rollbackReason", ""),
                 backupAt=stamp,
                 dailyReason=r.get("daily", {}).get("reason", ""),
+                outcome=r.get("daily", {}).get("outcome", {}),
+                backupStale=r.get("daily", {}).get("backupStale", False),
             )
             for r, stamp in zip(items, latest)
         ],
@@ -134,7 +138,7 @@ def component(name, rows, pools):
     daily = policy(items, hidden, pools)
     if daily:
         row["daily"] = daily
-        for flag in ("automatic", "snapshots"):
+        for flag in ("automatic", "snapshots", "timeGuard"):
             row[flag] = complete and all(r.get(flag) is True for r in items)
     return row
 

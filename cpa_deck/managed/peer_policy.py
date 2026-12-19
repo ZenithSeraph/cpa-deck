@@ -7,7 +7,7 @@ from . import pool_registry
 
 def active_directory(registry):
     return {
-        pool["slug"]: {**pool, "id": str(pool["port"])}
+        pool["slug"]: {**pool, "id": str(pool["port"]), "name": pool_registry.display_name(pool)}
         for pool in registry["pools"]
         if pool["enabled"]
     }

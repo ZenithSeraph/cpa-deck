@@ -8,7 +8,7 @@ from unittest.mock import patch
 from cpa_deck.auth import Access, parse
 from cpa_deck.demo import demo
 from cpa_deck.state import State
-from .support import site, OWNER, MEMBER, PUBLIC, BILLING_LINK, Issuer, local_server, rid
+from tests.support import site, OWNER, MEMBER, PUBLIC, BILLING_LINK, Issuer, local_server, rid
 import httpx
 
 
@@ -46,6 +46,24 @@ class IdentityTests(unittest.TestCase):
             self.assertIn("frame-ancestors 'none'", data.headers["content-security-policy"])
             self.assertIn("no-store", data.headers["cache-control"])
             self.assertEqual(s.request("/ops-access", "missing@example.com").status_code, 403)
+
+    def test_source_flags_and_checks_do_not_imply_missing_addons_are_broken(self):
+        with site(keys_write=False, billing=False, billing_write=False, links={}) as s:
+            info = s.request("/ops-access").json()
+            entry = next(p for p in info["pools"] if p["slug"] == "spruce")
+            for flag in ("ledger", "keeper", "billing", "limits", "writable"):
+                self.assertIs(entry[flag], False)
+            stack = next(
+                p
+                for p in s.request("/ops-api/status").json()["cliproxyStacks"]
+                if p["publicSlug"] == "spruce"
+            )
+            self.assertTrue(stack["ok"])
+            self.assertEqual([c["label"] for c in stack["checks"]], ["CPA v8"])
+            self.assertTrue(stack["checks"][0]["ok"])
+            self.assertFalse(stack["quotaSummary"]["sourceAvailable"])
+            self.assertFalse(stack["keyUsage"]["available"])
+            self.assertNotIn("billing", str(s.cpa.trace).lower())
 
     def test_only_fixed_static_responses_negotiate_gzip(self):
         from cpa_deck import __version__
@@ -335,7 +353,21 @@ class ScopeTests(unittest.TestCase):
                     self.assertTrue(preview["demo"])
                     self.assertEqual(
                         [row["component"] for row in preview["items"]],
-                        ["deck", "cpa", "keeper", "billing"],
+                        ["deck", "cpa", "keeper", "billing", "prices"],
+                    )
+                    prices = preview["items"][-1]
+                    self.assertEqual(prices["at"], preview["schedule"]["times"]["prices"])
+                    self.assertEqual([r["scope"] for r in prices["pools"]], preview["pools"])
+                    self.assertTrue(
+                        all(r["covered"] + r["pending"] == r["available"] for r in prices["pools"])
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/ops-api/maintenance",
+                            headers=h,
+                            json=dict(action="refresh", component="prices"),
+                        ).status_code,
+                        405,
                     )
                     self.assertEqual(
                         client.post("/ops-api/maintenance", headers=h).status_code, 405

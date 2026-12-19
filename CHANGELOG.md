@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.6.2
+
+- 既有 CPA 可选连接 Billing 和 Keeper，也可只接 CPA。单独授权后可在号池概览走 CPA 原生 Codex 登录。引导串起添加账号、发 Key、设限额和核对用量。
+- 集中号池设置，简化检查明细和概览，用量列表适应窗口高度。受保护的待价项留在明细。总管理员可通过托管生命周期编辑显示名、说明和公开代号，先通知客户端，改代号后原地址即停用。
+- 托管新增可选[维护时段和独立参考价刷新](docs/SCHEDULES.md)。保留原时钟，避免调整已过时刻时多执行一次。显示逐池备份与更新结果。升级本身不接管外部任务或开启自动安装。
+- [Upgrade notes](docs/UPGRADE_EN.md) cover the new optional capabilities, rollback after pool edits and compatibility with existing installations.
+
 ## 0.6.1
 
 - 修复托管模式下池管理员使用 Billing 1.5.6 同步供应商配置时的误拒。同步仍以本池 CPA 的完整配置为准，写入前再次核对本池权限。

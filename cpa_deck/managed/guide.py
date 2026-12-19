@@ -39,11 +39,15 @@ input[type=checkbox]{width:18px;height:18px;margin:4px 0 0}label span{color:inhe
 .permissions,.schedules{margin-top:10px}.permissions label,.clock-row{border-top:1px solid #323435}
 .maintenance-opt:has(input:not(:checked)) + .schedules{display:none}
 .schedules>small{margin:12px 0}
-.deck-plan:has(option[value=off]:checked) .optional-clock{display:none}
+.deck-plan:has(option[value=off]:checked,option[value=manual]:checked) .optional-clock{display:none}
 .addons{margin:22px 0;padding:18px;border:1px solid #353839;border-radius:12px}
 .addons h2{font-size:17px;margin:0 0 6px}.addons p{margin:6px 0 0;font-size:15px}
-.addons dl{margin:0}.addons dl div{border-top:1px solid #303436;margin-top:14px;padding-top:12px}
-.addons dt{font-weight:650}.addons dd{margin:3px 0 0;color:#c5caca;font-size:15px}
+.addons .addon{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 12px;
+border-top:1px solid #303436;margin-top:12px;padding-top:12px}
+.addon label{margin:0;align-items:center;font-weight:640;cursor:pointer;min-height:36px}
+.addon input[type=checkbox]{margin:0}.addon a,.upstream a{font-size:14px;text-underline-offset:3px}
+.addon small{grid-column:1/-1;margin:0 0 0 28px}.upstream{display:flex;gap:8px 16px;flex-wrap:wrap}
+.addons:has(:checked)>.needs-reads{display:block}.needs-reads{display:none;padding-top:12px}
 .clock-row{display:grid;grid-template-columns:minmax(108px,1fr) auto auto minmax(118px,auto);align-items:center;gap:8px 16px;padding:14px 0}
 .clock-row label,.clock-row .field{margin:0;padding:0;font-size:15px;gap:7px}
 .clock-row .field{color:#c1c5c5;font-size:14px}
@@ -60,6 +64,8 @@ li span{overflow-wrap:anywhere;text-align:right}.back{font-size:15px}input[type=
 STATES = {
     "check": ("检查主机与端口", "Checking the host and ports"),
     "terminal": ("请回到服务器终端", "Return to the server terminal"),
+    "addons": ("在终端确认已有插件", "Confirm existing add-ons in the terminal"),
+    "connections": ("在终端连接已选组件", "Connect the selected add-ons in the terminal"),
     "deck": ("安装 CPA Deck", "Installing CPA Deck"),
     "download": ("下载并校验组件", "Downloading and verifying components"),
     "install": ("创建首池与本机服务", "Creating the first pool and local services"),
@@ -71,6 +77,16 @@ STATES = {
 
 
 COMPONENTS = {"cpa": "CLIProxyAPI", "keeper": "Usage Keeper", "billing": "Billing"}
+UPSTREAM = {
+    "CLIProxyAPI": "router-for-me/CLIProxyAPI",
+    "Key Billing": "haowang02/cpa-plugin-key-billing",
+    "Usage Keeper": "Willxup/cpa-usage-keeper",
+    "CPAMC": "router-for-me/Cli-Proxy-API-Management-Center",
+}
+
+
+def project(name, label=None):
+    return f'<a href="https://github.com/{UPSTREAM[name]}" target="_blank" rel="noopener noreferrer" aria-label="{name} · GitHub">{label or name} ↗</a>'
 
 
 @cache
@@ -117,9 +133,12 @@ class Guide(setup.Setup):
         self.options = frozenset()
         self.schedule = {}
         self.times = dict(settings.DEFAULT_MAINTENANCE_TIMES)
+        self.price_time = ""
+        self.codex_login = False
         self.invalid = False
         self.deck_mode = "off"
         self.deck_time = update_setup.DEFAULT_TIME
+        self.connections = frozenset()
 
     def checked(self, name):
         return "checked" if name in self.inputs else ""
@@ -134,6 +153,19 @@ class Guide(setup.Setup):
             "check": t("每天检查，有新版再决定", "Check daily and ask before installing"),
             "upgrade": t("每天检查并自动安装", "Check and install daily"),
         }
+        connections = " · ".join(
+            label
+            for key, label in (
+                (
+                    "billing",
+                    "Key Billing"
+                    if "ledger" in self.connections or self.state != "done"
+                    else t("Key Billing（仅预算与并发）", "Key Billing (limits only)"),
+                ),
+                ("keeper", "Usage Keeper"),
+            )
+            if key in self.connections
+        )
         permissions = {
             "writes": (
                 t("成员、Key 与预算", "Members, keys and budgets"),
@@ -143,10 +175,10 @@ class Guide(setup.Setup):
                 ),
             ),
             "native_write": (
-                t("原生管理写入", "Native management writes"),
+                t("添加 Codex 账号与原生管理", "Add Codex accounts and manage providers"),
                 t(
-                    "允许在原生面板中更改账号。需要开启成员、Key 与预算。",
-                    "Manage accounts in native panels. Requires members, keys and budgets.",
+                    "可在 Deck 通过 OAuth 添加 Codex 账号，也允许在官方面板中修改账号。需同时开启成员、Key 与预算。",
+                    "Add Codex accounts through OAuth in Deck and edit accounts in native panels. Also enable members, keys and budgets.",
                 ),
             ),
             "administrators": (
@@ -195,7 +227,7 @@ class Guide(setup.Setup):
             title = t("你已经在使用 CPA 吗？", "Do you already use CPA?")
             body = f"""<p>{t("选择这台主机的情况。已有 Deck 请使用升级流程。", "Choose what is on this host. If Deck is installed, use the upgrade guide.")}</p>
             {form}<button class="route" name="go" value="existing"><strong>{t("已有 CPA，只接入 Deck", "Connect an existing CPA")}</strong>
-            <small>{t("保留配置、账号和服务。只读接入本机 CPA v8，插件可选。", "Keep your services, accounts and settings. Read-only access to local CPA v8. Plugins optional.")}</small></button>
+            <small>{t("保留配置、账号和服务。本机 CPA v8 默认只读，插件可选。", "Keep your services, accounts and settings. Local CPA v8 is read-only by default. Plugins optional.")}</small></button>
             <button class="route" name="go" value="new"><strong>{t("新主机，从零安装", "Start on a new host")}</strong>
             <small>{t("安装 Deck、CPA、Billing、Keeper 和官方管理页面。", "Install Deck, CPA, Billing, Keeper and the native management UI.")}</small></button></form>"""
         elif state in ("new", "existing"):
@@ -226,29 +258,52 @@ class Guide(setup.Setup):
                     <label><input type="checkbox" name="{key}_backups" value="yes" {self.checked(key + "_backups")}>{t("每日备份", "Daily backup")}</label>
                     <label><input type="checkbox" name="{key}_updates" value="yes" {self.checked(key + "_updates")}>{t("自动升级", "Auto-update")}</label>
                     <label class="field">{t("时间", "Time")}<input type="time" step="300" name="{key}" value="{self.times[key][:5]}" required></label></div>"""
-                extra = f"""<label class="field">{t("预留的 API 域名", "Planned API hostname")}<input name="api" required maxlength="253" placeholder="api.example.com" autocapitalize="none" spellcheck="false" value="{escape(self.inputs.get("api", ""))}"></label>
+                sources = "".join(project(name) for name in UPSTREAM)
+                extra = f"""<div class="upstream">{sources}</div><small>{t("登录使用 Cloudflare Access。每个池自动生成独立的 CPA 和 Keeper 强凭据，无需另设密码。", "Sign in with Cloudflare Access. Each pool gets separate, randomly generated CPA and Keeper credentials. No extra password to set.")}</small><label class="field">{t("预留的 API 域名", "Planned API hostname")}<input name="api" required maxlength="253" placeholder="api.example.com" autocapitalize="none" spellcheck="false" value="{escape(self.inputs.get("api", ""))}"></label>
                 {zone_field}
                 <fieldset><legend>{t("可选权限", "Optional permissions")}</legend>
-                <small>{t("默认仅查看。请只开启需要的功能。", "View only by default. Enable only what you need.")}</small>
+                <small>{t("默认仅查看。要在 Deck 添加 Codex 账号并发放 Key，请同时选择下方前两项。", "View only by default. To add Codex accounts and issue keys in Deck, select both of the first two permissions.")}</small>
                 <div class="permissions">{choices}</div></fieldset>
                 <fieldset><legend>{t("组件维护", "Component maintenance")}</legend>
                 <label class="maintenance-opt"><input type="checkbox" name="maintenance" value="yes" {self.checked("maintenance")}><span>{t("允许总管理员维护组件", "Allow global admins to maintain components")}<small>{t("允许手动维护和调整排程。各项自动任务需分别勾选。", "Allow manual maintenance and schedule editing. Choose automated tasks separately.")}</small></span></label>
                 <div class="schedules"><small>{t("按当地时间选择 5 分钟整点。升级会从项目官方渠道检查稳定版，验证恢复点后逐项切换。服务可能短暂中断。", "Use five-minute intervals in local time. Updates check official stable releases and verify recovery points before switching. Service may briefly pause.")}</small>
                 {clocks}
+                <div class="clock-row"><label><input type="checkbox" name="prices" value="yes" {self.checked("prices")}><span>{t("每日刷新 Billing 参考价", "Refresh Billing reference prices daily")}<small>{t("不改自定义价格或历史账本。", "Leaves custom prices and past charges unchanged.")}</small></span></label>
+                <label class="field">{t("时间", "Time")}<input type="time" step="300" name="price_time" value="{escape(self.inputs.get("price_time", "04:50"))}"></label></div>
                 <small>{t("每项操作覆盖全部启用池。新增号池后需要重新确认自动任务。", "Each action covers all active pools. Reconfirm schedules after adding a pool.")}</small></div></fieldset>"""
             else:
                 note = t(
-                    "确认后在服务器终端输入端口和管理密钥。向导只读验证一次，不改动现有服务。",
-                    "After confirmation, enter the port and management key in the server terminal. Setup runs one read-only check and leaves your services untouched.",
+                    "保留现有 CPA。确认后在服务器终端输入本机端口和管理密钥。默认只读。",
+                    "Keep your existing CPA. After review, enter its local port and management key in the terminal for read-only access by default.",
                 )
-                extra = f"""<aside class="addons" aria-labelledby="addon-title">
-                <h2 id="addon-title">{t("推荐搭配（可选）", "Recommended add-ons (optional)")}</h2>
-                <p>{t("仅接入 CPA 就能查看 Key。想用完整的用量和额度功能，可稍后连接这两个组件。", "CPA alone lets you view keys. For full usage and quota reporting, connect these two components later.")}</p>
-                <dl><div><dt>Key Billing</dt>
-                <dd>{t("设置每个 Key 的预算和并发上限。接入账本可查看 24/72 小时用量、费用和排行。", "Set per-key budgets and concurrency limits. Connect the ledger for 24/72-hour usage, costs and rankings.")}</dd></div>
-                <div><dt>Usage Keeper</dt>
-                <dd>{t("批量查看账号额度，按套餐汇总剩余额度。", "View account quotas in bulk and remaining quota by plan.")}</dd></div></dl>
-                </aside>"""
+                addons = "".join(
+                    f'<div class="addon"><label><input type="checkbox" name="{key}" value="yes" {self.checked(key)}>{name}</label>{project(name, "GitHub")}<small>{description}</small></div>'
+                    for key, name, description in (
+                        (
+                            "billing",
+                            "Key Billing",
+                            t(
+                                "查看预算、并发上限和近 24/72 小时的用量与费用。",
+                                "See budgets, concurrency limits, usage and costs for the last 24/72 hours.",
+                            ),
+                        ),
+                        (
+                            "keeper",
+                            "Usage Keeper",
+                            t(
+                                "从缓存查看账号和套餐的剩余额度。",
+                                "See cached quota by account and plan.",
+                            ),
+                        ),
+                    )
+                )
+                extra = f"""<div class="upstream"><strong>CLIProxyAPI</strong><span>{t("必需 · 本机 v8", "Required · local v8")}</span>{project("CLIProxyAPI", "GitHub")}</div>
+                <aside class="addons" aria-labelledby="addon-title">
+                <h2 id="addon-title">{t("接入已有插件（可选）", "Connect existing add-ons (optional)")}</h2>
+                <p>{t("取消未安装的项目。两个都不选也能查看 CPA 的 Key，不会安装或更改插件。", "Uncheck anything you don't have. CPA keys work without add-ons. Nothing here installs or changes them.")}</p>
+                {addons}
+                <small class="needs-reads">{t("所选组件需数据库只读权限。路径、端口和密码只在终端输入，允许跳过。", "Selected add-ons need database read access. Enter paths, ports and passwords in the terminal, or skip them.")}</small>
+                </aside><label><input type="checkbox" name="codex_login" value="yes" {self.checked("codex_login")}><span>{t("允许添加 Codex 账号", "Allow adding Codex accounts")}<small>{t("本池管理员可通过 CPA 登录并保存账号。不开放其他写入。", "Administrators of this pool may link Codex accounts through CPA. Other writes stay off.")}</small></span></label>"""
             options = "".join(
                 f'<option value="{key}" {"selected" if key == self.deck_mode else ""}>{label}</option>'
                 for key, label in modes.items()
@@ -305,7 +360,10 @@ class Guide(setup.Setup):
                     (t("池端口", "Pool ports"), "8400 · 8410 · 8870 · 18400"),
                 ]
             else:
-                rows += [("CPA v8", t("复用现有服务", "Reuse existing service"))]
+                rows += [("CPA v8", t("必需 · 复用现有服务", "Required · reuse existing service"))]
+                rows.append(
+                    (t("已有插件", "Existing add-ons"), connections or t("仅 CPA", "CPA only"))
+                )
             if fresh:
                 rows.append((t("站点时区", "Site time zone"), self.timezone))
                 enabled = [
@@ -343,6 +401,13 @@ class Guide(setup.Setup):
                         )
                 else:
                     rows.append((t("组件维护", "Component maintenance"), t("未开启", "Off")))
+                if self.price_time:
+                    rows.append(
+                        (
+                            t("每日刷新 Billing 参考价", "Refresh Billing reference prices daily"),
+                            self.price_time[:5],
+                        )
+                    )
             deck = modes[self.deck_mode]
             if self.deck_mode in ("check", "upgrade"):
                 deck += " · " + self.deck_time + " " + self.timezone
@@ -353,6 +418,8 @@ class Guide(setup.Setup):
                     t("访问权限", "Permissions"),
                     t("管理读写", "Management writes")
                     if writes or self.options - {"host", "quota_refresh"}
+                    else t("仅添加 Codex 账号", "Add Codex accounts only")
+                    if not fresh and self.codex_login
                     else t("只读", "Read only"),
                 ),
             ]
@@ -377,8 +444,8 @@ class Guide(setup.Setup):
                 dest = "http://127.0.0.1:" + ("18743" if fresh else "8740")
                 next_step = (
                     t(
-                        "已应用所选权限和维护计划。请在 CPA 配置账号，公网 API 与证书需另行配置。",
-                        "Your permissions and schedules are configured. Add accounts in CPA. Set up the public API and TLS separately.",
+                        "已应用所选权限和维护计划。公网 API 与证书需另行配置。",
+                        "Your permissions and schedules are configured. Set up the public API and TLS separately.",
                     )
                     if fresh and (self.plan[3] or self.options)
                     else t(
@@ -391,15 +458,66 @@ class Guide(setup.Setup):
                         "Your existing CPA is connected in read-only mode. To see usage and costs, connect Billing and its ledger in the pool settings. For account quotas, connect Keeper.",
                     )
                 )
+                if not fresh and connections:
+                    next_step = t(
+                        "已保存以下只读连接。进入号池概览核对实际读取状态。",
+                        "Saved the following read-only connections. Check their live status in Pool overview.",
+                    )
+                if not fresh and self.codex_login:
+                    next_step = t(
+                        "进入「号池概览」点击「添加 Codex 账号」，按提示完成授权。其余功能仍为只读。",
+                        "Choose Add Codex account in Pool overview to authorize an account. Everything else remains read-only.",
+                    )
                 body = f"""<p>{t("将管理域的 Tunnel 源站切换到", "Point the admin Tunnel at")} <strong>{dest}</strong></p>
                 <p>{t("保留 Access 保护，打开", "Keep Access enabled and open")} <strong>/ops/</strong></p><p>{next_step}</p>"""
+                if fresh:
+                    if "native_write" in self.options:
+                        account = t(
+                            "在「号池概览」点「添加第一个 Codex 账号」，在 OpenAI 完成授权，再粘贴浏览器地址栏里的完整回调地址。",
+                            "In Pool overview, choose Add the first Codex account. Sign in with OpenAI, then paste the full callback URL from the address bar.",
+                        )
+                    else:
+                        account = t(
+                            "空池还不能处理模型请求。请在 CPA 添加上游账号，或先在托管配置开启密钥、预算和原生管理写入，再到「号池概览」添加 Codex 账号。",
+                            "An empty pool cannot serve model requests. Add an account in CPA, or enable key, budget and native management writes in the managed settings to add Codex in Pool overview.",
+                        )
+                    keys = (
+                        t(
+                            "进入「成员与密钥」，为成员发放 Key，按需设置预算与并发。",
+                            "Open Members & keys to issue a key and optionally set a budget and concurrency limit.",
+                        )
+                        if self.plan[3]
+                        else t(
+                            "发放 Key 和设置限额前，请先启用成员、Key 与预算权限。",
+                            "Enable members, keys and budgets before issuing keys or setting limits.",
+                        )
+                    )
+                    usage = t(
+                        "有请求后，到「用量统计」查看记录。",
+                        "After the first request, check Usage for activity.",
+                    )
+                    body += f"<ol><li>{account}</li><li>{keys}</li><li>{usage}</li></ol>"
+                if not fresh and connections:
+                    body += f"<p><strong>{connections}</strong></p>"
             elif state == "failed":
                 body = f"""<p>{t("停止阶段", "Stopped during")} · {t(*STATES[self.failed_at])}</p>
                 <p>{t("请检查终端提示、权限、端口、服务和已创建的文件。保留当前数据，不要反复认证或重新安装。", "Check the terminal, permissions, ports, services and files created so far. Preserve data and avoid repeated sign-in or installation attempts.")}</p>"""
+                if self.failed_at == "addons":
+                    body += f"<p>{t('尚未安装 Deck。请核对插件与端口，也可以重新打开引导取消勾选。', 'Deck has not been installed. Check add-ons and ports or restart setup with those options unchecked.')}</p>"
             else:
                 refresh = '<meta http-equiv="refresh" content="4">'
                 hint = (
                     t(
+                        "终端会询问数据库路径。使用当前池的只读文件。如需跳过，请在路径提示处输入 SKIP。",
+                        "Enter the read-only database path for this pool in the terminal. Enter SKIP at a path prompt to skip that connection.",
+                    )
+                    if state == "connections"
+                    else t(
+                        "按终端提示核对插件。未安装时可输入 SKIP 跳过，不会自动安装。",
+                        "Follow the terminal prompts. Enter SKIP for an unavailable add-on. Nothing will be installed for it.",
+                    )
+                    if state == "addons"
+                    else t(
                         "在终端输入端口和管理密钥，密钥不会发送到浏览器。",
                         "Enter the port and key in the terminal. The key stays off the browser.",
                     )
@@ -411,9 +529,23 @@ class Guide(setup.Setup):
                 )
                 body = f"<p>{hint}</p>"
         return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        {refresh}<title>{title} · CPA Deck</title><style>{STYLE}</style></head><body><main><header>CPA Deck
+        {refresh}<link rel="icon" href="{setup.FAVICON}"><title>{title} · CPA Deck</title><style>{STYLE}</style></head><body><main><header><span class="wordmark">{setup.MARK}CPA Deck</span>
         <a href="{other}">{t("English", "中文")}</a></header><p class="muted">{t("初始引导", "Getting started")} · {step} / 4</p>
         <h1 role="status">{title}</h1>{body}</main></body></html>""".encode()
+
+    def conflict(self, english):
+        title = "This form is out of date" if english else "此表单已失效"
+        hint = (
+            "Review the current step before continuing."
+            if english
+            else "请重新核对当前步骤后继续。"
+        )
+        link = "Return to setup" if english else "返回引导"
+        path = setup.ROUTE + ("?lang=en" if english else "")
+        return f"""<!doctype html><html lang="{"en" if english else "zh-Hans"}"><head>
+        <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>{title}</title><style>{STYLE}</style></head>
+        <body><main><h1>{title}</h1><p>{hint}</p><a href="{path}">{link}</a></main></body></html>""".encode()
 
     def start(self, actor, token, body):
         if self.worker or time.monotonic() >= self.deadline:
@@ -448,22 +580,36 @@ class Guide(setup.Setup):
                 self.deck_mode = "off"
                 self.deck_time = update_setup.DEFAULT_TIME
             self.plan = None
+            self.connections = frozenset()
             self.options = frozenset()
             self.schedule = {}
         elif self.state == "choose" and go in ("new", "existing") and not fields:
             self.state = go
+            if go == "existing":
+                self.inputs = {"billing": "yes", "keeper": "yes"}
         elif self.state in ("new", "existing") and go == "review":
             times = dict(settings.DEFAULT_MAINTENANCE_TIMES)
-            self.inputs = {}
-            self.options = frozenset()
-            self.schedule = {}
             mode = fields.pop("deck_mode", "off")
             if mode not in ("off", "manual", "check", "upgrade"):
                 return False
+            self.codex_login = False
+            if self.state == "existing" and "codex_login" in fields:
+                if fields.pop("codex_login") != "yes":
+                    return False
+                self.codex_login = True
+            if self.state == "existing" and (
+                fields.keys() - {"slug", "billing", "keeper", "deck_time", "timezone"}
+                or "slug" not in fields
+                or any(fields[k] != "yes" for k in fields.keys() & {"billing", "keeper"})
+            ):
+                return False
+            self.options = frozenset()
+            self.schedule = {}
+            self.price_time = ""
             self.deck_mode = mode
             clock = fields.pop("deck_time", update_setup.DEFAULT_TIME)
             self.deck_time = update_setup.DEFAULT_TIME
-            if mode != "off":
+            if mode in ("check", "upgrade"):
                 if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]", clock):
                     self.invalid = "times"
                 else:
@@ -481,10 +627,15 @@ class Guide(setup.Setup):
                 if (
                     not {"slug", "api"}
                     <= fields.keys()
-                    <= {"slug", "api", "timezone"} | times.keys() | choices | options
+                    <= {"slug", "api", "timezone", "prices", "price_time"}
+                    | times.keys()
+                    | choices
+                    | options
                 ):
                     return False
-                if any(fields[k] != "yes" for k in fields.keys() & (options | choices)):
+                if any(
+                    fields[k] != "yes" for k in fields.keys() & (options | choices | {"prices"})
+                ):
                     return False
                 if times.keys() & fields.keys() and not times.keys() <= fields.keys():
                     return False
@@ -509,20 +660,32 @@ class Guide(setup.Setup):
                             ),
                             "times",
                         )
-                        if mode != "off":
-                            require(self.deck_time + ":00" not in times.values(), "times")
-                        elif self.deck_time + ":00" in times.values():
-                            self.deck_time = next(
-                                f"{hour:02d}:00"
-                                for hour in range(5, 24)
-                                if f"{hour:02d}:00:00" not in times.values()
+                        if "prices" in fields:
+                            stamp = fields.get("price_time", "")
+                            require(
+                                re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]", stamp)
+                                and stamp + ":00" not in times.values(),
+                                "times",
+                            )
+                            self.price_time = stamp + ":00"
+                        if mode in ("check", "upgrade"):
+                            require(
+                                self.deck_time + ":00" not in (*times.values(), self.price_time),
+                                "times",
                             )
                     except settings.ValidationError:
                         self.invalid = "times"
+                        # Keep valid entries visible while the user resolves a conflict.
+                        for k, v in times.items():
+                            if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]:00", v):
+                                self.times[k] = v
                     else:
                         self.times = times
-            elif set(fields) != {"slug"}:
-                return False
+            else:
+                self.inputs = fields.copy()
+                self.connections = frozenset(fields.keys() - {"slug"})
+                if self.codex_login:
+                    self.inputs["codex_login"] = "yes"
             slug, api = fields["slug"], fields.get("api", "").strip().lower()
             if (
                 not re.fullmatch("[a-z][a-z0-9]{1,19}", slug)

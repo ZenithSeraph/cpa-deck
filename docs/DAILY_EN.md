@@ -2,7 +2,9 @@
 
 [中文](DAILY.md) · [First run](GUIDE_EN.md) · [Manual actions and adapter protocol](MAINTENANCE_EN.md)
 
-## Use the portal
+## Start in the console
+
+[Schedules and maintenance windows](SCHEDULES_EN.md) covers switch deadlines, per-pool results, reference refresh and safe clock edits.
 
 In managed mode open **Global access → Updates & maintenance**. Only global administrators can view and change backup and update policies. Each component decision covers all active pools. Grants and outcomes stay per target. Reconfirm after changing pool membership. New pools never inherit grants. Standalone installations can [update Deck](UPDATES_EN.md) without taking over CPA.
 

@@ -8,6 +8,7 @@ from . import __version__, updates, banked
 from .config import check, email, label, strict
 from .metrics import collect, Keeper, summarize
 from .native import Native, budget, key_id
+from .managed import codex_login
 from .state import State, Problem, expect, request_id, version
 
 PERIODS = {"daily": 86400, "weekly": 604800, "monthly": 2592000}
@@ -62,6 +63,7 @@ class Service:
         self.locks = {p: threading.Lock() for p in config.pools}
         self.cache = {}
         self.mutation = threading.Lock()
+        self.logins = codex_login.Logins()
         self.workers = ThreadPoolExecutor(max_workers=6)
         self.stop = threading.Event()
         self.salt = secrets.token_hex(16)
@@ -107,6 +109,45 @@ class Service:
             return self.native[p.id].call(path, method, data)[0]
 
         return banked.Resets({"slug": p.id, "id": p.number}, call, self.state.db, self.mutation)
+
+    def connect_codex(self, actor, slug, body, verify_actor):
+        pool = self.config.pools.get(slug)
+        if not pool or not pool.codex_login:
+            raise Problem("missing", 404)
+
+        def allowed():
+            try:
+                return verify_actor() == actor and pool in self.authorized(actor)[1]
+            except Exception:
+                return False
+
+        def call(path, method, data):
+            return self.native[slug].call(path, method, data)[0]
+
+        try:
+            with self.mutation:
+                reply = self.logins.perform(
+                    {"id": pool.number, "slug": slug},
+                    version([self.salt, actor]),
+                    body,
+                    allowed,
+                    call,
+                )
+                if reply["loginStatus"] in ("connected", "review"):
+                    self.cache.pop(slug, None)
+        except codex_login.Refused as exc:
+            code = {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(str(exc), 409)
+            return dict(ok=False, loginStatus=str(exc)), code
+        except Exception:
+            reason = (
+                "unknown"
+                if isinstance(body, dict) and body.get("phase") == "callback"
+                else "unavailable"
+            )
+            return dict(ok=False, loginStatus=reason), 503
+        if not allowed():
+            raise Problem("forbidden", 403)
+        return dict(ok=True, **reply), 200
 
     def redeem(self, actor, slug, body, verify_actor):
         p = self.config.pools.get(slug)
@@ -175,7 +216,10 @@ class Service:
                     links=self.links(p),
                     writable=p.keys_write,
                     bankedReset=p.banked_reset,
+                    codexLogin=p.codex_login,
                     billing=p.billing,
+                    ledger=bool(p.ledger),
+                    keeper=bool(p.keeper_db),
                     limits=p.billing_write,
                 )
                 for p in allowed

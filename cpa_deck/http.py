@@ -188,6 +188,8 @@ def admin_read(path, service, actor, params):
         if page_match["file"] in ASSETS:
             return page("internal", page_match["file"])
     slug, route = api_route(path)
+    if route == "codex/connect":
+        raise Problem("method", 405)
     allowed_params = {
         "status": {"compact", "t", "refresh", "since"},
         "keys": {"pool", "t"},
@@ -201,7 +203,7 @@ def api_route(path):
     m = re.fullmatch(
         r"/(?:ops-api|ops-pool-api/("
         + NAME
-        + r"))/(status|keys(?:/limits|/create|/delete)?|members/update|operations|admins|pools|quota/reset)",
+        + r"))/(status|keys(?:/limits|/create|/delete)?|members/update|operations|admins|pools|quota/reset|codex/connect)",
         path,
     )
     if not m:
@@ -254,10 +256,14 @@ def application(config):
         slug, route = api_route(path)
         check(not req.url.query)
         command = await body(req, host)
-        if route == "quota/reset":
+        if route in ("quota/reset", "codex/connect"):
             token = one(req, "cf-access-jwt-assertion")
             result, code = await run_in_threadpool(
-                service.redeem, actor, slug, command, lambda: access.verify(token)
+                service.redeem if route == "quota/reset" else service.connect_codex,
+                actor,
+                slug,
+                command,
+                lambda: access.verify(token),
             )
             return answer(result, code)
         result = await run_in_threadpool(service.write, actor, slug, route, command)

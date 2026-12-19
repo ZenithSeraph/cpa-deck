@@ -327,6 +327,13 @@ def collect(state, native, keeper):
     stamp = int(now.timestamp())
     quota = keeper.get(stamp)
     usage = management_usage(data, directory)
+    checks = [dict(label="CPA v8", ok=ok, detail="客户端密钥列表")]
+    if pool.keys_write:
+        checks.append(dict(label="条件写入", ok=bool(tag), detail="强 ETag"))
+    if pool.ledger:
+        checks.append(dict(label="Billing", ok=data["available"], detail="账本只读连接"))
+    if pool.keeper_db:
+        checks.append(dict(label="Usage Keeper", ok=quota["sourceAvailable"], detail="额度缓存"))
     stack = dict(
         id=pool.number,
         name=pool.name,
@@ -337,19 +344,6 @@ def collect(state, native, keeper):
         apiKeyCount=len(keys) if ok else None,
         keyUsage=usage,
         quotaSummary=quota,
-        checks=[
-            dict(label="CPA v8", ok=ok, detail="客户端密钥列表"),
-            dict(label="条件写入", ok=bool(tag), detail="强 ETag"),
-            dict(
-                label="Billing",
-                ok=data["available"] if pool.ledger else None,
-                detail="账本只读连接" if pool.ledger else "未配置",
-            ),
-            dict(
-                label="Usage Keeper",
-                ok=quota["sourceAvailable"] if pool.keeper_db else None,
-                detail="额度缓存" if pool.keeper_db else "未配置",
-            ),
-        ],
+        checks=checks,
     )
     return stack, publication(pool, data, quota, stamp, directory) if pool.public_slug else None

@@ -10,6 +10,12 @@ portal_port = 18742
 timezone = "Etc/UTC"
 # Suggested local times. Edit before generating the split timers in docs/DAILY_EN.md.
 # maintenance_times = { cpa = "03:30:00", keeper = "04:00:00", billing = "04:30:00" }
+# Optional with split timers. Size this window and per-target budgets for your host.
+# maintenance_window = "02:00-05:30"
+# maintenance_minutes = { cpa = 15, keeper = 10, billing = 10, prices = 5, deck = 15 }
+# To take over reference refresh, follow docs/SCHEDULES_EN.md before binding.
+# price_unit = "cpa-deck-prices"
+# price_time = "04:50:00"
 # unit = "cpa-deck-managed"
 # tunnel_unit = "cloudflared"
 # maintenance_host = "usage.example.com"

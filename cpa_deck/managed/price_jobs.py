@@ -1,0 +1,436 @@
+"""Independent native Billing reference task. No component upgrade or service restart."""
+
+from datetime import date, datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+from .. import schedules, maintenance_window as window
+from . import daily, maintenance as m
+from .maintenance import Rejected, encode, ensure, trusted, unique
+
+REPORT = "daily-native-billing-reference-prices"
+STALE = 27 * 3600
+
+
+def configured(cfg):
+    return bool(
+        getattr(cfg.features, "prices", False)
+        and cfg.features.maintenance
+        and getattr(cfg.features, "scheduled_updates", False)
+        and getattr(cfg.site, "price_time", "")
+    )
+
+
+def verify_service(cfg):
+    """Fail closed on a legacy ExecStart, a second trigger or an unbound service."""
+    ensure(configured(cfg), "unavailable")
+    unit = cfg.site.price_unit + ".service"
+    props = schedules.run(
+        "systemctl",
+        "show",
+        "--no-pager",
+        "--property=Id,LoadState,Type,TriggeredBy,ExecStartPre,ExecStartPost",
+        unit,
+    )
+    check = dict(line.split("=", 1) for line in props.splitlines() if "=" in line)
+    ensure(
+        check.get("Id") == unit
+        and check.get("Type") == "oneshot"
+        and check.get("LoadState") == "loaded"
+        and check.get("TriggeredBy", "").split() == [cfg.site.price_unit + ".timer"]
+        and not check.get("ExecStartPre")
+        and not check.get("ExecStartPost"),
+        "protected",
+    )
+    label = "".join(
+        c if c.isalnum() and (i or c.isalpha()) else f"_{ord(c):02x}" for i, c in enumerate(unit)
+    )
+    raw = schedules.run(
+        "busctl",
+        "--system",
+        "--json=short",
+        "get-property",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1/unit/" + label,
+        "org.freedesktop.systemd1.Service",
+        "ExecStart",
+    )
+    parsed = json.loads(raw, object_pairs_hook=unique)
+    ensure(parsed.get("type") == "a(sasbttttuii)" and len(parsed["data"]) == 1, "protected")
+    binary, argv, ignore = parsed["data"][0][:3]
+    ensure(
+        ignore is False
+        and Path(binary).is_absolute()
+        and Path(binary).parent.resolve(strict=True)
+        == Path(sys.executable).parent.resolve(strict=True)
+        and os.path.samefile(binary, sys.executable)
+        and argv
+        == [binary, "-I", "-B", "-m", "cpa_deck.managed", "--config", cfg.source, "price-daily"],
+        "protected",
+    )
+
+
+def state_file(cfg, name="prices.json"):
+    return Path(cfg.paths.jobs) / name
+
+
+def read(path):
+    if not os.path.lexists(path):
+        return {}
+    trusted(path, private=True)
+    value = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    ensure(isinstance(value, dict), "review")
+    return value
+
+
+def persist(cfg, state):
+    path = state_file(cfg)
+    trusted(path.parent, directory=True)
+    schedules.atomic(path, encode(state))
+
+
+def enabled(cfg):
+    return configured(cfg) and bool(read(state_file(cfg)).get("grant"))
+
+
+def targets():
+    from . import pool_registry
+
+    return [(row["slug"], row["port"]) for row in pool_registry.active_pools()]
+
+
+def binding(cfg, rows):
+    return sha256(encode([cfg.site.price_unit, cfg.site.price_source, rows])).hexdigest()
+
+
+def stamp(value):
+    try:
+        t = int(datetime.fromisoformat(value).timestamp())
+        return t if 0 < t <= time.time() + 300 else None
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+
+
+def report(row, when, previous=None, *, managed=True):
+    """A directory count is not the number of reference rates in the plugin."""
+    sync = row.get("priceSync") or {}
+    models = sync.get("advertisedModels")
+    pending = sync.get("unpricedModels")
+    valid = isinstance(pending, list) and all(
+        isinstance(s, str) and 0 < len(s) <= 512 for s in pending
+    )
+    pending = pending if valid else []
+    known = (
+        type(models) is int
+        and 0 <= models <= 512
+        and valid
+        and len(set(pending)) == len(pending) <= models
+    )
+    currency = bool(sync.get("nonUsdModels")) or "currency" in str(sync.get("reason", ""))
+    protected = sync.get("unpricedProtected") is True
+    guard_failed = bool(pending and not protected) or any(
+        "unpriced_" in str(v) for v in (sync.get("reason"), row.get("reason"))
+    )
+    approved = (sync.get("status") == "passed" and not pending) or (
+        sync.get("status") == "protected_pending" and pending and protected
+    )
+    fetched = stamp((row.get("after") or {}).get("fetched_at"))
+    catalog = bool(row.get("refreshStatus", row.get("status")) == "passed" and fetched)
+    # Legacy agents may attest the refresh without a coverage denominator.
+    # A missing count never licenses an estimate or relaxes native verification.
+    coverage_unknown = (
+        not managed and models is None and valid and len(set(pending)) == len(pending)
+    )
+    verified = bool(
+        catalog
+        and (known or coverage_unknown)
+        and approved
+        and not currency
+        and not guard_failed
+        and row.get("status") == "passed"
+        and (
+            not managed
+            or sync.get("usdOverridesUpdated") == 0
+            and type(sync.get("usdOverridesUpdated")) is int
+        )
+    )
+    reason = (
+        ""
+        if verified
+        else "currency"
+        if currency
+        else "protection"
+        if guard_failed
+        else "price_failed"
+    )
+    return dict(
+        ok=verified,
+        catalogOk=catalog,
+        checkedAt=int(when),
+        protected=protected,
+        pending=pending[:512],
+        currencyError=currency,
+        reason=reason,
+        advertised=models if known else None,
+        refreshedAt=fetched if verified else (previous or {}).get("refreshedAt"),
+    )
+
+
+def results(cfg):
+    state = read(state_file(cfg))
+    return state.get("pools", {})
+
+
+def public_pool(slug, row):
+    valid = row.get("ok") is True
+    total = row.get("advertised")
+    pending = len(row.get("pending") or [])
+    stamp = row.get("refreshedAt")
+    stale = bool(stamp and time.time() - stamp > STALE)
+    return dict(
+        scope=slug,
+        ok=valid,
+        checkedAt=row.get("checkedAt"),
+        refreshedAt=stamp,
+        stale=stale,
+        covered=total - pending if valid and type(total) is int and 0 <= pending <= total else None,
+        available=total if type(total) is int and 0 <= total <= 512 else None,
+        pending=pending if valid else None,
+        reason=row.get("reason", "") if row.get("reason") in m.REASONS else "",
+    )
+
+
+def view(cfg, pools, legacy=None):
+    result = dict(
+        component="prices", scope="all", actions=[], automatic=False, reason="", bound=False
+    )
+    if not configured(cfg):
+        result["external"] = True
+        result["pools"] = [public_pool(k, (legacy or {}).get(k, {})) for k in pools]
+        return result
+    state = read(state_file(cfg))
+    rows = targets()
+    ensure([k for k, _ in rows] == pools, "changed")
+    grant = state.get("grant") or {}
+    active = bool(grant)
+    problem = ""
+    zone, times = schedules.managed_clock(cfg)
+    timer = cfg.site.price_unit + ".timer"
+    clock = times.get("prices")
+    identity = binding(cfg, rows)
+    actions = ["disable_prices"] if grant else []
+    try:
+        verify_service(cfg)
+        stamp, tz, nxt, running = schedules.calendars([timer])[timer]
+        ensure(running and stamp == clock and tz == schedules.canonical_zone(zone), "changed")
+        result.update(bound=True, at=clock, timezone=zone, nextAt=nxt)
+        if grant and (grant["mapping"] != identity or not m.allowed(grant["actor"])):
+            problem = "changed"
+            active = False
+        if pools:
+            actions.append("refresh")
+            if not grant:
+                actions.append("enable_prices")
+    except Exception:
+        problem = "unavailable"
+        active = False
+    latest = state.get("last", {})
+    if latest.get("status") == "running" and time.time() - latest["updated"] > 270:
+        latest = dict(latest, status="interrupted", reason="review")
+    missed = read(state_file(cfg, "prices-skip.json"))
+    if missed.get("updated", 0) > latest.get("updated", 0):
+        latest = missed
+    result.update(
+        automatic=active,
+        reason=problem,
+        actions=actions,
+        last=latest,
+        pools=[public_pool(k, state.get("pools", {}).get(k, {})) for k in pools],
+        expected=sha256(
+            encode([identity, state, clock, zone, window.policy(cfg), actions])
+        ).hexdigest(),
+    )
+    return result
+
+
+def plan(cfg, pools, request):
+    ensure(configured(cfg) and request["scope"] == "all", "unavailable")
+    item = view(cfg, pools)
+    ensure(
+        request["expected"] == item["expected"] and request["action"] in item["actions"], "changed"
+    )
+    if request["action"] == "enable_prices":
+        window.allow(cfg, "prices")
+    return item
+
+
+def execute(cfg, job):
+    ensure(m.allowed(job["actor"]), "forbidden")
+    rows = targets()
+    plan(cfg, [k for k, _ in rows], job)
+    state = read(state_file(cfg))
+    ensure(m.allowed(job["actor"]) and rows == targets(), "changed")
+    action = job["action"]
+    if action == "refresh":
+        refresh(cfg, state, rows, job)
+        return
+    ensure(action in ("disable_prices", "enable_prices"), "invalid")
+    state.update(
+        grant=(
+            dict(actor=job["actor"], mapping=binding(cfg, rows))
+            if action == "enable_prices"
+            else None
+        ),
+        change=job["id"],
+    )
+    persist(cfg, state)
+
+
+def receipt(job, status, reason=""):
+    return dict(id=job["id"], updated=int(time.time()), status=status, reason=reason)
+
+
+def day(now, zone):
+    return (datetime.fromtimestamp(now, ZoneInfo(zone)).date() - date(1970, 1, 1)).days
+
+
+class Expired(BaseException):
+    """Do not catch a hard deadline as a retryable HTTP error."""
+
+
+def native(rows, authorize, on_row):
+    # Imported only by the short-lived worker, after taking both locks.
+    from . import prices
+
+    ensure(list(prices.POOLS) == rows, "changed")
+
+    def stop(*args):
+        raise Expired()
+
+    original = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(prices.TOTAL_SECONDS)
+    try:
+        return prices.reference_only(authorize, on_row)
+    except Expired:
+        raise Rejected("timeout") from None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, original)
+
+
+def refresh(cfg, state, rows, job):
+    scheduled = job.get("scheduled")
+
+    def authorize():
+        ensure(m.allowed(job["actor"]), "forbidden")
+        ensure(rows and rows == targets(), "changed")
+        if scheduled:
+            ensure(
+                state["grant"] == dict(actor=job["actor"], mapping=binding(cfg, rows)), "changed"
+            )
+            window.guard(cfg, "prices")
+
+    completed = []
+
+    def save_row(item):
+        slug = item["pool"]
+        ensure(slug == rows[len(completed)][0], "changed")
+        completed.append(slug)
+        results = state.setdefault("pools", {})
+        results[slug] = report(item, int(time.time()), results.get(slug))
+        state["last"]["completed"] = len(completed)
+        persist(cfg, state)
+
+    now = int(time.time())
+    zone, _ = schedules.managed_clock(cfg)
+    state.update(day=day(now, zone), claimedAt=now, last=receipt(job, "running"))
+    persist(cfg, state)
+    try:
+        authorize()
+        record = native(rows, authorize, save_row)
+        ensure(
+            record.get("scope") == REPORT
+            and [r["pool"] for r in record["pools"]] == [k for k, _ in rows],
+            "price_failed",
+        )
+        updated = int(time.time())
+        state["pools"] = {
+            raw["pool"]: report(raw, updated, state.get("pools", {}).get(raw["pool"]))
+            for raw in record["pools"]
+        }
+        ensure(
+            record.get("status") == "passed" and all(row["ok"] for row in state["pools"].values()),
+            "price_failed",
+        )
+    except Exception as exc:
+        issue = daily.failure(exc)
+        if issue in ("forbidden", "changed") and scheduled:
+            state["grant"] = None
+        state["last"] = dict(
+            receipt(job, "skipped" if issue == "window" else "failed", issue),
+            completed=len(completed),
+        )
+        persist(cfg, state)
+        raise
+    state["last"] = receipt(job, "succeeded")
+    persist(cfg, state)
+
+
+def scheduled(cfg):
+    """A single existing timer dispatches this entry. Never reenter a locking script."""
+    from . import lifecycle as life
+
+    ensure(configured(cfg), "unavailable")
+    if not enabled(cfg):
+        return 0
+    job = dict(
+        component="prices",
+        scope="all",
+        scheduled=True,
+        action="refresh",
+        id=secrets.token_hex(16),
+        created=int(time.time()),
+        proof="",
+    )
+    try:
+        with daily.exclusive(cfg):
+            state = read(state_file(cfg))
+            grant = state.get("grant")
+            if not grant:
+                return 0
+            zone, times = schedules.managed_clock(cfg)
+            if schedules.claimed_today(state, day(time.time(), zone), zone):
+                return 0
+            life.idle()
+            verify_service(cfg)
+            key = cfg.site.price_unit + ".timer"
+            stamp, tz, _, running = schedules.calendars([key])[key]
+            ensure(
+                stamp == times["prices"] and tz == schedules.canonical_zone(zone) and running,
+                "changed",
+            )
+            job["actor"] = grant["actor"]
+            m.record(cfg, job, "running")
+            try:
+                refresh(cfg, state, targets(), job)
+            except Exception as exc:
+                issue = daily.failure(exc)
+                m.record(cfg, job, "skipped" if issue == "window" else "failed", issue)
+                return 0 if issue == "window" else 1
+            m.record(cfg, job, "succeeded")
+            return 0
+    except Exception as exc:
+        issue = daily.failure(exc)
+        # This receipt is separate. A busy dispatch must never rewrite the active worker.
+        schedules.atomic(
+            state_file(cfg, "prices-skip.json"),
+            encode(receipt(job, "skipped" if issue == "busy" else "failed", issue)),
+        )
+        return 75 if issue == "busy" else 1

@@ -1,6 +1,6 @@
 """Linux installer for new Deck hosts. Only the short-lived guide imports these operations."""
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from getpass import getpass
 import http.client
 import json
@@ -14,7 +14,7 @@ import time
 
 from .. import __version__
 from ..config import port
-from ..cpa_api import KEYS
+from ..cpa_api import KEYS, PLUGINS, active_billing
 from ..native import exchange
 from . import preflight, seed, settings
 from .settings import require, trusted
@@ -27,6 +27,8 @@ MANAGED = ROOT / "managed-releases" / __version__
 UNIT = "cpa-deck-managed.service"
 PROXY = "cpa-deck-portal.service"
 DAILY = "cpa-deck-daily.timer"
+PRICE_TIMER = "cpa-deck-prices.timer"
+PRICE_SOURCE = "https://models.dev/catalog.json"
 OPTIONS = frozenset(
     (
         "administrators",
@@ -77,7 +79,7 @@ def free(port_number):
         sock.bind(("127.0.0.1", port_number))
 
 
-def check_empty(fresh):
+def check_empty(fresh, prices=False):
     import pwd
 
     for path in (
@@ -91,7 +93,7 @@ def check_empty(fresh):
         unused(path)
     daily_units = [
         t.removesuffix(".timer") + ext
-        for t in (DAILY, *SPLIT_TIMERS)
+        for t in (DAILY, *SPLIT_TIMERS, *([PRICE_TIMER] if prices else []))
         for ext in (".timer", ".service")
     ]
     for name in (UNIT, PROXY, "cpa-deck.service", *daily_units):
@@ -143,12 +145,137 @@ def terminal_account():
 def verify_existing(number, key):
     # One fixed read-only local request. No hostname, path or credentials from the UI.
     result, _ = exchange(number, KEYS, {"Authorization": "Bearer " + key})
-    require(type(result) is list and all(type(s) is str for s in result), "expected CPA v8")
+    require(
+        type(result) is list
+        and all(type(s) is str and s.strip() for s in result)
+        and len(set(result)) == len(result),
+        "expected CPA v8",
+    )
 
 
-def standalone(site, slug, number, legacy=False):
+@dataclass(frozen=True)
+class Connections:
+    billing: bool = False
+    ledger: str = ""
+    keeper_db: str = ""
+    keeper_port: int | None = None
+    keeper_password: str = field(default="", repr=False)
+    codex_login: bool = False
+
+
+def check_database(kind, name):
+    """Run under the service account. Never read database records as root."""
+    from contextlib import closing
+    import sqlite3
+
+    from ..ledger import REQUIRED_COLUMNS
+
+    path = Path(name)
+    require(path.is_absolute() and path.resolve(strict=True) == path and path.is_file(), "path")
+    tables = {
+        "ledger": ("request_events", REQUIRED_COLUMNS),
+        "keeper": (
+            "usage_identities",
+            {"identity", "type", "auth_type_name", "disabled", "is_deleted"},
+        ),
+    }
+    table, required = tables[kind]
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        require(
+            db.execute("SELECT type FROM sqlite_schema WHERE name=?", (table,)).fetchone()
+            == ("table",)
+            and required <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")},
+            "incompatible database",
+        )
+
+
+def terminal_database(kind):
+    python = ROOT / "releases" / __version__ / "bin/python"
+    label = "Billing" if kind == "ledger" else "Keeper"
+    print(
+        f"{label}: grant cpa-deck read-only access to the database and its WAL files. "
+        "请先给 cpa-deck 用户所需的数据库只读权限，含 WAL 相关文件。",
+        flush=True,
+    )
+    while True:
+        name = input(f"{label} SQLite absolute path / 数据库绝对路径 (SKIP 跳过): ").strip()
+        if name == "SKIP":
+            return ""
+        if (
+            name.isprintable()
+            and 1 < len(name) <= 4096
+            and Path(name).is_absolute()
+            and not name.startswith(
+                ("/home/", "/root/", "/tmp/", "/var/tmp/", "/run/user/", "/dev/")
+            )
+        ):
+            try:
+                command(
+                    "runuser",
+                    "-u",
+                    "cpa-deck",
+                    "--",
+                    python,
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys;from cpa_deck.managed.first_install import check_database;"
+                    "check_database(sys.argv[1],sys.stdin.buffer.read().decode('utf-8'))",
+                    kind,
+                    data=name.encode(),
+                    timeout=8,
+                )
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            else:
+                return name
+        print("Check path, read access and schema. 请核对路径、只读权限和表结构。", flush=True)
+
+
+def terminal_addons(selected, number, key):
+    """Confirm add-ons before staging. No retry loop for network credentials."""
+    billing = "billing" in selected
+    if billing:
+        plugins, _ = exchange(number, PLUGINS, {"Authorization": "Bearer " + key})
+        if active_billing(plugins) is None:
+            require(
+                input("Billing is not active / Billing 未启用。SKIP 跳过，其他输入停止: ").strip()
+                == "SKIP",
+                "Billing unavailable",
+            )
+            billing = False
+    result = Connections(billing=billing)
+    if "keeper" not in selected:
+        return result
+    text = input("Existing local Keeper port / 现有 Keeper 本机端口 (SKIP 跳过): ").strip()
+    if text == "SKIP":
+        return result
+    keeper_port = port(int(text))
+    require(keeper_port not in (number, 8740, 18742), "occupied port")
+    secret = getpass("Existing Keeper password / 已核实的 Keeper 登录密码: ")
+    require(
+        secret.strip()
+        and re.fullmatch("[ -~]{1,4096}", secret)
+        and getpass("Confirm Keeper password / 再次输入密码: ") == secret,
+        "credential mismatch",
+    )
+    return replace(result, keeper_port=keeper_port, keeper_password=secret)
+
+
+def terminal_connections(links):
+    ledger = terminal_database("ledger") if links.billing else ""
+    database = terminal_database("keeper") if links.keeper_port is not None else ""
+    if not database:
+        return Connections(billing=links.billing, ledger=ledger)
+    require(ledger != database, "separate databases required")
+    return replace(links, ledger=ledger, keeper_db=database)
+
+
+def standalone(site, slug, number, legacy=False, links=Connections()):
     team = site.issuer.removeprefix("https://").split(".")[0]
-    return f"""[site]
+    body = f"""[site]
 admin_host = "{site.portal_host}"
 team = "{team}"
 audience = "{site.audience}"
@@ -162,12 +289,22 @@ port = {number}
 management_file = "/etc/cpa-deck/{slug}.management"
 legacy_credentials = {str(legacy).lower()}
 keys_write = false
-billing = false
+codex_login = {str(links.codex_login).lower()}
+billing = {str(links.billing).lower()}
 billing_write = false
 """
+    if links.ledger:
+        body += f"ledger = {json.dumps(links.ledger, ensure_ascii=False)}\n"
+    if links.keeper_db:
+        body += (
+            f"keeper_db = {json.dumps(links.keeper_db, ensure_ascii=False)}\n"
+            f'keeper_file = "/etc/cpa-deck/{slug}.keeper"\n'
+            f"keeper_port = {port(links.keeper_port)}\n"
+        )
+    return body
 
 
-def managed(site, api, bridge, writes, times=None, options=frozenset()):
+def managed(site, api, bridge, writes, times=None, options=frozenset(), *, price_time=""):
     require(options <= OPTIONS and type(writes) is bool, "invalid feature selection")
     require(
         "native_write" not in options or writes, "native writes require key and budget management"
@@ -191,6 +328,20 @@ def managed(site, api, bridge, writes, times=None, options=frozenset()):
         return "true" if name in options else "false"
 
     settings.validate_times(times)
+    require(
+        not price_time
+        or (
+            "maintenance" in options
+            and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]:00", price_time)
+            and price_time not in times.values()
+        ),
+        "invalid price time",
+    )
+    pricing = (
+        f'price_time = "{price_time}"\nprice_unit = "{PRICE_TIMER[:-6]}"\nprice_source = "{PRICE_SOURCE}"\n'
+        if price_time
+        else ""
+    )
     schedule = ", ".join(
         f'{key} = "{times[key]}"' for key in settings.DEFAULT_MAINTENANCE_TIMES if key in times
     )
@@ -203,7 +354,7 @@ portal_port = 18743
 bridge = "{bridge}"
 timezone = "{site.timezone}"
 maintenance_times = {{ {schedule} }}
-
+{pricing}
 [paths]
 maintenance_adapter = "/etc/cpa-deck/adapter"
 gateway_portal = "/etc/cpa-deck/portal.conf"
@@ -226,17 +377,24 @@ billing = {enabled}
 native_write = {selected("native_write")}
 maintenance = {selected("maintenance")}
 scheduled_updates = {selected("maintenance")}
+prices = {"true" if price_time else "false"}
 """
     return body, settings.parse(body.encode(), str(CONF / "managed.toml"))
 
 
-def attach(src, owner, site, slug, number, key):
+def attach(src, owner, site, slug, number, key, links=Connections()):
     import grp
 
     gid = grp.getgrnam("cpa-deck").gr_gid
     put(CONF / (slug + ".management"), key, gid, 0o640)
-    legacy = not (re.fullmatch(r"[!-~]{16,4096}", key) and len(set(key)) >= 8)
-    put(CONF / "deck.toml", standalone(site, slug, number, legacy), gid, 0o640)
+    if links.keeper_db:
+        put(CONF / (slug + ".keeper"), links.keeper_password, gid, 0o640)
+    legacy = any(
+        not (re.fullmatch(r"[!-~]{16,4096}", value) and len(set(value)) >= 8)
+        for value in (key, links.keeper_password)
+        if value
+    )
+    put(CONF / "deck.toml", standalone(site, slug, number, legacy, links), gid, 0o640)
     python = ROOT / "releases" / __version__ / "bin/python"
     command(
         "runuser",
@@ -344,6 +502,8 @@ def install_maintenance(cfg, registry):
             cfg.source,
             times=cfg.site.maintenance_times,
             timezone=cfg.site.timezone,
+            price_time=cfg.site.price_time,
+            price_unit=cfg.site.price_unit,
         ).items():
             put(SYSTEM / name, content, mode=0o644)
 
@@ -419,12 +579,32 @@ def activate_portal(src, cfg, registry, approve, owner, schedule):
     put(SYSTEM / UNIT, (MANAGED / UNIT).read_bytes(), mode=0o644)
     put(SYSTEM / PROXY, NGINX_UNIT, mode=0o644)
     enroll(cfg, registry["pools"][0]["slug"], owner, schedule, approve)
+    if cfg.site.price_time:
+        from . import price_jobs, portal_admin_roster as roster
+
+        data, accounts = roster.read_roster()
+        actor = roster.owner_member_id(json.loads(data))
+        rows = price_jobs.targets()
+        require(
+            set(accounts) == {owner}
+            and accounts[owner]["memberId"] == actor
+            and approve()
+            and len(rows) == 1
+            and rows[0][0] == registry["pools"][0]["slug"]
+            and not os.path.lexists(price_jobs.state_file(cfg)),
+            "grant changed",
+        )
+        price_jobs.persist(
+            cfg, dict(grant=dict(actor=actor, mapping=price_jobs.binding(cfg, rows)))
+        )
     start_portal(cfg, approve)
 
 
 def timer_names(cfg):
     if not cfg.features.scheduled_updates:
         return ()
+    if cfg.site.price_time:
+        return (*SPLIT_TIMERS, cfg.site.price_unit + ".timer")
     return SPLIT_TIMERS if cfg.site.maintenance_times else (DAILY,)
 
 
@@ -463,6 +643,8 @@ def install(app, approve, progress):
     src, wheel, house = app.bundle
     mode, slug, api, writes = app.plan
     fresh = mode == "new"
+    selected = getattr(app, "connections", frozenset())
+    require(selected <= {"billing", "keeper"} and not (fresh and selected), "connections")
     if app.deck_mode != "off" or "maintenance" in app.options:
         from .. import update_setup, update_agent
 
@@ -470,7 +652,8 @@ def install(app, approve, progress):
     require(
         mode in ("new", "existing") and re.fullmatch("[a-z][a-z0-9]{1,19}", slug), "invalid target"
     )
-    check_empty(fresh)
+    price_time = getattr(app, "price_time", "") if fresh else ""
+    check_empty(fresh, True) if price_time else check_empty(fresh)
     require(approve(), "grant changed")
     if fresh:
         bridge = command(
@@ -482,7 +665,9 @@ def install(app, approve, progress):
             "bridge",
         )
         site = replace(app.cfg.site, timezone=app.timezone)
-        body, cfg = managed(site, api, bridge, writes, app.times, app.options)
+        body, cfg = managed(
+            site, api, bridge, writes, app.times, app.options, price_time=price_time
+        )
         settings.activate(cfg)
         from . import pool_service
 
@@ -493,9 +678,13 @@ def install(app, approve, progress):
         number, key = terminal_account()
         require(approve(), "grant changed")
         verify_existing(number, key)
+        if selected:
+            progress("addons")
+        require(approve(), "grant changed")
+        links = terminal_addons(selected, number, key)
     require(approve(), "grant changed")
     progress("deck")
-    check_empty(fresh)
+    check_empty(fresh, True) if price_time else check_empty(fresh)
     command(
         "bash",
         src / "deploy/stage.sh",
@@ -506,7 +695,22 @@ def install(app, approve, progress):
     )
     require(approve(), "grant changed")
     if not fresh:
-        attach(src, app.owner, app.cfg.site, slug, number, key)
+        if links.billing or links.keeper_port is not None:
+            progress("connections")
+        links = terminal_connections(links)
+        require(approve(), "grant changed")
+        app.connections = frozenset(
+            name
+            for name, value in (
+                ("billing", links.billing),
+                ("ledger", links.ledger),
+                ("keeper", links.keeper_db),
+            )
+            if value
+        )
+        progress("deck")
+        links = replace(links, codex_login=getattr(app, "codex_login", False))
+        attach(src, app.owner, app.cfg.site, slug, number, key, links)
         updater(app, False, approve)
         return
     CONF.mkdir(mode=0o700)

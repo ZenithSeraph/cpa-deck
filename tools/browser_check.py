@@ -143,6 +143,29 @@ def inspect_large_directory(page):
     fits(page)
 
 
+def check_price_summary(health, page, *, english):
+    summary = health.locator(".billing-refresh")
+    expect(summary).to_contain_text("Updated" if english else "已更新")
+    expect(health.locator(".billing-refresh.warn, .billing-refresh.bad")).to_have_count(0)
+    expect(health.locator("details summary")).to_have_text(
+        "View details" if english else "查看运行明细"
+    )
+    pending = "unpriced" if english else "待定价"
+    expect(health.locator(".signal-details")).to_contain_text(pending)
+    assert pending not in health.inner_text()
+    assert page.evaluate("""() => {
+        const price = {ok:true, catalogOk:true, pending:['Example'], protected:true};
+        function signal(values) {
+          const root = document.createElement('div');
+          root.innerHTML = renderHealth({id:'sample', billingRefresh:{...price,...values}});
+          return root.querySelector('.billing-refresh.bad strong')?.textContent;
+        }
+        return !signal({}) && !signal({pending:[],protected:false})
+          && !!signal({protected:false}) && !!signal({catalogOk:false})
+          && !!signal({currencyError:true}) && !!signal({ok:false,pending:[]});
+    }""")
+
+
 def inspect_demo(browser, save):
     errors = []
     with local_server(demo, factory=True) as address:
@@ -163,7 +186,7 @@ def inspect_demo(browser, save):
             )
             page.goto(address + "/ops/")
             health = page.locator(".pool-health:visible").first
-            expect(health).to_contain_text("待定价")
+            check_price_summary(health, page, english=False)
             bars = page.locator(".quota-bars:visible").first
             expect(bars).to_contain_text("Plus · 5 小时")
             expect(bars).to_contain_text("Pro 200 · 7 天")
@@ -187,6 +210,28 @@ def inspect_demo(browser, save):
             fits(page)
             page.goto(address + "/ops/#usage")
             picker = page.locator("select[data-usage-model]:visible").first
+            if width in (1440, 390):
+                usage = page.locator(".usage-column-list:visible").first
+                usage.wait_for()
+                usage.evaluate(
+                    """e => {for(let n=0;n<25;n++) e.append(e.firstElementChild.cloneNode(true))}"""
+                )
+                sizes = []
+                for h in (740, 1200):
+                    page.set_viewport_size(dict(width=width, height=h))
+                    fits(page)
+                    sizes.append(
+                        usage.evaluate(
+                            """e=>[e.clientHeight,e.scrollHeight,e.clientHeight/e.firstElementChild.getBoundingClientRect().height]"""
+                        )
+                    )
+                if width == 1440:
+                    assert sizes[1][0] > sizes[0][0] and sizes[1][2] >= 6 and sizes[0][2] >= 4, (
+                        sizes
+                    )
+                else:
+                    assert all(total == height for height, total, _ in sizes), sizes
+                page.set_viewport_size(dict(width=width, height=1000 if width > 768 else 844))
             picker.select_option(index=1)
             picker.focus()
             page.evaluate("""() => {
@@ -221,7 +266,7 @@ def inspect_demo(browser, save):
                     screenshot(page, "members", save)
                     inspect_large_directory(page)
             page.goto(address + "/ops/#maintenance")
-            expect(page.locator(".maintenance-row")).to_have_count(4)
+            expect(page.locator(".maintenance-row")).to_have_count(5)
             expect(page.locator(".maintenance-summary")).to_contain_text("全部启用池")
             fits(page)
             if width == 1440:
@@ -307,7 +352,7 @@ def inspect_language(browser, save):
             toggle.press("Enter")
             health = page.locator(".pool-health:visible").first
             expect(page.locator("html")).to_have_attribute("lang", "en-US")
-            expect(health).to_contain_text("unpriced")
+            check_price_summary(health, page, english=True)
             expect(page.locator(".quota-bars:visible").first).to_contain_text("Plus · 5 hours")
             expect(page.locator(".quota-bars:visible").first).to_contain_text("Pro 200 · 7 days")
             expect(page.locator(".quota-bars:visible").first).not_to_contain_text(
@@ -334,6 +379,28 @@ def inspect_language(browser, save):
             }""")
             page.goto(address + "/ops/#usage")
             picker = page.locator("select[data-usage-model]:visible").first
+            if width in (1440, 390):
+                usage = page.locator(".usage-column-list:visible").first
+                usage.wait_for()
+                usage.evaluate(
+                    """e => {for(let n=0;n<25;n++) e.append(e.firstElementChild.cloneNode(true))}"""
+                )
+                sizes = []
+                for h in (740, 1200):
+                    page.set_viewport_size(dict(width=width, height=h))
+                    fits(page)
+                    sizes.append(
+                        usage.evaluate(
+                            """e=>[e.clientHeight,e.scrollHeight,e.clientHeight/e.firstElementChild.getBoundingClientRect().height]"""
+                        )
+                    )
+                if width == 1440:
+                    assert sizes[1][0] > sizes[0][0] and sizes[1][2] >= 6 and sizes[0][2] >= 4, (
+                        sizes
+                    )
+                else:
+                    assert all(total == height for height, total, _ in sizes), sizes
+                page.set_viewport_size(dict(width=width, height=1000 if width > 768 else 844))
             picker.select_option(index=1)
             selected = picker.input_value()
             period = page.locator('[data-usage-period="usage72h"]:visible').first
@@ -368,7 +435,7 @@ def inspect_language(browser, save):
             expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
             english_ui(page)
             page.goto(address + "/ops/?lang=en#maintenance")
-            expect(page.locator(".maintenance-row")).to_have_count(4)
+            expect(page.locator(".maintenance-row")).to_have_count(5)
             english_ui(page)
             if width == 1440:
                 page.locator('[data-target="keeper-all"] .maintenance-toggle').click()
@@ -428,6 +495,8 @@ def inspect_managed_language(browser):
         names = {"demo": "Spruce", "ocean": "Ocean", "ridge": "Ridge"}
         mode = "global"
         guard_calls = []
+        codex_steps = []
+        pool_edits = []
         deck_updates, schedule_edits, maintenance_reads = [], [], []
         prefix, patch = __version__.rsplit(".", 1)
         candidate = f"{prefix}.{int(patch) + 1}"
@@ -436,6 +505,81 @@ def inspect_managed_language(browser):
         def respond(route):
             url = route.request.url
             path = urlsplit(url).path
+            if url.startswith(address + "/") and path == "/ops-api/pools":
+                assert mode == "global"
+                rows = [
+                    dict(
+                        name=name,
+                        slug=slug,
+                        code=slug,
+                        summary="",
+                        enabled=True,
+                        baseUrl=f"https://api.example.com/api/{slug}/v1",
+                        publicUrl=f"https://usage.example.com/{slug}/",
+                    )
+                    for slug, name in names.items()
+                ]
+                if route.request.method == "GET":
+                    return route.fulfill(
+                        json=dict(ok=True, pools=rows, editable=True, version="version")
+                    )
+                req = route.request.post_data_json
+                pool_edits.append(req)
+                assert req["slug"] == "demo" and req["action"] == "edit" and req["code"] == "brook"
+                if req["phase"] == "preview":
+                    return route.fulfill(
+                        json=dict(
+                            ok=True,
+                            version="version",
+                            ticket="sample",
+                            expires=4102444800,
+                            pool=dict(
+                                slug="demo",
+                                code="brook",
+                                summary="Project",
+                                name="Brook team",
+                                baseUrl="https://api.example.com/api/brook/v1",
+                                publicUrl="https://usage.example.com/brook/",
+                            ),
+                            retire="demo",
+                        )
+                    )
+                assert req["ticket"] == "sample" and req["retire"] == "demo"
+                return route.fulfill(
+                    json=dict(ok=True, job=dict(status="queued", slug="demo", action="edit"))
+                )
+            if url.startswith(address + "/") and path == "/ops-pool-api/demo/codex/connect":
+                req = route.request.post_data_json
+                assert req["pool"] == "8001"
+                phase = req["phase"]
+                codex_steps.append(phase)
+                if phase == "start":
+                    return route.fulfill(
+                        json=dict(
+                            ok=True,
+                            loginStatus="ready",
+                            loginSession="f" * 32,
+                            loginUrl="https://auth.openai.com/oauth/authorize?state=synthetic",
+                        )
+                    )
+                assert req["session"] == "f" * 32 and set(req) <= {
+                    "pool",
+                    "phase",
+                    "session",
+                    "redirect",
+                }
+                if phase == "callback":
+                    assert req["redirect"].startswith("http://localhost:1455/")
+                return route.fulfill(
+                    json=dict(
+                        ok=True,
+                        loginStatus={
+                            "callback": "pending",
+                            "status": "connected",
+                            "cancel": "cancelled",
+                        }[phase],
+                    )
+                )
             if url.startswith(address + "/") and path == "/ops-pool-api/demo/quota/guard":
                 guard_calls.append(route.request.post_data_json)
                 return route.fulfill(json=dict(ok=True, resumed=1, unconfirmed=0))
@@ -521,8 +665,12 @@ def inspect_managed_language(browser):
                     deck["candidate"] = ""
                     deck["actions"] = [a for a in deck["actions"] if a != "upgrade"]
                 times = {entry["component"]: entry["daily"]["at"] for entry in items}
+                times["prices"] = "04:55:00"
                 schedule = dict(
                     timezone="Etc/UTC",
+                    window="",
+                    deckActive=bool(deck_updates),
+                    reserve=dict(cpa=15, keeper=20, billing=15, prices=5, deck=15),
                     times=times,
                     suggested={k: t[:5] for k, t in times.items()},
                     nextAt={k: 1735689600 for k in times},
@@ -531,6 +679,7 @@ def inspect_managed_language(browser):
                     plan = schedule_edits[-1]["timing"]
                     schedule.update(
                         timezone=plan["timezone"],
+                        window=plan.get("window", ""),
                         times={
                             k: v + ":00" if len(v) == 5 else v for k, v in plan["times"].items()
                         },
@@ -539,6 +688,32 @@ def inspect_managed_language(browser):
                         entry["daily"].update(
                             at=schedule["times"][entry["component"]], timezone=plan["timezone"]
                         )
+                items.append(
+                    dict(
+                        component="prices",
+                        scope="all",
+                        actions=["refresh", "disable_prices"],
+                        bound=True,
+                        automatic=True,
+                        at=schedule["times"]["prices"],
+                        timezone=schedule["timezone"],
+                        nextAt=1735689600,
+                        expected="example",
+                        last=dict(status="succeeded", updated=1735689600),
+                        pools=[
+                            dict(
+                                scope=key,
+                                ok=True,
+                                covered=7,
+                                available=8,
+                                pending=1,
+                                checkedAt=1735689600,
+                                refreshedAt=1735689600,
+                            )
+                            for key in ("demo", "ocean", "ridge")
+                        ],
+                    )
+                )
                 if route.request.method == "GET":
                     maintenance_reads.append(path)
                 if route.request.method == "POST":
@@ -547,7 +722,9 @@ def inspect_managed_language(browser):
                     item = next(row for row in items if row["component"] == request["component"])
                     if request["action"] == "schedule":
                         assert request["timing"] == dict(
-                            timezone="Europe/Paris", times={**times, "cpa": "03:40"}
+                            timezone="Europe/Paris",
+                            times={**times, "cpa": "03:40", "prices": "04:50"},
+                            window="02:00-06:00",
                         )
                         if request["phase"] == "apply":
                             assert request["ticket"] == "test"
@@ -637,6 +814,9 @@ def inspect_managed_language(browser):
                         features=dict(
                             host=True,
                             native=True,
+                            native_write=True,
+                            keys=True,
+                            billing=True,
                             diagnostics=True,
                             quota_guard=True,
                             maintenance=True,
@@ -697,8 +877,20 @@ def inspect_managed_language(browser):
                                 for plan in quota["plans"]:
                                     plan.update(count=1)
                             stack["checks"] = [
-                                dict(label="Billing", ok=True, detail="Ready"),
-                                dict(label="Usage Keeper", ok=True, detail="Ready"),
+                                dict(key=key, label=key, ok=True, detail="Ready")
+                                for key in (
+                                    "unit",
+                                    "tcp",
+                                    "api",
+                                    "api-guard",
+                                    "websocket",
+                                    "management-page",
+                                    "management-guard",
+                                    "keeper",
+                                    "usage-page",
+                                    "relay-unit",
+                                    "relay-port",
+                                )
                             ]
                             quota["accounts"][0]["refreshedAt"] = 1735689600
                             quota["accounts"].append(
@@ -771,7 +963,35 @@ def inspect_managed_language(browser):
         expect(page.locator("#publicConsole")).to_have_attribute(
             "href", "https://usage.example.com/demo/?lang=en"
         )
+        expect(page.locator(".guard-notice:visible").first).to_contain_text("resume automatically")
+        page.locator(".pool-settings-btn:visible").first.click()
         expect(page.locator(".quota-guard:visible").first).to_contain_text("resume automatically")
+        expect(page.locator('[data-setting-link="maintenance"]')).to_be_visible()
+        english_ui(page)
+        page.keyboard.press("Escape")
+        add = page.locator("[data-codex-pool]:visible").first
+        add.click()
+        form = page.locator(".codex-connect")
+        expect(form.locator("a")).to_have_attribute("rel", "noopener noreferrer")
+        english_ui(page)
+        form.locator("input").fill(
+            "http://localhost:1455/auth/callback?code=example&state=synthetic"
+        )
+        form.locator('button[type="submit"]').click()
+        expect(form).to_contain_text("account", ignore_case=True)
+        expect(form.locator("input")).to_have_count(0)
+        assert codex_steps == ["start", "callback", "status"]
+        page.keyboard.press("Escape")
+        service = page.locator(".service-details:visible").first
+        service.locator(":scope > summary").click()
+        expect(service.locator(".service-part")).to_have_count(3)
+        service.locator(".service-part").last.locator("summary").click()
+        expect(service.locator(".relay-help")).to_be_visible()
+        for width in (320, 390, 1280):
+            page.set_viewport_size(dict(width=width, height=830))
+            fits(page)
+            check_controls(page)
+        service.locator(":scope > summary").click()
         details = page.locator(".quota-account-details:visible").first
         details.locator("summary").click()
         expect(details).to_contain_text("7 days")
@@ -799,10 +1019,15 @@ def inspect_managed_language(browser):
         page.keyboard.press("Escape")
         page.goto(address + "/ops/?lang=en#maintenance")
         expect(page.locator("#maintenance-view")).to_be_visible()
-        expect(page.locator(".maintenance-group")).to_have_count(4)
-        expect(page.locator(".maintenance-row")).to_have_count(4)
+        expect(page.locator(".maintenance-group")).to_have_count(5)
+        expect(page.locator(".maintenance-row")).to_have_count(5)
         expect(page.locator(".maintenance-clock")).to_have_text(
-            ["Daily at 03:30 UTC", "Daily at 04:00:05 UTC", "Daily at 04:30 UTC"]
+            [
+                "Daily at 03:30 UTC",
+                "Daily at 04:00:05 UTC",
+                "Daily at 04:30 UTC",
+                "Daily at 04:55 UTC",
+            ]
         )
         expect(page.locator(".maintenance-more:visible")).to_have_count(0)
         expect(
@@ -819,12 +1044,32 @@ def inspect_managed_language(browser):
         expect(page.locator("#maintenance-target")).to_contain_text("Spruce, Ocean, Ridge")
         page.keyboard.press("Escape")
         keeper.locator(".maintenance-toggle").click()
+        price = page.locator('[data-target="prices-all"]')
+        expect(price.locator(".maintenance-issue")).to_have_count(0)
+        price.locator(".maintenance-toggle").click()
+        expect(price.locator(".maintenance-members li")).to_have_count(3)
+        expect(price.locator(".maintenance-more")).to_contain_text("7 / 8")
+        expect(price.locator(".maintenance-more")).to_contain_text("Unpriced and blocked: 1")
+        english_ui(page)
+        fits(page)
+        price.locator('[data-maintenance="refresh"]').click()
+        expect(page.locator("#maintenance-impact")).to_contain_text(
+            "Custom prices and past charges stay unchanged"
+        )
+        page.locator("#maintenance-cancel").click()
+        price.locator(".maintenance-toggle").click()
         page.locator("#maintenance-clock-edit").click()
         expect(page.locator('[name="timezone"]')).to_have_value("UTC")
         expect(page.locator('[name="timezone"] option[value="Etc/UTC"]')).to_have_count(0)
         expect(page.locator('[name="cpa-minute"] option')).to_have_count(12)
         expect(page.locator('[data-component="keeper"] .clock-keep')).to_contain_text("04:00:05")
         expect(page.locator("#maintenance-confirm")).to_be_disabled()
+        page.locator('[name="limit-hours"]').check()
+        expect(page.locator("#maintenance-confirm")).to_be_disabled()
+        expect(page.locator(".clock-hint")).to_contain_text("Billing reference prices")
+        page.select_option('[name="prices-minute"]', "50")
+        expect(page.locator("#maintenance-confirm")).to_be_enabled()
+        page.select_option('[name="end-hour"]', "06")
         page.select_option('[name="cpa-minute"]', "40")
         page.select_option('[name="timezone"]', "Europe/Paris")
         fits(page)
@@ -832,6 +1077,8 @@ def inspect_managed_language(browser):
         page.locator("#maintenance-confirm").click()
         expect(page.locator("#maintenance-title")).to_have_text("Review schedule")
         expect(page.locator("#maintenance-target")).to_contain_text("03:30 → 03:40")
+        expect(page.locator("#maintenance-target")).to_contain_text("Unrestricted → 02:00-06:00")
+        expect(page.locator("#maintenance-target")).to_contain_text("04:55 → 04:50")
         page.locator("#maintenance-confirm").click()
         expect(page.locator("#maintenance-dialog")).to_be_hidden()
         page.locator("#maintenance-clock-edit").wait_for()
@@ -904,9 +1151,33 @@ def inspect_managed_language(browser):
         page.locator("#registry-add").click()
         expect(page.locator("#registry-dialog")).to_be_visible()
         english_ui(page)
+        page.locator("#registry-cancel").click()
+        page.locator('[data-edit-pool="demo"]').click()
+        page.locator("#registry-fields [name=displayName]").fill("Brook team")
+        page.locator("#registry-fields [name=summary]").fill("Project")
+        page.locator("#registry-fields [name=slug]").fill("brook")
+        page.locator("#registry-confirm").click()
+        expect(page.locator("#registry-details")).to_contain_text("/api/demo/v1")
+        expect(page.locator("#registry-details")).to_contain_text("/api/brook/v1")
+        english_ui(page)
+        fits(page)
+        page.locator("#registry-confirm").click()
+        assert len(pool_edits) == 1
+        page.locator("#registry-retire input").check()
+        page.locator("#registry-confirm").click()
+        expect(page.locator("#registry-dialog")).to_be_hidden()
+        assert len(pool_edits) == 2
         mode = "scoped"
         page.goto(address + "/ops/pools/demo/?lang=en")
         expect(page.locator("#maintenance-link")).to_be_hidden()
+        page.locator("[data-codex-pool]:visible").first.click()
+        with page.expect_response("**/codex/connect"):
+            page.locator(".codex-connect form button[type=button]").click()
+        assert codex_steps[-2:] == ["start", "cancel"]
+        page.locator(".pool-settings-btn:visible").first.click()
+        expect(
+            page.locator('[data-setting-link="maintenance"],[data-setting-link="registry"]')
+        ).to_have_count(0)
         switch = page.locator(".guard-switch:visible").first
         switch.click()
         form = page.locator("#quotaGuardForm")
@@ -920,6 +1191,7 @@ def inspect_managed_language(browser):
         scoped = page.locator(".quota-account-details:visible").first
         scoped.locator("summary").click()
         expect(page.locator(".guard-switch")).to_have_count(0)
+        expect(page.locator("[data-codex-pool]")).to_have_count(0)
         expect(page.locator("#maintenance-link")).to_be_hidden()
         scoped.locator(".native-only .account-reset").click()
         expect(page.locator("#reset-choice")).to_be_visible()
@@ -979,14 +1251,16 @@ def exercise(browser, english=False):
             fits(page)
 
     errors = []
-    with site() as server:
+    with site(codex_login=True) as server:
         page = authenticated(browser, server, OWNER, 1440, errors)
         page.goto(ORIGIN + "/ops/" + suffix)
         link = page.locator("#nativeBilling")
+        expect(page.locator("[data-codex-pool]")).to_be_visible()
         expect(link).to_have_attribute("href", BILLING_LINK)
         expect(link).to_have_attribute("rel", "noopener noreferrer")
         page.select_option("#workspacePool", "ocean")
         expect(link).to_be_hidden()
+        expect(page.locator("[data-codex-pool]:visible")).to_have_count(0)
         expect(link).not_to_have_attribute("href", BILLING_LINK)
         expect(page.locator("#nativeKeeper")).to_have_attribute(
             "href", "https://metrics.example.com/"
@@ -1128,16 +1402,26 @@ def inspect_first_run(browser, screenshots=False):
                 page.locator('[name="api"]').fill("api.example.com")
                 expect(page.locator("input:checked")).to_have_count(0)
                 page.locator('[name="writes"]').check()
+                page.locator('[name="native_write"]').check()
                 page.select_option('[name="timezone"]', label="Europe/Paris")
                 page.locator('[name="maintenance"]').check()
                 page.locator('[name="billing_backups"]').check()
                 page.locator('[name="keeper_updates"]').check()
                 page.locator('[name="cpa"]').fill("02:40")
-                expect(page.locator('input[type="time"][step="300"]')).to_have_count(4)
+                expect(page.locator('input[type="time"][step="300"]')).to_have_count(5)
+                page.locator('[name="prices"]').check()
+                page.locator('[name="price_time"]').fill("04:45")
             else:
-                expect(page.locator(".addons dt")).to_have_text(["Key Billing", "Usage Keeper"])
-                expect(page.locator(".addons dd").first).to_contain_text("24/72")
-                expect(page.locator('input[type="checkbox"]')).to_have_count(0)
+                expect(page.locator(".addon label")).to_have_text(["Key Billing", "Usage Keeper"])
+                expect(page.locator(".addon small").first).to_contain_text("24/72")
+                expect(page.locator('.addon a[rel="noopener noreferrer"]')).to_have_count(2)
+                expect(page.locator("input:checked")).to_have_count(2)
+                for key in ("keeper", "billing"):
+                    if (key == "keeper" and width == 320) or (key == "billing" and lang == "en"):
+                        page.locator(f'[name="{key}"]').uncheck()
+                checked = set(
+                    page.locator("input:checked").evaluate_all("(els) => els.map(el => el.name)")
+                )
                 expect(page.locator('input[type="password"]')).to_have_count(0)
             fits(page)
             page.locator('button[value="review"]').click()
@@ -1147,9 +1431,21 @@ def inspect_first_run(browser, screenshots=False):
             fits(page)
             if mode == "new":
                 expect(page.locator("body")).to_contain_text("Europe/Paris")
+                assert app.price_time == "04:45:00"
                 assert app.times["cpa"] == "02:40:00" and set(app.schedule) == {"keeper", "billing"}
+            else:
+                assert app.connections == checked
             page.locator('button[value="back"]').click()
             expect(page.locator('[name="slug"]')).to_have_value("spruce")
+            if mode == "existing":
+                assert (
+                    set(
+                        page.locator("input:checked").evaluate_all(
+                            "(els) => els.map(el => el.name)"
+                        )
+                    )
+                    == checked
+                )
             if mode == "new":
                 expect(page.locator('[name="keeper_updates"]')).to_be_checked()
                 expect(page.locator('[name="cpa"]')).to_have_value("02:40")
@@ -1161,6 +1457,9 @@ def inspect_first_run(browser, screenshots=False):
                 "Installation complete" if lang == "en" else "安装完成"
             )
             expect(page.locator("body")).to_contain_text("18743" if mode == "new" else "8740")
+            if mode == "new":
+                expect(page.locator("ol li")).to_have_count(3)
+                expect(page.locator("ol li").first).to_contain_text("Codex")
             fits(page)
             assert (
                 not errors

@@ -100,7 +100,7 @@ def clear_identity_headers(*, include_proxy_proof=True):
     )
 
 
-def api_location(slug, port, path, methods, *, model_detail=False):
+def api_location(slug, port, path, methods, *, model_detail=False, identity=None):
     if model_detail:
         # Nginx regex locations need a rewritten URI and a proxy_pass without a URI.
         location = f"~ ^/api/{slug}/v1/models/.+$"
@@ -122,7 +122,7 @@ def api_location(slug, port, path, methods, *, model_detail=False):
         + "        proxy_set_header X-Forwarded-For $remote_addr;\n"
         + "        proxy_set_header X-Forwarded-Host $host;\n"
         + "        proxy_set_header X-Forwarded-Proto https;\n"
-        + f'        proxy_set_header X-Ops-Pool "{slug}";\n'
+        + f'        proxy_set_header X-Ops-Pool "{identity or slug}";\n'
         + "        proxy_set_header Authorization $http_authorization;\n"
         + clear_identity_headers()
         + "        proxy_set_header Upgrade $http_upgrade;\n"
@@ -163,9 +163,12 @@ def render_api(host, cert, key, pools, extra_routes=(), origin_include=None):
     if origin_include:
         text += f"    include {origin_include};\n"
     for slug, pool in pools.items():
+        code = pool.get("code", slug)
         for path, methods in routes.items():
-            text += api_location(slug, pool["port"], path, methods)
-        text += api_location(slug, pool["port"], "models", ("GET", "HEAD"), model_detail=True)
+            text += api_location(code, pool["port"], path, methods, identity=slug)
+        text += api_location(
+            code, pool["port"], "models", ("GET", "HEAD"), model_detail=True, identity=slug
+        )
     return text + (
         "    location / {\n"
         "        default_type application/json;\n"
@@ -517,7 +520,11 @@ def files(data):
         ).encode(),
     }
     if site.public_host:
-        visible = {slug: pool for slug, pool in pools.items() if CONFIG.public.includes(slug)}
+        visible = {
+            pool.get("code", slug): pool
+            for slug, pool in pools.items()
+            if CONFIG.public.includes(slug)
+        }
         result[Path(P.gateway_public)] = render_public_usage(
             site.public_host,
             site.portal_host,

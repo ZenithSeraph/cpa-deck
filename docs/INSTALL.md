@@ -48,27 +48,27 @@ sudo apt-get install python3 python3-venv ca-certificates util-linux passwd
 
 从同一个 GitHub Release 下载 **三个附件** 到一个新目录。选择下面的项目发行包，不要混用页面自动生成的 Source code 压缩包。
 
-- `cpa-deck-0.6.1.tar.gz`，包含本指南、源码、配置模板和部署工具
-- `cpa_deck-0.6.1-py3-none-any.whl`，Deck 程序与所需页面
+- `cpa-deck-0.6.2.tar.gz`，包含本指南、源码、配置模板和部署工具
+- `cpa_deck-0.6.2-py3-none-any.whl`，Deck 程序与所需页面
 - `SHA256SUMS`，前两项的 SHA-256 清单
 
 先核对仓库、发布者和版本，再核对哈希。与文件同源的清单用于检查一致性，不能代替发布者身份验证。
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.6.1.tar.gz
-cd cpa-deck-0.6.1
+tar -xzf cpa-deck-0.6.2.tar.gz
+cd cpa-deck-0.6.2
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-linux.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.6.1-py3-none-any.whl &&
-sudo bash deploy/stage.sh ../cpa_deck-0.6.1-py3-none-any.whl wheelhouse
+  --wheel ../cpa_deck-0.6.2-py3-none-any.whl &&
+sudo bash deploy/stage.sh ../cpa_deck-0.6.2-py3-none-any.whl wheelhouse
 ```
 
 清单应输出两项 OK。任何一项不匹配都应停止。`pip download` 只下载锁定的依赖，`stage.sh` 从本地目录离线安装。离线部署可以在相同架构、Python 版本和兼容系统上提前下载，再把整个 `wheelhouse` 和发行文件带到目标机器。每次使用空目录，避免混入旧的 pip。
 
-`stage.sh` 创建专用用户及版本目录，首次放置配置模板。不要复用已有其他用途的同名用户、目录或服务。服务不需要 sudo 权限。成功后输出 `Staged 0.6.1`，此时没有启动服务。
+`stage.sh` 创建专用用户及版本目录，首次放置配置模板。不要复用已有其他用途的同名用户、目录或服务。服务不需要 sudo 权限。成功后输出 `Staged 0.6.2`，此时没有启动服务。
 
 ## 4. 填写第一座号池
 
@@ -97,7 +97,7 @@ sudoedit /etc/cpa-deck/deck.toml
 把下面的示例邮箱换成刚才获准通过 Access 登录的真实邮箱。先复核拼写，`init` 只允许空数据库执行一次。不要用 root 运行 Deck。以下命令中的路径由安装脚本创建。
 
 ```bash
-DECK=/opt/cpa-deck/releases/0.6.1/bin/cpa-deck
+DECK=/opt/cpa-deck/releases/0.6.2/bin/cpa-deck
 sudo -u cpa-deck "$DECK" init --owner owner@example.com
 sudo -u cpa-deck "$DECK" check
 sudo -u cpa-deck "$DECK" probe
@@ -109,12 +109,12 @@ sudo -u cpa-deck "$DECK" probe
 ## 6. 启动并验证拒绝访问
 
 ```bash
-sudo bash deploy/activate.sh 0.6.1
+sudo bash deploy/activate.sh 0.6.2
 sudo systemctl is-active cpa-deck
 sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
 ```
 
-应输出 `active`、`OK verify 0.6.1`。这项检查发送一个没有登录凭据的管理请求，预期是当前版本的 **401**。端口只监听 `127.0.0.1:8740`，不要向外转发裸端口。
+应输出 `active`、`OK verify 0.6.2`。这项检查发送一个没有登录凭据的管理请求，预期是当前版本的 **401**。端口只监听 `127.0.0.1:8740`，不要向外转发裸端口。
 
 ## 7. 接入管理域名
 

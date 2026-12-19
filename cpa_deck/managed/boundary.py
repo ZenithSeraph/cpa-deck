@@ -18,6 +18,7 @@ WRITES = {
     "quota/refresh": "quota_refresh",
     "quota/guard": "quota_guard",
     "quota/reset": "banked_reset",
+    "codex/connect": "native_write",
     "maintenance": "maintenance",
     "diagnostics": "diagnostics",
     "pools": "lifecycle",
@@ -186,7 +187,13 @@ class RequestBoundary:
         if path.startswith("/pool-native/") or re.fullmatch(
             r"/ops-pool-api/[^/]+/keeper-native/.*", path
         ):
-            if not features.native or (self.command != "GET" and not features.native_write):
+            # OAuth start and callback GETs can create a credential even without a POST.
+            login = path.endswith(
+                ("/oauth/auth-url", "-auth-url", "/oauth/callback", "/oauth-callback")
+            )
+            if not features.native or (
+                (self.command != "GET" or login) and not features.native_write
+            ):
                 return self._deny_request()
             return True
         match = re.fullmatch(r"/(?:ops-api|ops-pool-api/[a-z][a-z0-9]{1,19})/([a-z/-]+)", path)

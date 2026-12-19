@@ -360,8 +360,13 @@ function freshAccessScope(data) {
         pool.role !== 'admin' || entries[pool.slug] || ids.has(pool.id)) return null;
     ids.add(pool.id);
     entries[pool.slug] = {id:pool.id, name:pool.name};
+    if (data.capabilities?.managed && pool.code !== undefined) {
+      if (typeof pool.code !== 'string' || !/^[a-z][a-z0-9]{1,19}$/.test(pool.code)) return null;
+      entries[pool.slug].code = pool.code;
+    }
     if (data.capabilities?.standalone) Object.assign(entries[pool.slug], {
-      links:pool.links || {}, bankedReset:pool.bankedReset === true, writable:pool.writable === true, billing:pool.billing !== false, limits:pool.limits === true
+      links:pool.links || {}, codexLogin:pool.codexLogin === true, bankedReset:pool.bankedReset === true, writable:pool.writable === true,
+      billing:pool.billing !== false, limits:pool.limits === true, ledger:pool.ledger !== false, keeper:pool.keeper !== false
     });
   }
   const slugs = Object.keys(entries);
@@ -423,6 +428,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
 function clearManagementView(message) {
   if (!managementAccessBlocked) {
     managementAccessBlocked = true;
+    endCodexLogin(false);
     canManagePools = canMaintain = false;
     managementAccessEpoch += 1;
     window.clearAdminView?.();
@@ -727,8 +733,10 @@ function patchUsageScope(scope, next, preserveControl = false, refreshOptions = 
   scope.className = next.className;
   const note = scope.querySelector('.usage-model-note');
   const nextNote = next.querySelector('.usage-model-note');
-  note.textContent = nextNote.textContent;
-  note.hidden = nextNote.hidden;
+  if (note && nextNote) {
+    note.textContent = nextNote.textContent;
+    note.hidden = nextNote.hidden;
+  }
   const keep = '.key-usage-head, .usage-model-toolbar';
   [...scope.children].filter(child => !child.matches(keep)).forEach(child => child.remove());
   scope.append(...[...next.children].filter(child => !child.matches(keep)));
@@ -995,12 +1003,61 @@ function actionButton(actionKey, label, small = false) {
   </button>`;
 }
 
-function stackActionLabel(action) {
-  const key = action.key || '';
-  if (key.startsWith('cliproxy_')) return deckT("重启 API");
-  if (key.startsWith('usage_')) return deckT("重启 Usage");
-  if (key.startsWith('relay_')) return deckT("重启 Relay");
-  return action.title || deckT("执行动作");
+function serviceCount(checks, brief = false) {
+  if (!checks.length) return '';
+  const passed = fmtNumber(checks.filter(c => c.ok === true).length);
+  const total = fmtNumber(checks.length);
+  const state = checks.some(c => c.ok === false) ? 'bad' : checks.some(c => c.ok !== true) ? 'warn' : '';
+  const caption = deckT("{0}/{1} 通过", passed, total);
+  return `<span class="service-count ${state}" aria-label="${escapeHtml(caption)}">${brief ? passed + '/' + total : caption}</span>`;
+}
+
+function serviceCheckList(checks) {
+  if (!checks.length) return '';
+  return `<ul class="map-checks">${checks.map(check => {
+    const tone = check.ok === true ? 'ok' : check.ok === false ? 'bad' : 'neutral';
+    const state = check.ok === true ? deckT("通过") : check.ok === false ? deckT("未通过") : deckT("待确认");
+    return `<li><span class="map-check-state ${tone}" aria-label="${escapeHtml(state)}" role="img">${check.ok === true ? '✓' : check.ok === false ? '×' : '?'}</span>
+      <div><strong>${escapeHtml(check.label || deckT("本池检查"))}</strong>${check.detail ? `<p>${escapeHtml(check.detail)}</p>` : ''}</div></li>`;
+  }).join('')}</ul>`;
+}
+
+function servicePanel(stack) {
+  if (scopedAdmin) return '';
+  const checks = stack.checks || [];
+  const actions = (stack.actions || []).filter(key => actionMap.has(key));
+  if (!checks.length && !actions.length) return '';
+  const groups = [
+    ['cliproxy', 'CPA', ['unit','tcp','api','api-guard','websocket','management-page','management-guard']],
+    ['usage', 'Usage Keeper', ['keeper','usage-page']],
+    ['relay', 'Keeper → CPA', ['relay-unit','relay-port']],
+  ];
+  const rendered = new Set(), buttons = new Set();
+  const id = escapeHtml(stack.id);
+  const body = groups.map(([type, name, keys]) => {
+    const rows = checks.filter(check => keys.includes(check.key));
+    if (!rows.length) return '';
+    rows.forEach(check => rendered.add(check));
+    const action = actions.find(key => key.startsWith(type + '_') && key.endsWith('_restart'));
+    if (action) buttons.add(action);
+    const help = type === 'relay' ? `<p class="relay-help">${deckT("本机中继只连接 Keeper 和本池 CPA，模型请求不经过这里。")}</p>` : '';
+    const issue = rows.some(c => c.ok !== true);
+    return `<div class="service-part">
+      <details data-detail-id="part-${type}-${id}" ${issue ? 'data-issue' : ''}>
+        <summary>${controlIcon('chevron-down')}<span>${name}</span>${serviceCount(rows, true)}</summary>
+        ${help}${serviceCheckList(rows)}
+      </details>
+      ${action ? actionButton(action, type === 'relay' ? deckT("重启中继") : deckT("重启"), true) : ''}
+    </div>`;
+  }).join('');
+  const remaining = actions.filter(key => !buttons.has(key)).map(key => actionButton(key, actionMap.get(key).title, true)).join('');
+  const slug = stack.publicSlug || poolSlugById[String(stack.id)] || '';
+  return `<details class="service-details" data-detail-id="service-${id}">
+      <summary><span>${actions.length ? deckT("服务检查与操作") : deckT("服务检查")}</span>${serviceCount(checks)}${controlIcon('chevron-down')}</summary>
+      ${slug && slug.toLowerCase() !== String(stack.name).toLowerCase() ? `<div class="stack-meta">${escapeHtml(stack.name)} · ${escapeHtml(slug)}</div>` : ''}
+      ${body}${serviceCheckList(checks.filter(check => !rendered.has(check)))}
+      ${remaining ? `<div class="stack-actions">${remaining}</div>` : ''}
+    </details>`;
 }
 
 function quotaWindowText(window, cached) {
@@ -1009,6 +1066,148 @@ function quotaWindowText(window, cached) {
   const reset = window.resetAt ? fmtShortTs(window.resetAt) : '--';
   return `<strong>${deckT("剩余 {0}", escapeHtml(remaining))}</strong><span>${deckT("恢复 {0}", escapeHtml(reset))}</span>`;
 }
+
+function mayAddCodex(stack) {
+  const slug = poolSlugById[stack?.id];
+  const enabled=deckOptions.standalone ? deckPool(stack?.id)?.codexLogin===true :
+    deckOptions.managed && deckFeature('native') && deckFeature('native_write');
+  return httpsAccess && enabled && !!slug && (!scopedAdmin || slug === scopedPoolSlug);
+}
+
+function codexButton(stack, first = false) {
+  if (!mayAddCodex(stack)) return '';
+  const label = first ? deckT("添加第一个 Codex 账号") : deckT("添加 Codex 账号");
+  return `<button type="button" class="btn ${first ? 'btn-primary' : 'btn-ghost btn-sm'}" data-codex-pool="${escapeHtml(stack.id)}">${controlContent('plus',label)}</button>`;
+}
+
+let codexFlow = null;
+function endCodexLogin(cancel = true) {
+  const flow = codexFlow;
+  codexFlow = null;
+  if (!flow) return;
+  clearTimeout(flow.timer);
+  const input = flow.root.querySelector('input');
+  if (input) input.value = '';
+  flow.root.replaceChildren();
+  if (cancel && flow.session && !flow.submitted) void flow.send('cancel').catch(() => {});
+}
+
+async function addCodex(pool) {
+  const stack = poolById(pool);
+  const slug = poolSlugById[pool];
+  if (managementAccessBlocked || modalMutationPending || codexFlow || pool !== workspacePool || !mayAddCodex(stack)) return;
+  openModal(deckT("添加 Codex 账号"), stack.name, '<div class="codex-connect" aria-live="polite"></div>');
+  const root = els.modalBody.firstElementChild;
+  const flow = {root, pool, submitted:false, send:async (phase, redirect) => {
+    const body = {pool,phase};
+    if (phase !== 'start') body.session = flow.session;
+    if (redirect !== undefined) body.redirect = redirect;
+    const result = await fetchWithTimeout(`/ops-pool-api/${slug}/codex/connect`, {
+      method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', body:JSON.stringify(body)
+    }, 12000);
+    if (!result.ok || result.data?.ok !== true) throw new Error(result.data?.loginStatus || 'unavailable');
+    return result.data;
+  }};
+  codexFlow = flow;
+  const active = () => codexFlow === flow && root.isConnected && pool === workspacePool
+    && poolSlugById[pool] === slug && !managementAccessBlocked && mayAddCodex(poolById(pool));
+  const unknown = deckT("尚未确认结果，请核对本池账号。不要重复提交回调地址。");
+  const expired = deckT("此链接已过期或不属于本次登录。");
+  const waiting = deckT("正在等待 CPA 确认…");
+  function message(text) {
+    const line = document.createElement('p');
+    line.textContent = text;
+    root.replaceChildren(line);
+  }
+  function next(label, callback) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-primary';
+    button.textContent = label;
+    button.onclick = callback;
+    root.append(button);
+    button.focus();
+  }
+  async function status(tries = 0) {
+    if (!active()) return;
+    message(waiting);
+    try {
+      const reply = await flow.send('status');
+      if (!active()) return;
+      if (reply.loginStatus === 'pending') {
+        if (tries < 12) flow.timer = setTimeout(() => status(tries+1),Math.min(4000,900+tries*400));
+        else next(deckT("核对登录状态"),() => status());
+        return;
+      }
+      if (reply.loginStatus === 'connected') {
+        const canIssue=deckOptions.standalone ? deckPool(pool)?.writable : deckFeature('keys');
+        message(canIssue ? deckT("账号已添加。可在「成员与密钥」发放 Key。") : deckT("账号已添加。"));
+        if (canIssue) next(deckT("去发 Key"), () => { closeModal(); window.workspaceNavigate('members',pool); });
+      } else message(reply.loginStatus === 'failed' ? deckT("授权未完成，请重新发起登录。") : unknown);
+      void load(true);
+    } catch (err) {
+      if (!active()) return;
+      message(unknown);
+      if (err.message !== 'expired') next(deckT("核对登录状态"), () => status());
+    }
+  }
+  message(deckT("正在为当前号池申请授权链接…"));
+  try {
+    const reply = await flow.send('start');
+    if (reply.loginStatus !== 'ready' || !/^[a-f0-9]{32}$/.test(reply.loginSession)
+        || !/^https:\/\/auth\.openai\.com\/oauth\/authorize\?/.test(reply.loginUrl)) throw new Error('unavailable');
+    flow.session = reply.loginSession;
+    if (!active()) { void flow.send('cancel').catch(() => {}); return; }
+    root.innerHTML = `<a class="btn btn-primary" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${deckT("打开 OpenAI 授权页")} ↗</a>
+      <p>${deckT("在新窗口登录。跳转后即使本机页面打不开，也请复制地址栏中的完整回调地址，粘贴到下方。")}</p>
+      <form autocomplete="off">
+        <label>${deckT("回调地址")}<input type="text" required autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off" maxlength="8192" placeholder="http://localhost:1455/auth/callback?…"></label>
+        <p>${deckT("仅提交本次登录的回调地址，请勿分享。链接 5 分钟内有效。")}</p>
+        <p role="alert"></p>
+        <div><button class="btn" type="button">${deckT("取消")}</button><button class="btn btn-primary" type="submit">${deckT("确认添加")}</button></div>
+      </form>`;
+    const link = root.querySelector('a');
+    link.href = reply.loginUrl;
+    link.focus();
+    const input = root.querySelector('input');
+    const submit = root.querySelector('[type=submit]');
+    const alert = root.querySelector('[role=alert]');
+    root.querySelector('[type=button]').onclick = closeModal;
+    flow.timer = setTimeout(() => { if (active() && !flow.submitted) message(expired); },300000);
+    root.querySelector('form').onsubmit = async event => {
+      event.preventDefault();
+      if (!active() || flow.submitted) return;
+      const url = input.value.trim();
+      input.value = '';
+      if (!url) return;
+      flow.submitted = input.disabled = submit.disabled = true;
+      alert.textContent = waiting;
+      try {
+        await flow.send('callback',url);
+      } catch (err) {
+        if (!active()) return;
+        if (err.message === 'invalid') {
+          alert.textContent = deckT("请粘贴本次授权产生的完整回调地址。");
+          flow.submitted = input.disabled = submit.disabled = false;
+          input.focus();
+          return;
+        }
+        if (err.message === 'expired') { message(expired); return; }
+      }
+      clearTimeout(flow.timer);
+      if (active()) void status();
+    };
+  } catch (err) {
+    if (active()) message(err.message === 'busy'
+      ? deckT("当前池已有登录正在进行，请完成它或等链接过期后再试。")
+      : deckT("暂时无法发起授权，请核对权限和本池 CPA 状态。"));
+  }
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-codex-pool]');
+  if (button) void addCodex(button.dataset.codexPool);
+});
 
 function mayReset(stack) {
   return httpsAccess && (deckOptions.standalone ? deckPool(stack?.id)?.bankedReset === true :
@@ -1169,16 +1368,62 @@ function renderQuotaGuard(stack) {
   const control = editable
     ? `<button type="button" class="guard-switch" role="switch" aria-checked="${guard.enabled}" aria-label="${deckT("{0} 额度保护", escapeHtml(stack.name))}" data-quota-guard="${id}">${state}<i aria-hidden="true"></i></button>`
     : `<span class="guard-state">${state}</span>`;
-  return `<div class="quota-guard">
-    <div><strong title="${escapeHtml(note)}">${deckT("额度保护")}</strong>${guard?.enabled && !stopped && !count ? '' : `<p>${guard?.enabled && !stopped ? '' : note}${count}</p>`}</div>${control}
+  return `<section class="quota-guard"><strong>${deckT("额度保护")}</strong>${control}
+    <p>${count && guard?.enabled && !stopped ? count : note}</p>
     ${editable && !guard.enabled && paused ? `<button class="btn btn-ghost btn-sm" type="button" data-guard-resume data-quota-guard="${id}">${deckT("立即恢复已暂停账号")}</button>` : ''}
-  </div>`;
+  </section>`;
+}
+
+function guardNotice(stack) {
+  if (deckOptions.standalone || !deckFeature('quota_guard')) return '';
+  const guard = stack.quotaGuard;
+  const paused = guard?.paused ?? stack.quotaSummary?.pausedAccounts ?? 0;
+  const stopped = stack.quotaSummary?.refresh?.enabled === false;
+  const text = stopped ? deckT("自动刷新已关闭，请核对账号状态。")
+    : typeof guard?.enabled !== 'boolean' ? deckT("暂时无法读取保护设置。")
+    : paused ? deckT("已自动暂停 {0} 个账号。{1}",fmtNumber(paused),deckT("确认额度恢复后自动启用。"))
+    : '';
+  return text ? `<button type="button" class="guard-notice" data-pool-settings="${escapeHtml(stack.id)}">${text}${controlIcon('chevron-right')}</button>` : '';
+}
+
+function poolSettingsButton(stack) {
+  if (!httpsAccess || !deckOptions.managed) return '';
+  return `<button type="button" class="btn btn-ghost btn-sm pool-settings-btn" data-pool-settings="${escapeHtml(stack.id)}">${controlContent('sliders-horizontal',deckT("号池设置"))}</button>`;
+}
+
+function openPoolSettings(id) {
+  const stack = poolById(id);
+  const slug = poolSlugById[id];
+  if (!slug || !stack || id !== workspacePool || modalMutationPending || managementAccessBlocked ||
+      !httpsAccess || !deckOptions.managed || (scopedAdmin && slug !== scopedPoolSlug)) return;
+  const url = httpsApiBaseUrl(slug,stack.apiExternalUrl);
+  const route = (target, title) => `<button type="button" data-setting-link="${target}">${title}${controlIcon('chevron-right')}</button>`;
+  const code = poolDefinitions[slug].code || slug;
+  openModal(deckT("号池设置"),stack.name,`<div class="pool-settings" data-settings-for="${escapeHtml(id)}">
+    <section><strong>${deckT("号池代号")}</strong><code>${escapeHtml(code)}</code>
+      ${url ? `<div class="pool-endpoint"><code dir="ltr">${escapeHtml(url)}</code>
+        <button type="button" class="btn btn-ghost btn-sm" data-copy="${escapeHtml(url)}">${deckT("复制 Base URL")}</button></div>` : ''}
+    </section>
+    ${renderQuotaGuard(stack)}
+    <div class="settings-links">
+      ${deckFeature('billing') ? route("members",deckT("Key 预算与并发")) : ''}
+      ${!scopedAdmin && canManagePools ? route("registry",deckT("号池管理")) : ''}
+      ${!scopedAdmin && canMaintain ? route("maintenance",deckT("更新与维护")) : ''}
+    </div>
+  </div>`);
+  for (const link of els.modalBody.querySelectorAll('[data-setting-link]')) {
+    link.onclick = () => {
+      if (id !== workspacePool || managementAccessBlocked) return;
+      closeModal();
+      window.workspaceNavigate(link.dataset.settingLink,id);
+    };
+  }
 }
 
 function openQuotaGuard(button) {
   const pool = button.dataset.quotaGuard;
   const stack = poolById(pool);
-  if (!canSetQuotaGuard(stack) || modalMutationPending || managementAccessBlocked) return;
+  if (pool !== workspacePool || !canSetQuotaGuard(stack) || modalMutationPending || managementAccessBlocked) return;
   const { enabled, paused, version } = stack.quotaGuard;
   const resumeOnly = button.hasAttribute('data-guard-resume');
   const enable = !enabled && !resumeOnly;
@@ -1270,14 +1515,23 @@ function quotaPlanGroups(quota, windows) {
 }
 
 function renderQuotaSummary(stack) {
-  if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable && mayReset(stack)) {
+  if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable && (mayReset(stack) || mayAddCodex(stack))) {
     const info = stack.quotaSummary || {};
     const message = info.resetUnavailable ? deckT("暂时无法读取 CPA 账号。") : deckT("暂无可用的 Codex OAuth 账号。");
-    return `<div class="quota-summary"><strong>Codex OAuth</strong>${renderQuotaAccounts(stack, info) || `<p class="quota-status-line">${message}</p>`}</div>`;
+    return `<div class="quota-summary"><div class="quota-summary-head"><strong>Codex OAuth</strong>${codexButton(stack)}</div>
+      ${mayReset(stack) ? renderQuotaAccounts(stack, info) || `<p class="quota-status-line">${message}</p>` : ''}</div>`;
   }
+  if (deckOptions.standalone && deckPool(stack.id)?.keeper === false) return '';
   if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable)
-    return `<div class="quota-summary"><strong>${deckT("Codex OAuth 额度")}</strong><p class="quota-status-line">${deckT("未接入 Usage Keeper 或额度缓存不可读。")}</p></div>`;
-  if (stack.emptyPool && stack.ok && !stack.quotaSummary?.accounts?.length) return `<div class="quota-summary empty-quota"><div class="quota-summary-head"><div class="quota-title-block"><strong>${deckT("暂无上游账号")}</strong><span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div></div><p>${deckT("加入上游后显示额度与可用容量。")}</p>${renderQuotaGuard(stack)}</div>`;
+    return `<div class="quota-summary"><strong>${deckT("Codex OAuth 额度")}</strong><p class="quota-status-line data-unavailable">${deckT("暂时无法读取 Usage Keeper 额度缓存。")}</p></div>`;
+  if (stack.emptyPool && !stack.quotaSummary?.accounts?.length) {
+    const add = codexButton(stack, true);
+    const guide = add ? deckT("授权完成后可发放 Key、分配限额和查看用量。")
+      : deckOptions.managed ? deckT("添加账号需由总管理员启用原生管理写入。") : deckT("加入上游后显示额度与可用容量。");
+    return `<div class="quota-summary empty-quota"><div class="quota-summary-head"><div class="quota-title-block">
+      <strong>${deckT("暂无上游账号")}</strong><span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div>
+      ${add}</div><p>${guide}</p>${guardNotice(stack)}</div>`;
+  }
   const quota = stack.quotaSummary || {};
   const windows = (quota.windows || []).filter(item => showQuotaWindow(item));
   const refresh = quota.refresh || {};
@@ -1311,7 +1565,7 @@ function renderQuotaSummary(stack) {
   const buttonText = refreshing ? deckT("刷新中") : deckT("刷新额度");
   const statusClass = freshness.ok ? 'ok' : 'warn';
   const capacity = quota.capacity || {};
-  const accountDetails = (deckOptions.standalone ? '' : renderQuotaGuard(stack)) + renderQuotaAccounts(stack, quota);
+  const accountDetails = guardNotice(stack) + renderQuotaAccounts(stack, quota);
   let summary = deckT("缓存详情");
   if (capacity.available) {
     summary = deckT("预计可用 {0} / {1} 个账号", fmtNumber(capacity.readyAccounts), fmtNumber(capacity.totalAccounts));
@@ -1326,7 +1580,7 @@ function renderQuotaSummary(stack) {
     <div class="quota-title-block">
       <strong>${title}</strong>
     </div>
-    <button ${deckOptions.standalone || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button>
+    <div class="quota-tools">${codexButton(stack)}<button ${deckOptions.standalone || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button></div>
   </div><details class="deck-notes quota-source" data-detail-id="source-${escapeHtml(stack.id)}">
     <summary><span class="quota-capacity ${(capacity.available && !capacity.readyAccounts) || freshness.ok === false ? 'warn' : 'ok'}">${escapeHtml(summary)}</span>${controlIcon('chevron-down')}</summary>
     <dl class="quota-facts">${facts.map(([label,value]) =>
@@ -1334,7 +1588,7 @@ function renderQuotaSummary(stack) {
   if (!windows.length) {
     return `<div class="quota-summary empty-quota">
       ${header}
-      <p>${quota.sourceAvailable === false ? deckT("账号来源暂不可读，不能据此判断为空池。") : quota.codexAccounts > 0 ? deckT("暂无 Codex 额度缓存，可刷新后查看。") : deckT("后续加入 Codex auth 文件后会自动显示。")}</p>
+      <p>${quota.sourceAvailable === false ? deckT("账号来源暂不可读，不能据此判断为空池。") : quota.codexAccounts > 0 ? deckT("暂无 Codex 额度缓存，可刷新后查看。") : deckT("添加账号后，同步即可查看额度。")}</p>
       ${lastResult ? `<p class="quota-status-line ${statusClass}">${escapeHtml(lastResult)}</p>` : ''}
       ${accountDetails}
     </div>`;
@@ -1349,6 +1603,10 @@ function renderQuotaSummary(stack) {
 }
 
 function renderKeyUsage(stack) {
+  if (deckOptions.standalone && deckPool(stack.id)?.ledger === false) {
+    return `<div class="usage-not-connected"><strong>${deckT("尚未接入 Billing 账本")}</strong>
+      <p>${deckT("接入后可查看近 24 和 72 小时的请求、费用和模型用量。")}</p></div>`;
+  }
   const modelUsage = selectedModelUsage(stack);
   const usage = modelUsage || stack.keyUsage || {};
   const recorded = usageMoney(usage.usage24h).recorded || usageMoney(usage.usage72h).recorded
@@ -1378,6 +1636,7 @@ function renderKeyUsage(stack) {
 
 function openModal(title, subtitle, html) {
   if (managementAccessBlocked) return;
+  endCodexLogin();
   if (typeof clearSensitiveMemberData === 'function') clearSensitiveMemberData();
   if (!els.modalBackdrop.classList.contains('open')) modalReturnFocus = document.activeElement;
   els.modalTitle.textContent = title || deckT("Key 管理");
@@ -1395,6 +1654,7 @@ function openModal(title, subtitle, html) {
 
 function closeModal() {
   if (modalMutationPending) return;
+  endCodexLogin();
   if (typeof clearSensitiveMemberData === 'function') clearSensitiveMemberData();
   if (successfulKeyRequest) { forgetKeyOperation(successfulKeyRequest); successfulKeyRequest = null; }
   keyRequestId += 1;
@@ -1777,7 +2037,7 @@ function httpsApiBaseUrl(pool, value) {
   try {
     const url = new URL(value);
     return url.protocol === 'https:' && !url.username && !url.password &&
-      !url.search && !url.hash && url.pathname === `/api/${pool}/v1` ? url.href : '';
+      !url.search && !url.hash && url.pathname === `/api/${poolDefinitions[pool].code || pool}/v1` ? url.href : '';
   } catch { return ''; }
 }
 
@@ -2132,20 +2392,22 @@ function renderHealth(stack) {
   }
   if (price) {
     const models = Array.isArray(price.pending) ? price.pending : [];
-    const status = price.ok ? deckT("已更新") : !price.catalogOk ? deckT("目录刷新失败") : price.currencyError ? deckT("币种异常") : deckT("价格校验失败");
+    const unprotected = models.length > 0 && price.protected !== true;
+    const healthy = price.ok === true && price.catalogOk !== false && !price.currencyError && !unprotected;
+    const status = healthy ? deckT("已更新") : price.catalogOk === false ? deckT("目录刷新失败")
+      : price.currencyError ? deckT("币种异常") : unprotected ? deckT("保护状态待核对") : deckT("价格校验失败");
     const stamp = fmtShortTs(price.catalogOk ? price.refreshedAt : price.checkedAt);
     const pending = deckT("待定价 {0} 个", fmtNumber(models.length));
     const limit = price.protected ? deckT("已限制调用") : deckT("保护状态待核对");
-    metric('billing-refresh', deckT("Billing 价格"), price.ok && models.length ? pending : status,
-      models.length ? (price.ok ? limit : pending + ' · ' + limit) : stamp,
-      !price.ok || (models.length && !price.protected) ? 'bad' : models.length ? 'warn' : '');
+    metric('billing-refresh', deckT("Billing 价格"), status, stamp, healthy ? '' : 'bad');
     notes.push(`<div><b>${deckT("Billing 价格 · {0} · {1}", escapeHtml(status), escapeHtml(stamp))}</b>${models.length ?
-      '<ul>' + models.map(name => '<li>' + escapeHtml(name) + '</li>').join('') + '</ul>' : ''}</div>`);
+      '<p>' + escapeHtml(pending + ' · ' + limit) + '</p><ul>' +
+        models.map(name => '<li>' + escapeHtml(name) + '</li>').join('') + '</ul>' : ''}</div>`);
   }
   return `<section class="pool-health" aria-label="${deckT("运行概况")}">
     <div class="signal-grid">${cards.join('')}</div>
     <details data-detail-id="health-${escapeHtml(stack.id)}" class="deck-notes">
-      <summary>${deckT("查看运行明细{0}{1}", price?.pending?.length ? deckT("与待定价模型") : '', controlIcon('chevron-down'))}</summary>
+      <summary>${deckT("查看运行明细")}${controlIcon('chevron-down')}</summary>
       <div class="signal-details">${notes.join('')}</div>
     </details>
   </section>`;
@@ -2156,40 +2418,43 @@ function renderPoolOperations(stacks) {
   if (!target) return;
   const opened = new Set([...target.querySelectorAll('details[open][data-detail-id]')].map(node => node.dataset.detailId));
   const focused = document.activeElement;
+  const issues = new Set([...target.querySelectorAll('details[data-issue]')].map(node => node.dataset.detailId));
+  const actionKey = focused?.dataset.action;
+  const section = focused?.closest('details')?.dataset.detailId;
   const focusIndex = [...target.querySelectorAll('button,a,summary,select')].indexOf(focused);
   const markup = stacks.map(stack => {
     if (stack.unavailable) return '';
-    const actionHtml = (stack.actions || []).map(key => {
-      const action = actionMap.get(key);
-      if (!action) return '';
-      let label = stackActionLabel(action);
-      return actionButton(key, label, true);
-    }).join('');
-    const slug = stack.publicSlug || poolSlugById[String(stack.id)] || '';
-    const checks = stack.checks || [];
-    const serviceActions = scopedAdmin ? '' : `<details class="service-details" data-detail-id="service-${escapeHtml(stack.id)}"><summary><span>${!actionHtml ? deckT("服务检查") : deckT("服务检查与操作")}</span>${checks.length ? `<span class="service-count ${checks.some(c => c.ok === false) ? 'bad' : ''}">${deckT("{0}/{1} 通过", fmtNumber(checks.filter(c => c.ok === true).length),fmtNumber(checks.length))}</span>` : ''}${controlIcon('chevron-down')}</summary>
-          ${slug && slug.toLowerCase() !== String(stack.name).toLowerCase() ? `<div class="stack-meta">${escapeHtml(stack.name)} · ${escapeHtml(slug)}</div>` : ''}
-          <ul class="map-checks">${checks.map(check => `<li><span class="map-check-state ${check.ok === true ? 'ok' : check.ok === false ? 'bad' : 'neutral'}">${check.ok === true ? deckT("通过") : check.ok === false ? deckT("未通过") : deckT("待确认")}</span><div><strong>${escapeHtml(check.label || deckT("本池检查"))}</strong>${check.detail ? `<p>${escapeHtml(check.detail)}</p>` : ''}</div></li>`).join('')}</ul>
-          <div class="stack-actions">${actionHtml}</div>
-        </details>`;
-
     return `<article class="operation-stack-row ${stack.ok ? '' : 'is-bad'}" id="operations-pool-${encodeURIComponent(stack.id)}" data-operations-pool="${escapeHtml(stack.id)}">
       <div class="operation-stack-main">
         ${deckOptions.standalone || !deckFeature('diagnostics') ? "" : renderCompatibility(stack)}
-        ${serviceActions}
+        ${servicePanel(stack)}
       </div>
     </article>`;
   }).join('');
   setMarkup(target, markup || `<div class="empty">${deckT("服务数据尚未读取。")}</div>`);
-  target.querySelectorAll('details[data-detail-id]').forEach(node => { node.open = opened.has(node.dataset.detailId); });
+  target.querySelectorAll('details[data-detail-id]').forEach(node => {
+    const id = node.dataset.detailId;
+    node.open = opened.has(id) || (node.hasAttribute('data-issue') && !issues.has(id));
+  });
   if (focusIndex >= 0 && !focused.isConnected) {
-    target.querySelectorAll('button,a,summary,select')[focusIndex]?.focus({preventScroll:true});
+    const next = actionKey ? [...target.querySelectorAll('[data-action]')].find(n => n.dataset.action === actionKey)
+      : section && focused.matches('summary') ? [...target.querySelectorAll('summary')].find(n => n.parentElement.dataset.detailId === section)
+      : target.querySelectorAll('button,a,summary,select')[focusIndex];
+    next?.focus({preventScroll:true});
   }
 }
 
 function renderDeckUsage(stack) {
   const u = stack.keyUsage;
-  if (!u?.available) return `<p class="quota-status-line">${deckT("未配置或无法读取 Billing 账本。用量未知。")}</p>`;
+  const pool = deckPool(stack.id);
+  if (pool?.ledger === false) {
+    const keys = Number.isInteger(stack.apiKeyCount) ? deckT("{0} 把 Key", fmtNumber(stack.apiKeyCount)) : deckT("Key 数量未知");
+    const scope = pool.writable ? deckT("可管理") : deckT("只读");
+    const sources = ['CPA v8', pool.billing && 'Billing', pool.keeper && 'Usage Keeper'].filter(Boolean);
+    return `<div class="deck-connection"><div><strong>${keys}</strong><span>${scope}</span></div>
+      <span>${sources.join(' · ')}</span></div>`;
+  }
+  if (!u?.available) return `<p class="quota-status-line data-unavailable">${deckT("暂时无法读取 Billing 账本。")}</p>`;
   return '<div class="deck-usage">' + [u.usage24h, u.usage72h].map((v,i) =>
     `<div><span>${deckT("近 {0} 小时 · 记账金额", i ? 72 : 24)}</span><b>` +
     escapeHtml(fmtUsageMoney(v)) + (v.money?.complete === false ? ' *' : '') +
@@ -2207,7 +2472,7 @@ function renderStacks(stacks) {
       <div class="stack-main">
         <div class="stack-heading"><div class="stack-title"><span class="status-dot ${stack.ok ? 'ok' : 'bad'}"></span>
           <div><h3>${escapeHtml(stack.name)}</h3><p>${escapeHtml(stack.publicSlug || poolSlugById[String(stack.id)] || '')}</p></div></div>
-          <div class="stack-status ${stack.ok ? 'ok' : 'bad'}">${escapeHtml(stack.quotaWaiting ? deckT("额度耗尽，等待恢复") : stack.ok ? (stack.emptyPool ? deckT("服务在线 · 暂无上游") : deckT("服务在线")) : stack.statusText || deckT("异常"))}</div></div>
+          <div class="pool-heading-tools"><div class="stack-status ${stack.ok ? 'ok' : 'bad'}">${escapeHtml(stack.quotaWaiting ? deckT("额度耗尽，等待恢复") : stack.ok ? (stack.emptyPool ? deckT("服务在线 · 暂无上游") : deckT("服务在线")) : stack.statusText || deckT("异常"))}</div>${poolSettingsButton(stack)}</div></div>
         <div data-pool-content="pools">
           ${renderQuotaSummary(stack)}
           ${renderHealth(stack)}
@@ -2382,9 +2647,14 @@ async function readStatus(force = false) {
       if (managementAccessBlocked) return;
       throw new Error(deckT("号池管理范围未确认，请重新同步。"));
     }
-    if (canManagePools && Array.isArray(data.cliproxyStacks)) {
-      const samePools = () => data.cliproxyStacks.length === Object.keys(poolDefinitions).length &&
-        data.cliproxyStacks.every(pool => poolDefinitions[pool.publicSlug]?.id === String(pool.id));
+    if ((canManagePools || (httpsAccess && deckOptions.managed)) && Array.isArray(data.cliproxyStacks)) {
+      const samePools = () => data.cliproxyStacks.length === (scopedAdmin ? 1 : Object.keys(poolDefinitions).length) &&
+        data.cliproxyStacks.every(pool => {
+          const expected = poolDefinitions[pool.publicSlug];
+          return expected?.id === String(pool.id) && (!scopedAdmin || pool.publicSlug === scopedPoolSlug)
+            && (!deckOptions.managed || pool.unavailable || ((!pool.name || pool.name === expected.name)
+              && (!pool.publicPath || pool.publicPath === `/${expected.code || pool.publicSlug}/`)));
+        });
       if (!samePools()) {
         if (!await verifyManagementAccess()) return;
         if (!samePools()) throw new Error(deckT("号池列表正在更新，请稍后刷新。"));
@@ -2576,6 +2846,8 @@ document.addEventListener('click', event => {
     revealView(scope.querySelector('[data-window]:not([hidden])'));
     return;
   }
+  const settings = event.target.closest('[data-pool-settings]');
+  if (settings) { openPoolSettings(settings.dataset.poolSettings); return; }
   const guardButton = event.target.closest('[data-quota-guard]');
   if (guardButton) { openQuotaGuard(guardButton); return; }
   const quotaRefreshBtn = event.target.closest('[data-quota-refresh]');

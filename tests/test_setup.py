@@ -187,6 +187,22 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.app.deck_mode, "off")
         self.assertFalse(self.app.schedule)
 
+    def test_optional_prices_do_not_enable_other_policies(self):
+        self.use_guide()
+        self.step("go=new")
+        post = "go=review&slug=spruce&api=api.example.com&maintenance=yes&prices=yes&price_time="
+        for bad in ("02:37", "03:30", "05:00&deck_mode=check&deck_time=05:00"):
+            self.step(post + bad)
+            self.assertEqual(self.app.invalid, "times")
+        self.step(post + "02:35")
+        self.assertEqual(self.app.price_time, "02:35:00")
+        self.assertFalse(self.app.schedule)
+        self.assertEqual(self.app.deck_mode, "off")
+        self.assertIn("每日刷新 Billing 参考价", self.http()[1])
+        self.step("go=back")
+        self.step("go=review&slug=spruce&api=api.example.com&maintenance=yes&price_time=02:35")
+        self.assertFalse(self.app.price_time)
+
     def test_confirm_time_zone_and_explicit_daily_tasks(self):
         self.use_guide()
         self.step("go=new")
@@ -241,12 +257,21 @@ class PortalTests(unittest.TestCase):
         self.step("go=existing")
         zh = self.http()[1]
         en = self.http(setup.ROUTE + "?lang=en")[1]
-        for page, hint in ((zh, "推荐搭配（可选）"), (en, "Recommended add-ons (optional)")):
+        for page, hint in (
+            (zh, "接入已有插件（可选）"),
+            (en, "Connect existing add-ons (optional)"),
+        ):
             self.assertIn(hint, page)
             self.assertIn("24/72", page)
+            self.assertIn("必需" if page == zh else "Required", page)
             self.assertIn("Key Billing", page)
             self.assertIn("Usage Keeper", page)
-            self.assertNotIn('type="checkbox"', page)
+            self.assertEqual(page.count('type="checkbox"'), 3)
+            self.assertNotIn('name="codex_login" value="yes" checked', page)
+            for addon in ("billing", "keeper"):
+                self.assertIn(f'name="{addon}" value="yes" checked', page)
+            for name in ("CLIProxyAPI", "Key Billing", "Usage Keeper"):
+                self.assertIn("https://github.com/" + guide.UPSTREAM[name], page)
             self.assertNotIn('type="password"', page)
         self.step("go=review&slug=spruce&port=8443", 409)
         self.step("go=review&slug=spruce&writes=yes", 409)
@@ -265,6 +290,57 @@ class PortalTests(unittest.TestCase):
         self.assertIn("账本", self.http()[1])
         self.assertIn("ledger", self.http(setup.ROUTE + "?lang=en")[1])
         self.install.assert_not_called()
+
+    def test_connecting_one_codex_account_is_separate_from_adding_plugins(self):
+        self.use_guide()
+        self.step("go=existing")
+        self.step("go=review&slug=spruce&codex_login=admin", 409)
+        self.step("go=review&slug=spruce&codex_login=yes")
+        self.assertTrue(self.app.codex_login)
+        self.assertFalse(self.app.connections or self.app.plan[3] or self.app.options)
+        self.assertIn("仅添加 Codex 账号", self.http()[1])
+        self.step("go=back")
+        self.assertIn('name="codex_login" value="yes" checked', self.http()[1])
+        self.step("go=review&slug=spruce")
+        self.assertFalse(self.app.codex_login)
+
+    def test_existing_addons_are_per_project_remembered_and_never_enable_writes(self):
+        self.use_guide()
+        self.step("go=existing")
+        for wrong in ("keeper=no", "billing=yes&billing=yes", "billing_mode=both", "ledger=yes"):
+            self.step("go=review&slug=spruce&" + wrong, 409)
+        for options in ({"billing", "keeper"}, {"billing"}, {"keeper"}, set()):
+            self.step("go=review&slug=spruce" + "".join("&" + k + "=yes" for k in options))
+            self.assertEqual(self.app.connections, options)
+            self.assertEqual(self.app.deck_mode, "off")
+            self.assertFalse(self.app.options or self.app.schedule or self.app.plan[3])
+            review = self.step("go=back")
+            self.assertEqual("Key Billing" in review, "billing" in options)
+            self.assertEqual("Usage Keeper" in review, "keeper" in options)
+            current = self.http()[1]
+            for k in ("billing", "keeper"):
+                self.assertEqual(f'name="{k}" value="yes" checked' in current, k in options)
+        self.step("go=back")
+        self.step("go=new")
+        self.step("go=review&slug=spruce&api=api.example.com&keeper=yes", 409)
+        self.assertFalse(self.app.connections)
+
+    def test_expired_guide_ticket_offers_safe_get_without_echo_or_replay(self):
+        self.use_guide()
+        self.step("go=existing")
+        actor = self.roster[OWNER]["memberId"]
+        stale = self.app.ticket(actor, int(time.time()) - 125)
+        body = f"ticket={stale}&go=review&slug=spruce&keeper=yes"
+        for lang in ("zh", "en"):
+            code, page = self.http(setup.ROUTE + "?lang=" + lang, body=body)
+            self.assertEqual(code, 409)
+            self.assertIn('href="/ops/setup/', page)
+            for marker in (stale, "spruce", "<form", OWNER):
+                self.assertNotIn(marker, page)
+        self.assertEqual(self.app.state, "existing")
+        self.assertFalse(self.app.worker)
+        self.step("go=review&slug=spruce")
+        self.assertFalse(self.app.connections)
 
     def test_guide_all_progress_and_failure_messages(self):
         self.use_guide()

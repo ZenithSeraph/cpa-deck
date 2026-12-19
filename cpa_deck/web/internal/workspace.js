@@ -106,7 +106,7 @@ function refreshPoolLinks() {
       nativeConsole: native && panel,
       nativeKeeper: native && `/ops-pool-api/${slug}/keeper-native/`,
       nativeBilling: native && deckOptions.managed && panel + '#/plugin-pages/cpa-key-billing/0',
-      publicConsole: showPublic && origin + '/' + slug + '/',
+      publicConsole: showPublic && origin + '/' + (poolDefinitions[slug].code || slug) + '/',
     };
     for (const [id, path] of Object.entries(paths)) {
       const link = document.getElementById(id);
@@ -209,6 +209,8 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
       (view === 'maintenance' && !canMaintain) || (view === 'registry' && !canManagePools)) view = 'pools';
   const previousView = workspaceView, previousPool = workspacePool;
   if (pool) workspaceSelectPool(pool);
+  if (codexFlow && (view !== 'pools' || codexFlow.pool !== workspacePool)) closeModal();
+  if (document.querySelector('#modalBody [data-settings-for]') && (view !== previousView || previousPool !== workspacePool)) closeModal();
   pendingSection = section;
   if (window.isAdminView() && workspaceView !== view) {
     window.clearAdminView?.();

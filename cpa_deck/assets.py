@@ -3,10 +3,23 @@
 from functools import lru_cache
 import json
 from pathlib import Path
+from urllib.parse import quote
 
 PACKAGE = Path(__file__).resolve().parent
 WEB = PACKAGE / "web"
 LOCALES = PACKAGE / "locales"
+
+
+# One local vector for the portal, setup, picker, public page and browser tab.
+_MARK = (
+    '<path fill-rule="evenodd" d="M9 2h10a11 11 0 0 1 0 22H9zM14 7v12h5a6 6 0 1 0 0-12z"/>'
+    '<path d="M2 8h4v19h15v3H5a3 3 0 0 1-3-3z"/>'
+)
+MARK = f'<svg class="deck-mark" width="24" height="24" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false">{_MARK}</svg>'
+FAVICON = "data:image/svg+xml," + quote(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 40 40" fill="white">'
+    '<rect width="40" height="40" x="-4" y="-4" fill="#101112" rx="9"/>' + _MARK + "</svg>"
+)
 
 
 @lru_cache(maxsize=4)
@@ -31,6 +44,10 @@ def language_script(area, name):
 def asset_bytes(area, name):
     """Callers must supply the route's fixed, allowlisted asset name."""
     source = (WEB / area / name).read_bytes()
+    if name.endswith(".html"):
+        return source.replace(b"<!--deck-mark-->", MARK.encode()).replace(
+            b'href="data:,"', f'href="{FAVICON}"'.encode()
+        )
     if name in {"app.js", "pool-select.js", "admins.js"}:
         return language_script(area, name) + source
     return source
