@@ -37,6 +37,8 @@ Try switching between pools, expanding the health details and filtering 72-hour 
 - **Standalone** runs as an unprivileged service on Linux. Connect existing pools, optionally add CPA Key Billing and Usage Keeper, and configure separate HTTPS links for native panels. Start with the [installation guide](docs/INSTALL_EN.md).
 - **Managed** is an opt-in profile in the same wheel. It integrates with an existing Linux host, systemd and Nginx. It requires root privileges and extra dependencies. Follow the [managed guide](docs/MANAGED_EN.md), review [the example configuration](examples/managed.toml) and enable only the capabilities you need.
 
+[Check offline installation files](docs/OFFLINE_EN.md) before switching releases. Verify Deck, pinned dependencies and optional files without starting a service.
+
 Both profiles require Cloudflare Access for administrators. Pool permissions are checked on the server. Publishing usage statistics requires explicit configuration. Existing clients continue to use their CPA endpoints and keys.
 
 ## What you can do

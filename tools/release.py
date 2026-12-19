@@ -1,8 +1,10 @@
 """Build only from audited, committed blobs, with a reproducible source archive."""
 
+from base64 import urlsafe_b64encode
+import csv
 from gzip import GzipFile
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 import os
 from pathlib import Path
 import shutil
@@ -10,10 +12,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from time import gmtime
 import tomllib
 import zipfile
 
-from audit import ROOT, audit, git, require, snapshot
+if __package__:
+    from .audit import ROOT, audit, git, require, snapshot
+else:
+    from audit import ROOT, audit, git, require, snapshot
 
 EPOCH = 1767225600
 
@@ -48,6 +54,49 @@ def source_bundle(files, destination, prefix):
             )
 
 
+def record_entry(name, blob):
+    digest = urlsafe_b64encode(sha256(blob).digest()).rstrip(b"=").decode("ascii")
+    return name, "sha256=" + digest, str(len(blob))
+
+
+def check_record(wheel, record):
+    rows = list(csv.reader(StringIO(wheel.read(record).decode("utf-8")), strict=True))
+    expected = {record_entry(name, wheel.read(name)) for name in wheel.namelist() if name != record}
+    expected.add((record, "", ""))
+    require(
+        len(rows) == len(expected) and set(map(tuple, rows)) == expected, "wheel RECORD mismatch"
+    )
+
+
+def normalize_wheel(filename, version):
+    """Remove build host differences before computing public release digests."""
+    meta = f"cpa_deck-{version}.dist-info/"
+    record = meta + "RECORD"
+    output = BytesIO()
+    rows = StringIO(newline="")
+    writer = csv.writer(rows, lineterminator="\n")
+    with zipfile.ZipFile(filename) as source, zipfile.ZipFile(output, "w") as dest:
+        check_record(source, record)
+        # Keep dist-info at the end and RECORD last on every platform.
+        names = sorted(
+            source.namelist(), key=lambda name: (name == record, name.startswith(meta), name)
+        )
+        for name in names:
+            if name == record:
+                writer.writerow((name, "", ""))
+                blob = rows.getvalue().encode("utf-8")
+            else:
+                blob = source.read(name)
+                if name == meta + "METADATA":
+                    blob = blob.replace(b"\r\n", b"\n")
+                writer.writerow(record_entry(name, blob))
+            info = zipfile.ZipInfo(name, gmtime(EPOCH)[:6])
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            dest.writestr(info, blob, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    filename.write_bytes(output.getvalue())
+
+
 def verify_wheel(files, filename, version):
     expected = {name for name in files if name.startswith("cpa_deck/")}
     meta = f"cpa_deck-{version}.dist-info/"
@@ -70,6 +119,7 @@ def verify_wheel(files, filename, version):
             "unexpected wheel contents",
         )
         require(wheel.testzip() is None, "invalid compressed data")
+        check_record(wheel, meta + "RECORD")
         for name in expected:
             require(files[name] == wheel.read(name), "wheel content mismatch: " + name)
         for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
@@ -112,6 +162,8 @@ def main():
             check=True,
         )
         wheel = directory / f"cpa_deck-{version}-py3-none-any.whl"
+        verify_wheel(files, wheel, version)
+        normalize_wheel(wheel, version)
         verify_wheel(files, wheel, version)
         bundle = directory / (prefix + ".tar.gz")
         source_bundle(files, bundle, prefix)

@@ -4,9 +4,13 @@
 
 ## Choose the right procedure
 
-**Standalone 0.1.0 and 0.2.0 can upgrade directly to 0.3.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone 0.1.0, 0.2.0 and 0.3.0 can upgrade directly to 0.3.1.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
+
+### Upgrading from 0.3.0
+
+This patch adds [offline checks](OFFLINE_EN.md) and normalizes wheel metadata across build hosts. Settings, dependencies, state and dashboards are unchanged. Check both releases as a regular user before switching. Keep the original release files and digests for rollback.
 
 ### Bilingual upgrade from 0.2.0
 
@@ -55,6 +59,8 @@ cd "cpa-deck-$NEW"
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-linux.txt -d wheelhouse
+python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
+  --wheel "../cpa_deck-$NEW-py3-none-any.whl" &&
 sudo bash deploy/stage.sh "../cpa_deck-$NEW-py3-none-any.whl" wheelhouse
 sudo -u cpa-deck "/opt/cpa-deck/releases/$NEW/bin/cpa-deck" check
 sudo bash deploy/activate.sh "$NEW"

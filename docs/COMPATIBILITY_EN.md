@@ -6,7 +6,7 @@
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.3.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
+| Deck 0.3.1 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Optional read-only access to SQLite `request_events`. |
@@ -68,6 +68,8 @@ Standalone reports `capabilities.standalone=true` and pool-level `links`, `billi
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
 ## Verification boundaries
+
+0.3.1 adds [offline file verification](OFFLINE_EN.md) and keeps the 0.3.0 runtime interfaces, schema and dashboards. Digest checks cannot establish that a release will install or start on a particular target. Run preflight and a recovery drill on a compatible host.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

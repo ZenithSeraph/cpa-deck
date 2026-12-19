@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.3.1
+
+- 新增[离线核验工具](docs/OFFLINE.md)。安装或回滚前可检查 Deck wheel、锁定依赖和自选配套文件，支持目录与 ZIP。
+- 构建时核验 wheel 的 `RECORD`，统一文件顺序、权限、平台标记和包元数据换行。旧版文件和摘要保持原样。
+- 沿用 0.3.0 的页面、权限、配置、依赖与数据库格式，无需迁移。
+
+**English** — [Verify offline installation files](docs/OFFLINE_EN.md) before an upgrade or rollback. Builds verify the wheel record and normalize platform-specific metadata. No dashboard, permission, configuration, dependency or database changes.
+
 ## 0.3.0
 
 - 管理、选池和公开用量页可切换简体中文和 English。首次使用默认中文，支持 `?lang=en` 与 `?lang=zh`，每个站点独立记忆。公开页切换时保留当前快照和筛选。

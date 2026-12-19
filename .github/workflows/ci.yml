@@ -54,6 +54,10 @@ jobs:
           .venv-smoke/bin/python -I -m cpa_deck.managed --version
           .venv-smoke/bin/python -I -c "import bcrypt, yaml, cpa_deck.managed.preflight"
           .venv-smoke/bin/python -I -c "from cpa_deck.http import page; assert page('internal','index.html').body and page('public','index.html').body and all(b'const deckLocale' in page(a, f).body for a, f in [('internal', 'app.js'), ('internal', 'pool-select.js'), ('public', 'app.js')])"
+      - name: Verify the offline managed installation files
+        run: |
+          python -m pip download --only-binary=:all: --require-hashes --no-deps -r requirements-managed.txt -d .work/wheelhouse
+          python -I -S -B tools/verify_release.py .work/wheelhouse --wheel dist/*.whl --checksums dist/SHA256SUMS --managed --json
       - name: Test Chinese and English browser workflows
         if: matrix.python == '3.13'
         run: |
