@@ -47,6 +47,31 @@ class IdentityTests(unittest.TestCase):
             self.assertIn("no-store", data.headers["cache-control"])
             self.assertEqual(s.request("/ops-access", "missing@example.com").status_code, 403)
 
+    def test_only_fixed_static_responses_negotiate_gzip(self):
+        from cpa_deck import __version__
+
+        with site() as s:
+            for path in ("/ops/", "/ops/app.js", "/ops/admins.css", "/ops/admins.js"):
+                raw = s.request(path, headers={"Accept-Encoding": "br, gzip;q=0"})
+                packed = s.request(path, headers={"Accept-Encoding": "gzip;q=0.9, br"})
+                self.assertNotIn("content-encoding", raw.headers)
+                self.assertEqual(packed.headers["content-encoding"], "gzip")
+                self.assertEqual(packed.headers["vary"], "Accept-Encoding")
+                self.assertEqual(packed.content, raw.content)
+                self.assertLess(int(packed.headers["content-length"]), len(raw.content))
+                self.assertEqual(
+                    packed.headers["content-security-policy"],
+                    raw.headers["content-security-policy"],
+                )
+                self.assertIn("no-store", packed.headers["cache-control"])
+            self.assertIn("?v=" + __version__, s.request("/ops/").text)
+            for response in (
+                s.request("/ops/", None),
+                s.request("/ops-access"),
+                s.request("/ops-api/status"),
+            ):
+                self.assertNotIn("content-encoding", response.headers)
+
     def test_claims_and_key_binding(self):
         with site() as s:
             now = int(time.time())
@@ -189,6 +214,38 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(s.request("/ops/pools/ocean/?lang=en", MEMBER).status_code, 403)
             self.assertEqual(s.request("/ops/?lang=en", None).status_code, 401)
 
+    def test_standalone_update_requires_owner_and_origin(self):
+        from cpa_deck import updates
+
+        route = "/ops-api/maintenance"
+        payload = dict(phase="preview", component="deck", action="check")
+        with (
+            site() as s,
+            patch.object(updates, "bound", return_value=True),
+            patch.object(
+                updates, "exchange", return_value=(200, dict(ok=True, item=dict(component="deck")))
+            ) as call,
+        ):
+            s.grant()
+            self.assertTrue(s.data("/ops-access")["capabilities"]["deckUpdates"])
+            self.assertFalse(s.data("/ops-access", MEMBER)["capabilities"]["deckUpdates"])
+            self.assertEqual(s.request(route, None).status_code, 401)
+            self.assertEqual(s.request(route, MEMBER).status_code, 403)
+            self.assertEqual(s.request(route, MEMBER, body=payload).status_code, 403)
+            self.assertEqual(s.request(route + "?scope=all").status_code, 403)
+            self.assertEqual(
+                s.request(
+                    route, body=payload, headers={"Origin": "https://other.example.com"}
+                ).status_code,
+                403,
+            )
+            call.assert_not_called()
+            self.assertEqual(s.data(route)["items"][0]["component"], "deck")
+            self.assertEqual(s.request(route, body=payload).status_code, 200)
+            self.assertEqual(
+                call.call_args.args[:3], ("standalone", updates.identity(OWNER), payload)
+            )
+
     def test_multi_pool_visibility_and_instant_revocation(self):
         with site() as s:
             s.grant()
@@ -270,6 +327,19 @@ class ScopeTests(unittest.TestCase):
                 self.assertEqual(client.get("/ops-access", headers=h).status_code, 200)
                 self.assertTrue(client.get("/ops-public-api/demo/status", headers=h).json()["demo"])
                 self.assertEqual(client.post("/ops-api/keys/create", headers=h).status_code, 405)
+                with (
+                    patch("cpa_deck.updates.exchange", side_effect=AssertionError),
+                    patch("cpa_deck.release_feed.latest", side_effect=AssertionError),
+                ):
+                    preview = client.get("/ops-api/maintenance", headers=h).json()
+                    self.assertTrue(preview["demo"])
+                    self.assertEqual(
+                        [row["component"] for row in preview["items"]],
+                        ["deck", "cpa", "keeper", "billing"],
+                    )
+                    self.assertEqual(
+                        client.post("/ops-api/maintenance", headers=h).status_code, 405
+                    )
                 self.assertEqual(
                     client.get("/ops-access", headers={"Host": "deck.example.com"}).status_code, 421
                 )

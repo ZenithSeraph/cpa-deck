@@ -2,13 +2,15 @@
 
 [简体中文](README.md) · [First install](docs/INSTALL_EN.md) · [Configuration](docs/CONFIGURATION_EN.md) · [Managed hosts](docs/MANAGED_EN.md) · [Upgrades](docs/UPGRADE_EN.md) · [Compatibility](docs/COMPATIBILITY_EN.md) · [Security](SECURITY.md#security)
 
-**Manage multiple [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) instances from one dashboard.** Delegate pools to different operators, manage native API keys and track spending. Readers can check usage on a separate, opt-in public site.
+**Manage multiple [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) instances on Linux.** Give each operator access to their own pools, keys and quota reports. Global admins handle updates, backups and rollback.
 
-[Guided setup for existing and new hosts](docs/GUIDE_EN.md) · [Daily backups and automatic updates](docs/DAILY_EN.md) · [Per-account resets and component maintenance](docs/MAINTENANCE_EN.md)
+Connect an existing CPA and keep its API endpoint and keys, or use the setup wizard to install CPA, Key Billing and Usage Keeper on a new server. The server runs on Linux with systemd. The full guided stack requires x86-64. Admins sign in with Cloudflare Access from a desktop or mobile browser.
+
+[Guided setup](docs/GUIDE_EN.md) · [Updates & maintenance](docs/UPDATES_EN.md) · [Daily backups and recovery](docs/DAILY_EN.md) · [Account resets and adapters](docs/MAINTENANCE_EN.md)
 
 ![Pool overview with account quotas](docs/images/console-en.png)
 
-## Try it locally
+## Try it on Linux
 
 Download the source archive, extract it and run these commands in the project directory with Python 3.11–3.14.
 
@@ -18,15 +20,9 @@ python3 -m venv .venv
 .venv/bin/python -m cpa_deck demo
 ```
 
-On Windows, run the following in PowerShell.
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m cpa_deck demo
-```
-
 Open the [console](http://127.0.0.1:8741/ops/?lang=en) or [public dashboard](http://127.0.0.1:8741/demo/?lang=en). The read-only demo uses fictional data and runs offline after dependency installation. Keep it on loopback. Press Ctrl+C to stop.
+
+Try the [updates preview](http://127.0.0.1:8741/ops/?lang=en#maintenance). Expand a component or edit its schedule to preview the affected pools. The demo cannot install or save anything.
 
 ## Switch languages
 
@@ -36,12 +32,14 @@ Try switching between pools, expanding the health details and filtering 72-hour 
 
 ## Choose a deployment
 
+Start [guided setup](docs/GUIDE_EN.md) with the release files or a fresh GitHub **Download ZIP** archive. Choose whether to connect an existing CPA or install a new stack.
+
 - **Standalone** runs as an unprivileged service on Linux. Connect existing pools, optionally add CPA Key Billing and Usage Keeper, and configure separate HTTPS links for native panels. Start with the [installation guide](docs/INSTALL_EN.md).
 - **Managed** uses the same wheel and dashboard. Root access lets Deck create or operate local services. On a new Linux x86-64 host, [install Deck and the first pool](docs/GUIDE_EN.md) from a temporary, Access-protected page. For existing deployments, see [managed mode](docs/MANAGED_EN.md). Adding a pool reuses local artifacts. A normal Deck upgrade downloads no components.
 
-Standalone needs only CPA for native keys and optional per-account Codex resets. Add Billing for budgets, concurrency and ledger reports. Add Keeper for bulk quota data and history. Managed pool creation uses the full stack.
+Standalone needs only CPA for native keys and optional per-account Codex resets. Add Billing for budgets and concurrency limits. Connect its ledger for 24/72-hour usage, costs and rankings. Add Usage Keeper for account quotas and summaries by plan. Managed pool creation uses the full stack.
 
-Choose permissions and quota protection during setup. Global administrators can stagger CPA, Keeper and Billing maintenance in the site time zone. Daily backups and automatic upgrades are separate options and start off.
+Global administrators make one update decision per component for all active pools. Schedule backups and upgrades independently for CPA, Keeper and Billing. Set local times in five-minute steps. For Deck itself, choose manual updates, daily checks or automatic installation. The updater and automatic policies require explicit opt-in.
 
 Global admins manage roles, pools and components. Pool admins can manage credentials, change protection, resume automatically paused accounts and confirm one reset on one account within their own pools. Every operation requires the corresponding server-side grant and feature.
 
@@ -54,6 +52,8 @@ Both profiles require Cloudflare Access for administrators. Pool permissions are
 - Issue and revoke native keys, assign members and set per-key budgets and concurrency.
 - Compare 24-hour and 72-hour usage by model. Review weekly quotas separately for each subscription in a mixed pool.
 - Share aggregate usage without distributing admin credentials.
+
+![One page for version checks, schedules and per-pool details](docs/images/maintenance-en.png)
 
 ![Public usage on a phone](docs/images/usage-en-mobile.png)
 

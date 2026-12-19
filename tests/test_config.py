@@ -7,9 +7,11 @@ from pathlib import Path
 import secrets
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfoNotFoundError
 
 from cpa_deck.config import load, credential, pool_config
+from cpa_deck import metrics
 from tools.export_ui import export, INTERNAL, PUBLIC
 from tests.support import BILLING_LINK
 
@@ -55,6 +57,24 @@ class ConfigTests(TestCase):
             "public_quota",
         ]:
             self.assertFalse(asdict(pool)[key])
+
+    def test_existing_cpa_without_addons_never_probes_them(self):
+        pool = self.parse(self.valid).pools["spruce"]
+        native = Mock(pool=pool)
+        native.keys.return_value = (["example"], '"1"')
+        with (
+            patch.object(metrics, "exchange") as remote,
+            patch.object(metrics, "read_usage") as usage,
+        ):
+            stack, public = metrics.collect(Mock(), native, metrics.Keeper(pool))
+        native.keys.assert_called_once()
+        self.assertTrue(stack["ok"])
+        self.assertEqual(stack["apiKeyCount"], 1)
+        self.assertFalse(stack["keyUsage"]["available"])
+        self.assertFalse(stack["quotaSummary"]["sourceAvailable"])
+        self.assertIsNone(public)
+        remote.assert_not_called()
+        usage.assert_not_called()
 
     def test_conflicts_and_partial_configuration(self):
         for bad in [

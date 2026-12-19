@@ -1,0 +1,566 @@
+"""Root-owned, socket-activated updater. Runs outside the service being replaced."""
+
+import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import date, datetime
+from hashlib import sha256
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+from . import __version__, release_feed as feed, schedules, update_install as install, updates
+from .managed import daily, maintenance as m, settings
+from .managed.maintenance import Rejected, encode, ensure
+from .managed.settings import trusted
+
+DEFAULT = "/etc/cpa-deck/update-agent.json"
+ACTIONS = (
+    "check",
+    "upgrade",
+    "enable_manual",
+    "enable_check",
+    "enable_daily",
+    "disable_daily",
+    "schedule",
+)
+POLICIES = {"enable_check": "check", "enable_daily": "upgrade", "disable_daily": ""}
+HEX = r"[0-9a-f]{64}"
+DEFAULT_STATE = "/var/lib/cpa-deck-updater"
+
+
+def read(path):
+    ensure(trusted(path, private=True).st_size <= 65536, "review")
+    value = json.loads(path.read_bytes(), object_pairs_hook=m.unique)
+    ensure(type(value) is dict, "review")
+    return value
+
+
+def owner(config):
+    # The web user's database is always opened as that user, never as root.
+    import sqlite3
+    from contextlib import closing
+    from .config import load, email
+
+    path = load(config).state / "deck.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        rows = db.execute("SELECT email FROM owner LIMIT 2").fetchall()
+        ensure(len(rows) == 1, "forbidden")
+        return updates.identity(email(rows[0][0]))
+
+
+def current_owner(config, python=None):
+    output = (
+        install.run(
+            "runuser",
+            "-u",
+            "cpa-deck",
+            "--",
+            python or sys.executable,
+            "-I",
+            "-B",
+            "-m",
+            "cpa_deck.update_agent",
+            "owner",
+            "--config",
+            config,
+            timeout=6,
+        )
+        .decode()
+        .strip()
+    )
+    ensure(re.fullmatch(HEX, output), "forbidden")
+    return output
+
+
+def authorized(binding, cfg, actor, assertion=None):
+    """Verify Access independently on confirmation, then re-read grants at each boundary."""
+    try:
+        if binding["profile"] == "managed":
+            if assertion is not None:
+                from .managed.portal_auth import PortalAuth
+
+                user = PortalAuth(cfg.site.issuer, cfg.site.audience, cfg.paths.roster).principal(
+                    assertion
+                )
+                ensure(
+                    user
+                    and user["memberId"] == actor
+                    and user["globalAdmin"] is True
+                    and user["enabled"] is True
+                )
+            ensure(settings.load(cfg.source) == cfg and m.allowed(actor))
+        else:
+            if assertion is not None:
+                from .auth import Access
+
+                address = Access(cfg).verify(assertion)
+                ensure(updates.identity(address) == actor)
+            ensure(binding["owner"] == actor == current_owner(binding["config"]))
+    except Exception:
+        raise Rejected("forbidden") from None
+
+
+def reason(exc):
+    if isinstance(exc, Rejected) and str(exc) in (*m.REASONS, "invalid", "restored"):
+        return str(exc)
+    if isinstance(exc, feed.ReleaseError):
+        return "incompatible"
+    return "failed"
+
+
+@contextmanager
+def exclusive(folder):
+    import fcntl
+
+    with (folder / "updater.lock").open("ab") as fp:
+        try:
+            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Rejected("busy") from None
+        yield
+
+
+@contextmanager
+def acquire(lock, scheduled):
+    """Only retry lock acquisition. Never replay a check, grant, or activation."""
+    with ExitStack() as stack:
+        for delay in (0, 5, 15, 30) if scheduled else (0,):
+            if delay:
+                time.sleep(delay)
+            try:
+                stack.enter_context(lock())
+                break
+            except Rejected as exc:
+                if not scheduled or delay == 30 or str(exc) != "busy":
+                    raise
+        yield
+
+
+def held(folder):
+    try:
+        with exclusive(folder):
+            return False
+    except Rejected:
+        return True
+
+
+def parse_request(data):
+    ensure(type(data) is dict, "invalid")
+    phase, action = data.get("phase"), data.get("action")
+    expected = {"action", "component", "scope", "expected", "phase"}
+    if action == "schedule":
+        expected.add("timing")
+    if phase == "apply":
+        expected.add("ticket")
+    ensure(
+        phase in ("preview", "apply")
+        and set(data) == expected
+        and action in ACTIONS
+        and data["component"] == "deck"
+        and data["scope"] == "all"
+        and type(data["expected"]) is str
+        and re.fullmatch(HEX, data["expected"]),
+        "invalid",
+    )
+    return {key: data[key] for key in expected - {"phase", "ticket"}}
+
+
+def day_number(now, zone):
+    return (datetime.fromtimestamp(now, ZoneInfo(zone)).date() - date(1970, 1, 1)).days
+
+
+class Agent:
+    def __init__(self, path, binding, cfg):
+        self.path, self.binding, self.cfg = path, binding, cfg
+        self.managed = binding["profile"] == "managed"
+        self.folder = Path(binding["state"])
+        self.clocks = (
+            Path(cfg.paths.jobs)
+            if self.managed and set(binding["timers"]) == set(schedules.COMPONENTS)
+            else self.folder
+        )
+        self.file = self.folder / "state.json"
+        self.config_hash = sha256(Path(binding["config"]).read_bytes()).hexdigest()
+
+    def state(self):
+        return read(self.file) if os.path.lexists(self.file) else {}
+
+    def persist(self, state):
+        schedules.atomic(self.file, encode(state))
+
+    def authorize(self, actor, token=None):
+        ensure(
+            read(self.path) == self.binding
+            and sha256(Path(self.binding["config"]).read_bytes()).hexdigest() == self.config_hash,
+            "changed",
+        )
+        authorized(self.binding, self.cfg, actor, token)
+
+    def locks(self):
+        return daily.exclusive(self.cfg) if self.managed else nullcontext()
+
+    def effective(self):
+        ensure(not os.path.lexists(self.clocks / "clocks.pending"), "review")
+        return schedules.actual(self.binding["timers"])
+
+    def view(self, state, *, locked=False):
+        previous = state.get("job")
+        job = m.public_job(previous)
+        running = job and job["status"] == "running"
+        if running and not locked and not held(self.folder):
+            job = dict(job, status="interrupted", reason="review")
+        problem = ""
+        try:
+            # Progress reads only need the durable receipt during long activations.
+            clock = None if running else self.effective()
+        except Exception:
+            clock = None
+            problem = "schedule_unavailable"
+        mode = state.get("mode", "")
+        # A service stopped outside Deck must not look like an active upgrade policy.
+        # Keep the stored grant intact until an administrator confirms a change.
+        drift = clock is not None and clock["deckActive"] != bool(mode)
+        effective_mode = "" if drift else mode
+        if drift:
+            problem = "timer_mismatch"
+        release = state.get("release")
+        candidate = ""
+        checked = state.get("checked", 0)
+        if release and 0 <= time.time() - checked <= 86400:
+            new, current = feed.version(release["version"]), feed.version(__version__)
+            if new > current:
+                if new[0] == current[0]:
+                    candidate = release["version"]
+                else:
+                    problem = "candidate_incompatible"
+        enabled = ["check"]
+        if candidate and not state.get("review"):
+            enabled.append("upgrade")
+        if clock and not state.get("review"):
+            enabled.extend(
+                a for a in ("enable_daily", "enable_check") if POLICIES[a] != effective_mode
+            )
+            enabled.append("schedule")
+        if mode or drift:
+            enabled.append("disable_daily")
+        if state.get("clockOnly"):
+            enabled = ["enable_manual"] + (["schedule"] if clock else [])
+            problem = "disabled"
+        if running:
+            enabled = []
+            if job["status"] == "interrupted":
+                problem = "review"
+        if state.get("review"):
+            problem = "review"
+            enabled = []
+        times = clock and {k: clock[k] for k in ("timezone", "times", "deckActive")}
+        expected = feed.fingerprint(
+            [__version__, self.binding, self.config_hash, state, times, candidate]
+        )
+        last = state.get("scheduled", {})
+        row = dict(
+            component="deck",
+            scope="all",
+            current=__version__,
+            candidate=candidate,
+            actions=enabled,
+            expected=expected,
+            checked=checked,
+            automatic=True,
+            reason=problem,
+            healthy=not state.get("review"),
+            daily=dict(
+                updates=effective_mode == "upgrade",
+                checkOnly=effective_mode == "check",
+                status=last.get("result") or last.get("status", ""),
+                updated=last.get("updated", 0),
+                reason=last.get("reason", ""),
+                at=clock["times"]["deck"] if clock else "",
+                timezone=clock["timezone"] if clock else "",
+                expected=expected,
+                revoke=expected,
+            ),
+        )
+        return dict(ok=True, item=row, schedule=clock, job=job)
+
+    def ticket(self, actor, request, prefix):
+        return hmac.digest(
+            bytes.fromhex(self.binding["key"]), encode([actor, request, prefix]), "sha256"
+        ).hex()
+
+    def operation(self, state, actor, action, job_id, **extra):
+        now = int(time.time())
+        if old := state.get("job"):
+            state["history"] = [*state.get("history", [])[-11:], old]
+        state["job"] = dict(
+            id=job_id,
+            component="deck",
+            scope="all",
+            action=action,
+            actor=actor,
+            created=now,
+            updated=now,
+            status="running",
+            reason="",
+            **extra,
+        )
+        self.persist(state)
+
+    def finish(self, state, error=""):
+        job = state["job"]
+        job.update(
+            status="failed" if error else "succeeded", updated=int(time.time()), reason=error
+        )
+        if error:
+            job.pop("result", None)
+        if job.get("scheduled"):
+            state["scheduled"] = m.public_job(job)
+        if error and job.get("activation"):
+            state["mode"] = ""
+            state["review"] = True
+        self.persist(state)
+        return not error
+
+    def execute(self, state, actor, action, scheduled=False, reply=None):
+        # The receipt is durable before the HTTP response. A lost client never resubmits work.
+        job = state["job"]
+        announced = False
+        try:
+            with acquire(self.locks, scheduled):
+                self.authorize(actor)
+                if reply:
+                    reply(202, dict(ok=True, job=m.public_job(job)))
+                    announced = True
+                if action == "check" or scheduled:
+                    state.pop("release", None)
+                    release = feed.latest("deck")
+                    self.authorize(actor)
+                    state.update(release=release, checked=int(time.time()))
+                    current, new = feed.version(__version__), feed.version(release["version"])
+                    if action == "check" or new <= current:
+                        job["result"] = "available" if new > current else "unchanged"
+                        return self.finish(state)
+                    ensure(new[0] == current[0], "candidate_incompatible")
+                ensure(not state.get("review"), "review")
+                release = state["release"]
+                target = self.folder / job["id"]
+                target.mkdir(mode=0o700)
+                prepared = install.fetch(release, target, self.managed)
+                self.authorize(actor)
+                hook = self.binding.get("hook")
+                if self.managed:
+                    from .managed import lifecycle
+
+                    lifecycle.idle()
+                job.update(
+                    activation=True, version=release["version"], digest=feed.fingerprint(release)
+                )
+                self.persist(state)
+                if not hook:
+                    binding = dict(self.binding)
+                    if "webHash" in state:
+                        binding["webHash"] = state["webHash"]
+                    updated = install.builtin(
+                        binding, self.cfg, target, prepared, release, lambda: self.authorize(actor)
+                    )
+                    if updated:
+                        state["webHash"] = updated
+            if hook:
+                # An external switcher must own its locks, recheck idleness and verify rollback.
+                self.authorize(actor)
+                install.external(hook, target, release, job["id"])
+            state.pop("release", None)
+            job["result"] = "updated"
+            return self.finish(state)
+        except Exception as exc:
+            issue = reason(exc)
+            self.finish(state, issue)
+            if reply and not announced:
+                reply(403 if issue == "forbidden" else 409, dict(ok=False, error=issue))
+            return False
+
+    def call(self, actor, data, token, reply):
+        if data is None:
+            reply(200, self.view(self.state()))
+            return True
+        request = parse_request(data)
+        action = request["action"]
+        with exclusive(self.folder):
+            state = self.state()
+            previous = state.get("job", {})
+            self.authorize(actor, token if data["phase"] == "apply" else None)
+            if data["phase"] == "apply":
+                ticket = data["ticket"]
+                ensure(
+                    type(ticket) is str
+                    and re.fullmatch(r"[0-9]{10}\.[a-f0-9]{32}\.[a-f0-9]{64}", ticket),
+                    "invalid",
+                )
+                stamp, job_id, signature = ticket.split(".")
+                ensure(
+                    0 <= time.time() - int(stamp) <= 120
+                    and hmac.compare_digest(
+                        self.ticket(actor, request, stamp + "." + job_id), signature
+                    ),
+                    "changed",
+                )
+                if previous.get("id") == job_id:
+                    reply(200, dict(ok=True, job=m.public_job(previous)))
+                    return True
+            ensure(previous.get("status") != "running", "review")
+            view = self.view(state, locked=True)
+            ensure(
+                request["expected"] == view["item"]["expected"]
+                and action in view["item"]["actions"],
+                "changed",
+            )
+            if action == "schedule":
+                desired = schedules.validate(request["timing"], view["schedule"])
+            if data["phase"] == "preview":
+                prefix = str(int(time.time())) + "." + secrets.token_hex(16)
+                reply(200, dict(**view, ticket=prefix + "." + self.ticket(actor, request, prefix)))
+                return True
+            self.operation(state, actor, action, job_id)
+            if action in ("check", "upgrade"):
+                return self.execute(state, actor, action, reply=reply)
+            try:
+                if action == "schedule":
+                    with self.locks():
+                        self.authorize(actor)
+                        schedules.apply(
+                            self.binding["timers"], self.clocks, view["schedule"], desired
+                        )
+                else:
+                    self.authorize(actor)
+                    if action == "enable_manual":
+                        state.pop("clockOnly", None)
+                    else:
+                        mode = POLICIES[action]
+                        if not mode:
+                            state.update(mode="", grant="")
+                            self.persist(state)
+                        schedules.set_deck_timer(
+                            self.binding["timers"], view["schedule"], bool(mode)
+                        )
+                        state.update(mode=mode, grant=actor if mode else "")
+                self.finish(state)
+            except Exception as exc:
+                self.finish(state, reason(exc))
+                raise
+            reply(200, dict(ok=True, job=m.public_job(state["job"])))
+            return True
+
+    def scheduled(self):
+        with acquire(lambda: exclusive(self.folder), True):
+            state = self.state()
+            ensure(state.get("job", {}).get("status") != "running", "review")
+            mode = state.get("mode", "")
+            if not mode:
+                return True
+            ensure(not state.get("review") and mode in ("check", "upgrade"), "review")
+            timers = self.effective()
+            ensure(timers["deckActive"], "changed")
+            zone = timers["timezone"]
+            now = int(time.time())
+            day = day_number(now, zone)
+            if schedules.claimed_today(state, day, zone):
+                return state.get("scheduled", {}).get("status") != "failed"
+            actor = state["grant"]
+            state.update(day=day, claimedAt=now)
+            self.operation(state, actor, mode, secrets.token_hex(16), scheduled=True)
+            return self.execute(state, actor, mode, scheduled=True)
+
+
+def load(path):
+    binding = read(path)
+    ensure(
+        binding["profile"] in ("managed", "standalone") and re.fullmatch(HEX, binding["key"]),
+        "invalid",
+    )
+    trusted(binding["state"], private=True, directory=True)
+    config = binding["config"]
+    trusted(config)
+    if binding["profile"] == "managed":
+        cfg = settings.load(config)
+        settings.activate(cfg)
+    else:
+        from .config import load as config_load
+
+        cfg = config_load(config)
+    return Agent(path, binding, cfg)
+
+
+def serve(agent, sock):
+    answered = False
+
+    def reply(code, body):
+        nonlocal answered
+        if answered:
+            return
+        answered = True
+        try:
+            sock.sendall(encode(dict(code=code, body=body)) + b"\n")
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    try:
+        import pwd
+
+        sock.settimeout(8)
+        uid = 0 if agent.managed else pwd.getpwnam("cpa-deck").pw_uid
+        ensure(updates.peer(sock) == uid, "forbidden")
+        request = updates.receive(sock)
+        ensure(request.get("version") == __version__, "changed")
+        ensure(
+            set(request) == {"profile", "actor", "data", "assertion", "version"}
+            and request["profile"] == agent.binding["profile"]
+            and type(request["actor"]) is str
+            and type(request["assertion"]) is str,
+            "forbidden",
+        )
+        return agent.call(request["actor"], request["data"], request["assertion"], reply)
+    except Exception as exc:
+        code = reason(exc)
+        reply(
+            {"forbidden": 403, "invalid": 400, "failed": 503}.get(code, 409),
+            dict(ok=False, error=code),
+        )
+        return not answered or code in ("invalid", "forbidden", "changed", "busy")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("serve", "daily", "owner"))
+    parser.add_argument("--binding", type=Path, default=Path(DEFAULT))
+    parser.add_argument("--config")
+    args = parser.parse_args()
+    try:
+        if args.action == "owner":
+            ensure(os.geteuid() != 0, "forbidden")
+            print(owner(args.config))
+            return 0
+        ensure(os.geteuid() == 0, "forbidden")
+        os.umask(0o077)
+        agent = load(args.binding)
+        if args.action == "serve":
+            with socket.socket(fileno=0) as sock:
+                ok = serve(agent, sock)
+        else:
+            ok = agent.scheduled()
+        return 0 if ok else 1
+    except Exception:
+        print("Deck updater failed. Review the protected local receipt.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

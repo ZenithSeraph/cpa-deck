@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from .. import __version__
+from .. import __version__, updates
 from ..cpa_api import BILLING as KEY_BILLING_BASE, BILLING_CONFIG, KEYS, PLUGINS, active_billing
 from ..plans import PLANS as QUOTA_PLAN_LABELS
 from ..plans import shared_windows, subscription
@@ -5754,6 +5754,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(413, {"ok": False, "error": "request body too large"})
             return None
         try:
+            self._body_started = True
             raw = self.rfile.read(length)
             if len(raw) != length:
                 raise ValueError("incomplete request body")
@@ -5799,7 +5800,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         clean_path = parsed.path.rstrip("/")
         if clean_path == "" or parsed.path == "/healthz":
-            self._send(200, {"ok": True, "service": "cpa-deck-managed"})
+            payload = {"ok": True, "service": "cpa-deck-managed"}
+            if self.path == "/healthz" and self.headers.get_all("Host", []) == [
+                f"127.0.0.1:{PORT}"
+            ]:
+                payload["version"] = __version__
+            self._send(200, payload)
             return
         if parsed.path in ("/status", "/ops-api/status"):
             self._send_status(parsed, build_status_payload)
@@ -6668,6 +6674,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     payload["capabilities"] = {
                         "managed": True,
                         "version": __version__,
+                        "deckUpdates": bool(peer["globalAdmin"] and updates.bound()),
                         "features": {
                             **vars(F),
                             **{
@@ -6712,11 +6719,40 @@ class Handler(RequestBoundary, LegacyHandler):
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            if code >= 400 and self.command in ("POST", "PATCH", "PUT", "DELETE"):
+                self._finish_rejection()
+        except (ConnectionError, TimeoutError):
+            pass
+
+    def _finish_rejection(self):
+        # A proxy can send the body in a later packet. Closing with unread
+        # bytes can replace the error response with a TCP reset. Send the
+        # rejection first and discard only a bounded, unambiguous remainder.
+        self.close_connection = True
+        if getattr(self, "_body_started", False) or "Transfer-Encoding" in self.headers:
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0]):
+            return
+        left = int(lengths[0])
+        if not 0 < left <= MAX_POST_BYTES:
+            return
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 0.05
+            while left and (budget := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(budget)
+                consumed = len(self.rfile.read1(left))
+                if not consumed:
+                    break
+                left -= consumed
+        except OSError:
             pass
 
     def _reset_scope(self):
         request_actor.set(None)
+        self._body_started = False
         self._proxy_proof_verified = None
         self._portal_proof_verified = None
         self._pool_scope = None
@@ -6860,7 +6896,7 @@ class Handler(RequestBoundary, LegacyHandler):
         from . import maintenance
 
         if (
-            not F.maintenance
+            not (F.maintenance or updates.bound())
             or not self._is_portal_request()
             or self.path != "/ops-api/maintenance"
         ):
@@ -6895,7 +6931,28 @@ class Handler(RequestBoundary, LegacyHandler):
             if data is None:
                 return
         try:
-            result = maintenance.api(CONFIG, list(peer_policy.POOLS), actor, data, authorized)
+            if data is not None and data.get("component") == "deck":
+                tokens = self.headers.get_all("Cf-Access-Jwt-Assertion", [])
+                maintenance.ensure(len(tokens) == 1 and authorized(), "forbidden")
+                result = updates.command("managed", actor, data, tokens[0])
+            else:
+                pools = list(peer_policy.POOLS)
+                if F.maintenance:
+                    try:
+                        result = maintenance.api(CONFIG, pools, actor, data, authorized)
+                    except Exception:
+                        if data is not None or not updates.bound() or not authorized():
+                            raise
+                        # A broken component adapter should not hide the separate Deck receipt.
+                        result = (
+                            200,
+                            dict(ok=True, items=[], pools=pools, job=None, componentError=True),
+                        )
+                else:
+                    maintenance.ensure(data is None)
+                    result = 200, dict(ok=True, items=[], pools=pools, job=None)
+                if data is None:
+                    result = 200, updates.dashboard("managed", actor, result[1])
         except maintenance.Rejected as exc:
             reason = str(exc)
             code = {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(reason, 409)

@@ -1,0 +1,201 @@
+"""One administrator decision per component, with one independent adapter target per pool."""
+
+from hashlib import sha256
+
+from . import maintenance as m
+
+
+def common(values, default=""):
+    values = set(values)
+    return next(iter(values)) if len(values) == 1 else default
+
+
+def destination(items, action):
+    """A pool already on the chosen release needs neither an offer nor a restart."""
+    field = "candidate" if action == "upgrade" else "pointVersion"
+    choices = None
+    for row in items:
+        allowed = {row["current"]}
+        if action in row["actions"]:
+            allowed.add(row[field])
+        choices = allowed if choices is None else choices & allowed
+    if not choices:
+        return ""
+    if action == "upgrade" and not consistent(items):
+        return ""
+    return common(v for v in choices if v and any(r["current"] != v for r in items))
+
+
+def consistent(items):
+    releases = {
+        (r["candidate"], r.get("candidateDigest", "")) for r in items if "upgrade" in r["actions"]
+    }
+    return len(releases) <= 1
+
+
+def policy(items, hidden, pools):
+    # Include stale, disabled-pool rules for revocation. Never inherit them on enable.
+    all_rows = items + hidden
+    rules = [row.get("daily", {}) for row in all_rows]
+    if not any(rules):
+        return {}
+    clocks = [(r["at"], r["timezone"]) for r in rules if r]
+    at, timezone = common(clocks, ("", ""))
+    context = [[r["scope"], r.get("daily", {}).get("revoke", "")] for r in all_rows]
+    token = sha256(m.encode([pools, context])).hexdigest()
+    expected = sha256(m.encode([token, [r.get("expected", "") for r in rules]])).hexdigest()
+    problems = [r for r in rules if r.get("status") in ("failed", "interrupted")]
+    last = max(problems or rules, key=lambda r: r.get("updated", 0))
+    value = dict(
+        at=at,
+        timezone=timezone,
+        expected=expected,
+        revoke=token,
+        updated=last.get("updated", 0),
+        status=last.get("status", ""),
+        reason=last.get("reason", ""),
+        backupSucceeded=all(r.get("backupSucceeded") for r in rules),
+    )
+    for field in ("updates", "backups"):
+        flags = [bool(r.get(field)) for r in rules]
+        value[field] = any(flags)
+        value[field + "Mixed"] = any(flags) and (
+            not all(flags) or any(r.get("daily", {}).get(field) for r in hidden)
+        )
+    return value
+
+
+def explain(row):
+    # An old restore point may predate a schema change on a healthy installation.
+    # Preserve the adapter's actions and revision; describe the limit next to rollback.
+    if (
+        row["healthy"]
+        and row["reason"] == "incompatible"
+        and "rollback" not in row["actions"]
+        and "check" in row["actions"]
+        and "backup" in row["actions"]
+    ):
+        return dict(row, reason="", rollbackReason="incompatible")
+    return row
+
+
+def component(name, rows, pools):
+    """Build an allowlisted summary. Hash every member's original revision and order."""
+    by_slug = {row["scope"]: row for row in rows if row["component"] == name}
+    if not by_slug:
+        return None
+    if name == "cpa":
+        return explain(by_slug["all"])
+    items = [explain(by_slug[slug]) for slug in pools if slug in by_slug]
+    hidden = [r for s, r in sorted(by_slug.items()) if s not in pools]
+    complete = bool(items) and len(items) == len(pools) and all(r.get("expected") for r in items)
+    latest = [r.get("latest", {}).get("created") or r.get("backupAt", 0) for r in items]
+    reason = next((r["reason"] for r in items if r["reason"]), "")
+    healthy = complete and all(r["healthy"] for r in items)
+    if not complete:
+        reason = "incomplete"
+    available = []
+    candidate = point = ""
+    if complete:
+        available = [a for a in ("check", "backup") if all(a in r["actions"] for r in items)]
+        candidate = destination(items, "upgrade") if healthy else ""
+        point = destination(items, "rollback")
+        if candidate:
+            available.append("upgrade")
+        elif any("upgrade" in r["actions"] for r in items):
+            reason = reason or "versions"
+        if point:
+            available.append("rollback")
+    row = dict(
+        component=name,
+        scope="all",
+        current=common(r["current"] for r in items),
+        mixed=len({r["current"] for r in items if r["current"]}) > 1,
+        candidate=candidate,
+        pointVersion=point,
+        backupAt=min(latest) if complete else 0,
+        healthy=healthy,
+        reason=reason,
+        actions=available,
+        expected=sha256(m.encode([name, pools, [r.get("expected") for r in items]])).hexdigest(),
+        members=[
+            dict(
+                scope=r["scope"],
+                current=r["current"],
+                healthy=r["healthy"],
+                reason=r["reason"],
+                rollbackReason=r.get("rollbackReason", ""),
+                backupAt=stamp,
+                dailyReason=r.get("daily", {}).get("reason", ""),
+            )
+            for r, stamp in zip(items, latest)
+        ],
+    )
+    daily = policy(items, hidden, pools)
+    if daily:
+        row["daily"] = daily
+        for flag in ("automatic", "snapshots"):
+            row[flag] = complete and all(r.get(flag) is True for r in items)
+    return row
+
+
+def summarize(rows, pools):
+    return [item for name in ("cpa", "keeper", "billing") if (item := component(name, rows, pools))]
+
+
+def plan(cfg, pools, request, targets=None):
+    targets = m.targets(cfg, pools) if targets is None else targets
+    data = component(request["component"], [row for row, _, _ in targets.values()], pools)
+    m.ensure(
+        data
+        and request["scope"] == "all"
+        and request["action"] in data["actions"]
+        and data["expected"] == request["expected"],
+        "changed",
+    )
+    return data, targets
+
+
+def execute(cfg, job):
+    from . import pool_registry
+
+    m.ensure(m.allowed(job["actor"]), "forbidden")
+    pools = [p["slug"] for p in pool_registry.active_pools()]
+    data, targets = plan(cfg, pools, job)
+    name, action = job["component"], job["action"]
+    goal = {"upgrade": data["candidate"], "rollback": data["pointVersion"]}.get(action)
+    job.update(completed=[], skipped=[], total=len(pools))
+    original = {s: targets[name, s][0]["expected"] for s in pools}
+    for index, slug in enumerate(pools):
+        job["atPool"] = slug
+        m.ensure(m.allowed(job["actor"]), "forbidden")
+        m.ensure([p["slug"] for p in pool_registry.active_pools()] == pools, "changed")
+        for pending in pools[index:]:
+            m.ensure(
+                targets.get((name, pending), ({},))[0].get("expected") == original[pending],
+                "changed",
+            )
+        before = targets[name, slug][0]
+        if goal and before["current"] == goal:
+            m.ensure(before["healthy"], "unhealthy")
+            job["skipped"].append(slug)
+            continue
+        child = dict(
+            job,
+            scope=slug,
+            id=sha256(m.encode([job["id"], slug])).hexdigest()[:32],
+            expected=original[slug],
+        )
+        if action == "upgrade":
+            job["switching"] = True
+        m.record(cfg, job, "running")
+        _, targets = m.execute_one(cfg, child, pools, targets)
+        job.pop("switching", None)
+        job["completed"].append(slug)
+        job.pop("atPool", None)
+        m.record(cfg, job, "running")
+    job.pop("atPool", None)
+    if goal:
+        for slug in pools:
+            row = targets.get((name, slug), ({},))[0]
+            m.ensure(row.get("current") == goal and row.get("healthy"), "changed")

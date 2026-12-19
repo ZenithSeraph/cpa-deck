@@ -11,6 +11,7 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
+from .. import schedules
 from . import maintenance as m
 from .maintenance import Rejected, encode, ensure, trusted
 
@@ -148,23 +149,32 @@ def check_capability(target, field):
     )
 
 
-def suspend(cfg, job):
-    # A deliberate rollback must not be undone by tomorrow's check.
-    key = job["component"], job["scope"]
-    rule = rules(cfg).get(key)
-    if rule and rule.get("updates"):
-        save(
-            cfg,
-            key,
-            dict(
-                rule,
-                updates=None,
-                nonce=secrets.token_hex(16),
-                changed=int(time.time()),
-                changedBy=job.get("actor", "system"),
-            ),
-            source="rollback",
-        )
+def suspend(cfg, job, *, source="rollback"):
+    # Rollback and interrupted switches require review across the affected component.
+    selected = [
+        (key, rule)
+        for key, rule in rules(cfg).items()
+        if key[0] == job["component"]
+        and (job["scope"] == "all" or key[1] == job["scope"])
+        and rule.get("updates")
+    ]
+    if not selected:
+        return False
+    with database(cfg, write=True) as db:
+        for key, rule in selected:
+            write_rule(
+                db,
+                key,
+                dict(
+                    rule,
+                    updates=None,
+                    nonce=secrets.token_hex(16),
+                    changed=int(time.time()),
+                    changedBy=job.get("actor", "system"),
+                ),
+                source=source,
+            )
+    return True
 
 
 def mapping(key):
@@ -181,6 +191,7 @@ def mapping(key):
 
 def view(cfg, pools):
     policies = rules(cfg)
+    zone, times = schedules.managed_clock(cfg)
     try:
         rows = {key: item[0] for key, item in m.targets(cfg, pools).items()}
     except Exception:
@@ -202,9 +213,8 @@ def view(cfg, pools):
         rule = policies.get(key, {})
         if not (row.get("automatic") or row.get("snapshots") or active(rule) or rule.get("reason")):
             continue
-        site = getattr(cfg, "site", None)
-        at = getattr(site, "maintenance_times", {}).get(key[0], "")
-        timezone = getattr(site, "timezone", "Etc/UTC")
+        at = times.get(key[0], "")
+        timezone = zone
         token = sha256(encode([key, rule, at, timezone])).hexdigest()
         context = (
             sha256(encode([token, row["expected"], mapping(key)])).hexdigest()
@@ -233,18 +243,22 @@ def exclusive(cfg):
     try:
         with ExitStack() as stack:
             life.lock(stack, m.journal(cfg).parent / "submit.lock")
-            ensure(not m.busy(m.last(cfg)), "busy")
+            previous = m.last(cfg)
+            ensure(not m.busy(previous), "busy")
             for path in life.LOCKS:
                 life.lock(stack, path)
             if life.JOB.exists():
                 other = json.loads(life.JOB.read_bytes())
                 ensure(not m.busy(other) or time.time() - life.JOB.stat().st_mtime > 900, "busy")
+            m.review_interruption(cfg, previous)
             yield
     except life.Conflict:
         raise Rejected("busy") from None
 
 
 def control(cfg, pools, actor, data, authorize):
+    from . import batches
+
     phase = data.get("phase")
     fields = {"component", "scope", "expected", "action"}
     ensure(
@@ -252,23 +266,24 @@ def control(cfg, pools, actor, data, authorize):
         and set(data) == fields | {"phase"} | ({"ticket"} if phase == "apply" else set())
         and all(type(v) is str for v in data.values())
         and data["component"] in COMPONENTS
+        and data["scope"] == "all"
         and data["action"] in CONTROLS
         and re.fullmatch("[0-9a-f]{64}", data["expected"]),
         "invalid",
     )
-    key = data["component"], data["scope"]
+    component = data["component"]
     enable = data["action"].startswith("enable_")
     field = "updates" if data["action"].endswith("_daily") else "backups"
     request = {k: data[k] for k in fields}
     now = int(time.time())
     with exclusive(cfg):
         ensure(authorize() and m.allowed(actor), "forbidden")
-        target = next((r for r in view(cfg, pools) if (r["component"], r["scope"]) == key), {})
+        target = batches.component(component, view(cfg, pools), pools) or {}
         daily = target.get("daily")
         ensure(
             daily
             and daily["expected" if enable else "revoke"] == data["expected"]
-            and daily[field] != enable,
+            and (daily[field] != enable or (enable and daily.get(field + "Mixed"))),
             "changed",
         )
         if enable:
@@ -289,11 +304,21 @@ def control(cfg, pools, actor, data, authorize):
             and hmac.compare_digest(mac, m.signature(prefix, actor, request, "daily")),
             "changed",
         )
-        rule = rules(cfg).get(key, {})
+        policies = rules(cfg)
+        keys = [(component, "all")] if component == "cpa" else [(component, s) for s in pools]
+        if not enable:
+            keys = [k for k, r in policies.items() if k[0] == component and r.get(field)]
+        ensure(keys, "changed")
         ensure(authorize() and m.allowed(actor), "forbidden")
-        rule[field] = dict(actor=actor, mapping=mapping(key)) if enable else None
-        rule.update(changedBy=actor, nonce=prefix[11:], changed=now, day=rule.get("day", -1))
-        save(cfg, key, rule, source="access")
+        with database(cfg, write=True) as db:
+            for key in keys:
+                rule = policies.get(key, {})
+                ensure(not enable or rule.get("status") != "running", "review")
+                rule[field] = dict(actor=actor, mapping=mapping(key)) if enable else None
+                rule.update(
+                    changedBy=actor, nonce=prefix[11:], changed=now, day=rule.get("day", -1)
+                )
+                write_rule(db, key, rule, source="access")
     return 200, dict(ok=True, changed=True)
 
 
@@ -307,105 +332,186 @@ def newer(current, candidate):
     return new + (0,) * (4 - len(new)) > old + (0,) * (4 - len(old))
 
 
-def process(cfg, key, rule, day):
+def failure(exc):
     from . import lifecycle as life
-    from . import pool_registry
 
-    def perform(action, grant, checked=None):
-        def confirm():
-            ensure(m.allowed(grant["actor"]), "forbidden")
-            if grant.get("source") == "local-root":
-                from .owner_policy import verify_owner
+    if isinstance(exc, life.Conflict):
+        return "busy"
+    if isinstance(exc, Rejected) and str(exc) in m.REASONS:
+        return str(exc)
+    return "failed"
 
-                verify_owner(cfg, grant["actor"])
-            ensure(mapping(key) == grant["mapping"], "changed")
-            ensure(cfg.features.scheduled_updates and cfg.features.maintenance, "unavailable")
 
-        confirm()
-        life.idle()
-        pools = [p["slug"] for p in pool_registry.active_pools()]
-        row = checked or m.targets(cfg, pools).get(key, (None,))[0]
-        ensure(row and action in row["actions"], (row and row["reason"]) or "unavailable")
-        job = dict(
-            actor=grant["actor"],
-            component=key[0],
-            scope=key[1],
-            action=action,
-            created=int(time.time()),
-            id=secrets.token_hex(16),
-            expected=row["expected"],
-            proof="",
-            scheduled=True,
-            source=grant.get("source", "access"),
-        )
-        m.record(cfg, job, "running")
-        try:
-            result = m.execute(cfg, job, confirm)
-        except Exception as exc:
-            m.record(cfg, job, "failed", failure(exc))
-            raise
-        m.record(cfg, job, "succeeded")
-        return result
+def authorized(cfg, key, grant):
+    ensure(m.allowed(grant["actor"]), "forbidden")
+    if grant.get("source") == "local-root":
+        from .owner_policy import verify_owner
 
-    def failure(exc):
-        if isinstance(exc, life.Conflict):
-            return "busy"
-        if isinstance(exc, Rejected) and str(exc) in m.REASONS:
-            return str(exc)
-        return "failed"
+        verify_owner(cfg, grant["actor"])
+    ensure(mapping(key) == grant["mapping"], "changed")
+    ensure(cfg.features.scheduled_updates and cfg.features.maintenance, "unavailable")
 
-    result, reason, switching = "unchanged", "", False
-    # Persist the claim BEFORE the first call. A crash is never an invitation to retry.
-    rule.update(
-        day=day, status="running", backupSucceeded=False, updated=int(time.time()), reason=""
+
+def perform(cfg, key, action, grant, checked=None, revalidate=None):
+    from . import lifecycle as life, pool_registry
+
+    def confirm():
+        authorized(cfg, key, grant)
+        if revalidate:
+            revalidate()
+
+    confirm()
+    life.idle()
+    pools = [p["slug"] for p in pool_registry.active_pools()]
+    row = checked or m.targets(cfg, pools).get(key, (None,))[0]
+    ensure(row and action in row["actions"], (row and row["reason"]) or "unavailable")
+    job = dict(
+        actor=grant["actor"],
+        component=key[0],
+        scope=key[1],
+        action=action,
+        created=int(time.time()),
+        id=secrets.token_hex(16),
+        expected=row["expected"],
+        proof="",
+        scheduled=True,
+        source=grant.get("source", "access"),
     )
-    save(cfg, key, rule)
-    if rule.get("updates"):
+    m.record(cfg, job, "running")
+    try:
+        result = m.execute(cfg, job, confirm)
+    except Exception as exc:
+        m.record(cfg, job, "failed", failure(exc))
+        raise
+    m.record(cfg, job, "succeeded")
+    return result
+
+
+def process_component(cfg, component, due, day):
+    """Claim the whole wave, collect fresh offers, then change at most one pool at a time."""
+    from . import batches, pool_registry
+
+    pools = [p["slug"] for p in pool_registry.active_pools()]
+    keys = [(component, "all")] if component == "cpa" else [(component, s) for s in pools]
+    updating = {k: r["updates"] for k, r in due.items() if r.get("updates")}
+    reasons = {}
+    results = {}
+    attempted = set()
+    # Persist claims together. Never replay an interrupted change as if it had failed to start.
+    with database(cfg, write=True) as db:
+        for key, rule in due.items():
+            rule.update(
+                day=day,
+                claimedAt=int(time.time()),
+                status="running",
+                backupSucceeded=False,
+                updated=int(time.time()),
+                reason="",
+            )
+            write_rule(db, key, rule)
+
+    def confirm_all():
+        ensure(pools == [p["slug"] for p in pool_registry.active_pools()], "changed")
+        ensure(keys and set(keys) == set(updating), "incomplete")
+        for key in keys:
+            authorized(cfg, key, updating[key])
+
+    if updating:
         try:
-            ensure(key[0] in COMPONENTS, "forbidden")
-            row = perform("check", rule["updates"])
-            if row["candidate"] and row["candidate"] != row["current"]:
-                ensure(newer(row["current"], row["candidate"]), "incompatible")
-                ensure("upgrade" in row["actions"], row["reason"] or "unavailable")
-                switching = True
-                perform("upgrade", rule["updates"], row)
-                result = "updated"
+            # Revalidate every individual grant before allowing a single version change.
+            for key, grant in updating.items():
+                authorized(cfg, key, grant)
+            confirm_all()
+            checked = {}
+            for key in keys:
+                try:
+                    checked[key] = perform(cfg, key, "check", updating[key])
+                except Exception as exc:
+                    reasons[key] = failure(exc)
+            ensure(not reasons, next(iter(reasons.values()), "failed"))
+            offers = []
+            for key in keys:
+                row = checked[key]
+                if row["candidate"] and row["candidate"] != row["current"]:
+                    ensure(newer(row["current"], row["candidate"]), "incompatible")
+                    ensure("upgrade" in row["actions"], row["reason"] or "unavailable")
+                    offers.append(row["candidate"])
+            goal = batches.common(offers)
+            if not offers:
+                ensure(len({r["current"] for r in checked.values()}) == 1, "versions")
+            else:
+                ensure(batches.consistent(checked.values()), "versions")
+                ensure(
+                    goal
+                    and all(
+                        r["current"] == goal or r["candidate"] == goal for r in checked.values()
+                    ),
+                    "versions",
+                )
+                confirm_all()
+                live = m.targets(cfg, pools)
+                for key in keys:
+                    ensure(
+                        live.get(key, ({},))[0].get("expected") == checked[key]["expected"],
+                        "changed",
+                    )
+                for key in keys:
+                    if checked[key]["current"] == goal:
+                        continue
+                    attempted.add(key)
+                    perform(cfg, key, "upgrade", updating[key], checked[key], confirm_all)
+                    results[key] = "updated"
+                live = m.targets(cfg, pools)
+                ensure(
+                    all(live[k][0]["current"] == goal and live[k][0]["healthy"] for k in keys),
+                    "changed",
+                )
         except Exception as exc:
             reason = failure(exc)
-            if switching or reason in ("forbidden", "changed"):
-                rule["updates"] = None
-    # upgrade MUST already have verified its own point. A failed switch needs review.
-    if rule.get("backups") and not switching:
-        try:
-            perform("backup", rule["backups"])
-            result = "backed_up"
-        except Exception as exc:
-            issue = failure(exc)
-            if issue in ("forbidden", "changed"):
-                rule["backups"] = None
-            reason = reason or issue
-    rule.update(
-        status="failed" if reason else result,
-        backupSucceeded=result == "backed_up",
-        reason=reason,
-        updated=int(time.time()),
-    )
-    save(cfg, key, rule)
-    return not reason
+            for key in updating:
+                if key not in results:
+                    reasons.setdefault(key, reason)
+                if attempted or reason in ("forbidden", "changed", "incomplete"):
+                    due[key]["updates"] = None
+            if attempted and len(results) == len(attempted):
+                for key in results:
+                    reasons.setdefault(key, reason)
+    # Missing, revoked or inconsistent update grants never cancel other authorized snapshots.
+    for key in sorted(due, key=lambda k: keys.index(k) if k in keys else len(keys)):
+        rule = due[key]
+        if rule.get("backups") and key not in attempted:
+            try:
+                perform(cfg, key, "backup", rule["backups"])
+                results[key] = "backed_up"
+            except Exception as exc:
+                issue = failure(exc)
+                if issue in ("forbidden", "changed"):
+                    rule["backups"] = None
+                reasons.setdefault(key, issue)
+        rule.update(
+            status="failed" if key in reasons else results.get(key, "unchanged"),
+            backupSucceeded=results.get(key) == "backed_up",
+            reason=reasons.get(key, ""),
+            updated=int(time.time()),
+        )
+        save(cfg, key, rule)
+    return not reasons
 
 
 def run(cfg, component=None):
     """Synchronous oneshot. Only retry an unclaimed lock, never an adapter action."""
     ensure(cfg.features.maintenance and cfg.features.scheduled_updates)
     ensure(component is None or component in COMPONENTS, "invalid")
-    zone = ZoneInfo(getattr(getattr(cfg, "site", None), "timezone", "Etc/UTC"))
     for delay in (0, 5, 15, 30):
         if delay:
             time.sleep(delay)
         try:
             with exclusive(cfg):
+                timezone, _ = schedules.managed_clock(cfg)
+                zone = ZoneInfo(timezone)
                 day = (datetime.fromtimestamp(time.time(), zone).date() - date(1970, 1, 1)).days
                 outcomes = []
+                pending = {}
                 for key, rule in sorted(rules(cfg).items()):
                     if (component and key[0] != component) or not active(rule):
                         continue
@@ -415,10 +521,12 @@ def run(cfg, component=None):
                         )
                         save(cfg, key, rule)
                         outcomes.append(False)
-                    elif rule["day"] >= day:
+                    elif schedules.claimed_today(rule, day, timezone):
                         outcomes.append(rule.get("status") not in ("failed", "interrupted"))
                     else:
-                        outcomes.append(process(cfg, key, rule, day))
+                        pending.setdefault(key[0], {})[key] = rule
+                for name, group in pending.items():
+                    outcomes.append(process_component(cfg, name, group, day))
                 return 0 if all(outcomes) else 1
         except Rejected as exc:
             if str(exc) != "busy":

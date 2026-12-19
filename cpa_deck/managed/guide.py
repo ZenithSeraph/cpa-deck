@@ -15,7 +15,7 @@ from threading import Thread
 import time
 from urllib.parse import parse_qsl
 
-from .. import __version__
+from .. import __version__, update_setup
 from ..config import email, HOST, LABEL
 from . import first_install, seed, settings, setup
 from .settings import require
@@ -39,6 +39,11 @@ input[type=checkbox]{width:18px;height:18px;margin:4px 0 0}label span{color:inhe
 .permissions,.schedules{margin-top:10px}.permissions label,.clock-row{border-top:1px solid #323435}
 .maintenance-opt:has(input:not(:checked)) + .schedules{display:none}
 .schedules>small{margin:12px 0}
+.deck-plan:has(option[value=off]:checked) .optional-clock{display:none}
+.addons{margin:22px 0;padding:18px;border:1px solid #353839;border-radius:12px}
+.addons h2{font-size:17px;margin:0 0 6px}.addons p{margin:6px 0 0;font-size:15px}
+.addons dl{margin:0}.addons dl div{border-top:1px solid #303436;margin-top:14px;padding-top:12px}
+.addons dt{font-weight:650}.addons dd{margin:3px 0 0;color:#c5caca;font-size:15px}
 .clock-row{display:grid;grid-template-columns:minmax(108px,1fr) auto auto minmax(118px,auto);align-items:center;gap:8px 16px;padding:14px 0}
 .clock-row label,.clock-row .field{margin:0;padding:0;font-size:15px;gap:7px}
 .clock-row .field{color:#c1c5c5;font-size:14px}
@@ -112,6 +117,8 @@ class Guide(setup.Setup):
         self.schedule = {}
         self.times = dict(settings.DEFAULT_MAINTENANCE_TIMES)
         self.invalid = False
+        self.deck_mode = "off"
+        self.deck_time = update_setup.DEFAULT_TIME
 
     def checked(self, name):
         return "checked" if name in self.inputs else ""
@@ -120,6 +127,12 @@ class Guide(setup.Setup):
         def t(zh, en):
             return en if english else zh
 
+        modes = {
+            "off": t("关闭", "Off"),
+            "manual": t("仅手动", "Manual only"),
+            "check": t("每天检查，有新版再决定", "Check daily and ask before installing"),
+            "upgrade": t("每天检查并自动安装", "Check and install daily"),
+        }
         permissions = {
             "writes": (
                 t("成员、Key 与预算", "Members, keys and budgets"),
@@ -191,6 +204,11 @@ class Guide(setup.Setup):
                 if fresh
                 else t("连接本机 CPA", "Connect local CPA")
             )
+            zones = "".join(
+                f"<option {'selected' if zone == self.timezone else ''}>{escape(zone)}</option>"
+                for zone in timezones()
+            )
+            zone_field = f'<label class="field">{t("任务时区", "Schedule time zone")}<select name="timezone">{zones}</select></label>'
             if fresh:
                 note = t(
                     "需要 Linux x86-64、systemd、Docker Compose、socat 和 Nginx。仅准备本机入口，不修改 DNS 或申请证书。",
@@ -205,27 +223,39 @@ class Guide(setup.Setup):
                     clocks += f"""<div class="clock-row"><strong>{name}</strong>
                     <label><input type="checkbox" name="{key}_backups" value="yes" {self.checked(key + "_backups")}>{t("每日备份", "Daily backup")}</label>
                     <label><input type="checkbox" name="{key}_updates" value="yes" {self.checked(key + "_updates")}>{t("自动升级", "Auto-update")}</label>
-                    <label class="field">{t("时间", "Time")}<input type="time" step="1" name="{key}" value="{self.times[key]}"></label></div>"""
-                zones = "".join(
-                    f"<option {'selected' if zone == self.timezone else ''}>{escape(zone)}</option>"
-                    for zone in timezones()
-                )
+                    <label class="field">{t("时间", "Time")}<input type="time" step="300" name="{key}" value="{self.times[key][:5]}" required></label></div>"""
                 extra = f"""<label class="field">{t("预留的 API 域名", "Planned API hostname")}<input name="api" required maxlength="253" placeholder="api.example.com" autocapitalize="none" spellcheck="false" value="{escape(self.inputs.get("api", ""))}"></label>
-                <label class="field">{t("站点时区", "Site time zone")}<select name="timezone">{zones}</select></label>
+                {zone_field}
                 <fieldset><legend>{t("可选权限", "Optional permissions")}</legend>
                 <small>{t("默认仅查看。请只开启需要的功能。", "View only by default. Enable only what you need.")}</small>
                 <div class="permissions">{choices}</div></fieldset>
                 <fieldset><legend>{t("组件维护", "Component maintenance")}</legend>
-                <label class="maintenance-opt"><input type="checkbox" name="maintenance" value="yes" {self.checked("maintenance")}><span>{t("允许总管理员维护组件", "Allow global admins to maintain components")}<small>{t("提供手动操作和三个定时器，各项任务需分别勾选。", "Includes manual actions and three timers. Select each daily task separately.")}</small></span></label>
-                <div class="schedules"><small>{t("按站点时间错峰运行。升级只使用管理员已核准的本地版本，并先验证恢复点。切换时服务可能短暂中断。", "Tasks run at staggered site times. Updates use approved local versions and verify a recovery point first. Service may briefly pause.")}</small>
+                <label class="maintenance-opt"><input type="checkbox" name="maintenance" value="yes" {self.checked("maintenance")}><span>{t("允许总管理员维护组件", "Allow global admins to maintain components")}<small>{t("允许手动维护和调整排程。各项自动任务需分别勾选。", "Allow manual maintenance and schedule editing. Choose automated tasks separately.")}</small></span></label>
+                <div class="schedules"><small>{t("按当地时间选择 5 分钟整点。升级会从项目官方渠道检查稳定版，验证恢复点后逐项切换。服务可能短暂中断。", "Use five-minute intervals in local time. Updates check official stable releases and verify recovery points before switching. Service may briefly pause.")}</small>
                 {clocks}
-                <small>{t("CPA 影响所有启用池。Keeper 和 Billing 仅针对首池。未勾选的任务不会启动。", "CPA covers all active pools. Keeper and Billing apply to the first pool. Unchecked tasks stay off.")}</small></div></fieldset>"""
+                <small>{t("每项操作覆盖全部启用池。新增号池后需要重新确认自动任务。", "Each action covers all active pools. Reconfirm schedules after adding a pool.")}</small></div></fieldset>"""
             else:
                 note = t(
-                    "确认安装后，请在服务器终端输入本机端口和已核实的管理密钥。只验证一次，不会安装或改动 CPA、Billing 或 Keeper。",
-                    "After confirmation, enter the local port and verified management key in the server terminal. One read-only check. CPA, Billing and Keeper stay untouched.",
+                    "确认后在服务器终端输入端口和管理密钥。向导只读验证一次，不改动现有服务。",
+                    "After confirmation, enter the port and management key in the server terminal. Setup runs one read-only check and leaves your services untouched.",
                 )
-                extra = ""
+                extra = f"""<aside class="addons" aria-labelledby="addon-title">
+                <h2 id="addon-title">{t("推荐搭配（可选）", "Recommended add-ons (optional)")}</h2>
+                <p>{t("仅接入 CPA 就能查看 Key。想用完整的用量和额度功能，可稍后连接这两个组件。", "CPA alone lets you view keys. For full usage and quota reporting, connect these two components later.")}</p>
+                <dl><div><dt>Key Billing</dt>
+                <dd>{t("设置每个 Key 的预算和并发上限。接入账本可查看 24/72 小时用量、费用和排行。", "Set per-key budgets and concurrency limits. Connect the ledger for 24/72-hour usage, costs and rankings.")}</dd></div>
+                <div><dt>Usage Keeper</dt>
+                <dd>{t("批量查看账号额度，按套餐汇总剩余额度。", "View account quotas in bulk and remaining quota by plan.")}</dd></div></dl>
+                </aside>"""
+            options = "".join(
+                f'<option value="{key}" {"selected" if key == self.deck_mode else ""}>{label}</option>'
+                for key, label in modes.items()
+            )
+            extra += f"""<fieldset class="deck-plan"><legend>{t("Deck 自身更新", "Deck updates")}</legend>
+            <label class="field">{t("更新方式", "Update mode")}<select name="deck_mode">{options}</select></label>
+            <small>{t("仅总管理员。启用后，独立的系统服务可从官方 GitHub 获取稳定版。安装会短暂重启 Deck。", "Global admins only. A separate system service can fetch stable releases from the official GitHub project. Installing briefly restarts Deck.")}</small>
+            <div class="optional-clock">{"" if fresh else zone_field}
+            <label class="field">{t("每日时间 · 5 分钟一档", "Daily time · 5-minute steps")}<input type="time" step="300" name="deck_time" value="{escape(self.deck_time)}" required></label></div></fieldset>"""
             error = ""
             if self.invalid:
                 error = (
@@ -248,8 +278,8 @@ class Guide(setup.Setup):
                 )
             if self.invalid == "times":
                 error = t(
-                    "请给三个组件分别设置不同的有效时间。",
-                    "Choose three distinct, valid component times.",
+                    "请按 5 分钟一档，分别选择不同的有效时间。",
+                    "Choose distinct times in five-minute steps.",
                 )
             body = f"""<p>{note}</p><strong role="alert">{error}</strong>{form}
             <label class="field">{t("池代号 · 2–20 位小写字母和数字，以字母开头", "Pool ID · 2–20 lowercase letters and digits, starting with a letter")}<input name="slug" required pattern="[a-z][a-z0-9]{{1,19}}" maxlength="20" autocomplete="off" placeholder="spruce" autocapitalize="none" value="{escape(self.inputs.get("slug", ""))}"></label>
@@ -304,13 +334,17 @@ class Guide(setup.Setup):
                         rows.append(
                             (
                                 component_label,
-                                " · ".join([self.times[key], *labels])
+                                " · ".join([self.times[key][:5], *labels])
                                 if labels
                                 else t("仅手动", "Manual only"),
                             )
                         )
                 else:
                     rows.append((t("组件维护", "Component maintenance"), t("未开启", "Off")))
+            deck = modes[self.deck_mode]
+            if self.deck_mode in ("check", "upgrade"):
+                deck += " · " + self.deck_time + " " + self.timezone
+            rows.append((t("Deck 自身更新", "Deck updates"), deck))
             rows += [
                 (t("管理入口", "Admin endpoint"), "127.0.0.1:" + ("18743" if fresh else "8740")),
                 (
@@ -351,8 +385,8 @@ class Guide(setup.Setup):
                     )
                     if fresh
                     else t(
-                        "查看原有 Key。预算需要另接 Billing，历史用量需要 Keeper。",
-                        "Review existing keys. Connect Billing for budgets and Keeper for usage history.",
+                        "已只读接入现有 CPA。按需在池配置中连接 Billing 及其账本查看用量与费用，连接 Keeper 查看账号额度。",
+                        "Your existing CPA is connected in read-only mode. To see usage and costs, connect Billing and its ledger in the pool settings. For account quotas, connect Keeper.",
                     )
                 )
                 body = f"""<p>{t("将管理域的 Tunnel 源站切换到", "Point the admin Tunnel at")} <strong>{dest}</strong></p>
@@ -384,7 +418,7 @@ class Guide(setup.Setup):
             return False
         try:
             pairs = parse_qsl(
-                body.decode("ascii"), max_num_fields=22, strict_parsing=True, keep_blank_values=True
+                body.decode("ascii"), max_num_fields=26, strict_parsing=True, keep_blank_values=True
             )
             fields = dict(pairs)
             stamp = fields["ticket"].split(".")[0]
@@ -409,6 +443,8 @@ class Guide(setup.Setup):
                 self.state = "choose"
                 self.inputs = {}
                 self.times = dict(settings.DEFAULT_MAINTENANCE_TIMES)
+                self.deck_mode = "off"
+                self.deck_time = update_setup.DEFAULT_TIME
             self.plan = None
             self.options = frozenset()
             self.schedule = {}
@@ -419,6 +455,22 @@ class Guide(setup.Setup):
             self.inputs = {}
             self.options = frozenset()
             self.schedule = {}
+            mode = fields.pop("deck_mode", "off")
+            if mode not in ("off", "manual", "check", "upgrade"):
+                return False
+            self.deck_mode = mode
+            clock = fields.pop("deck_time", update_setup.DEFAULT_TIME)
+            self.deck_time = update_setup.DEFAULT_TIME
+            if mode != "off":
+                if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]", clock):
+                    self.invalid = "times"
+                else:
+                    self.deck_time = clock
+            proposed_zone = fields.pop("timezone", self.timezone)
+            if proposed_zone not in timezones():
+                self.invalid = "zone"
+            else:
+                self.timezone = "Etc/UTC" if proposed_zone == "UTC" else proposed_zone
             if self.state == "new":
                 options = first_install.OPTIONS | {"writes"}
                 choices = {
@@ -435,11 +487,6 @@ class Guide(setup.Setup):
                 if times.keys() & fields.keys() and not times.keys() <= fields.keys():
                     return False
                 self.inputs = fields.copy()
-                proposed_zone = fields.get("timezone", self.timezone)
-                if proposed_zone not in timezones():
-                    self.invalid = "zone"
-                else:
-                    self.timezone = proposed_zone
                 self.options = frozenset(fields.keys() & first_install.OPTIONS)
                 if ("native_write" in fields and "writes" not in fields) or (
                     "quota_guard" in fields and "quota_refresh" not in fields
@@ -454,6 +501,20 @@ class Guide(setup.Setup):
                             self.schedule[key] = selected
                     try:
                         settings.validate_times(times)
+                        require(
+                            all(
+                                x.endswith((":00")) and int(x[3:5]) % 5 == 0 for x in times.values()
+                            ),
+                            "times",
+                        )
+                        if mode != "off":
+                            require(self.deck_time + ":00" not in times.values(), "times")
+                        elif self.deck_time + ":00" in times.values():
+                            self.deck_time = next(
+                                f"{hour:02d}:00"
+                                for hour in range(5, 24)
+                                if f"{hour:02d}:00:00" not in times.values()
+                            )
                     except settings.ValidationError:
                         self.invalid = "times"
                     else:

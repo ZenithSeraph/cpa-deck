@@ -1,16 +1,18 @@
 # CPA Deck
 
-**一个入口，管理多套 CLIProxyAPI。** 由你自行部署，支持按号池分配管理员、管理原生 API Key、查看用量和额度。访客可以从独立域名查看你选择公开的汇总数据。
+**在 Linux 上统一管理多套 CLIProxyAPI。** 给每个号池指定管理员，让他们用自己的身份管理本池的 Key、用量和额度。总管理员统一负责更新、备份和回退。
+
+已有 CPA 可以直接接入，保留原有 API 地址和 Key。新服务器可以跟随图形引导安装 CPA、Key Billing 和 Usage Keeper。正式管理登录需要 Cloudflare Access。
 
 [English](README.en.md) · [首次安装](docs/INSTALL.md) · [托管模式](docs/MANAGED.md) · [配置参考](docs/CONFIGURATION.md) · [升级与回滚](docs/UPGRADE.md) · [兼容性与共享前端](docs/COMPATIBILITY.md) · [更新记录](CHANGELOG.md)
 
-[图形引导 · 接入现有 CPA 或从零安装](docs/GUIDE.md) · [每日备份与自动升级](docs/DAILY.md) · [按账号使用 Banked Reset 和维护组件](docs/MAINTENANCE.md)
+[图形引导](docs/GUIDE.md) · [更新与维护](docs/UPDATES.md) · [每日备份与回退](docs/DAILY.md) · [按账号重置与适配器协议](docs/MAINTENANCE.md)
 
 ![CPA Deck 桌面管理页。切换号池、查看额度和运行摘要](docs/images/console.png)
 
-CPA Deck 是独立的第三方项目。可以连接已有的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)，也可以在新主机上引导安装。Deck 不参与客户端请求转发，现有 API 地址和 Key 可继续使用。管理登录只支持 Cloudflare Access。
+Deck 是 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 的第三方管理工具，客户端请求仍由 CPA 转发。服务端支持 Linux + systemd，图形安装完整组件栈需 x86-64。可用电脑或手机浏览器管理。
 
-## 先在本机试用
+## 在 Linux 上试用
 
 下载源代码并解压，在项目根目录执行。需要 Python 3.11–3.14。首次安装依赖需要联网，启动后的演示只使用内置虚构数据。
 
@@ -20,15 +22,9 @@ python3 -m venv .venv
 .venv/bin/python -m cpa_deck demo
 ```
 
-Windows PowerShell 可使用以下命令。
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m cpa_deck demo
-```
-
 打开 [管理页](http://127.0.0.1:8741/ops/) 或 [公开用量页](http://127.0.0.1:8741/demo/)。试着切换号池、展开运行明细，或在用量页选择模型和时间窗口。按 Ctrl+C 退出。演示为本机只读模式，不读取部署配置，不连接 CPA。不要把演示端口接入公网。
+
+想先看维护流程，可以打开[更新与维护演示](http://127.0.0.1:8741/ops/#maintenance)，展开一个组件，试着调整时间。演示只预览范围，不保存或安装。
 
 ## 切换语言
 
@@ -51,6 +47,8 @@ py -3.12 -m venv .venv
 
 ## 如何选择
 
+[初始引导](docs/GUIDE.md)支持发行包或 GitHub 的 **Download ZIP** 完整源码。请从干净的目录启动，再按是否已有 CPA 选择路线。
+
 | 你的环境 | 建议 |
 | --- | --- |
 | 想先看界面 | 运行上面的本机演示，无需账号或服务器 |
@@ -60,13 +58,17 @@ py -3.12 -m venv .venv
 
 **同一个安装包，两种用法。** 独立模式只连接现有实例。托管模式可以创建和管理本机服务。首池向导下载固定版本，后续建池复用本机已验证的程序、插件和镜像。常规安装和升级不会自动拉取这些组件。
 
-新装时可逐项确认管理权限和额度保护。总管理员可按站点时区为 CPA、Keeper 和 Billing 选择不同的维护时间。每日备份和自动升级可以分别开启，默认都关闭。
+在**更新与维护**里，所有启用池共享一次组件决策。总管理员可分别设置 CPA、Keeper、Billing 的每日备份和自动升级，按当地时间错峰执行。Deck 自身可以选择手动、每日只检查或自动安装。更新服务和自动策略都需要显式启用。
 
-只有 CPA 也能用独立模式管理原生 Key，并按需启用单个 Codex 账号的 Banked Reset。需要预算、并发或账单统计时接入 Billing，需要批量额度和缓存历史时接入 Keeper。托管建池采用完整组合。
+只有 CPA 也能用独立模式管理原生 Key，并按需启用单个 Codex 账号的 Banked Reset。预算和并发限制由 Billing 提供，24/72 小时用量、费用及排行读取 Billing 账本。按账号和套餐汇总额度时接入 Usage Keeper。托管建池采用完整组合。
 
 总管理员可配置所有池、分配权限和维护组件。池管理员可切换本池额度保护、恢复本池自动暂停的账号、手动启停账号，或对单个账号确认一次重置。每项操作都由服务端按授权和功能开关检查。
 
 ## 页面预览
+
+![总管理员在一个页面查看四项版本和任务，展开同一组件的各池状态](docs/images/maintenance.png)
+
+[手机维护页](docs/images/maintenance-mobile.png) · [调整时区和时间](docs/UPDATES.md)
 
 以下截图均来自本地演示。演示包含托管模式可以提供的网关、上游事件和待定价摘要。独立安装按实际数据源显示，未接入的功能会隐藏或标注不可用。
 

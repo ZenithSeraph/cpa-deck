@@ -165,18 +165,40 @@ class PortalTests(unittest.TestCase):
         self.assertFalse(self.app.options or self.app.schedule)
         self.assertFalse(self.app.plan[3])
 
+    def test_deck_updates_have_independent_consent_and_five_minute_steps(self):
+        self.use_guide()
+        self.step("go=new")
+        review = "go=review&slug=spruce&api=api.example.com&maintenance=yes"
+        for changes in (
+            "&deck_mode=check&deck_time=03:02",
+            "&cpa=02:00&keeper=03:01:00&billing=04:00",
+            "&cpa=02:00:24&keeper=03:10&billing=04:00",
+            "&deck_mode=upgrade&deck_time=03:10&cpa=02:00&keeper=03:10&billing=04:00",
+        ):
+            self.step(review + changes)
+            self.assertEqual(self.app.invalid, "times")
+        self.step(review + "&deck_mode=unchecked", 409)
+        self.step(review + "&deck_mode=check&deck_time=06:35&timezone=Europe%2FParis")
+        self.assertEqual(self.app.deck_mode, "check")
+        self.assertIn("06:35 Europe/Paris", self.http()[1])
+        self.assertFalse(self.app.schedule)
+        self.step("go=back")
+        self.step(review)
+        self.assertEqual(self.app.deck_mode, "off")
+        self.assertFalse(self.app.schedule)
+
     def test_confirm_time_zone_and_explicit_daily_tasks(self):
         self.use_guide()
         self.step("go=new")
         self.step(
             "go=review&slug=spruce&api=api.example.com&timezone=Europe%2FParis"
-            "&maintenance=yes&cpa=02:20:05&keeper=03:10&billing=04:00"
+            "&maintenance=yes&cpa=02:20:00&keeper=03:10&billing=04:00"
             "&cpa_backups=yes&keeper_updates=yes&billing_backups=yes&billing_updates=yes"
         )
         self.assertEqual(self.app.timezone, "Europe/Paris")
         self.assertEqual(self.app.options, {"maintenance"})
         self.assertEqual(
-            self.app.times, dict(cpa="02:20:05", keeper="03:10:00", billing="04:00:00")
+            self.app.times, dict(cpa="02:20:00", keeper="03:10:00", billing="04:00:00")
         )
         self.assertEqual(
             self.app.schedule,
@@ -186,7 +208,7 @@ class PortalTests(unittest.TestCase):
                 billing=dict(backups=True, updates=True),
             ),
         )
-        self.assertIn("04:00:00 · 每日备份 · 自动升级", self.http()[1])
+        self.assertIn("04:00 · 每日备份 · 自动升级", self.http()[1])
         self.assertIn('<h1 role="status">核对后安装</h1>', self.http()[1])
         self.assertIn("Europe/Paris", self.http()[1])
         self.step("go=install&confirm=yes&cpa_updates=yes", 409)
@@ -199,13 +221,22 @@ class PortalTests(unittest.TestCase):
         self.step("go=install&confirm=yes", 409)
         self.step("go=review&slug=spruce&api=api.example.com")
         self.assertFalse(self.app.options or self.app.schedule)
-        self.assertNotIn("02:20:05", self.http()[1])
+        self.assertNotIn("02:20:00", self.http()[1])
 
     def test_guide_existing_rejects_port_secret_and_switch(self):
         self.use_guide()
         self.step("go=new")
         self.step("go=back")
         self.step("go=existing")
+        zh = self.http()[1]
+        en = self.http(setup.ROUTE + "?lang=en")[1]
+        for page, hint in ((zh, "推荐搭配（可选）"), (en, "Recommended add-ons (optional)")):
+            self.assertIn(hint, page)
+            self.assertIn("24/72", page)
+            self.assertIn("Key Billing", page)
+            self.assertIn("Usage Keeper", page)
+            self.assertNotIn('type="checkbox"', page)
+            self.assertNotIn('type="password"', page)
         self.step("go=review&slug=spruce&port=8443", 409)
         self.step("go=review&slug=spruce&writes=yes", 409)
         self.step("go=review&slug=spruce&key=example", 409)
@@ -220,6 +251,8 @@ class PortalTests(unittest.TestCase):
         self.assertIn("Read only", page)
         self.assertNotIn("CPAMC", page)
         self.assertIn("127.0.0.1:8740", self.http()[1])
+        self.assertIn("账本", self.http()[1])
+        self.assertIn("ledger", self.http(setup.ROUTE + "?lang=en")[1])
         self.install.assert_not_called()
 
     def test_guide_all_progress_and_failure_messages(self):
@@ -369,6 +402,12 @@ class ArtifactTests(unittest.TestCase):
         self.assertIn("@sha256:", service._run.call_args_list[0].args[-1])
         service._run.side_effect = ["", seed.IMAGE]
         self.assertEqual(seed.keeper(service), seed.IMAGE)
+        manifest = seed.KEEPER.split("@")[1]
+        service._run.side_effect = ["", manifest]
+        self.assertEqual(seed.keeper(service), manifest)
+        self.assertEqual(seed.keeper_version(manifest)["image_config"], seed.IMAGE[7:])
+        with self.assertRaises(ValueError):
+            seed.keeper_version("sha256:" + "0" * 64)
 
     def test_empty_host_gate(self):
         with TemporaryDirectory() as tmp, patch.object(seed, "trusted"):

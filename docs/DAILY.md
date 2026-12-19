@@ -4,13 +4,13 @@
 
 ## 从管理页面开始
 
-托管模式的**组件维护**按组件分组，每个目标的备份和升级都可单独开关。只有总管理员可以查看和操作。预览和确认绑定当前身份、目标、启用池和计划。新装引导中所有可选项默认关闭，只有明确选择并确认的策略才会生效。已有部署先完成下方接管。独立模式只接入 CPA，不取得主机权限。
+在托管模式打开 **全局管理 → 更新与维护**。只有总管理员可以使用。每个组件的备份与自动升级可分别开启。网页按全部启用池确认，实际授权和执行结果按目标保存。池集合变化后请复核，新增池不继承授权。独立模式可使用 [Deck 自身更新](UPDATES.md)，不接管 CPA 服务。
 
 | 目标 | 每日备份 | 自动升级 | 标准安装的恢复内容 |
 | --- | --- | --- | --- |
 | CPA | 全部启用池一份 | 共享程序一次 | 二进制、各池配置、账号文件、CPAMC 页面和服务单元。记录各池 Billing 结构 |
-| Usage Keeper | 每个启用池 | 每个启用池 | 本地镜像导出、Compose、环境文件和 SQLite 一致性副本 |
-| Key Billing | 每个启用池 | 每池单独授权，需适配器支持安全切换 | 插件和包含已提交 WAL 数据的账本副本 |
+| Usage Keeper | 每个启用池 | 全池确认，逐池执行 | 本地镜像导出、Compose、环境文件和 SQLite 一致性副本 |
+| Key Billing | 每个启用池 | 全池确认，逐池执行，需适配器支持安全切换 | 插件和包含已提交 WAL 数据的账本副本 |
 
 **需要每天保护数据时，分别启用三个组件的每日备份。** 仅开启自动升级时，无新版本就不切换、不为该次检查创建新点。升级负责自身备份，不会串联第二个备份任务。版本检查失败时绝不拿旧候选切换，已开启的独立备份仍可执行。切换结果不明时停止该目标，核实前不重试。手动回退会暂停对应自动升级，防止次日重新装回。
 
@@ -18,7 +18,7 @@
 
 ## 标准新主机
 
-选择组件维护后，引导会安装私有版本清单 `/etc/cpa-deck/releases.json`、适配入口和三个独立定时器。请按业务低峰修改建议时间，并为前一个任务留足时间。选择 IANA 时区后按当地时间执行。以下是初装建议值，已有配置只改 `[site]` 内的对应字段。
+选择组件维护后，引导会安装私有版本清单 `/etc/cpa-deck/releases.json`、适配入口和三个独立定时器。先选择 IANA 时区和当地低峰时段。建议让相邻任务间隔半小时，给下载和快照留足时间。以下为初装配置示例。运行后用[调整时间](UPDATES.md)预览并保存，直接修改 TOML 不会替换已生效的 systemd 日历。
 
 ```toml
 [site]
@@ -35,9 +35,11 @@ sudo systemctl list-timers 'cpa-deck-daily-*.timer'
 sudo systemctl show cpa-deck-daily-{cpa,keeper,billing}.service -p ActiveState -p Result -p ExecMainStatus
 ```
 
-内置适配器识别初装时核验的版本。每日检查**本机已审核的版本清单**，不会将网上标注为 latest 的未知程序直接作为 root 执行。发布者或部署方需经可信渠道同步获准的候选。CPA 的 `versions` 项使用版本号、与当前链接同一目录的只读版本程序 `file` 和文件 `sha256`，文件名以当前链接名加短横线开头。Keeper 的 `sha256` 是已拉取且核验的本地镜像 ID 去掉前缀，不是远程清单摘要。把对应组件的 `candidate` 指向已登记的版本号，保留当前及回退版的记录、文件与镜像。先在隔离环境核对版本和数据兼容性，再原子发布清单。无候选时只检查。自动升级只接受同一主版本、更高的正式数字版本。已具备可信上游检查器的部署可直接使用下方适配协议获取候选，无需第二个升级定时器。
+**新装的官方通道。** 启用组件维护后，内置适配器使用 `channel: "github"`。只有显式检查或已批准的自动任务才查询最新稳定版。CPA、Billing 核对上游 Linux x86-64 归档和校验文件，Keeper 固定对应架构的镜像清单和镜像 ID。检查结果最长保留 24 小时，下载前再次比对。跨主版本、同版本替换、缺失摘要或各池候选冲突都会阻止切换。
 
-新装的 Billing 清单带 `verified_switch: true`。旧清单未启用时仅提供备份。先在隔离环境验证目标插件和账本，再将 `billing.versions` 中的候选条目设为版本号对应的 `file`（固定为 `/etc/cpa-deck/billing-X.Y.Z.so`）和 `sha256`。保留各池现用及旧版本的可验证材料。切换前以账本副本探测指定版本，结构或数据不兼容就停止。切换只替换该池插件，并核对加载版本、摘要和健康。即使已启用自动升级，也必须有本次检查通过的候选。
+**已有本地清单。** 升级不改变来源。未指定 `channel` 的清单仍由维护者预置候选。CPA 的 `versions` 项使用版本号、与当前链接同一目录的只读版本程序 `file` 和文件 `sha256`，文件名以当前链接名加短横线开头。Keeper 的 `sha256` 是已核验的本地镜像 ID，去掉 `sha256:` 前缀。按 `linux/amd64` 平台清单拉取时，传统引擎返回配置摘要。若使用 containerd 的引擎返回该平台清单摘要，还要将清单中的配置摘要以同样格式填入 `image_config`。只接受已核对的平台清单及其配置，不能直接使用多架构索引 ID。把对应组件的 `candidate` 指向已登记的版本号，保留当前及回退版的记录、文件与镜像。先在隔离环境核对版本和数据兼容性，再原子发布清单。无候选时只检查。自动升级只接受同一主版本、更高的正式数字版本。已具备可信上游检查器的部署可直接使用下方适配协议获取候选，无需第二个升级定时器。
+
+新装的 Billing 清单带 `verified_switch: true`。旧清单未启用时仅提供备份。使用本地候选时，先在隔离环境验证目标插件和账本，再将 `billing.versions` 中的候选条目设为版本号对应的 `file`（固定为 `/etc/cpa-deck/billing-X.Y.Z.so`）和 `sha256`。保留各池现用及旧版本的可验证材料。切换前以账本副本探测指定版本，结构或数据不兼容就停止。切换只替换该池插件，并核对加载版本、摘要和健康。即使已启用自动升级，也必须有本次检查通过的候选。
 
 ## 容量与复用
 
@@ -86,7 +88,7 @@ sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance
 sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-policy apply < confirmed.json
 ```
 
-- `request.json` 是不超过 64 KiB 的 JSON 对象。提供 `schema` 数字 1、`ownerMemberId`（现有所有者的成员 ID）和非空 `targets` 数组。每项仅含 `component`、`scope`、`updates` 和 `backups`。CPA 使用 `cpa` 和 `all`，`keeper` 与 `billing` 使用启用池的 slug。两个开关必须分别给出布尔值。同一目标只出现一次，未列出的目标保持原样。
+- `request.json` 是不超过 64 KiB 的 JSON 对象。提供 `schema` 数字 1、`ownerMemberId`（现有所有者的成员 ID）和非空 `targets` 数组。每项仅含 `component`、`scope`、`updates` 和 `backups`。CPA 使用 `cpa` 和 `all`，`keeper` 与 `billing` 可用 `all` 展开为本次全部启用池。旧工具可继续逐个列明 slug，申请自动升级时必须包含该组件全部启用池。两个开关必须分别给出布尔值。同一目标只出现一次，未列出的目标保持原样。
 - 逐项核对返回的 `targets`、`previous`、`changed`（变更目标数）和 `expires`。`confirmed.json` 使用原请求，仅添加返回的 `ticket`，120 秒内有效。新预览替代旧预览。权限、配置、池映射或策略变化时重新预览。成功返回 `ok=true`、`schema=1` 和 `changed`，退出码 0。非零退出停止并核查原因。授权本身不运行组件。
 - 首次只验证备份时，在无其他触发和并发策略修改的窗口，核对该组件全部目标均为 `updates=false` 并选定 `backups=true`，再执行对应 `maintenance-daily <组件>`。这会使用当天的认领。检查单元退出码、`daily` 状态和最近成功点之后，另行确认自动升级。定时入口也会执行已授权的升级，不能作为无条件的仅备份命令。
 
@@ -94,7 +96,7 @@ sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance
 
 沿用[维护协议](MAINTENANCE.md)。`status` 每目标按支持情况加 `automatic: true`（Billing 还要求 snapshots）、`snapshots: true`（可独立备份），可返回 `latest` 对象，含 `version, created, verifiedAt, bytes, reused`。Unix 秒用于前两项时间，复用时保留真实创建时间。原 `point, pointVersion, backupAt` 仍须指向实际回退源，不能用仅有程序的点冒充数据保护。
 
-在维护与价格锁内依次执行 `status → run/check → status → run/upgrade → status`。每次 run 都有新 ID，使用最新 revision，完整启用池集合不变。只读 status 不联网。check 必须在本次检查成功后才提交候选，升级前重新核对制品、数据和恢复能力。失败原因新增 `capacity protected review forbidden candidate_incompatible`。切换、预期版本及健康有一项不能确认就停止。
+在维护与价格锁内，先对全部目标执行 `status → run/check → status`，冻结目标和检查结果。需要切换的目标逐个执行 `run/upgrade → status`。已达到目标版本的池跳过切换。任何池检查失败都不使用旧候选，已批准的独立备份仍可执行。每次 run 都有新 ID，使用与已核准状态一致的 revision，完整启用池集合不变。只读 status 不联网。check 必须在本次检查成功后才提交候选，升级前重新核对制品、数据和恢复能力。失败原因新增 `capacity protected review forbidden candidate_incompatible`。切换、预期版本及健康有一项不能确认就停止。
 
 自定义适配器可在自己的进程内调用 [recovery.Store](../cpa_deck/managed/recovery.py)。只对新的组件专用目录使用 `writer()`，由 `capture` 接收经过核实的数据指纹、创建与验证回调。程序身份和后继摘要使用 64 位小写十六进制。镜像 ID 先严格验证 `sha256:` 与完整摘要再去掉前缀。切换时传 `switching=True`，切换前 `begin`，读回成功后 `finish`。不要自动接收旧目录。旧点保留并由适配器继续保护，先验证替代恢复能力再人工决定迁移。软链接适配器可选顶层 `[recovery]`，设置独立 `directory` 和上述四项预算。每个目标需提供 `coverage` 与 `snapshot_bytes`，`fingerprint` 钩子只返回覆盖全部可变对象的名称到 SHA-256 的 JSON 映射。不得把旧指针与新目录混用。
 

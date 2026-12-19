@@ -2,6 +2,7 @@ import http.client
 import json
 from pathlib import Path
 import secrets
+import socket
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
@@ -465,6 +466,58 @@ class AccessTests(unittest.TestCase):
                 self.request("/ops-pool-api/ocean/keys/limits", self.headers(), "POST", {})[0], 403
             )
             op.assert_not_called()
+
+    def test_update_agent_available_only_to_global_admin_on_portal(self):
+        route = "/ops-api/maintenance"
+        data = {"component": "deck", "action": "check", "phase": "apply"}
+        owner = self.headers("owner")
+        with (
+            patch.object(server.updates, "bound", return_value=True),
+            patch.object(server.updates, "command", return_value=(202, dict(ok=True))) as call,
+            patch.object(
+                server.updates,
+                "exchange",
+                return_value=(200, dict(ok=True, item=dict(component="deck"))),
+            ) as read,
+        ):
+            for key in ("single", "multi"):
+                h = self.headers(key)
+                self.assertEqual(self.request(route, h)[0], 403)
+                self.assertEqual(self.request(route, h, "POST", data)[0], 403)
+            read.assert_not_called()
+            call.assert_not_called()
+            self.assertEqual(self.request(route, owner)[1]["items"][0]["component"], "deck")
+            self.assertEqual(self.request(route, owner, "POST", data)[0], 202)
+            self.assertEqual(call.call_args.args[0], "managed")
+            self.assertEqual(call.call_args.args[2], data)
+            self.assertTrue(call.call_args.args[3])
+            self.assertIn(self.request(route + "?scope=spruce", owner, "POST", data)[0], (403, 404))
+            self.assertNotEqual(
+                self.request(route, owner, "POST", dict(data, component="cpa"))[0], 202
+            )
+            self.assertEqual(
+                self.request("/ops-pool-api/spruce/maintenance", owner, "POST", data)[0], 403
+            )
+            call.assert_called_once()
+
+    def test_rejection_precedes_a_split_body_without_dispatching_it(self):
+        headers = self.headers("single", Origin="https://other.example.com")
+        head = (
+            "POST /ops-api/maintenance HTTP/1.1\r\nContent-Length: 2\r\n"
+            + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+            + "\r\n"
+        )
+        with (
+            patch.object(server.Handler, "_read_json_body") as body,
+            socket.create_connection(self.app.server_address, timeout=2) as conn,
+            conn.makefile("rb") as response,
+        ):
+            conn.sendall(head.encode("ascii"))
+            self.assertEqual(response.readline().split()[1], b"403")
+            conn.sendall(b"{}")
+            payload = response.read().split(b"\r\n\r\n", 1)[1]
+            self.assertFalse(json.loads(payload)["ok"])
+            body.assert_not_called()
 
     def test_maintenance_and_account_reset_are_separate_grants(self):
         from dataclasses import replace

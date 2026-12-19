@@ -32,10 +32,14 @@ class DailyTests(unittest.TestCase):
         self.cpa = ("cpa", "all")
         self.keeper = ("keeper", "spruce")
         self.bill = ("billing", "spruce")
-        self.fail = set()
+        self.second = ("keeper", "ocean")
+        self.second_bill = ("billing", "ocean")
+        self.failures = set()
         self.offer = ""
+        self.offers = {}
+        self.after_action = lambda *args: None
         self.actions = []
-        for cmp, slug in (self.cpa, self.keeper, self.bill, ("keeper", "ocean")):
+        for cmp, slug in (self.cpa, self.keeper, self.bill, self.second, self.second_bill):
             self.rows[cmp, slug] = dict(
                 component=cmp,
                 scope=slug,
@@ -80,7 +84,10 @@ class DailyTests(unittest.TestCase):
     def exchange(self, cfg, request):
         if request["op"] == "status":
             return dict(items=list(self.rows.values()))
-        self.assertEqual(self.locks[1:], list(self.life.LOCKS))
+        self.assertIn(
+            self.locks,
+            [list(self.life.LOCKS), [m.journal(self.cfg).parent / "submit.lock", *self.life.LOCKS]],
+        )
         self.assertEqual(request["pools"], self.pools)
         self.assertEqual(
             set(request), set("schema op pools component scope action expected point id".split())
@@ -92,11 +99,12 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn(request["id"], self.events)
         self.events.append(request["id"])
         self.actions.append((*key, action))
-        if (*key, action) in self.fail:
+        if (*key, action) in self.failures:
             return dict(ok=False, reason="capacity")
         if action == "check":
-            item.update(revision="b" * 64, candidate=self.offer)
-            if self.offer and self.offer != item["current"]:
+            offer = self.offers.get(key, self.offer)
+            item.update(revision="b" * 64, candidate=offer)
+            if offer and offer != item["current"]:
                 item["actions"] = ["check", "backup", "upgrade"]
         else:
             item.update(point="d" * 32, pointVersion=item["current"], backupAt=int(time.time()))
@@ -104,6 +112,7 @@ class DailyTests(unittest.TestCase):
                 item.update(
                     current=item["candidate"], candidate="", actions=["check", "backup", "rollback"]
                 )
+        self.after_action(key, action)
         return dict(ok=True, reason="")
 
     def api(self, payload=None, actor="owner", auth=True):
@@ -111,12 +120,14 @@ class DailyTests(unittest.TestCase):
 
     def draft(self, target, action="enable_daily"):
         row = next(
-            item for item in self.api()["items"] if (item["component"], item["scope"]) == target
+            item
+            for item in self.api()["items"]
+            if (item["component"], item["scope"]) == (target[0], "all")
         )
         stamp = "revoke" if action.startswith("disable") else "expected"
         body = dict(
             component=target[0],
-            scope=target[1],
+            scope="all",
             action=action,
             phase="preview",
             expected=row["daily"][stamp],
@@ -159,7 +170,15 @@ class DailyTests(unittest.TestCase):
         self.enable(self.keeper)
         self.enable(self.keeper, "enable_backup")
         self.assertEqual(d.run(self.cfg), 0)
-        self.assertEqual(self.actions, [(*self.keeper, "check"), (*self.keeper, "upgrade")])
+        self.assertEqual(
+            self.actions,
+            [
+                (*self.keeper, "check"),
+                (*self.second, "check"),
+                (*self.keeper, "upgrade"),
+                (*self.second, "upgrade"),
+            ],
+        )
         self.assertEqual(d.rules(self.cfg)[self.keeper]["status"], "updated")
         self.assertEqual(self.locks, [])
 
@@ -167,15 +186,17 @@ class DailyTests(unittest.TestCase):
         self.rows[self.cpa].update(candidate="1.9", actions=["check", "upgrade"])
         self.enable(self.cpa)
         self.enable(self.keeper)
-        self.fail.add((*self.cpa, "check"))
+        self.failures.add((*self.cpa, "check"))
         self.assertEqual(d.run(self.cfg), 1)
-        self.assertEqual(self.actions, [(*self.cpa, "check"), (*self.keeper, "check")])
+        self.assertEqual(
+            self.actions, [(*self.cpa, "check"), (*self.keeper, "check"), (*self.second, "check")]
+        )
         self.assertEqual(self.api()["items"][0]["daily"]["reason"], "capacity")
 
     def test_failed_check_does_not_cancel_independent_backup(self):
         self.enable(self.cpa)
         self.enable(self.cpa, "enable_backup")
-        self.fail.add((*self.cpa, "check"))
+        self.failures.add((*self.cpa, "check"))
         self.assertEqual(d.run(self.cfg), 1)
         self.assertEqual(self.actions, [(*self.cpa, "check"), (*self.cpa, "backup")])
         daily = self.api()["items"][0]["daily"]
@@ -187,7 +208,7 @@ class DailyTests(unittest.TestCase):
             self.draft(self.bill)
         self.enable(self.bill, "enable_backup")
         self.assertEqual(d.run(self.cfg), 0)
-        self.assertEqual(self.actions, [(*self.bill, "backup")])
+        self.assertEqual(self.actions, [(*self.bill, "backup"), (*self.second_bill, "backup")])
 
     def test_staggered_dispatch_and_verified_billing_upgrades(self):
         self.cfg.site = NS(timezone="Etc/UTC", maintenance_times=settings.DEFAULT_MAINTENANCE_TIMES)
@@ -198,18 +219,27 @@ class DailyTests(unittest.TestCase):
             )
         )
         self.rows[self.bill]["snapshots"] = True
+        self.rows[self.second_bill]["automatic"] = True
         for key in (self.cpa, self.keeper, self.bill):
             self.enable(key)
         self.enable(self.bill, "enable_backup")
         self.assertEqual(self.api()["items"][0]["daily"]["at"], "03:30:00")
         self.assertEqual(d.run(self.cfg, "keeper"), 0)
-        self.assertEqual(self.actions, [(*self.keeper, "check")])
+        self.assertEqual(self.actions, [(*self.keeper, "check"), (*self.second, "check")])
         self.offer = "1.2"
         self.assertEqual(d.run(self.cfg, "billing"), 0)
         self.assertEqual(d.run(self.cfg, "billing"), 0)
-        self.assertEqual(self.actions[1:], [(*self.bill, "check"), (*self.bill, "upgrade")])
+        self.assertEqual(
+            self.actions[2:],
+            [
+                (*self.bill, "check"),
+                (*self.second_bill, "check"),
+                (*self.bill, "upgrade"),
+                (*self.second_bill, "upgrade"),
+            ],
+        )
         self.assertEqual(d.run(self.cfg), 0)
-        self.assertEqual(len(self.actions), 5)
+        self.assertEqual(len(self.actions), 8)
         self.assertEqual(self.actions[-1], (*self.cpa, "upgrade"))
         with self.assertRaises(m.Rejected):
             d.run(self.cfg, "all")
@@ -242,7 +272,11 @@ class DailyTests(unittest.TestCase):
             self.api(plan)
         self.assertFalse(d.rules(self.cfg))
 
-    def owner_request(self):
+    def owner_request(self, *, two=False):
+        if not two:
+            self.pools.pop()
+            self.registry.pop()
+            del self.rows[self.second], self.rows[self.second_bill]
         original = settings.parse(config_text().encode(), "example")
         self.cfg = replace(
             original,
@@ -431,12 +465,227 @@ class DailyTests(unittest.TestCase):
         self.enable(self.keeper)
         self.enable(self.cpa)
         d.save(self.cfg, self.cpa, dict(d.rules(self.cfg)[self.cpa], status="running"))
-        self.fail.add((*self.keeper, "upgrade"))
+        self.failures.add((*self.keeper, "upgrade"))
         self.assertEqual(d.run(self.cfg), 1)
         self.t.return_value += 86400
         self.assertEqual(d.run(self.cfg), 0)
-        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(
+            self.actions,
+            [(*self.keeper, "check"), (*self.second, "check"), (*self.keeper, "upgrade")],
+        )
         self.assertEqual(d.rules(self.cfg)[self.cpa]["reason"], "review")
+
+    def test_components_present_one_decision_and_reject_pool_selection(self):
+        items = self.api()["items"]
+        self.assertEqual(
+            [(v["component"], v["scope"]) for v in items],
+            [("cpa", "all"), ("keeper", "all"), ("billing", "all")],
+        )
+        self.assertEqual(len(items[1]["members"]), 2)
+        self.assertNotIn("revision", json.dumps(items))
+        plan = self.draft(self.keeper)
+        for action in ("enable_daily", "backup", "check"):
+            with self.assertRaisesRegex(m.Rejected, "invalid"):
+                self.api(dict(plan, scope="spruce", action=action))
+        self.rows[self.second]["revision"] = "e" * 64
+        with self.assertRaisesRegex(m.Rejected, "changed"):
+            self.api(plan)
+        self.assertFalse(d.rules(self.cfg))
+
+    def test_incomplete_target_never_implies_full_coverage(self):
+        del self.rows[self.second]
+        row = self.api()["items"][1]
+        self.assertEqual(row["actions"], [])
+        self.assertEqual(row["reason"], "incomplete")
+        with self.assertRaises(m.Rejected):
+            self.draft(self.keeper)
+
+    def test_old_point_schema_only_blocks_rollback_on_a_healthy_pool(self):
+        self.rows[self.keeper].update(
+            reason="incompatible", point="a" * 32, pointVersion="0.9", backupAt=42
+        )
+        row = self.api()["items"][1]
+        self.assertTrue(row["healthy"])
+        self.assertEqual(row["reason"], "")
+        self.assertEqual(set(row["actions"]), {"check", "backup"})
+        self.assertEqual(row["members"][0]["rollbackReason"], "incompatible")
+        self.rows[self.second].update(healthy=False, actions=[], reason="unhealthy")
+        self.assertEqual(self.api()["items"][1]["reason"], "unhealthy")
+        self.rows[self.second].update(healthy=True, actions=["check", "backup"], reason="")
+
+        # A new schema can also prevent the newly captured point being used
+        # for a live downgrade. The adapter never advertises both states.
+        def after_change(key, action):
+            if key == self.keeper and action == "upgrade":
+                self.rows[key]["actions"].remove("rollback")
+
+        self.after_action = after_change
+        self.enable(self.keeper)
+        self.offer = "1.2"
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual([a[-1] for a in self.actions], ["check", "check", "upgrade", "upgrade"])
+        self.assertEqual(self.api()["items"][1]["members"][0]["rollbackReason"], "incompatible")
+
+    def test_split_offer_and_failed_check_preserve_backups(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        self.offers = {self.keeper: "1.2", self.second: "1.3"}
+        for failure in (False, True):
+            if failure:
+                self.failures.add((*self.second, "check"))
+            self.actions.clear()
+            self.assertEqual(d.run(self.cfg, "keeper"), 1)
+            self.assertEqual([r[-1] for r in self.actions], ["check", "check", "backup", "backup"])
+            self.assertTrue(all(r["backupSucceeded"] for r in d.rules(self.cfg).values()))
+            self.assertNotIn("upgrade", self.api()["items"][1]["actions"])
+            self.t.return_value += 86400
+
+    def test_mixed_installed_versions_without_upgrade_do_not_look_current(self):
+        self.enable(self.keeper)
+        self.rows[self.second]["current"] = "1.2"
+        self.assertEqual(d.run(self.cfg, "keeper"), 1)
+        self.assertEqual([r[-1] for r in self.actions], ["check", "check"])
+        self.assertTrue(all(r["reason"] == "versions" for r in d.rules(self.cfg).values()))
+
+    def test_different_offers_cannot_treat_an_outdated_pool_as_the_goal(self):
+        self.rows[self.keeper].update(current="1.0", candidate="1.1", actions=["check", "upgrade"])
+        self.rows[self.second].update(current="1.1", candidate="1.2", actions=["check", "upgrade"])
+        item = self.api()["items"][1]
+        self.assertNotIn("upgrade", item["actions"])
+        self.assertEqual(item["reason"], "versions")
+        self.assertEqual(self.actions, [])
+
+    def test_identical_version_with_conflicting_release_hashes_is_not_a_batch(self):
+        self.enable(self.keeper)
+        self.offer = "1.2"
+        self.rows[self.keeper]["candidateDigest"] = "d" * 64
+        self.rows[self.second]["candidateDigest"] = "f" * 64
+        self.assertEqual(d.run(self.cfg, "keeper"), 1)
+        self.assertEqual([r[-1] for r in self.actions], ["check", "check"])
+        self.assertNotIn("upgrade", self.api()["items"][1]["actions"])
+
+    def test_already_updated_pool_only_runs_its_independent_backup(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        self.offers[self.keeper] = "1.2"
+        self.rows[self.second]["current"] = "1.2"
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(
+            self.actions,
+            [
+                (*self.keeper, "check"),
+                (*self.second, "check"),
+                (*self.keeper, "upgrade"),
+                (*self.second, "backup"),
+            ],
+        )
+        self.assertEqual(self.api()["items"][1]["current"], "1.2")
+
+    def test_upgrade_failure_halts_rollout_and_backs_up_untouched_pool(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        self.offer = "1.2"
+        self.failures.add((*self.keeper, "upgrade"))
+        self.assertEqual(d.run(self.cfg, "keeper"), 1)
+        self.assertEqual(self.actions[-2:], [(*self.keeper, "upgrade"), (*self.second, "backup")])
+        self.assertFalse(any(r.get("updates") for r in d.rules(self.cfg).values()))
+        self.t.return_value += 86400
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(self.actions[-2:], [(*self.keeper, "backup"), (*self.second, "backup")])
+
+    def test_daily_rechecks_grants_and_never_enrolls_a_new_pool(self):
+        self.enable(self.keeper)
+        self.offer = "1.2"
+        self.after_action = (
+            lambda key, action: setattr(self.roles, "return_value", False)
+            if action == "upgrade"
+            else None
+        )
+        self.assertEqual(d.run(self.cfg), 1)
+        self.assertEqual(self.actions[-1], (*self.keeper, "upgrade"))
+        self.assertFalse(any(r.get("updates") for r in d.rules(self.cfg).values()))
+        self.roles.return_value = True
+        self.enable(self.keeper)
+        self.registry.append(registry_row("maple", 8319))
+        self.t.return_value += 86400
+        self.actions.clear()
+        self.assertEqual(d.run(self.cfg), 1)
+        self.assertEqual(self.actions, [])
+        self.assertNotIn(("keeper", "maple"), d.rules(self.cfg))
+
+    def test_interrupted_manual_upgrade_pauses_only_its_automatic_switches(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        self.enable(self.bill, "enable_backup")
+        now = int(self.t.return_value)
+        job = dict(
+            id="e" * 32,
+            component="keeper",
+            action="upgrade",
+            scope="all",
+            created=now,
+            completed=[],
+            switching=True,
+            actor="owner",
+        )
+        m.record(self.cfg, job, "running")
+        self.t.return_value += 1200
+        self.assertEqual(m.last(self.cfg)["status"], "interrupted")
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(self.actions, [(*self.keeper, "backup"), (*self.second, "backup")])
+        self.assertTrue(
+            all(r["backups"] and not r.get("updates") for r in d.rules(self.cfg).values())
+        )
+
+    def test_groups_manual_worker_stops_on_changed_revision(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        for key in (self.keeper, self.second):
+            self.rows[key].update(candidate="1.2", actions=["check", "backup", "upgrade"])
+        row = self.api()["items"][1]
+        body = dict(
+            phase="preview",
+            component="keeper",
+            scope="all",
+            expected=row["expected"],
+            action="upgrade",
+        )
+        ticket = self.api(body)["ticket"]
+
+        def queue(cfg, job, *args):
+            m.record(cfg, job, "queued")
+
+        with patch.object(m, "submit", side_effect=queue):
+            job = self.api(dict(body, phase="apply", ticket=ticket))["job"]
+        self.assertNotIn("actor", job)
+        self.after_action = lambda *args: self.rows[self.second].update(revision="c" * 64)
+        self.assertEqual(m.worker(self.cfg, job["id"]), 1)
+        self.assertEqual(self.actions, [(*self.keeper, "upgrade")])
+        latest = self.api()["job"]
+        self.assertEqual(latest["completed"], ["spruce"])
+        self.assertTrue(latest["updatesPaused"])
+        self.assertEqual((latest["reason"], latest["atPool"]), ("changed", "ocean"))
+        with self.assertRaises(m.Rejected):
+            m.worker(self.cfg, job["id"])
+        self.assertTrue(self.api()["items"][1]["mixed"])
+        self.assertTrue(all(r["backups"] and not r["updates"] for r in d.rules(self.cfg).values()))
+
+    def test_group_policy_and_rollback_only_pause_this_component(self):
+        request = self.owner_request(two=True)
+        request["targets"] = [dict(component="keeper", scope="all", updates=True, backups=True)]
+        verified = policy.manage(self.cfg, "preview", request)
+        self.assertEqual(verified["changed"], 2)
+        policy.manage(self.cfg, "apply", dict(request, ticket=verified["ticket"]))
+        d.suspend(self.cfg, dict(component="keeper", scope="all"))
+        rules = d.rules(self.cfg)
+        self.assertTrue(all(not row["updates"] and row["backups"] for row in rules.values()))
+        self.assertEqual(len(rules), 2)
+        with self.assertRaisesRegex(m.Rejected, "incomplete"):
+            policy.manage(
+                self.cfg,
+                "preview",
+                dict(request, targets=[dict(request["targets"][0], scope="spruce")]),
+            )
 
     def test_legacy_and_adapter_outage_allow_safe_opt_out(self):
         self.enable(self.keeper)

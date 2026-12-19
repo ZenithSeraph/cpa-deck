@@ -97,12 +97,14 @@ def inspect_navigation(page, width):
     assert page.evaluate("""() => {
       const stacks = lastPayload.cliproxyStacks;
       const before = [...els.stackList.children];
-      const changed = stacks.map((s,i) => i === 1 ? {...s,statusText:'测试更新'} : s);
+      const changed = stacks.map((s,i) => i === 1 ? {...s,ok:false,statusText:'测试更新'} : s);
       renderStacks(changed);
       const after = [...els.stackList.children];
       renderStacks(stacks);
       workspaceUpdate();
       return before[0] === after[0] && before[1] !== after[1] && before[2] === after[2] &&
+        after[1].querySelector('.stack-status.bad')?.textContent === '测试更新' &&
+        !els.stackList.children[1].querySelector('.stack-status.bad') &&
         !document.getAnimations().some(a=>a.playState==='running');
     }""")
     if width in (390, 1440):
@@ -217,6 +219,18 @@ def inspect_demo(browser, save):
                     fits(page)
                     screenshot(page, "members", save)
                     inspect_large_directory(page)
+            page.goto(address + "/ops/#maintenance")
+            expect(page.locator(".maintenance-row")).to_have_count(4)
+            expect(page.locator(".maintenance-summary")).to_contain_text("全部启用池")
+            fits(page)
+            if width == 1440:
+                page.locator('[data-target="keeper-all"] .maintenance-toggle').click()
+                fits(page)
+            screenshot(page, "maintenance", save)
+            page.locator('[data-target="billing-all"] [data-maintenance="upgrade"]').click()
+            expect(page.locator("#maintenance-impact")).to_contain_text("不会执行操作")
+            page.locator("#maintenance-confirm").click()
+            expect(page.locator("#maintenance-dialog")).to_be_hidden()
             page.goto(address + "/demo/")
             page.locator(".weekly-group h3").first.wait_for()
             assert (
@@ -352,6 +366,20 @@ def inspect_language(browser, save):
             expect(health).to_be_visible()
             expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
             english_ui(page)
+            page.goto(address + "/ops/?lang=en#maintenance")
+            expect(page.locator(".maintenance-row")).to_have_count(4)
+            english_ui(page)
+            if width == 1440:
+                page.locator('[data-target="keeper-all"] .maintenance-toggle').click()
+                english_ui(page)
+                fits(page)
+                screenshot(page, "maintenance-en", save)
+            page.locator("#maintenance-clock-edit").click()
+            page.select_option('[name="cpa-minute"]', "40")
+            page.locator("#maintenance-confirm").click()
+            expect(page.locator("#maintenance-impact")).to_contain_text("preview")
+            english_ui(page)
+            page.locator("#maintenance-confirm").click()
             page.goto(address + "/demo/?lang=en")
             content = page.locator("#usageContent")
             expect(content).to_contain_text("10,821")
@@ -399,6 +427,7 @@ def inspect_managed_language(browser):
         names = {"demo": "Spruce", "ocean": "Ocean", "ridge": "Ridge"}
         mode = "global"
         guard_calls = []
+        deck_updates, schedule_edits, maintenance_reads = [], [], []
 
         def respond(route):
             url = route.request.url
@@ -433,38 +462,128 @@ def inspect_managed_language(browser):
                     healthy=True,
                     expected="test",
                 )
-                items = [item]
-                for scope in ("demo", "ocean"):
-                    for component, clock in (("keeper", "04:00:05"), ("billing", "04:30:00")):
-                        items.append(
-                            dict(
-                                component=component,
-                                scope=scope,
-                                current="2.0.0",
-                                candidate="",
-                                actions=["check", "backup"],
-                                automatic=component == "keeper",
-                                snapshots=True,
-                                daily=dict(
-                                    at=clock,
-                                    timezone="Etc/UTC",
-                                    updates=component == "keeper",
-                                    backups=True,
-                                    expected="test",
-                                    revoke="pause",
-                                ),
-                                latest=dict(version="2.0.0", created=1735689600)
-                                if scope == "demo"
-                                else None,
-                                healthy=True,
+                deck = dict(
+                    component="deck",
+                    scope="all",
+                    current="0.6.0",
+                    candidate="0.6.1",
+                    actions=["schedule", "check", "upgrade", "enable_daily", "enable_check"],
+                    healthy=True,
+                    daily=dict(at="05:00:00", timezone="Etc/UTC", updates=False),
+                    expected="deck-test",
+                )
+                items = [deck, item]
+                for component, clock in (("keeper", "04:00:05"), ("billing", "04:30:00")):
+                    items.append(
+                        dict(
+                            component=component,
+                            scope="all",
+                            current="2.0.0",
+                            candidate="",
+                            actions=["check", "backup"],
+                            automatic=component == "keeper",
+                            snapshots=True,
+                            daily=dict(
+                                at=clock,
+                                timezone="Etc/UTC",
+                                updates=component == "keeper",
+                                backups=True,
                                 expected="test",
+                                revoke="pause",
+                            ),
+                            members=[
+                                dict(
+                                    scope=slug,
+                                    current="2.0.0",
+                                    healthy=True,
+                                    backupAt=1735689600,
+                                    rollbackReason="incompatible" if slug == "ocean" else "",
+                                )
+                                for slug in ("demo", "ocean", "ridge")
+                            ],
+                            backupAt=1735689600,
+                            healthy=True,
+                            expected="test",
+                        )
+                    )
+                if deck_updates:
+                    deck.update(
+                        current=deck["candidate"],
+                        candidate="",
+                        actions=[a for a in deck["actions"] if a != "upgrade"],
+                    )
+                times = {entry["component"]: entry["daily"]["at"] for entry in items}
+                schedule = dict(
+                    timezone="Etc/UTC",
+                    times=times,
+                    suggested={k: t[:5] for k, t in times.items()},
+                    nextAt={k: 1735689600 for k in times},
+                )
+                if schedule_edits:
+                    plan = schedule_edits[-1]["timing"]
+                    schedule.update(
+                        timezone=plan["timezone"],
+                        times={
+                            k: v + ":00" if len(v) == 5 else v for k, v in plan["times"].items()
+                        },
+                    )
+                    for entry in items:
+                        entry["daily"].update(
+                            at=schedule["times"][entry["component"]], timezone=plan["timezone"]
+                        )
+                if route.request.method == "GET":
+                    maintenance_reads.append(path)
+                if route.request.method == "POST":
+                    request = route.request.post_data_json
+                    assert request["scope"] == "all"
+                    item = next(row for row in items if row["component"] == request["component"])
+                    if request["action"] == "schedule":
+                        assert request["timing"] == dict(
+                            timezone="Europe/Paris", times={**times, "cpa": "03:40"}
+                        )
+                        if request["phase"] == "apply":
+                            assert request["ticket"] == "test"
+                            schedule_edits.append(request)
+                            return route.fulfill(json=dict(ok=True, changed=True))
+                    if (
+                        request["action"] == "upgrade"
+                        and request["component"] == "deck"
+                        and request["phase"] == "apply"
+                    ):
+                        assert request["ticket"] == "test"
+                        deck_updates.append(request)
+                        return route.fulfill(
+                            json=dict(
+                                ok=True,
+                                job=dict(
+                                    id="sample",
+                                    component="deck",
+                                    scope="all",
+                                    status="running",
+                                    action="upgrade",
+                                ),
                             )
                         )
-                return route.fulfill(
-                    json=dict(
-                        ok=True, items=items, pools=["demo", "ocean"], item=item, ticket="test"
-                    )
+                result = dict(
+                    ok=True,
+                    items=items,
+                    pools=["demo", "ocean", "ridge"],
+                    item=item,
+                    ticket="test",
+                    schedule=schedule,
                 )
+                if deck_updates:
+                    result.update(
+                        deckJob=dict(
+                            id="sample",
+                            component="deck",
+                            scope="all",
+                            action="upgrade",
+                            status="succeeded",
+                            updated=1735689600,
+                        )
+                    )
+                return route.fulfill(json=result)
             if url.startswith(address + "/") and path == "/ops-pool-api/demo/quota/reset":
                 payload = route.request.post_data_json
                 assert payload["ref"] == "a" * 64
@@ -541,6 +660,24 @@ def inspect_managed_language(browser):
                             )
                         ]
                         if mode == "global":
+                            if stack["publicSlug"] == "demo":
+                                stack["identitySummary"] = dict(codexEnabled=0)
+                                quota.update(
+                                    codexAccounts=2,
+                                    cachedAccounts=2,
+                                    capacity=dict(
+                                        available=True,
+                                        totalAccounts=2,
+                                        readyAccounts=0,
+                                        limitedAccounts=2,
+                                    ),
+                                )
+                                for window in quota["windows"]:
+                                    window.update(
+                                        accountCount=1, sampleCount=1, remainingPct=0, usedPct=100
+                                    )
+                                for plan in quota["plans"]:
+                                    plan.update(count=1)
                             stack["checks"] = [
                                 dict(label="Billing", ok=True, detail="Ready"),
                                 dict(label="Usage Keeper", ok=True, detail="Ready"),
@@ -606,6 +743,10 @@ def inspect_managed_language(browser):
         page.route("**/*", respond)
         page.goto(address + "/ops/?lang=en")
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
+        expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text("Codex · 0/2")
+        expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text(
+            "Codex quota limited"
+        )
         expect(page.locator("#nativeBilling")).to_have_attribute(
             "href", "/pool-native/demo/management.html#/plugin-pages/cpa-key-billing/0"
         )
@@ -640,15 +781,63 @@ def inspect_managed_language(browser):
         page.keyboard.press("Escape")
         page.goto(address + "/ops/?lang=en#maintenance")
         expect(page.locator("#maintenance-view")).to_be_visible()
-        expect(page.locator(".maintenance-group")).to_have_count(3)
-        expect(page.locator(".maintenance-row")).to_have_count(5)
+        expect(page.locator(".maintenance-group")).to_have_count(4)
+        expect(page.locator(".maintenance-row")).to_have_count(4)
         expect(page.locator(".maintenance-clock")).to_have_text(
             ["Daily at 03:30 UTC", "Daily at 04:00:05 UTC", "Daily at 04:30 UTC"]
         )
         expect(page.locator(".maintenance-more:visible")).to_have_count(0)
         expect(
-            page.locator('[data-target="billing-demo"] [data-maintenance="enable_daily"]')
+            page.locator('[data-target="billing-all"] [data-maintenance="enable_daily"]')
         ).to_have_count(0)
+        keeper = page.locator('[data-target="keeper-all"]')
+        keeper.locator(".maintenance-toggle").click()
+        expect(keeper.locator(".maintenance-members li")).to_have_count(3)
+        expect(keeper.locator(".maintenance-members li").nth(1)).to_contain_text("Rollback blocked")
+        expect(keeper.locator(".maintenance-issue")).to_have_count(0)
+        expect(keeper.locator('[data-maintenance="backup"]')).to_be_enabled()
+        expect(keeper.locator('[data-maintenance="rollback"]')).to_be_disabled()
+        keeper.locator('[data-maintenance="disable_daily"]').click()
+        expect(page.locator("#maintenance-target")).to_contain_text("Spruce, Ocean, Ridge")
+        page.keyboard.press("Escape")
+        keeper.locator(".maintenance-toggle").click()
+        page.locator("#maintenance-clock-edit").click()
+        expect(page.locator('[name="cpa-minute"] option')).to_have_count(12)
+        expect(page.locator('[data-component="keeper"] .clock-keep')).to_contain_text("04:00:05")
+        expect(page.locator("#maintenance-confirm")).to_be_disabled()
+        page.select_option('[name="cpa-minute"]', "40")
+        page.select_option('[name="timezone"]', "Europe/Paris")
+        fits(page)
+        english_ui(page)
+        page.locator("#maintenance-confirm").click()
+        expect(page.locator("#maintenance-title")).to_have_text("Review schedule")
+        expect(page.locator("#maintenance-target")).to_contain_text("03:30 → 03:40")
+        page.locator("#maintenance-confirm").click()
+        expect(page.locator("#maintenance-dialog")).to_be_hidden()
+        page.locator("#maintenance-clock-edit").wait_for()
+        assert len(schedule_edits) == 1
+        deck = page.locator('[data-target="deck-all"]')
+        deck.locator('[data-maintenance="upgrade"]').click()
+        expect(page.locator("#maintenance-target")).to_contain_text("0.6.1")
+        page.clock.install()
+        page.locator("#maintenance-confirm").click()
+        expect(page.locator("#maintenance-list")).to_have_attribute("aria-busy", "true")
+        page.evaluate("""() => {
+            Object.defineProperty(document, "hidden", {configurable: true, value:true});
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+        reads = len(maintenance_reads)
+        page.clock.fast_forward(60_000)
+        assert len(maintenance_reads) == reads
+        page.evaluate("""() => {
+            delete document.hidden;
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+        expect(page.locator("#maintenance-status")).to_contain_text("Completed", timeout=10000)
+        assert len(deck_updates) == 1 and len(maintenance_reads) == reads + 1
+        expect(deck).to_contain_text("v0.6.1")
+        expect(deck.locator('[data-maintenance="upgrade"]')).to_have_count(0)
+        expect(page.locator(".maintenance-clock").first).to_contain_text("03:40 Europe/Paris")
         panel = page.locator('[data-target="cpa-all"]')
         panel.locator(".maintenance-toggle").click()
         expect(panel.locator('[data-maintenance="rollback"]')).to_be_disabled()
@@ -791,6 +980,9 @@ def exercise(browser, english=False):
         page = authenticated(browser, server, MEMBER, 390, errors)
         page.goto(ORIGIN + "/ops/pools/spruce/" + suffix + "#members")
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
+        expect(page.locator("#maintenance-view")).to_have_count(0)
+        expect(page.locator("#maintenance-link")).to_be_hidden()
+        expect(page.locator("[data-global-view]:not([hidden])")).to_have_count(0)
         expect(page.locator("#nativeBilling")).to_have_attribute("href", BILLING_LINK)
         expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
         expect(page.locator("body")).not_to_contain_text("Ocean")
@@ -859,6 +1051,8 @@ def inspect_first_run(browser, screenshots=False):
             ("zh", 1280, "new"),
             ("en", 360, "existing"),
             ("zh", 320, "existing"),
+            ("zh", 1280, "existing"),
+            ("en", 320, "existing"),
             ("en", 1280, "new"),
             ("en", 320, "new"),
             ("zh", 390, "new"),
@@ -890,6 +1084,9 @@ def inspect_first_run(browser, screenshots=False):
                 )
             page.locator('button[value="' + mode + '"]').click()
             page.locator('[name="slug"]').fill("spruce")
+            expect(page.locator('[name="deck_mode"]')).to_have_value("off")
+            page.select_option('[name="deck_mode"]', value="check")
+            page.locator('[name="deck_time"]').fill("06:15")
             if mode == "new":
                 page.locator('[name="api"]').fill("api.example.com")
                 expect(page.locator("input:checked")).to_have_count(0)
@@ -898,8 +1095,13 @@ def inspect_first_run(browser, screenshots=False):
                 page.locator('[name="maintenance"]').check()
                 page.locator('[name="billing_backups"]').check()
                 page.locator('[name="keeper_updates"]').check()
-                page.locator('[name="cpa"]').fill("02:40:01")
-                expect(page.locator('input[type="time"]')).to_have_count(3)
+                page.locator('[name="cpa"]').fill("02:40")
+                expect(page.locator('input[type="time"][step="300"]')).to_have_count(4)
+            else:
+                expect(page.locator(".addons dt")).to_have_text(["Key Billing", "Usage Keeper"])
+                expect(page.locator(".addons dd").first).to_contain_text("24/72")
+                expect(page.locator('input[type="checkbox"]')).to_have_count(0)
+                expect(page.locator('input[type="password"]')).to_have_count(0)
             fits(page)
             page.locator('button[value="review"]').click()
             expect(page.locator("h1")).to_have_text(
@@ -908,12 +1110,12 @@ def inspect_first_run(browser, screenshots=False):
             fits(page)
             if mode == "new":
                 expect(page.locator("body")).to_contain_text("Europe/Paris")
-                assert app.times["cpa"] == "02:40:01" and set(app.schedule) == {"keeper", "billing"}
+                assert app.times["cpa"] == "02:40:00" and set(app.schedule) == {"keeper", "billing"}
             page.locator('button[value="back"]').click()
             expect(page.locator('[name="slug"]')).to_have_value("spruce")
             if mode == "new":
                 expect(page.locator('[name="keeper_updates"]')).to_be_checked()
-                expect(page.locator('[name="cpa"]')).to_have_value("02:40:01")
+                expect(page.locator('[name="cpa"]')).to_have_value("02:40")
             page.locator('button[value="review"]').click()
             expect(page.locator('[name="confirm"]')).not_to_be_checked()
             page.locator('[name="confirm"]').check()
@@ -923,7 +1125,12 @@ def inspect_first_run(browser, screenshots=False):
             )
             expect(page.locator("body")).to_contain_text("18743" if mode == "new" else "8740")
             fits(page)
-            assert not errors and app.plan[0] == mode
+            assert (
+                not errors
+                and app.plan[0] == mode
+                and app.deck_mode == "check"
+                and app.deck_time == "06:15"
+            )
             page.close()
     print("First-run guide in both languages and both modes OK", flush=True)
 

@@ -25,6 +25,8 @@ REASONS = (
     "no_backup",
     "incompatible",
     "candidate_incompatible",
+    "incomplete",
+    "versions",
     "new_data",
     "capacity",
     "protected",
@@ -170,6 +172,9 @@ def targets(cfg, pools):
                 "reason",
             )
         }
+        if "candidateDigest" in item:
+            ensure(re.fullmatch("[a-f0-9]{64}", item["candidateDigest"]))
+            public["candidateDigest"] = item["candidateDigest"]
         if "latest" in item:
             latest = item["latest"]
             ensure(type(latest) is dict and type(latest["reused"]) is bool)
@@ -213,7 +218,8 @@ def last(cfg):
     if not row:
         return None
     job = json.loads(row[0])
-    if job["status"] in ("queued", "running") and time.time() - job["created"] > 990:
+    heartbeat = job["updated"] if job.get("completed") is not None else job["created"]
+    if job["status"] in ("queued", "running") and time.time() - heartbeat > 990:
         job.update(status="interrupted", reason="failed")
     return job
 
@@ -241,6 +247,22 @@ def busy(job):
     return job and job["status"] in ("queued", "running")
 
 
+def review_interruption(cfg, job):
+    """Caller holds submit and maintenance locks. Reconcile once before the next write."""
+    if (
+        job
+        and job["status"] == "interrupted"
+        and not job.get("reviewed")
+        and job.get("action") == "upgrade"
+        and (job.get("completed") or job.get("switching"))
+    ):
+        from .daily import suspend
+
+        job["updatesPaused"] = suspend(cfg, job, source="batch_interrupted")
+        job["reviewed"] = True
+        record(cfg, job, "interrupted", "review")
+
+
 def preflight(cfg, startup):
     executable(cfg)
     if not startup:
@@ -260,13 +282,21 @@ def public_job(job):
                 "updated",
                 "status",
                 "reason",
+                "atPool",
+                "total",
+                "completed",
+                "skipped",
+                "updatesPaused",
+                "result",
             )
+            if k in job
         }
 
 
-def plan(cfg, pools, request):
+def plan(cfg, pools, request, rows=None):
     key = (request["component"], request["scope"])
-    row, revision, point = targets(cfg, pools).get(key, (None, None, None))
+    rows = targets(cfg, pools) if rows is None else rows
+    row, revision, point = rows.get(key, (None, None, None))
     ensure(
         row and request["action"] in row["actions"] and row["expected"] == request["expected"],
         "changed",
@@ -279,6 +309,8 @@ def signature(prefix, actor, request, previous):
 
 
 def api(cfg, pools, actor, data, authorize):
+    from . import batches
+
     ensure(cfg.features.maintenance and authorize(), "forbidden")
     job = last(cfg)
     if getattr(cfg.features, "scheduled_updates", False):
@@ -286,13 +318,18 @@ def api(cfg, pools, actor, data, authorize):
 
         if data is None and not busy(job):
             return 200, dict(
-                ok=True, items=daily.view(cfg, pools), job=public_job(job), pools=pools
+                ok=True,
+                items=batches.summarize(daily.view(cfg, pools), pools),
+                job=public_job(job),
+                pools=pools,
             )
         if data is not None and data.get("action") in daily.CONTROLS:
             return daily.control(cfg, pools, actor, data, authorize)
     if data is None:
         rows = [] if busy(job) else [row for row, _, _ in targets(cfg, pools).values()]
-        return 200, dict(ok=True, items=rows, job=public_job(job), pools=pools)
+        return 200, dict(
+            ok=True, items=batches.summarize(rows, pools), job=public_job(job), pools=pools
+        )
     phase = data.get("phase")
     fields = {"action", "component", "scope", "expected"}
     ensure(
@@ -305,7 +342,7 @@ def api(cfg, pools, actor, data, authorize):
     ensure(
         data["action"] in ACTIONS
         and data["component"] in ("cpa", "keeper", "billing")
-        and (data["scope"] == "all" if data["component"] == "cpa" else data["scope"] in pools)
+        and data["scope"] == "all"
         and re.fullmatch("[a-f0-9]{64}", data["expected"]),
         "invalid",
     )
@@ -328,12 +365,16 @@ def api(cfg, pools, actor, data, authorize):
             "changed",
         )
     ensure(not busy(job), "busy")
-    row, _, _ = plan(cfg, pools, request)
+    row, _ = batches.plan(cfg, pools, request)
     ensure(authorize(), "forbidden")
     if phase == "preview":
         if request["action"] == "rollback" and getattr(cfg.features, "scheduled_updates", False):
-            policy = daily.rules(cfg).get((request["component"], request["scope"]), {})
-            row = dict(row, daily=dict(updates=bool(policy.get("updates"))))
+            enabled = any(
+                r.get("updates")
+                for (k, _), r in daily.rules(cfg).items()
+                if k == request["component"]
+            )
+            row = dict(row, daily=dict(updates=enabled))
         prefix = str(int(time.time())) + "." + secrets.token_hex(16)
         return 200, dict(
             ok=True,
@@ -348,6 +389,8 @@ def api(cfg, pools, actor, data, authorize):
         id=nonce,
         proof=sha256(encode([actor, request, ticket])).hexdigest(),
     )
+    if job["component"] != "cpa":
+        job["total"] = len(pools)
     submit(cfg, job, previous, authorize)
     return 202, dict(ok=True, job=public_job(job))
 
@@ -369,6 +412,7 @@ def submit(cfg, job, previous, authorize):
                 other = json.loads(life.JOB.read_bytes())
                 ensure(not busy(other) or time.time() - life.JOB.stat().st_mtime > 900, "busy")
             ensure(authorize(), "forbidden")
+            review_interruption(cfg, active)
             if job["action"] == "rollback":
                 from .daily import suspend
 
@@ -381,7 +425,7 @@ def submit(cfg, job, previous, authorize):
                 "--collect",
                 "--unit=cpa-deck-maintenance-" + job["id"],
                 "--property=UMask=0077",
-                "--property=RuntimeMaxSec=960",
+                f"--property=RuntimeMaxSec={960 * max(1, job.get('total', 1))}",
                 *cfg.command("maintenance-worker", job["id"]),
                 timeout=6,
             )
@@ -414,9 +458,18 @@ def allowed(actor):
 def execute(cfg, job, recheck=None):
     from . import pool_registry
 
+    if job["scope"] == "all" and job["component"] != "cpa" and not job.get("scheduled"):
+        from . import batches
+
+        ensure(not recheck and not job.get("scheduled"), "invalid")
+        return batches.execute(cfg, job)
     ensure(allowed(job["actor"]), "forbidden")
     pools = [p["slug"] for p in pool_registry.active_pools()]
-    before, revision, point = plan(cfg, pools, job)
+    return execute_one(cfg, job, pools, targets(cfg, pools), recheck)[0]
+
+
+def execute_one(cfg, job, pools, rows, recheck=None):
+    before, revision, point = plan(cfg, pools, job, rows)
     if recheck:
         ensure(before.get("snapshots" if job["action"] == "backup" else "automatic"), "changed")
         recheck()
@@ -438,7 +491,8 @@ def execute(cfg, job, recheck=None):
     reason = reply.get("reason")
     ensure(reason in REASONS and type(reply.get("ok")) is bool)
     ensure(reply["ok"] and not reason, reason or "failed")
-    after = targets(cfg, pools)[job["component"], job["scope"]][0]
+    updated = targets(cfg, pools)
+    after = updated[job["component"], job["scope"]][0]
     ensure(after["healthy"], "unhealthy")
     expected = {"upgrade": before["candidate"], "rollback": before["pointVersion"]}.get(
         job["action"], before["current"]
@@ -456,7 +510,7 @@ def execute(cfg, job, recheck=None):
                 after["backupAt"] >= job["created"] and after["pointVersion"] == before["current"],
                 "no_backup",
             )
-    return after
+    return after, updated
 
 
 def worker(cfg, job_id):
@@ -472,7 +526,14 @@ def worker(cfg, job_id):
             for lock in life.LOCKS:
                 life.lock(stack, lock)
             life.idle()
-            execute(cfg, job)
+            try:
+                execute(cfg, job)
+            except Exception:
+                if job["action"] == "upgrade" and (job.get("completed") or job.get("switching")):
+                    from .daily import suspend
+
+                    job["updatesPaused"] = suspend(cfg, job, source="batch_failed")
+                raise
     except Exception as exc:
         reason = "busy" if isinstance(exc, life.Conflict) else "failed"
         if isinstance(exc, Rejected) and str(exc) in REASONS:

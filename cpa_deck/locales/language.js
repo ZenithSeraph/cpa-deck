@@ -16,8 +16,15 @@ const deckLocale = (() => {
   if (allowed(requested)) remember();
 
   const has = key => Object.hasOwn(phrases, key);
-  function text(key, ...values) {
-    let template = language === 'en' && has(key) ? phrases[key] : key;
+  const text = withLabels(null);
+  function withLabels(labels) {
+    return (key, ...values) => {
+      const source = labels && Object.hasOwn(labels, key) ? labels : phrases;
+      const template = language === 'en' && Object.hasOwn(source, key) ? source[key] : key;
+      return format(template, values);
+    };
+  }
+  function format(template, values) {
     if (language === 'en' && template.includes('[s]')) {
       template = template.replace(/\{(\d+)\} ([\w -]+?)\[s\]/g,
         (token, index, word) => '{' + index + '} ' + word + (Number(values[index]) === 1 ? '' : 's'));
@@ -166,7 +173,7 @@ const deckLocale = (() => {
     }
   });
   return Object.freeze({
-    text, payload, message:formatMessage,
+    text, withLabels, payload, message:formatMessage,
     get english() { return language === 'en'; },
     get tag() { return tag(); },
     get accessRule() { return document.querySelector('[data-access-rule]')?.textContent || text('本应用的 Access 规则'); },

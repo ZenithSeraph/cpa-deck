@@ -111,7 +111,7 @@ const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
   deckOptions = data.capabilities || {};
   canMaintain = !scopedAdmin && data.role === 'full-admin' && data.accessMode === 'https'
-    && deckOptions.managed === true && deckOptions.features?.maintenance === true;
+    && (!!deckOptions.version || deckOptions.deckUpdates === true || (deckOptions.managed === true && deckOptions.features?.maintenance === true));
   document.getElementById('maintenance-link').hidden = !canMaintain;
   document.querySelector('[data-workspace-view="host"]').hidden = scopedAdmin || !deckHost();
   if (!deckHost() && workspaceView === 'host') window.workspaceNavigate('pools');
@@ -2077,12 +2077,23 @@ function renderOverview(data) {
   const stacks = data.cliproxyStacks || [];
   setMarkup(els.overviewGrid, stacks.map(stack => {
     const calls = stack.keyUsage?.usage24h?.requests;
-    const accounts = stack.identitySummary?.codexEnabled ?? stack.quotaSummary?.codexAccounts;
-    const label = stack.emptyPool && stack.ok ? deckT("暂无上游") : stack.statusText || (stack.ok ? deckT("运行正常") : deckT("异常"));
-    return `<button type="button" class="pool-tile" data-condition="${stack.ok ? 'ok' : 'bad'}" data-workspace-pool="${escapeHtml(stack.id)}">
-      <span class="tile-label"><span class="tile-name" title="${escapeHtml(stack.name)}">${escapeHtml(stack.name)}</span><small><i class="status-dot ${stack.ok ? 'ok' : 'bad'}"></i><span>${escapeHtml(label)}</span></small></span>
-      <span class="tile-value">${fmtNumber(calls)}<small>${deckT("近 24h 请求")}</small></span>
-      <span class="pool-count">${accounts == null ? deckT("{0} 把 Key", fmtNumber(stack.apiKeyCount)) : deckT("{0} 个账号 · {1} 个 Key", fmtNumber(accounts), fmtNumber(stack.apiKeyCount))}</span>
+    const quota = stack.quotaSummary || {}, capacity = quota.capacity || {};
+    const measured = quota.sourceAvailable !== false && capacity.available === true
+      && Number.isInteger(capacity.readyAccounts) && Number.isInteger(capacity.totalAccounts)
+      && capacity.totalAccounts > 0 && capacity.readyAccounts >= 0 && capacity.readyAccounts <= capacity.totalAccounts;
+    const total = quota.sourceAvailable === false ? null : quota.codexAccounts;
+    const accounts = measured ? deckT("Codex 预计可用 {0}/{1}", fmtNumber(capacity.readyAccounts), fmtNumber(capacity.totalAccounts))
+      : Number.isInteger(total) ? deckT("{0} 个 Codex", fmtNumber(total)) : '';
+    const limited = stack.quotaWaiting || (measured && !capacity.readyAccounts && capacity.limitedAccounts === capacity.totalAccounts);
+    const condition = !stack.ok ? 'bad' : limited ? 'warn' : 'ok';
+    const label = !stack.ok ? stack.statusText || deckT("异常") : stack.emptyPool && !stack.quotaWaiting ? deckT("暂无上游")
+      : limited ? deckT("Codex 额度受限") : deckT("服务在线");
+    const keys = deckT("{0} 把 Key", fmtNumber(stack.apiKeyCount));
+    const traffic = Number.isFinite(calls) ? [fmtNumber(calls), deckT("近 24h 请求")] : [fmtNumber(stack.apiKeyCount), deckT("API 密钥")];
+    return `<button type="button" class="pool-tile" data-condition="${condition}" data-workspace-pool="${escapeHtml(stack.id)}">
+      <span class="tile-label"><span class="tile-name" title="${escapeHtml(stack.name)}">${escapeHtml(stack.name)}</span><small><i class="status-dot ${condition}"></i><span>${escapeHtml(label)}</span></small></span>
+      <span class="tile-value">${traffic[0]}<small>${traffic[1]}</small></span>
+      <span class="pool-count">${escapeHtml([accounts, Number.isFinite(calls) && keys].filter(Boolean).join(' · '))}</span>
     </button>`;
   }).join(''));
 }
@@ -2196,7 +2207,7 @@ function renderStacks(stacks) {
       <div class="stack-main">
         <div class="stack-heading"><div class="stack-title"><span class="status-dot ${stack.ok ? 'ok' : 'bad'}"></span>
           <div><h3>${escapeHtml(stack.name)}</h3><p>${escapeHtml(stack.publicSlug || poolSlugById[String(stack.id)] || '')}</p></div></div>
-          <div class="stack-status ${stack.ok ? 'ok' : 'bad'}">${escapeHtml(stack.emptyPool && stack.ok ? deckT("服务在线 · 暂无上游") : stack.statusText)}</div></div>
+          <div class="stack-status ${stack.ok ? 'ok' : 'bad'}">${escapeHtml(stack.quotaWaiting ? deckT("额度耗尽，等待恢复") : stack.ok ? (stack.emptyPool ? deckT("服务在线 · 暂无上游") : deckT("服务在线")) : stack.statusText || deckT("异常"))}</div></div>
         <div data-pool-content="pools">
           ${renderQuotaSummary(stack)}
           ${renderHealth(stack)}

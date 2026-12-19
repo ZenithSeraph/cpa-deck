@@ -47,7 +47,7 @@ Linux 持续集成使用 `pip install --require-hashes --only-binary=:all: -r re
 
 ## Contributing
 
-Start with the [offline demo](README.en.md#try-it-locally). Include the version, platform, browser, steps, expected result and observed behavior. Use fictional data. Report [security problems privately](SECURITY.md#security).
+Start with the [offline demo](README.en.md#try-it-on-linux). Include the version, platform, browser, steps, expected result and observed behavior. Use fictional data. Report [security problems privately](SECURITY.md#security).
 
 Run the commands in [local checks](#本地检查) in an isolated Python 3.11–3.14 environment. Use `python tools/browser_check.py --channel chrome` with an existing Chrome installation, or `--only language` to check the bilingual workflows. The optional `--screenshots` refreshes documentation images from the demo. Tests use local mock services and temporary signing keys. Never point them at a production environment.
 

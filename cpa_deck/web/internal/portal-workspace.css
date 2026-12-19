@@ -376,6 +376,12 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
 .portal-console .status-dot.ok { background:var(--online); }
 .portal-console .status-dot.warn { background:var(--caution); }
 .portal-console .pool-tile[data-condition=bad] .tile-label small { color:var(--error); }
+.portal-console .pool-tile[data-condition=warn] .tile-label small { color:var(--caution); }
+.portal-console .pool-count:empty { display:none; }
+.portal-console .workspace-nav .nav-section { padding-top:14px; border-top:1px solid var(--line); }
+.portal-console .workspace-nav .workspace-tools { margin-top:10px; }
+.portal-console .workspace-nav .workspace-tools a { min-height:40px; font-weight:450; }
+.portal-console .workspace-nav .workspace-tools small { line-height:1.5; }
 .portal-console .pool-tile[aria-pressed=true] .tile-name { color:var(--accent); }
 .portal-console .tile-value { letter-spacing:-.02em; }
 .portal-console .tile-value small { letter-spacing:0; }

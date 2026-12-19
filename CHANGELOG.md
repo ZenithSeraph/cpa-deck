@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.6.0
+
+- [更新与维护](docs/UPDATES.md)统一显示版本、每日任务和恢复情况。总管理员一次确认全部启用池，逐池核验和切换。新号池不会自动继承旧授权，已有部分授权须复核。
+- Linux 上可选用按需启动的 Deck 更新服务。在页面上检查、预览、安装或修改计划，支持 IANA 时区和 5 分钟刻度。已有定时器保留秒值。自动安装默认关闭。
+- Usage Keeper 安装和备份兼容两种 Docker 镜像存储。数据库结构已变化时保留恢复点，阻止直接降级。当前版本的健康检查和备份仍可用。
+- [图形引导](docs/GUIDE.md)说明已有 CPA 接入的可选插件和各自用途。支持从干净源码构建。独立模式按浏览器支持压缩静态资源，管理员专用文案延迟加载，隐藏页面暂停任务轮询。
+- [Updates & maintenance](docs/UPDATES_EN.md) groups components across all active pools. A separate Linux updater supports manual checks, scheduled checks and opt-in installs. Existing timers and grants stay in place. [Guided setup](docs/GUIDE_EN.md) explains optional integrations and supports a clean source archive.
+
 ## 0.5.0
 
 - [初始引导](docs/GUIDE.md)支持只读接入已有 CPA，或在新主机上安装 Deck、CPA、CPAMC、Billing 与 Keeper。逐项确认权限、额度策略和维护选项。

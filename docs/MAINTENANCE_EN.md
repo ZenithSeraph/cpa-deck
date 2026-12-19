@@ -31,7 +31,7 @@ Manual CPA status changes take precedence. On acknowledgment, Deck clears the co
 
 ## Global administrator maintenance
 
-Only global administrators can check, back up, upgrade or roll back components. CPA affects all active pools. Keeper and Billing target one pool at a time. Review versions and scope before confirming. Jobs continue after closing the browser. Reopen the page for results. Stop on incompatible data or failed checks. A program rollback must preserve live ledgers. Rehearse recovery in isolation.
+Global administrators use **Updates & maintenance**. A component action covers all active pools. CPA uses one shared program. Keeper and Billing validate the batch, then process and verify one pool at a time. Pools on the target release are skipped. Closing the browser does not cancel an accepted job. Stop at the first failed switch and retain completed work. Review live versions, health and recovery points before proceeding. Program rollback preserves current data. See [batch approval, scheduling and Deck updates](UPDATES_EN.md).
 
 Provide a dedicated root-owned executable (0700, protected parents, no links). Limit it to these three components. Never connect host-wide snapshots, command runners or services that affect other workloads. The adapter is trusted code. Deck cannot constrain a misconfigured privileged script. Run managed `check` before activation. Finish maintenance before replacing the service or release.
 
@@ -48,6 +48,8 @@ The executable takes no arguments, reads one JSON request from stdin, writes one
 ```
 
 Use `all` for `cpa` and one pool slug for `keeper` or `billing`. Cover all action-relevant state in `revision`. Use 32 lowercase hex digits for point IDs, Unix seconds for backup times and the empty values shown above if absent. Only rollback passes a point ID. Revalidate scope, revision, hashes, request ID, backups and compatibility before mutation. Return `ok=false` with one of `busy changed unavailable no_backup incompatible new_data unhealthy failed` on failure. Remove unsafe actions from `actions`. Never return logs, paths, credentials or archives.
+
+The portal accepts only `scope: "all"` for component decisions. Adapters retain their original single-target protocol. One confirmation binds the active pools, destination and each original revision. If provided, `candidateDigest` must be a 64-character lowercase hexadecimal identifier of the verified release, consistent across all pending upgrades. Legacy adapters can match versions only. Identical tags do not establish identical content. Adapters must verify their own sources and digests immediately before use.
 
 ### Local symlink adapter
 

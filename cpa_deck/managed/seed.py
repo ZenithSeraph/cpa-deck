@@ -14,6 +14,7 @@ import tempfile
 from urllib.parse import urlsplit
 import urllib.request
 
+from ..release_feed import keeper_record
 from .settings import require, trusted
 
 
@@ -185,10 +186,14 @@ def prepare_roots(cfg):
                 path.chmod(0o755)
 
 
+def keeper_version(identity):
+    return keeper_record(identity, KEEPER.split("@sha256:")[1], IMAGE.removeprefix("sha256:"))
+
+
 def keeper(service):
     service._run("docker", "pull", "--platform", "linux/amd64", KEEPER)
     identity = service._run("docker", "image", "inspect", "--format", "{{.Id}}", KEEPER)
-    require(identity == IMAGE, "Keeper image mismatch")
+    keeper_version(identity)
     return identity
 
 

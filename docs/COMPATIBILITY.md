@@ -6,11 +6,11 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.md)
 
-## 0.5.0 的范围
+## 0.6.0 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
-| Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。离线演示可在其他支持的 Python 平台运行 |
+| Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。服务端仅支持 Linux |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | 以 8.1.31 验证 `/v8/management/config/access/api-keys`。写入要求强 ETag、If-Match 和写后回读。不自动降级到其他写协议 |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立模式为 HTTPS 链接，由目标面板鉴权。托管模式可选按池代理与服务端鉴权 |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证 插件自有路径 `/v0/management/plugins/cpa-key-billing/*` 下的 keys、sync、concurrency、plans 和 unbind。另可选只读 SQLite `request_events` |
@@ -35,7 +35,7 @@
 
 ## 导出共享页面
 
-有兼容管理后端时，可以只使用同一发行包内的页面。普通独立安装无需导出。使用 Python 3.11+。指定时区时系统需有 IANA 时区数据，Windows 缺少时可在专用虚拟环境安装 `tzdata`。
+有兼容管理后端时，可以只使用同一发行包内的页面。普通独立安装无需导出。使用 Python 3.11+。指定时区时系统需有 IANA 时区数据。
 
 ```bash
 python3 tools/export_ui.py --output ./exported \
@@ -54,7 +54,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.5.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.6.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -76,7 +76,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 验证边界
 
-0.5.0 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.6.0 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

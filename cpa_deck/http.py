@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from functools import lru_cache
+import gzip
 import hashlib
 import base64
 import re
@@ -14,7 +15,7 @@ from starlette.routing import Route
 
 from .assets import asset_bytes
 from .auth import Access, parse
-from . import __version__
+from . import __version__, updates
 from .config import check
 from .service import Service
 from .state import Problem
@@ -66,14 +67,39 @@ def error(problem):
 @lru_cache(maxsize=24)
 def asset(kind, name):
     # Both arguments must come from static allowlists.
-    data = asset_bytes(kind, name)
+    data = asset_bytes(kind, name).replace(b"?v=0.3.0", b"?v=" + __version__.encode("ascii"))
     media = {"css": "text/css", "html": "text/html", "js": "text/javascript"}[name.split(".")[-1]]
     return data, media
 
 
+@lru_cache(maxsize=20)
+def compressed(data):
+    return gzip.compress(data, compresslevel=4, mtime=0)
+
+
+class StaticPage(Response):
+    """Only fixed packaged content. Never cache or compress API responses."""
+
+    def negotiate(self, request):
+        if len(self.body) < 1024:
+            return
+        self.headers["Vary"] = "Accept-Encoding"
+        accepts = request.headers.getlist("accept-encoding")
+        choices = [value.strip().lower() for h in accepts for value in h.split(",")]
+        for option in choices:
+            match = re.fullmatch(
+                r"gzip(?:\s*;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", option, re.ASCII
+            )
+            if match and float(match[1] or "1") > 0:
+                self.body = compressed(self.body)
+                self.headers["Content-Encoding"] = "gzip"
+                self.headers["Content-Length"] = str(len(self.body))
+                return
+
+
 def page(kind, name):
     data, media = asset(kind, name)
-    return Response(data, media_type=media)
+    return StaticPage(data, media_type=media)
 
 
 def protect(response):
@@ -209,6 +235,18 @@ def application(config):
             actor = await run_in_threadpool(access.verify, one(req, "cf-access-jwt-assertion"))
         except Exception:
             raise Problem("access", 401) from None
+        if path == "/ops-api/maintenance" and updates.bound():
+            if req.url.query or not (await run_in_threadpool(service.authorized, actor))[0]:
+                raise Problem("forbidden", 403)
+            subject = updates.identity(actor)
+            if req.method == "GET":
+                return answer(await run_in_threadpool(updates.dashboard, "standalone", subject))
+            payload = await body(req, host)
+            check(type(payload) is dict)
+            code, result = await run_in_threadpool(
+                updates.command, "standalone", subject, payload, one(req, "cf-access-jwt-assertion")
+            )
+            return answer(result, code)
         if req.method == "GET":
             params = dict(req.query_params)
             check(len(params) == len(req.query_params.multi_items()))
@@ -248,7 +286,10 @@ def router(handle, lifecycle=None):
             response = error(Problem("invalid", 400))
         except Exception:
             response = error(Problem("unavailable", 503))
-        return protect(response)
+        protect(response)
+        if isinstance(response, StaticPage):
+            response.negotiate(req)
+        return response
 
     app = Starlette(
         routes=[

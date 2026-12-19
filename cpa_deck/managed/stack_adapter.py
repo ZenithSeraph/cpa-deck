@@ -1,7 +1,7 @@
 """Local release catalog and recovery adapter for Deck's own first-run layout."""
 
 from contextlib import closing
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -9,10 +9,11 @@ import re
 import shutil
 import sqlite3
 import sys
+import tarfile
 import tempfile
 import time
 
-from . import settings
+from . import settings, component_feed
 from .daily import newer
 from .link_adapter import switch
 from .maintenance import Rejected, VERSION, encode, ensure, unique
@@ -65,6 +66,62 @@ def validate_data(path, signature):
         return (
             db.execute("PRAGMA quick_check").fetchall() == [("ok",)] and schema(path) == signature
         )
+
+
+def verify_keeper(path, record):
+    """Verify a Docker save archive without loading images or extracting file paths."""
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            _verify_keeper_export(archive, record)
+    except (
+        OSError,
+        tarfile.TarError,
+        EOFError,
+        LookupError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        Rejected,
+    ):
+        raise Rejected("no_backup") from None
+
+
+def _verify_keeper_export(archive, record):
+    def read(name):
+        entry = archive.getmember(name)
+        ensure(entry.isfile() and 0 < entry.size < 1048576, "no_backup")
+        return archive.extractfile(entry).read()
+
+    exports = json.loads(read("manifest.json"), object_pairs_hook=unique)
+    ensure(len(exports) == 1, "no_backup")
+    config = read(exports[0]["Config"])
+    layers = exports[0]["Layers"]
+    expected = record.get("image_config", record["sha256"])
+    ensure(sha256(config).hexdigest() == expected, "no_backup")
+    ensure(layers and all(archive.getmember(n).isfile() for n in layers), "no_backup")
+    if "image_config" in record:
+        # With the containerd store the pinned local ID names the platform
+        # manifest. Require that exact manifest and its config in the archive.
+        raw = read("blobs/sha256/" + record["sha256"])
+        ensure(sha256(raw).hexdigest() == record["sha256"], "no_backup")
+        manifest = json.loads(raw, object_pairs_hook=unique)
+        platform = json.loads(config)
+        ensure(
+            manifest["schemaVersion"] == 2
+            and manifest["config"]["digest"] == "sha256:" + expected
+            and exports[0]["Config"] == "blobs/sha256/" + expected
+            and platform["os"] == "linux"
+            and platform["architecture"] == "amd64"
+            and all(re.fullmatch(r"blobs/sha256/[a-f0-9]{64}", n) for n in layers)
+            and layers == ["blobs/" + d["digest"].replace(":", "/") for d in manifest["layers"]],
+            "no_backup",
+        )
+        for name in layers:
+            with archive.extractfile(name) as content:
+                ensure(
+                    file_digest(content, "sha256").hexdigest() == name.split("/")[-1],
+                    "no_backup",
+                )
 
 
 def swap_compose(path, previous, updated):
@@ -127,7 +184,11 @@ class Target:
         self.mapping = {p.slug: p.port for p in selected}
         self.p = selected[0]
         self.versions = catalog["versions"]
-        self.candidate = catalog.get("candidate", "")
+        self.online = catalog.get("channel") == "github"
+        self.offer = component_feed.selected(catalog, self.scope) if self.online else {}
+        self.candidate = (
+            self.offer.get("version", "") if self.online else catalog.get("candidate", "")
+        )
         self.switchable = component != "billing" or catalog.get("verified_switch") is True
         self.link = Path(service.P.cpa_binary)
         self.db = None
@@ -146,9 +207,10 @@ class Target:
                 )
                 self.artifacts[version] = path
             elif component == "keeper":
+                ensure(re.fullmatch("[a-f0-9]{64}", record.get("image_config", record["sha256"])))
                 self.artifacts[version] = "sha256:" + record["sha256"]
         ensure(len(set(self.ids.values())) == len(self.ids))
-        ensure(not self.candidate or self.candidate in self.versions)
+        ensure(self.online or not self.candidate or self.candidate in self.versions)
         if component == "cpa":
             trusted(self.link.parent, directory=True)
             ensure(len(set(self.artifacts.values())) == len(self.artifacts))
@@ -180,7 +242,19 @@ class Target:
         self.identity = self.ids[self.version]
         self.rollback = self.meta.get("rollback", "")
         self.old = store.inspect(self.key, self.rollback, full=False) if self.rollback else {}
-        self.catalog = catalog
+        # Other pools can check and cache the same release without invalidating a
+        # reviewed decision. Bind only this pool's live and rollback artifacts.
+        self.catalog = (
+            dict(
+                channel="github",
+                offer=self.offer,
+                switchable=self.switchable,
+                active=self.versions[self.version],
+                rollback=self.versions.get(self.old.get("version")),
+            )
+            if self.online
+            else catalog
+        )
 
     def plugin_file(self, version, point=""):
         ensure(
@@ -222,7 +296,8 @@ class Target:
             live = self.service._run(
                 "docker", "inspect", "--format", "{{.Image}} {{.State.Running}}", self.p.keeper.name
             )
-            return live == self.artifacts[version] + " true"
+            config = self.versions[version].get("image_config", self.ids[version])
+            return live in (self.artifacts[version] + " true", "sha256:" + config + " true")
         for pool in self.pools:
             pid = self.service._run("systemctl", "show", "-p", "MainPID", "--value", pool.names[0])
             if not pid.isdigit() or not int(pid):
@@ -238,8 +313,8 @@ class Target:
         healthy = self.healthy(self.version)
         reason = "" if healthy else "unhealthy"
         actions = ["check", "backup"] if healthy else []
-        offer = self.candidate
-        if healthy and offer and offer != self.version:
+        offer = self.candidate if self.candidate != self.version else ""
+        if healthy and offer:
             try:
                 if newer(self.version, offer):
                     actions.append("upgrade")
@@ -253,9 +328,10 @@ class Target:
                 and self.meta.get("successor") == self.identity
                 and self.old["pools"] == self.mapping
                 and (self.ids.get(self.old["version"]) == self.old["identity"])
+                and (not self.db or self.old["objects"]["schema"] == self.schemas())
             ):
                 actions.append("rollback")
-            else:
+            elif not reason:
                 reason = "incompatible"
         if self.meta.get("pending"):
             actions, reason = [], "review"
@@ -270,6 +346,7 @@ class Target:
             actions=actions,
             reason=reason,
             revision=checksum([self.mapping, self.catalog, self.meta, self.version, actions]),
+            **({"candidateDigest": checksum(self.offer)} if self.offer and offer else {}),
             automatic=self.switchable,
             snapshots=True,
             point=self.rollback or self.meta.get("latest", ""),
@@ -335,24 +412,7 @@ class Target:
         if self.component == "cpa":
             return digest(folder / "program") == self.identity
         if self.component == "keeper":
-            import tarfile
-
-            with tarfile.open(folder / "keeper.tar", "r:*") as image:
-                member = image.getmember("manifest.json")
-                ensure(member.isfile() and member.size < 1048576, "no_backup")
-                index = json.load(image.extractfile(member))
-                ensure(len(index) == 1, "no_backup")
-                config = image.getmember(index[0]["Config"])
-                ensure(config.isfile() and config.size < 1048576, "no_backup")
-                ensure(
-                    sha256(image.extractfile(config).read()).hexdigest() == self.identity,
-                    "no_backup",
-                )
-                ensure(
-                    index[0]["Layers"]
-                    and all(image.getmember(n).isfile() for n in index[0]["Layers"]),
-                    "no_backup",
-                )
+            verify_keeper(folder / "keeper.tar", self.versions[self.version])
         return validate_data(folder / "data.db", self.schemas())
 
     def compatible(self, obj):
@@ -411,11 +471,17 @@ class Target:
     def run(self, request):
         item = self.status()
         action = request["action"]
-        ensure(request["expected"] == item["revision"] and action in item["actions"], "changed")
+        ensure(request["expected"] == item["revision"], "changed")
+        ensure(
+            action in item["actions"],
+            "incompatible"
+            if action == "rollback" and item["reason"] == "incompatible"
+            else "changed",
+        )
         ensure(request["point"] == (self.rollback if action == "rollback" else ""), "changed")
         current = self.program(self.version)
         if action == "check":
-            if "upgrade" in item["actions"]:
+            if "upgrade" in item["actions"] and not self.online:
                 self.program(self.candidate)
             return
         if action == "upgrade":
@@ -521,7 +587,44 @@ def dispatch(cfg, request, catalog, store, service, pools):
         and re.fullmatch("[a-f0-9]{32}", request["id"])
     )
     with store.writer():
-        get((request["component"], request["scope"])).run(request)
+        name, scope = request["component"], request["scope"]
+        target = get((name, scope))
+        if target.online and request["action"] in ("check", "upgrade"):
+            before = target.status()
+            ensure(
+                request["expected"] == before["revision"]
+                and not request["point"]
+                and request["action"] in before["actions"],
+                "changed",
+            )
+            config = catalog[name]
+            if request["action"] == "check":
+                try:
+                    target.run(request)
+                    replacement = component_feed.checked(config, name, scope)
+                except Exception:
+                    # Invalidate only this scope's stale offer. Independent backups
+                    # and the other pools' checks must remain available.
+                    offers = dict(config.get("offers", {}))
+                    if offers.pop(scope, None) is not None:
+                        cleared = dict(config, offers=offers)
+                        swap_compose(
+                            CATALOG_DIR / "releases.json", catalog, {**catalog, name: cleared}
+                        )
+                        catalog[name] = cleared
+                    raise
+            else:
+                record = component_feed.prepare(target, CATALOG_DIR)
+                replacement = dict(
+                    config, versions={**config["versions"], target.candidate: record}
+                )
+            next_catalog = {**catalog, name: replacement}
+            swap_compose(CATALOG_DIR / "releases.json", catalog, next_catalog)
+            catalog[name] = replacement
+            if request["action"] == "upgrade":
+                get((name, scope)).run(request)
+        else:
+            target.run(request)
     return dict(schema=1, ok=True, reason="")
 
 

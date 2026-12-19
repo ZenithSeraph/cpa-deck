@@ -103,7 +103,20 @@ def manage(cfg, phase, payload):
             pools,
             payload["targets"],
         ]
+        expanded = []
         for target in payload["targets"]:
+            if target["component"] != "cpa" and target["scope"] == "all":
+                ensure(pools, "unavailable")
+                expanded.extend(dict(target, scope=slug) for slug in pools)
+            else:
+                expanded.append(target)
+        ensure(len({(t["component"], t["scope"]) for t in expanded}) == len(expanded), "invalid")
+        for component in ("keeper", "billing"):
+            selected = {
+                r["scope"] for r in expanded if r["component"] == component and r["updates"]
+            }
+            ensure(not selected or selected == set(pools), "incomplete")
+        for target in expanded:
             key = target["component"], target["scope"]
             row = rows.get(key)
             ensure(row and "daily" in row and (key[0] == "cpa" or key[1] in pools), "unavailable")

@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import secrets
 import threading
 import time
-from . import __version__, banked
+from . import __version__, updates, banked
 from .config import check, email, label, strict
 from .metrics import collect, Keeper, summarize
 from .native import Native, budget, key_id
@@ -161,7 +161,11 @@ class Service:
             accessMode="https",
             sessionActor=version([self.salt, actor]),
             canManagePools=owner,
-            capabilities={"standalone": True, "version": __version__},
+            capabilities={
+                "standalone": True,
+                "version": __version__,
+                "deckUpdates": bool(owner and updates.bound()),
+            },
             pools=[
                 dict(
                     slug=p.id,

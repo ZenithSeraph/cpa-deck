@@ -1,5 +1,5 @@
 /* Navigation follows the pool list returned by the verified Access session. */
-const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("组件维护")};
+const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("更新与维护")};
 const legacyViews = {overview:'pools',history:'pools',operations:'pools'};
 let workspaceView = 'pools';
 let workspacePool = scopedPoolId || readPreference('opsPool', '');
@@ -40,7 +40,7 @@ if (scopedAdmin) {
   document.getElementById('maintenance-view').remove();
   document.querySelectorAll('[data-global-view]').forEach(node => { node.hidden = true; });
 } else {
-  for (const link of [adminLink, registryLink]) {
+  for (const link of [adminLink, registryLink, document.getElementById('maintenance-link')]) {
     link.addEventListener('pointerenter', prepareAdmins);
     link.addEventListener('focus', prepareAdmins);
   }

@@ -4,13 +4,13 @@
 
 ## Use the portal
 
-Open **Maintenance** in managed mode. Only global administrators can view and change individual backup and upgrade policies. Confirmation binds the administrator, target, active pools and plan. All optional features start off. A new installation enrolls only the choices you explicitly confirm. Existing installations should complete the handover below. Standalone Deck does not take control of the host.
+In managed mode open **Global access → Updates & maintenance**. Only global administrators can view and change backup and update policies. Each component decision covers all active pools. Grants and outcomes stay per target. Reconfirm after changing pool membership. New pools never inherit grants. Standalone installations can [update Deck](UPDATES_EN.md) without taking over CPA.
 
 | Target | Daily backup | Automatic upgrade | Guided installation contents |
 | --- | --- | --- | --- |
 | CPA | All active pools together | One shared program | Binary, configurations, account files, CPAMC pages and service units. Records Billing schemas |
-| Usage Keeper | Each active pool | Each active pool | Image export, Compose, environment and consistent SQLite copy |
-| Key Billing | Each active pool | Per pool with verified switching support | Plugin and ledger including committed WAL transactions |
+| Usage Keeper | Each active pool | Approve once, roll out sequentially | Image export, Compose, environment and consistent SQLite copy |
+| Key Billing | Each active pool | All active pools with verified switching support | Plugin and ledger including committed WAL transactions |
 
 **Enable the backup policy for each component that needs daily coverage.** Updates alone skip backup when there is no change. Upgrading prepares its own verified point, so a separate backup is skipped for that target. A failed check never switches to a stale candidate. An independent backup can still succeed. An uncertain switch suspends updates for review. Manual rollback pauses automatic upgrades for that target.
 
@@ -18,7 +18,7 @@ Points contain sensitive material. Protect their directories and offline copies.
 
 ## Guided hosts
 
-Selecting maintenance installs a private catalog at `/etc/cpa-deck/releases.json`, the adapter and three timers. Adjust the suggested times to quiet local hours, allowing enough time for each job. Choose an IANA time zone. For an existing configuration, edit the corresponding settings inside `[site]`.
+Selecting maintenance installs a private catalog at `/etc/cpa-deck/releases.json`, a local adapter and three split timers. Choose an IANA zone and local off-peak times. Start with half an hour between jobs. These settings are for first setup. Use [Edit schedule](UPDATES_EN.md) once installed. Editing TOML alone does not change active systemd calendars.
 
 ```toml
 [site]
@@ -35,9 +35,11 @@ sudo systemctl list-timers 'cpa-deck-daily-*.timer'
 sudo systemctl show cpa-deck-daily-{cpa,keeper,billing}.service -p ActiveState -p Result -p ExecMainStatus
 ```
 
-The built-in adapter checks a **local catalog of approved versions** initialized with the first installation. It will not execute an unreviewed Internet release as root. Stage approved candidates through a trusted channel. A CPA `versions` entry needs the version, its `file` next to the stable link with the link name followed by a hyphen, and its file `sha256`. For Keeper, use the verified local image ID without the sha256 prefix. The remote manifest digest is different. Set the component's `candidate` to a registered version and retain the current and fallback records, files and images. Test data compatibility in isolation before publishing the catalog atomically. Only newer numeric releases in the same major series can auto-upgrade. No candidate means check only. Sites with a trusted upstream checker can use the adapter protocol below without running a separate upgrade timer.
+**New guided installations.** With component maintenance selected, the bundled adapter uses `channel: "github"`. An explicit or scheduled update check queries the official stable feeds. CPA and Billing use Linux x86-64 release archives and checksum files. Keeper pins the matching platform manifest and image ID. Results expire after 24 hours. Recheck before staging. A different major version, republished candidate, missing digest or conflicting pool versions blocks the switch.
 
-New Billing catalogs include `verified_switch: true`. Older catalogs without this opt-in support backups only. Test the candidate plugin and ledger in isolation first. Register its version under `billing.versions` with `file` set to `/etc/cpa-deck/billing-X.Y.Z.so` and its `sha256`. Keep verifiable artifacts for current and fallback versions. A probe must confirm compatibility with a ledger copy at the exact candidate version. A switch replaces only that pool's plugin and verifies the loaded version, digest and health. Automatic upgrades always require a successful fresh check.
+**Existing local catalogs.** Upgrading preserves your current source. A catalog without `channel` continues to use pre-staged releases. A CPA `versions` entry needs the version, its `file` next to the stable link with the link name followed by a hyphen, and its file `sha256`. For Keeper, store the verified local image ID in `sha256` without the `sha256:` prefix. Pin the `linux/amd64` manifest when pulling. Classic engines use its config digest. If the containerd engine returns the platform manifest digest, also set `image_config` to that manifest's config digest in the same format. A multi-platform index ID is unsupported. Set the component's `candidate` to a registered version and retain the current and fallback records, files and images. Test data compatibility in isolation before publishing the catalog atomically. Only newer numeric releases in the same major series can auto-upgrade. No candidate means check only. Sites with a trusted upstream checker can use the adapter protocol below without running a separate upgrade timer.
+
+New Billing catalogs include `verified_switch: true`. Older catalogs without this opt-in support backups only. For local releases, test the candidate plugin and ledger in isolation first. Register its version under `billing.versions` with `file` set to `/etc/cpa-deck/billing-X.Y.Z.so` and its `sha256`. Keep verifiable artifacts for current and fallback versions. A probe must confirm compatibility with a ledger copy at the exact candidate version. A switch replaces only that pool's plugin and verifies the loaded version, digest and health. Automatic upgrades always require a successful fresh check.
 
 ## Capacity and reuse
 
@@ -86,7 +88,7 @@ sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance
 sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-policy apply < confirmed.json
 ```
 
-- `request.json` is a JSON object up to 64 KiB. Supply numeric `schema` 1, `ownerMemberId` from the existing owner and a nonempty `targets` array. Each entry has exactly `component`, `scope`, `updates` and `backups`. Use `cpa` with `all` and `keeper` or `billing` with an active pool slug. Both switches must be booleans. List each target once. Omitted targets stay unchanged.
+- `request.json` is a JSON object up to 64 KiB. Supply numeric `schema` 1, `ownerMemberId` from the existing owner and a nonempty `targets` array. Each entry has exactly `component`, `scope`, `updates` and `backups`. Use `cpa` with `all` and `all` to expand `keeper` or `billing` to today’s active pool set. Legacy tooling can list slugs individually. Enabling updates requires every active pool for that component. Both switches must be booleans. List each target once. Omitted targets stay unchanged.
 - Verify `targets`, `previous`, `changed` (number of changed targets) and `expires`. For `confirmed.json` add only the returned `ticket` to the original request. It expires in 120 seconds. A new preview replaces the previous one. Preview again after any change to authority, configuration, pool mapping or policy. Expect `ok=true`, `schema=1`, `changed` and exit code 0 on success. Stop and investigate nonzero exits. Enrollment itself runs no component actions.
 - For a backup-only first run, prevent other triggers and concurrent policy changes. Confirm `updates=false` on **all** targets of the component and select `backups=true` for the intended targets. Invoke `maintenance-daily <component>`. This consumes the day's claim. Verify exit status, `daily` and the latest successful point before separately authorizing upgrades. The daily command executes any authorized upgrades too.
 
@@ -94,7 +96,7 @@ sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance
 
 Keep the [existing protocol](MAINTENANCE_EN.md). Optional per-target `status` fields are `automatic: true` (Billing also requires snapshots), `snapshots: true` for independent backups and `latest` with `version, created, verifiedAt, bytes, reused`. Both times are Unix seconds. Preserve original creation time on reuse. Keep `point, pointVersion, backupAt` bound to the actual rollback source. A program-only point cannot certify data protection.
 
-Under the maintenance and pricing locks, run `status → run/check → status → run/upgrade → status`. Each run gets a fresh ID, current revision and full active pool list. Status is local and read-only. Publish a candidate only after a successful check. Recheck artifacts, data and recovery eligibility before switching. Additional reasons include `capacity protected review forbidden candidate_incompatible`. Fail if the switch, expected version or health cannot be verified.
+Under the maintenance and pricing locks, run `status → run/check → status` on all targets first. Freeze the reviewed revisions. Run `run/upgrade → status` one pool at a time for pools below the common release. A failed check rules out every switch. Independent authorized backups still run. Each run gets a fresh ID, matched approved revision and full active pool list. Status is local and read-only. Publish a candidate only after a successful check. Recheck artifacts, data and recovery eligibility before switching. Additional reasons include `capacity protected review forbidden candidate_incompatible`. Fail if the switch, expected version or health cannot be verified.
 
 Custom adapters can call [recovery.Store](../cpa_deck/managed/recovery.py) in their own process. Use `writer()` only on a new dedicated component directory. Provide complete state fingerprints, creation and verification callbacks to `capture`. Identities and successors are 64 lowercase hexadecimal characters. For image IDs, validate the `sha256:` prefix and full digest before removing the prefix. Pass `switching=True` for a switch. Call `begin` before and `finish` after read-back. Keep old directories and pointers protected separately until a replacement is verified. The symlink adapter accepts an optional top-level `[recovery]` with a dedicated `directory` and the four budget options above. Each target needs `coverage` and `snapshot_bytes`. The `fingerprint` hook returns a JSON map of all mutable object names to SHA-256 digests. Never mix legacy pointers with the new store.
 

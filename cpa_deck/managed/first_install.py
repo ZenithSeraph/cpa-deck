@@ -318,18 +318,19 @@ def install_maintenance(cfg, registry):
 
     pool = _Pool(registry["pools"][0])
     program = Path(cfg.paths.cpa_binary).readlink()
-    ensure_id = json.loads(pool.compose.read_bytes())["services"]["keeper"]["image"]
-    require(
-        ensure_id == seed.IMAGE and program == seed.binary_paths(cfg)[1], "unexpected first pool"
-    )
+    image = json.loads(pool.compose.read_bytes())["services"]["keeper"]["image"]
+    require(program == seed.binary_paths(cfg)[1], "unexpected first pool")
     catalog = dict(
         cpa=dict(versions={seed.CPA.version: dict(file=str(program), sha256=digest(program))}),
-        keeper=dict(versions={seed.KEEPER_VERSION: dict(sha256=ensure_id.removeprefix("sha256:"))}),
+        keeper=dict(versions={seed.KEEPER_VERSION: seed.keeper_version(image)}),
         billing=dict(
             verified_switch=True, versions={seed.BILLING.version: dict(sha256=digest(pool.binary))}
         ),
         retention=dict(keep=3, limit_bytes=5 << 30, free_bytes=1 << 30, reuse_seconds=21600),
     )
+    if cfg.features.maintenance:
+        for component in ("cpa", "keeper", "billing"):
+            catalog[component]["channel"] = "github"
     (Path(cfg.paths.backups) / "components").mkdir(mode=0o700)
     put(CONF / "releases.json", json.dumps(catalog, indent=2) + "\n")
     put(
@@ -444,10 +445,28 @@ def start_portal(cfg, approve):
         raise
 
 
+def updater(app, managed, approve):
+    from .. import update_setup
+
+    if app.deck_mode != "off" or "maintenance" in app.options:
+        update_setup.provision(
+            managed,
+            app.deck_time,
+            app.timezone,
+            mode=app.deck_mode,
+            approve=approve,
+            owner=app.owner,
+        )
+
+
 def install(app, approve, progress):
     src, wheel, house = app.bundle
     mode, slug, api, writes = app.plan
     fresh = mode == "new"
+    if app.deck_mode != "off" or "maintenance" in app.options:
+        from .. import update_setup, update_agent
+
+        update_setup.preflight(Path(update_agent.DEFAULT), Path(update_agent.DEFAULT_STATE))
     require(
         mode in ("new", "existing") and re.fullmatch("[a-z][a-z0-9]{1,19}", slug), "invalid target"
     )
@@ -488,6 +507,7 @@ def install(app, approve, progress):
     require(approve(), "grant changed")
     if not fresh:
         attach(src, app.owner, app.cfg.site, slug, number, key)
+        updater(app, False, approve)
         return
     CONF.mkdir(mode=0o700)
     Path(cfg.paths.database).parent.mkdir(mode=0o700)
@@ -500,3 +520,4 @@ def install(app, approve, progress):
     seed.install(cfg, registry, authorized, progress)
     progress("portal")
     activate_portal(src, cfg, registry, authorized, app.owner, app.schedule)
+    updater(app, True, authorized)

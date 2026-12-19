@@ -9,9 +9,12 @@ WEB = PACKAGE / "web"
 LOCALES = PACKAGE / "locales"
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def language_script(area, name):
     catalog = json.loads((LOCALES / "en.json").read_bytes())
+    if area == "internal" and name == "admins.js":
+        labels = json.dumps(catalog["admins"], ensure_ascii=False, separators=(",", ":"))
+        return ("const deckT = deckLocale.withLabels(" + labels + ");\n").encode("utf-8")
     sections = ["common"]
     if area == "internal":
         sections.append("chooser")
@@ -28,6 +31,6 @@ def language_script(area, name):
 def asset_bytes(area, name):
     """Callers must supply the route's fixed, allowlisted asset name."""
     source = (WEB / area / name).read_bytes()
-    if name in {"app.js", "pool-select.js"}:
+    if name in {"app.js", "pool-select.js", "admins.js"}:
         return language_script(area, name) + source
     return source

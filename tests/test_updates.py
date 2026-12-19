@@ -1,0 +1,555 @@
+"""Update decisions use fake clocks, identities and installers. No remote hosts or system units."""
+
+from contextlib import nullcontext
+from copy import deepcopy
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+from cpa_deck import (
+    __version__,
+    managed,
+    release_feed as feed,
+    schedules,
+    update_agent as a,
+    update_install as install,
+    updates,
+)
+from cpa_deck.managed.maintenance import Rejected
+
+
+def fake_stat(path, **_):
+    return Path(path).stat()
+
+
+def offer():
+    major, minor, patch_number = feed.version(__version__)
+    return dict(component="deck", version=f"{major}.{minor}.{patch_number + 1}", id=1, files={})
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.config = self.root / "deck.toml"
+        self.config.write_text("sample", encoding="utf8")
+        self.path = self.root / "local.json"
+        self.actor = updates.identity("owner@example.com")
+        self.binding = dict(
+            key=secrets.token_hex(32),
+            profile="standalone",
+            config=str(self.config),
+            owner=self.actor,
+            state=str(self.root),
+            timers={"deck": "sample.timer"},
+        )
+        self.path.write_text(json.dumps(self.binding), encoding="utf8")
+        self.clock = dict(
+            timezone="Europe/Paris",
+            times=dict(deck="05:00:00"),
+            nextAt=dict(deck=10),
+            deckActive=False,
+        )
+        self.toggle = self.enterContext(
+            patch.object(
+                schedules,
+                "set_deck_timer",
+                side_effect=lambda _, view, on: self.clock.update(deckActive=on),
+            )
+        )
+        self.agent = a.Agent(self.path, self.binding, None)
+        self.calls = []
+        self.auth = self.enterContext(patch.object(a, "authorized"))
+        self.latest = self.enterContext(patch.object(feed, "latest", return_value=offer()))
+        self.fetch = self.enterContext(patch.object(install, "fetch", return_value=()))
+        self.switch = self.enterContext(patch.object(install, "builtin", return_value=None))
+        self.enterContext(patch.object(schedules, "actual", return_value=self.clock))
+        for module in (a, schedules):
+            self.enterContext(patch.object(module, "trusted", side_effect=fake_stat))
+        if os.name != "posix":
+            self.enterContext(patch.object(a, "exclusive", side_effect=lambda _: nullcontext()))
+
+    def reply(self, code, data):
+        self.calls.append((code, deepcopy(data)))
+
+    def view(self):
+        self.agent.call(self.actor, None, "", self.reply)
+        return self.calls[-1][1]
+
+    def preview(self, action, **changes):
+        data = dict(
+            component="deck",
+            scope="all",
+            action=action,
+            phase="preview",
+            expected=self.view()["item"]["expected"],
+        )
+        data.update(changes)
+        self.agent.call(self.actor, data, "", self.reply)
+        return dict(data, phase="apply", ticket=self.calls[-1][1]["ticket"])
+
+    def apply(self, request):
+        return self.agent.call(self.actor, request, "sample-assertion", self.reply)
+
+    def perform(self, action, **kwargs):
+        return self.apply(self.preview(action, **kwargs))
+
+    def test_preview_and_disconnect_do_not_repeat_upgrade(self):
+        self.assertNotIn("upgrade", self.view()["item"]["actions"])
+        self.latest.assert_not_called()
+        self.assertTrue(self.perform("check"))
+        self.assertEqual(self.calls[-1][0], 202)
+        self.assertEqual(self.calls[-1][1]["job"]["status"], "running")
+        self.assertEqual(self.view()["job"]["result"], "available")
+        request = self.preview("upgrade")
+        self.switch.assert_not_called()
+
+        def replace(*args):
+            self.assertEqual(self.agent.state()["job"]["status"], "running")
+            self.assertTrue(self.agent.state()["job"]["activation"])
+            args[-1]()
+
+        self.switch.side_effect = replace
+        self.assertTrue(self.apply(request))
+        self.agent = a.Agent(self.path, self.binding, None)
+        self.assertTrue(self.apply(request))
+        self.assertEqual(self.calls[-1][0], 200)
+        self.switch.assert_called_once()
+        self.fetch.assert_called_once()
+        self.assertEqual(self.agent.state()["history"][0]["action"], "check")
+        public = self.view()
+        self.assertEqual(public["job"]["result"], "updated")
+        self.assertFalse(public["item"]["candidate"])
+        for private in (self.actor, self.binding["key"], "sample-assertion", self.root.name):
+            self.assertNotIn(private, json.dumps(public))
+        self.assertNotIn("sample-assertion", self.agent.file.read_text(encoding="utf8"))
+
+    def test_cannot_supply_command_path_version_or_pool(self):
+        for update in (
+            dict(url="https://example.com"),
+            dict(command="run"),
+            dict(path="/tmp"),
+            dict(version="1.0.0"),
+            dict(scope="ocean"),
+            dict(component="billing"),
+            dict(timing={}),
+        ):
+            with self.subTest(update=update), self.assertRaisesRegex(Rejected, "invalid"):
+                self.preview("check", **update)
+        self.assertFalse(self.agent.state())
+
+    def test_ticket_bound_to_actor_action_calendar_and_source(self):
+        request = self.preview("check")
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.agent.call("another", request, "other-assertion", self.reply)
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.apply(dict(request, action="enable_daily"))
+        self.clock["times"]["deck"] = "05:05:00"
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.apply(request)
+        request = self.preview("check")
+        self.config.write_text("reconfigured", encoding="utf8")
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.apply(request)
+        self.assertFalse(self.agent.state())
+
+    def test_expiry_and_old_response(self):
+        request = self.preview("check")
+        with patch.object(a.time, "time", return_value=int(request["ticket"].split(".")[0]) + 121):
+            with self.assertRaisesRegex(Rejected, "changed"):
+                self.apply(request)
+        self.perform("enable_check")
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.apply(request)
+        self.latest.assert_not_called()
+
+    def test_revocation_before_staging_and_before_activation(self):
+        request = self.preview("check")
+        self.auth.side_effect = Rejected("forbidden")
+        with self.assertRaisesRegex(Rejected, "forbidden"):
+            self.apply(request)
+        self.auth.side_effect = None
+        self.apply(request)
+        self.assertIn("sample-assertion", [c.args[-1] for c in self.auth.call_args_list])
+
+        def revoke(*_):
+            self.auth.side_effect = Rejected("forbidden")
+
+        self.fetch.side_effect = revoke
+        self.assertFalse(self.perform("upgrade"))
+        self.assertEqual(self.view()["job"]["reason"], "forbidden")
+        self.switch.assert_not_called()
+
+    def test_independent_automatic_modes_and_same_day_dedup(self):
+        self.assertTrue(self.agent.scheduled())
+        self.latest.assert_not_called()
+        self.perform("enable_check")
+        self.assertTrue(self.agent.scheduled())
+        self.assertEqual(self.view()["item"]["daily"]["status"], "available")
+        self.switch.assert_not_called()
+        self.perform("enable_daily")
+        self.assertTrue(self.agent.scheduled())
+        self.latest.assert_called_once_with("deck")
+        self.switch.assert_not_called()
+        tomorrow = self.agent.state()["claimedAt"] + 86400
+        with patch.object(a.time, "time", return_value=tomorrow):
+            self.assertTrue(self.agent.scheduled())
+            self.assertTrue(self.agent.scheduled())
+        self.switch.assert_called_once()
+        self.assertEqual(self.view()["item"]["daily"]["status"], "updated")
+        self.perform("disable_daily")
+        self.assertFalse(self.agent.state()["mode"])
+
+    def test_automatic_mode_requires_verified_timer_and_revocation_fails_closed(self):
+        self.toggle.side_effect = Rejected("changed")
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.perform("enable_daily")
+        self.assertFalse(self.view()["item"]["daily"]["updates"])
+        self.toggle.side_effect = lambda _, view, on: self.clock.update(deckActive=on)
+        self.perform("enable_check")
+        self.assertTrue(self.clock["deckActive"])
+        self.toggle.side_effect = Rejected("review")
+        with self.assertRaisesRegex(Rejected, "review"):
+            self.perform("disable_daily")
+        self.assertTrue(self.agent.scheduled())
+        self.latest.assert_not_called()
+        self.assertFalse(self.agent.state()["grant"])
+        self.assertEqual(self.view()["item"]["reason"], "timer_mismatch")
+        self.assertIn("disable_daily", self.view()["item"]["actions"])
+
+    def test_disabled_timer_requires_confirmation_before_resuming(self):
+        self.perform("enable_daily")
+        self.clock.update(deckActive=False, nextAt={"deck": 0})
+        row = self.view()["item"]
+        self.assertEqual(row["reason"], "timer_mismatch")
+        self.assertFalse(row["daily"]["updates"])
+        self.assertIn("enable_daily", row["actions"])
+        self.assertIn("disable_daily", row["actions"])
+        self.assertEqual(self.toggle.call_count, 1)
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.agent.scheduled()
+        self.latest.assert_not_called()
+        self.perform("enable_daily")
+        self.assertTrue(self.view()["item"]["daily"]["updates"])
+        self.assertEqual(self.view()["item"]["reason"], "")
+
+    def test_no_upgrade_and_new_major_refused(self):
+        self.perform("enable_daily")
+        self.latest.return_value["version"] = __version__
+        self.assertTrue(self.agent.scheduled())
+        self.assertEqual(self.view()["job"]["result"], "unchanged")
+        self.latest.return_value["version"] = f"{feed.version(__version__)[0] + 1}.0.0"
+        with patch.object(a.time, "time", return_value=self.agent.state()["claimedAt"] + 86400):
+            self.assertFalse(self.agent.scheduled())
+            self.assertFalse(self.agent.scheduled())
+            self.assertEqual(self.view()["job"]["reason"], "candidate_incompatible")
+        self.switch.assert_not_called()
+
+    def test_switch_failure_freezes_policy_and_preserves_recovery_receipt(self):
+        self.perform("enable_daily")
+        self.switch.side_effect = Rejected("restored")
+        self.assertFalse(self.agent.scheduled())
+        self.assertTrue(self.agent.scheduled())
+        view = self.view()
+        self.assertEqual(view["job"]["reason"], "restored")
+        self.assertEqual(view["item"]["actions"], [])
+        self.assertFalse(view["item"]["daily"]["updates"])
+        self.assertEqual(self.agent.state()["job"]["digest"], feed.fingerprint(offer()))
+        self.switch.assert_called_once()
+
+    def test_failed_check_forgets_offer_and_never_discloses_exception(self):
+        self.perform("check")
+        self.latest.side_effect = ValueError("private detail")
+        self.assertFalse(self.perform("check"))
+        self.assertNotIn("upgrade", self.view()["item"]["actions"])
+        self.assertNotIn("private detail", self.agent.file.read_text(encoding="utf8"))
+
+    def test_interrupted_unit_requires_review(self):
+        self.agent.operation({}, self.actor, "upgrade", secrets.token_hex(16))
+        self.assertEqual(self.view()["job"]["status"], "interrupted")
+        self.assertFalse(self.view()["item"]["actions"])
+        with self.assertRaisesRegex(Rejected, "review"):
+            self.agent.scheduled()
+
+    def test_busy_lock_returns_receipt_before_client_timeout(self):
+        request = self.preview("check")
+        with patch.object(self.agent, "locks", side_effect=Rejected("busy")):
+            self.assertFalse(self.apply(request))
+        self.assertEqual(self.calls[-1], (409, dict(ok=False, error="busy")))
+        self.assertEqual(self.agent.state()["job"]["reason"], "busy")
+        self.latest.assert_not_called()
+
+    def test_lock_contention_is_bounded_and_only_retries_before_work(self):
+        self.perform("enable_daily")
+        with (
+            patch.object(
+                self.agent, "locks", side_effect=[Rejected("busy"), Rejected("busy"), nullcontext()]
+            ) as acquire,
+            patch.object(a.time, "sleep") as sleep,
+        ):
+            self.assertTrue(self.agent.scheduled())
+            self.assertTrue(self.agent.scheduled())
+            self.assertEqual(acquire.call_count, 3)
+            self.assertEqual([x.args[0] for x in sleep.call_args_list], [5, 15])
+        self.switch.assert_called_once()
+        self.latest.assert_called_once()
+        with (
+            patch.object(a.time, "time", return_value=self.agent.state()["claimedAt"] + 86400),
+            patch.object(self.agent, "locks", side_effect=Rejected("busy")) as acquire,
+            patch.object(a.time, "sleep") as sleep,
+        ):
+            self.assertFalse(self.agent.scheduled())
+            self.assertEqual(acquire.call_count, 4)
+            self.assertEqual(sleep.call_count, 3)
+            self.assertEqual(self.view()["job"]["reason"], "busy")
+        self.switch.assert_called_once()
+
+    def test_no_replay_if_busy_after_activation_began(self):
+        self.perform("enable_daily")
+        self.switch.side_effect = Rejected("busy")
+        with patch.object(a.time, "sleep") as sleep:
+            self.assertFalse(self.agent.scheduled())
+            sleep.assert_not_called()
+        self.switch.assert_called_once()
+
+    def test_clock_only_binding_requires_separate_consent(self):
+        self.agent.persist(dict(clockOnly=True))
+        self.assertEqual(self.view()["item"]["actions"], ["enable_manual", "schedule"])
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.preview("enable_daily")
+        self.perform("enable_manual")
+        self.assertIn("check", self.view()["item"]["actions"])
+        self.assertFalse(self.view()["item"]["daily"]["updates"])
+
+    def test_schedule_confirmation_cannot_enable_or_retarget(self):
+        desired = dict(timezone="Europe/Paris", times={"deck": "06:10"})
+        saved = self.preview("schedule", timing=desired)
+        with patch.object(schedules, "apply") as apply:
+            with self.assertRaisesRegex(Rejected, "changed"):
+                self.apply(dict(saved, timing=dict(desired, times={"deck": "06:20"})))
+            apply.assert_not_called()
+            self.apply(saved)
+            self.assertEqual(apply.call_args.args[-1]["times"], {"deck": "06:10:00"})
+        self.assertNotIn("grant", self.agent.state())
+        self.latest.assert_not_called()
+
+    def test_hook_uses_own_maintenance_locks(self):
+        from contextlib import contextmanager
+
+        events = []
+
+        @contextmanager
+        def locks():
+            events.append("lock")
+            try:
+                yield
+            finally:
+                events.append("unlock")
+
+        self.binding.update(profile="managed", hook="/opt/sample/activate")
+        self.path.write_text(json.dumps(self.binding), encoding="utf8")
+        self.agent = a.Agent(self.path, self.binding, NS())
+        self.assertEqual(self.agent.clocks, self.root)
+        with patch.object(self.agent, "locks", locks):
+            self.perform("check")
+        events.clear()
+        with (
+            patch.object(self.agent, "locks", locks),
+            patch.object(managed, "lifecycle", NS(idle=lambda: events.append("idle")), create=True),
+            patch.object(install, "external", side_effect=lambda *_: events.append("activate")),
+        ):
+            self.assertTrue(self.perform("upgrade"))
+        self.assertEqual(events, ["lock", "idle", "unlock", "activate"])
+        self.switch.assert_not_called()
+
+
+class ActivationTests(unittest.TestCase):
+    def setUp(self):
+        root = self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.jobs = root / "jobs"
+        self.jobs.mkdir()
+        self.folder = root / "receipt"
+        self.folder.mkdir()
+        self.web = root / "web"
+        self.draft = root / "stage" / "next"
+        for base, word in ((self.web, "before"), (self.draft, "after")):
+            for kind, count in (("internal", 14), ("public", 3)):
+                assets = base / kind
+                assets.mkdir(parents=True)
+                for n in range(count):
+                    (assets / (chr(ord("a") + n) + ".js")).write_text(word, encoding="utf8")
+        self.old = root / __version__
+        self.new = root / offer()["version"]
+        self.old.mkdir()
+        self.new.mkdir()
+        self.active = self.old
+        p = NS(jobs=str(self.jobs), database=str(root / "operations.db"))
+        for key in ("roster", "registry", "ops_proof", "portal_proof", "key_meta", "source"):
+            f = root / (key + ".txt")
+            f.write_text("sample", encoding="utf8")
+            setattr(p, key, str(f))
+        self.cfg = NS(paths=p, source=p.source, site=NS(unit="example", port=18741))
+        from contextlib import closing
+
+        for file in (p.database, self.jobs / "maintenance.sqlite3"):
+            with closing(sqlite3.connect(file)) as db, db:
+                db.execute("CREATE TABLE events (value INTEGER)")
+                db.execute("INSERT INTO events VALUES (1)")
+        self.enterContext(patch.object(install, "ROOT", root))
+        self.enterContext(patch.object(install, "WEB", self.web))
+        for module in (install, schedules):
+            self.enterContext(patch.object(module, "trusted", side_effect=fake_stat))
+        self.enterContext(patch.object(managed, "lifecycle", NS(idle=lambda: None), create=True))
+        self.run = self.enterContext(patch.object(install, "run", return_value=b""))
+        self.before = install.web_hash(self.web)
+        self.after = install.web_hash(self.draft)
+
+    def link(self, path, expected):
+        self.assertEqual(path, self.root / "managed-current")
+        self.assertEqual(self.active, expected)
+
+    def change(self, path, before, after):
+        self.link(path, before)
+        self.active = after
+
+    def activate(self):
+        with (
+            patch.object(install, "flip", self.change),
+            patch.object(install, "package_link", self.link),
+        ):
+            install.activate_managed(
+                self.cfg, self.folder, self.old, self.new, self.draft, lambda: None
+            )
+
+    def test_verified_state_snapshot_and_combined_switch(self):
+        with patch.object(install, "ready") as ready:
+            self.activate()
+            ready.assert_called_once_with(self.cfg.site, self.new.name)
+        self.assertEqual(self.active, self.new)
+        self.assertEqual(install.web_hash(self.web), self.after)
+        self.assertEqual(install.web_hash(self.draft.parent / "previous"), self.before)
+        state = self.folder / "state"
+        manifest = json.loads((state / "manifest.json").read_bytes())
+        for name in (
+            "operations.db",
+            "maintenance.sqlite3",
+            "config",
+            "admins",
+            "members",
+            "ops-proof",
+            "portal-proof",
+            "registry",
+        ):
+            self.assertEqual(manifest[name], sha256((state / name).read_bytes()).hexdigest())
+        self.assertTrue(
+            all(
+                c.args[0] == "systemctl" and c.args[-1] == "example.service"
+                for c in self.run.call_args_list
+            )
+        )
+
+    def test_bad_restart_restores_program_and_ui_without_replacing_data(self):
+        from contextlib import closing
+
+        versions = []
+
+        def verify(site, version):
+            versions.append(version)
+            if version == self.new.name:
+                with closing(sqlite3.connect(self.cfg.paths.database)) as db, db:
+                    db.execute("INSERT INTO events VALUES (2)")
+                raise Rejected("unhealthy")
+
+        with (
+            patch.object(install, "ready", side_effect=verify),
+            self.assertRaisesRegex(Rejected, "restored"),
+        ):
+            self.activate()
+        self.assertEqual(versions, [self.new.name, self.old.name])
+        self.assertEqual(install.web_hash(self.web), self.before)
+        self.assertEqual(self.active, self.old)
+        with closing(sqlite3.connect(self.cfg.paths.database)) as db:
+            self.assertEqual(
+                db.execute("SELECT value FROM events ORDER BY value").fetchall(), [(1,), (2,)]
+            )
+
+    def test_missing_snapshot_or_failed_stop_attempts_restart_on_old_release(self):
+        with (
+            patch.object(install, "snapshot", side_effect=Rejected("no_backup")),
+            patch.object(install, "ready") as ready,
+            self.assertRaisesRegex(Rejected, "restored"),
+        ):
+            self.activate()
+        ready.assert_called_once_with(self.cfg.site, self.old.name)
+        self.assertEqual(install.web_hash(self.web), self.before)
+        self.run.side_effect = [OSError(), b"", b"", b""]
+        with patch.object(install, "ready") as ready, self.assertRaisesRegex(Rejected, "restored"):
+            self.activate()
+        ready.assert_called_once_with(self.cfg.site, self.old.name)
+
+    def test_cannot_claim_recovery_if_old_health_also_fails(self):
+        with (
+            patch.object(install, "ready", side_effect=OSError()),
+            self.assertRaisesRegex(Rejected, "review"),
+        ):
+            self.activate()
+
+    def test_real_health_requires_version_and_unauthenticated_rejection(self):
+        with (
+            patch("cpa_deck.managed.first_install.check_portal") as portal,
+            patch.object(install.http.client, "HTTPConnection") as ctor,
+        ):
+            conn = ctor.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(
+                dict(ok=True, service="cpa-deck-managed", version=__version__)
+            ).encode()
+            install.ready(self.cfg.site, __version__)
+            portal.assert_called_once()
+            ctor.assert_called_once_with("127.0.0.1", 18741, timeout=3)
+            with self.assertRaisesRegex(Rejected, "unhealthy"):
+                install.ready(self.cfg.site, self.new.name)
+            self.assertEqual(conn.close.call_count, 2)
+
+    @unittest.skipUnless(os.name == "posix", "Linux release pointers")
+    def test_real_pointer_atomic_replace_rejects_drift(self):
+        live = self.root / "managed-current"
+        live.symlink_to(self.old)
+        install.flip(live, self.old, self.new)
+        self.assertEqual(live.resolve(strict=True), self.new)
+        with self.assertRaisesRegex(Rejected, "changed"):
+            install.flip(live, self.old, self.new)
+
+    def test_external_hook_requires_matched_healthy_receipt(self):
+        path = self.root / "activate.exe"
+        path.write_bytes(b"fixture")
+        path.chmod(0o700)
+        release = offer()
+        job = secrets.token_hex(16)
+        result = dict(
+            ok=True, id=job, version=release["version"], healthy=True, backupVerified=True
+        )
+        self.run.return_value = json.dumps(result).encode()
+        install.external(path, self.folder, release, job)
+        payload = json.loads(self.run.call_args.kwargs["data"])
+        self.assertEqual(
+            set(payload),
+            {"schema", "op", "current", "version", "id", "directory", "hashes", "expected"},
+        )
+        for edit in (
+            dict(ok=1),
+            dict(id="another"),
+            dict(healthy=False),
+            dict(version=__version__),
+            dict(backupVerified=False),
+        ):
+            self.run.return_value = json.dumps({**result, **edit}).encode()
+            with self.assertRaisesRegex(Rejected, "review"):
+                install.external(path, self.folder, release, job)

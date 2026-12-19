@@ -133,6 +133,10 @@ class SyntheticStack(unittest.TestCase):
     def act(self, action):
         row = self.target()
         self.assertIn(action, row["actions"])
+        self.send(row, action)
+        return self.target()
+
+    def send(self, row, action):
         self.request(
             dict(
                 self.payload,
@@ -145,7 +149,106 @@ class SyntheticStack(unittest.TestCase):
                 id="c" * 32,
             )
         )
-        return self.target()
+
+    def github_channel(self):
+        self.catalog["cpa"]["channel"] = "github"
+        self.enterContext(patch.object(a, "CATALOG_DIR", self.root))
+        (self.root / "releases.json").write_bytes(a.encode(self.catalog))
+        return self.enterContext(
+            patch.object(
+                a.component_feed.feed,
+                "latest",
+                return_value=dict(component="cpa", version="1.2.0", id=1, files={}),
+            )
+        )
+
+    def test_online_check_explicit_only_then_pin_stage_switch_and_rollback(self):
+        query = self.github_channel()
+        self.assertNotIn("upgrade", self.target()["actions"])
+        query.assert_not_called()
+        row = self.act("check")
+        self.assertIn("upgrade", row["actions"])
+        self.assertEqual(
+            row["candidateDigest"], a.component_feed.feed.fingerprint(query.return_value)
+        )
+        query.assert_called_once_with("cpa")
+        path = self.root / ("program-1.2.0" + (".exe" if os.name == "nt" else ""))
+        path.write_bytes(b"new")
+        path.chmod(0o700)
+        with patch.object(
+            a.component_feed,
+            "stage_binary",
+            return_value=dict(file=str(path), sha256=r.digest(path)),
+        ) as stage:
+            live = self.act("upgrade")
+            stage.assert_called_once()
+        self.assertEqual(live["current"], "1.2.0")
+        self.assertEqual(live["candidate"], "")
+        self.assertEqual(self.act("rollback")["current"], "1.0")
+        self.assertEqual(query.call_count, 2)
+
+    def test_failed_refresh_removes_previous_offer_and_keeps_backup(self):
+        query = self.github_channel()
+        self.assertIn("upgrade", self.act("check")["actions"])
+        query.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.act("check")
+        self.assertNotIn("upgrade", self.target()["actions"])
+        self.assertEqual(self.target()["candidate"], "")
+        self.assertEqual(json.loads((self.root / "releases.json").read_bytes()), self.catalog)
+        self.assertTrue(self.act("backup")["point"])
+        self.assertEqual(query.call_count, 2)
+
+    def test_online_republish_without_version_change_never_stages(self):
+        query = self.github_channel()
+        self.act("check")
+        query.return_value = dict(query.return_value, id=2)
+        with patch.object(a.component_feed, "stage_binary") as stage, self.assertRaises(Rejected):
+            self.act("upgrade")
+        stage.assert_not_called()
+        self.assertEqual(self.target()["current"], "1.0")
+        self.assertFalse(self.target()["point"])
+
+    def test_keeper_platform_manifest_config_and_layer_must_match(self):
+        path = self.root / "keeper.tar"
+
+        def digest(data):
+            return a.sha256(data).hexdigest()
+
+        def write(parts):
+            with tarfile.open(path, "w") as archive:
+                for name, data in parts.items():
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    archive.addfile(entry, io.BytesIO(data))
+
+        layer = b"synthetic layer"
+        config = a.encode(dict(os="linux", architecture="amd64"))
+        manifest = a.encode(
+            dict(
+                schemaVersion=2,
+                config=dict(digest="sha256:" + digest(config)),
+                layers=[dict(digest="sha256:" + digest(layer))],
+            )
+        )
+        record = dict(sha256=digest(manifest), image_config=digest(config))
+        name = "blobs/sha256/"
+        parts = {name + digest(blob): blob for blob in (manifest, config, layer)}
+        parts["manifest.json"] = a.encode(
+            [dict(Config=name + digest(config), Layers=[name + digest(layer)])]
+        )
+        write(parts)
+        a.verify_keeper(path, record)
+        with self.assertRaisesRegex(Rejected, "^no_backup$"):
+            a.verify_keeper(path, dict(record, sha256="f" * 64))
+        for blob in (manifest, config, layer):
+            with self.subTest(blob=digest(blob)):
+                write({**parts, name + digest(blob): b"changed"})
+                with self.assertRaisesRegex(Rejected, "no_backup"):
+                    a.verify_keeper(path, record)
+        path.write_bytes(b"incomplete")
+        with self.assertRaisesRegex(Rejected, "^no_backup$"):
+            a.verify_keeper(path, record)
 
     def test_keeper_image_backup_reuse_and_live_writes(self):
         self.key = ("keeper", "spruce")
@@ -172,14 +275,24 @@ class SyntheticStack(unittest.TestCase):
         self.assertEqual(self.target()["current"], "1.0")
         self.assertEqual(self.service.verify_pool.call_count, 3)
 
+    def assert_incompatible(self):
+        row = self.target()
+        self.assertTrue(row["healthy"])
+        self.assertEqual(row["reason"], "incompatible")
+        self.assertNotIn("rollback", row["actions"])
+        self.assertTrue({"check", "backup"}.issubset(row["actions"]))
+        with self.assertRaisesRegex(Rejected, "incompatible"):
+            self.send(row, "rollback")
+
     def test_keeper_schema_change_forbids_rollback(self):
         self.key = ("keeper", "spruce")
         self.catalog["keeper"]["candidate"] = "1.1"
         self.act("upgrade")
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("CREATE TABLE changed (x INTEGER)")
-        with self.assertRaisesRegex(Rejected, "incompatible"):
-            self.act("rollback")
+        self.assert_incompatible()
+        self.act("check")
+        self.act("backup")
         self.assertEqual(self.target()["current"], "1.1")
 
     def test_cpa_checked_backup_reuse_and_identity_drift(self):
@@ -315,8 +428,7 @@ class SyntheticStack(unittest.TestCase):
         config.write_bytes(old)
         with closing(sqlite3.connect(self.p.ledger)) as db, db:
             db.execute("ALTER TABLE usage ADD next INTEGER")
-        with self.assertRaises(Rejected):
-            self.act("rollback")
+        self.assert_incompatible()
         self.assertEqual(self.p.binary.read_bytes(), b"approved")
 
     def test_ledger_only_snapshot_includes_wal_and_preserves_new_rows(self):
@@ -441,6 +553,8 @@ class FirstInstall(unittest.TestCase):
         cfg = settings.parse(config_text().encode(), "example")
         app = NS(
             plan=("existing", "spruce", "", False),
+            deck_mode="off",
+            options=set(),
             owner="owner@example.com",
             cfg=cfg,
             bundle=(Path("example"), Path("wheel"), Path("house")),

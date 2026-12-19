@@ -54,6 +54,40 @@ jobs:
           .venv-smoke/bin/python -I -m cpa_deck.managed --version
           .venv-smoke/bin/python -I -c "import bcrypt, yaml, cpa_deck.managed.preflight"
           .venv-smoke/bin/python -I -c "from cpa_deck.http import page; assert page('internal','index.html').body and page('public','index.html').body and all(b'const deckLocale' in page(a, f).body for a, f in [('internal', 'app.js'), ('internal', 'pool-select.js'), ('public', 'app.js')])"
+      - name: Check the self-update contract using the installed wheel
+        run: |
+          .venv-smoke/bin/python -I -B - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from shutil import copyfile
+          from cpa_deck import __version__
+          from cpa_deck.update_install import inspect_package
+          with TemporaryDirectory() as directory:
+              folder = Path(directory)
+              for item in Path("dist").iterdir():
+                  if item.is_file():
+                      copyfile(item, folder / item.name)
+              source, wheel = inspect_package(folder, __version__)
+              assert (source / "deploy/update-contract.json").is_file() and wheel.is_file()
+          PY
+      - name: Compare a clean ZIP build with the release wheel
+        if: matrix.python == '3.13'
+        run: |
+          git archive --format=zip HEAD -o .work/export.zip
+          python -m zipfile -e .work/export.zip .work/export
+          python -I -B - <<'PY'
+          from pathlib import Path
+          import subprocess, sys, tempfile
+          source = Path(".work/export").resolve()
+          sys.path.insert(0, str(source / "tools"))
+          import first_run
+          with tempfile.TemporaryDirectory(dir=".work") as private:
+              base = Path(private).resolve()
+              def command(*args):
+                  subprocess.run(args, cwd=base, check=True, timeout=300)
+              wheel, _ = first_run.build_source(source, base, command)
+              assert wheel.read_bytes() == (Path("dist") / wheel.name).read_bytes()
+          PY
       - name: Verify the offline managed installation files
         run: |
           python -m pip download --only-binary=:all: --require-hashes --no-deps -r requirements-managed.txt -d .work/wheelhouse

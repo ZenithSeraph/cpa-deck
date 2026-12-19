@@ -2,8 +2,9 @@
 
 from types import SimpleNamespace
 import time
+from . import __version__
 from .config import Pool
-from .http import router, public_page, admin_read, one
+from .http import router, public_page, admin_read, answer, one
 from .ledger import known
 from .metrics import management_usage, publication, quotas
 from .state import Problem, version
@@ -148,6 +149,60 @@ class Examples:
                 return fixtures(p, i, int(time.time()))[1]
         raise Problem("missing", 404)
 
+    def maintenance(self):
+        """Examples only. Never call a host adapter, release channel or updater socket."""
+        now = int(time.time())
+        from .managed.settings import DEFAULT_MAINTENANCE_TIMES
+        from .update_setup import DEFAULT_TIME
+
+        times = {**DEFAULT_MAINTENANCE_TIMES, "deck": DEFAULT_TIME + ":00"}
+        pools = [p.id for p in self.pools]
+        items = []
+        tomorrow = now // 86400 * 86400
+        next_at = {}
+        for index, (name, number) in enumerate(
+            (("deck", __version__), ("cpa", "8.0.0"), ("keeper", "2.0.0"), ("billing", "1.0.0"))
+        ):
+            clock = times[name]
+            hours, mins, _ = map(int, clock.split(":"))
+            when = tomorrow + hours * 3600 + mins * 60
+            next_at[name] = when if when > now else when + 86400
+            last = next_at[name] - 86400
+            row = dict(
+                component=name,
+                current=number,
+                scope="all",
+                actions=["check"],
+                healthy=True,
+                daily=dict(at=clock, timezone="Etc/UTC", status="unchanged", updated=last),
+            )
+            if name == "deck":
+                row.update(checked=last)
+                row["actions"] += ["schedule", "enable_daily", "disable_daily"]
+                row["daily"]["checkOnly"] = True
+            else:
+                row.update(automatic=True, snapshots=True, backupAt=last, pointVersion="")
+                row["actions"].append("backup")
+                row["daily"].update(updates=name != "billing", backups=True, status="backed_up")
+                if name == "billing":
+                    row.update(candidate="1.1.0")
+                    row["actions"].append("upgrade")
+                if name != "cpa":
+                    row.update(
+                        members=[
+                            dict(scope=s, current=number, healthy=True, backupAt=last)
+                            for s in pools
+                        ]
+                    )
+            items.append(row)
+        schedule = dict(
+            timezone="Etc/UTC",
+            times=times,
+            nextAt=next_at,
+            suggested={k: v[:5] for k, v in times.items()},
+        )
+        return dict(demo=True, pools=pools, items=items, schedule=schedule)
+
     def authorized(self, actor):
         return True, self.pools
 
@@ -173,7 +228,7 @@ class Examples:
                 canManagePools=True,
                 accessMode="https",
                 pools=pools,
-                capabilities={"standalone": True, "demo": True},
+                capabilities={"standalone": True, "demo": True, "version": __version__},
             )
         if route == "admins":
             return dict(
@@ -244,6 +299,8 @@ def demo(port):
             or (not path.startswith("/ops") and path != "/")
         ):
             return public_page(path, examples)
+        if path == "/ops-api/maintenance":
+            return answer(examples.maintenance())
         return admin_read(path, examples, "example", dict(req.query_params))
 
     return router(handle)

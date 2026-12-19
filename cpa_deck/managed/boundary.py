@@ -196,6 +196,13 @@ class RequestBoundary:
         if suffix == "pools" and not features.lifecycle:
             return self._deny_request(404)
         if self.command != "GET":
+            # The independently bound Deck updater can be enabled without host maintenance.
+            # Its exact route still checks Origin, global role and the signed update request.
+            if self.command == "POST" and self.path == "/ops-api/maintenance":
+                from .. import updates
+
+                if updates.bound():
+                    return True
             attr = WRITES.get(suffix)
             if self.command != "POST" or not attr or not getattr(features, attr):
                 return self._deny_request()

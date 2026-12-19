@@ -63,6 +63,11 @@ class Messages(ast.NodeVisitor):
 
 def phrases(area, entry):
     source = asset_bytes(area, entry).decode("utf8")
+    if entry == "admins.js":
+        extra = json.JSONDecoder().raw_decode(source.split("deckLocale.withLabels(", 1)[1])[0]
+        base = phrases(area, "app.js")
+        assert not base.keys() & extra.keys()
+        return {**base, **extra}
     return json.JSONDecoder().raw_decode(source.split("const phrases = ", 1)[1])[0]
 
 
@@ -85,8 +90,9 @@ class LanguageTests(TestCase):
             (
                 "internal",
                 "app.js",
-                ["index.html", "app.js", "members.js", "workspace.js", "admins.js"],
+                ["index.html", "app.js", "members.js", "workspace.js"],
             ),
+            ("internal", "admins.js", ["admins.js"]),
             ("internal", "pool-select.js", ["pool-select.html", "pool-select.js"]),
             ("public", "app.js", ["index.html", "app.js"]),
         ):
