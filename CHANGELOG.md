@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.6.3
+
+- 托管站点可通过[本机所有者命令](docs/SCHEDULES.md)预览和确认分时计划、维护时段和 Billing 参考价授权。原定时器可继续用，调整时间不会启动任务或开启 Deck 自更。
+- 忙锁只在任务认领前等待。结束等待后重新核对执行日期、权限和剩余时段。未取得锁的任务保留跳过原因，不覆盖原执行记录或已验证的目录。
+- 仅手动更新时，Deck 的预设时间不再显示为一次跳过。参考价分别显示首次等待、调度结果和最近一次有效目录。现有自定义价和历史账本保持原样。
+- [Managed scheduling](docs/SCHEDULES_EN.md) supports a reviewed local handover, limited lock waits before work starts, and separate results for missed runs and verified prices. Upgrading preserves existing schedules and update permissions.
+
 ## 0.6.2
 
 - 既有 CPA 可选连接 Billing 和 Keeper，也可只接 CPA。单独授权后可在号池概览走 CPA 原生 Codex 登录。引导串起添加账号、发 Key、设限额和核对用量。

@@ -5,6 +5,7 @@ from datetime import date, datetime
 from hashlib import sha256
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -231,10 +232,26 @@ def backup_overdue(rule, row):
     return bool(since and time.time() - since > 27 * 3600)
 
 
+def last_skip(cfg, component):
+    path = m.journal(cfg).parent / f"{component}-skip.json"
+    if not os.path.lexists(path):
+        return {}
+    trusted(path, private=True)
+    record = json.loads(path.read_bytes(), object_pairs_hook=m.unique)
+    ensure(
+        type(record) is dict
+        and type(record.get("updated")) is int
+        and record.get("reason") in ("busy", "changed"),
+        "review",
+    )
+    return record
+
+
 def view(cfg, pools):
     policies = rules(cfg)
     zone, times = schedules.managed_clock(cfg)
     period = window.policy(cfg)
+    skips = {name: last_skip(cfg, name) for name in COMPONENTS}
     try:
         rows = {key: item[0] for key, item in m.targets(cfg, pools).items()}
     except Exception:
@@ -278,11 +295,22 @@ def view(cfg, pools):
             outcome=outcomes(rule),
             reason=rule.get("reason", ""),
         )
+        # A missed timer never owns the daily claim. Do not hide a real result
+        # if a duplicate dispatch found the lock held later the same day.
+        skip = skips[key[0]]
+        if (
+            active(rule)
+            and skip
+            and rule.get("status") != "running"
+            and skip["updated"] > max(rule.get("changed", 0), rule.get("updated", 0))
+            and not schedules.claimed_today(rule, site_day(skip["updated"], zone), zone)
+        ):
+            row["daily"].update(skip, status="skipped", backupSucceeded=False, outcome={})
     return list(rows.values())
 
 
 @contextmanager
-def exclusive(cfg):
+def exclusive(cfg, *, reconcile=True):
     from . import lifecycle as life
 
     try:
@@ -295,7 +323,10 @@ def exclusive(cfg):
             if life.JOB.exists():
                 other = json.loads(life.JOB.read_bytes())
                 ensure(not m.busy(other) or time.time() - life.JOB.stat().st_mtime > 900, "busy")
-            m.review_interruption(cfg, previous)
+            if reconcile:
+                m.review_interruption(cfg, previous)
+            else:
+                ensure(not m.needs_review(previous), "review")
             yield
     except life.Conflict:
         raise Rejected("busy") from None
@@ -594,37 +625,77 @@ def process_component(cfg, component, due, day):
     return not any(r != "window" for r in reasons.values())
 
 
+@contextmanager
+def acquire(lock, scheduled, *, extended=False):
+    """Retry only entry into the lock. Never retry anything inside the lease."""
+    delays = (0, 5, 15, 30) if scheduled else (0,)
+    if scheduled and extended:
+        delays += (50,) * 5
+    deadline = time.monotonic() + sum(delays)
+    with ExitStack() as stack:
+        for index, delay in enumerate(delays):
+            if delay:
+                remaining = deadline - time.monotonic()
+                ensure(remaining > 0, "busy")
+                time.sleep(min(delay, remaining))
+            try:
+                stack.enter_context(lock())
+                break
+            except Rejected as exc:
+                if str(exc) != "busy" or index == len(delays) - 1:
+                    raise
+        yield
+
+
+def site_day(now, zone):
+    return (datetime.fromtimestamp(now, ZoneInfo(zone)).date() - date(1970, 1, 1)).days
+
+
+@contextmanager
+def dispatch(cfg, component):
+    """An old dispatch cannot cross local midnight or adopt a changed clock."""
+
+    def plan():
+        zone, clocks = schedules.managed_clock(cfg)
+        return (site_day(time.time(), zone), zone, clocks, window.policy(cfg))
+
+    before = plan()
+    extended = bool(before[-1]) and component != "prices"
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(acquire(lambda: exclusive(cfg), True, extended=extended))
+            ensure(plan() == before, "changed")
+        except Rejected as exc:
+            if component != "prices" and str(exc) in ("busy", "changed"):
+                # Separate from the ledger, which may still belong to another process.
+                for name in COMPONENTS if component is None else [component]:
+                    schedules.atomic(
+                        m.journal(cfg).parent / f"{name}-skip.json",
+                        encode(dict(reason=str(exc), updated=int(time.time()))),
+                    )
+            raise
+        yield before[0]
+
+
 def run(cfg, component=None):
     """Synchronous oneshot. Only retry an unclaimed lock, never an adapter action."""
     ensure(cfg.features.maintenance and cfg.features.scheduled_updates)
     ensure(component is None or component in COMPONENTS, "invalid")
-    for delay in (0, 5, 15, 30):
-        if delay:
-            time.sleep(delay)
-        try:
-            with exclusive(cfg):
-                timezone, _ = schedules.managed_clock(cfg)
-                zone = ZoneInfo(timezone)
-                day = (datetime.fromtimestamp(time.time(), zone).date() - date(1970, 1, 1)).days
-                outcomes = []
-                pending = {}
-                for key, rule in sorted(rules(cfg).items()):
-                    if (component and key[0] != component) or not active(rule):
-                        continue
-                    if rule.get("status") == "running":
-                        rule.update(
-                            status="interrupted", reason="review", updates=None, backups=None
-                        )
-                        save(cfg, key, rule)
-                        outcomes.append(False)
-                    elif schedules.claimed_today(rule, day, timezone):
-                        outcomes.append(rule.get("status") not in ("failed", "interrupted"))
-                    else:
-                        pending.setdefault(key[0], {})[key] = rule
-                for name, group in pending.items():
-                    outcomes.append(process_component(cfg, name, group, day))
-                return 0 if all(outcomes) else 1
-        except Rejected as exc:
-            if str(exc) != "busy":
-                raise
-    raise Rejected("busy")
+    with dispatch(cfg, component) as day:
+        timezone, _ = schedules.managed_clock(cfg)
+        outcomes = []
+        pending = {}
+        for key, rule in sorted(rules(cfg).items()):
+            if (component and key[0] != component) or not active(rule):
+                continue
+            if rule.get("status") == "running":
+                rule.update(status="interrupted", reason="review", updates=None, backups=None)
+                save(cfg, key, rule)
+                outcomes.append(False)
+            elif schedules.claimed_today(rule, day, timezone):
+                outcomes.append(rule.get("status") not in ("failed", "interrupted"))
+            else:
+                pending.setdefault(key[0], {})[key] = rule
+        for name, group in pending.items():
+            outcomes.append(process_component(cfg, name, group, day))
+        return 0 if all(outcomes) else 1

@@ -256,15 +256,19 @@ def busy(job):
     return job and job["status"] in ("queued", "running")
 
 
-def review_interruption(cfg, job):
-    """Caller holds submit and maintenance locks. Reconcile once before the next write."""
-    if (
+def needs_review(job):
+    return (
         job
         and job["status"] == "interrupted"
         and not job.get("reviewed")
         and job.get("action") == "upgrade"
         and (job.get("completed") or job.get("switching"))
-    ):
+    )
+
+
+def review_interruption(cfg, job):
+    """Caller holds submit and maintenance locks. Reconcile once before the next write."""
+    if needs_review(job):
         from .daily import suspend
 
         job["updatesPaused"] = suspend(cfg, job, source="batch_interrupted")

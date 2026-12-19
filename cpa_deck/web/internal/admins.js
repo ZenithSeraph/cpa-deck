@@ -474,6 +474,7 @@ const reasons = {
   restored:deckT("更新未通过验证，已恢复上一版。"),
   schedule_unavailable:deckT("无法读取定时器，请核对本机服务。"),
   timer_mismatch:deckT("定时器与更新设置不一致，请重新选择更新方式。"),
+  clock_window:deckT("开启 Deck 自动任务前，请在维护时段内为它留足时间。"),
   clock_conflict:deckT("开启 Deck 自动任务前，请先给它选择一个与其他组件错开的时间。"),
   disabled:deckT("Deck 自身更新已关闭。"),
   unbound:deckT("尚未连接本机更新服务。"),
@@ -575,26 +576,31 @@ function showPolicy(item) {
   if (box.childElementCount) box.prepend(label(deckT("自动任务"),'strong'));
   return box;
 }
+function scheduledReason(reason, status) {
+  return reason==='busy' && status==='skipped' ? deckT("其他维护任务占用，本次已跳过。") : reasons[reason];
+}
 function renderPriceRow(item,main,more,name,detail,controls) {
   const pools=item.pools || [], stamp=item.last?.updated || Math.max(0,...pools.map(p=>p.checkedAt||0));
   const problem=item.reason || item.last?.reason;
   const failed=pools.filter(p=>p.checkedAt && !p.ok);
   const stale=pools.some(p=>p.stale);
   const success=pools.length && pools.every(p=>p.ok);
+  const skipped=item.last?.status==='skipped';
   const text=item.last?.status==='running' ? phases.running :
     failed.length ? deckT("未通过 {0} 个池",failed.length) : stale ? deckT("目录已过期") :
-    problem ? deckT("待核对") : success ? deckT("已校验") : deckT("暂无记录");
+    skipped && !item.reason ? phases.skipped : problem ? deckT("待核对") : success ? deckT("已校验") :
+    item.automatic ? deckT("等待首次刷新") : deckT("暂无记录");
   const bad=failed.length || stale || (problem && !['busy','window'].includes(problem));
   name.append(label(text,'span',bad ? 'maintenance-issue' : 'maintenance-version'));
   const plan = label('', 'div','maintenance-plan');
   plan.append(label(item.automatic ? deckT("每日刷新") : item.bound ? deckT("仅手动") : deckT("由服务器管理"),'span'));
   if (item.automatic) plan.append(label(scheduleTime(item),'span','maintenance-clock'));
-  if (stamp) detail.append(label(deckT("最近检查"),'span'),label(fmtShortTs(stamp),'span'));
+  if (stamp) detail.append(label(skipped ? deckT("最近调度") : deckT("最近检查"),'span'),label(fmtShortTs(stamp),'span'));
   if (item.actions.includes('refresh')) controls.prepend(taskButton(item,'refresh'));
   main.append(name,plan,detail,controls);
   const details=label('','div','maintenance-info');
   const next=item.automatic && nextTime({timezone:item.timezone,nextAt:{prices:item.nextAt}},'prices');
-  const status=[phases[item.last?.status],reasons[problem],next&&deckT("下次执行 {0}",next+' '+displayZone(item.timezone))].filter(Boolean);
+  const status=[phases[item.last?.status],scheduledReason(problem,item.last?.status),next&&deckT("下次执行 {0}",next+' '+displayZone(item.timezone))].filter(Boolean);
   if (item.external) status.push(deckT("外部调度，不受 Deck 维护时段约束。"));
   if (item.last?.completed!=null && item.last.completed<pools.length) status.push(deckT("已回读 {0}/{1} 个池",item.last.completed,pools.length));
   if (status.length) details.append(label(status.join(' · '),'p'));
@@ -669,16 +675,19 @@ function maintenanceRow(item,opened,clock) {
   row.append(main);
   const failed = ['failed','interrupted'].includes(daily?.status);
   const state = failed && daily.backupSucceeded ? deckT("升级检查失败，独立备份已完成") : phases[daily?.status];
-  const warnings = [daily?.backupStale && deckT("每日备份已逾期"), failed && state, !(failed && daily.backupSucceeded) && reasons[daily?.reason], reasons[item.reason], !item.healthy && !item.reason && deckT("异常")];
+  const setupHint = id==='deck' && ['clock_conflict','clock_window'].includes(item.reason);
+  const dailyReason = scheduledReason(daily?.reason,daily?.status);
+  const warnings = [daily?.backupStale && deckT("每日备份已逾期"), failed && state, !(failed && daily.backupSucceeded) && dailyReason, !setupHint && reasons[item.reason], !item.healthy && !item.reason && deckT("异常")];
   const issue = [...new Set(warnings.filter(Boolean))].join(' · ');
   if (issue && item.reason !== 'disabled') {
-    const muted = ['unbound','versions','incomplete','schedule_unavailable','clock_conflict','window'].includes(item.reason);
+    const muted = ['unbound','versions','incomplete','schedule_unavailable','window'].includes(item.reason) || (daily?.status==='skipped' && !daily.backupStale && item.healthy && !item.reason);
     row.append(label(issue,'p',muted ? 'maintenance-note' : 'maintenance-issue'));
   }
   const details = label('', 'div','maintenance-info');
   const facts = [];
   const blockedRollback = deckT("旧版与当前数据不兼容，不能直接回退。");
   if (id === 'deck') {
+    if (setupHint) facts.push(reasons[item.reason]);
     if (item.checked) facts.push(deckT("上次检查") + ' ' + fmtTs(item.checked));
     facts.push(item.reason === 'unbound' ? deckT("请在服务器上启用 Deck 更新服务，才能在这里检查和安装新版。") + ' ' + deckT("参阅发行包中的更新服务指南。") + ' ' + (deckLocale.tag.startsWith('en') ? 'docs/UPDATES_EN.md' : 'docs/UPDATES.md')
       : deckT("只更新 Deck 程序和界面。安装时管理页会短暂断开，账号和账本保留。"));
@@ -690,7 +699,7 @@ function maintenanceRow(item,opened,clock) {
     else if (!item.reason && !item.members?.length) facts.push(item.rollbackReason ? blockedRollback : deckT("暂无回退点"));
   }
   if (facts.length) details.append(label(facts.filter(Boolean).join(' · '),'p'));
-  if (daily?.status) details.append(label([deckT("最近定时任务"), state, reasons[daily.reason], fmtShortTs(daily.updated)].filter(Boolean).join(' · '),'p'));
+  if (daily?.status) details.append(label([deckT("最近定时任务"), state, dailyReason, fmtShortTs(daily.updated)].filter(Boolean).join(' · '),'p'));
   const steps = scheduledSteps(daily?.outcome);
   if (steps) details.append(label(steps,'p'));
   const next = nextTime(clock,id);
@@ -700,7 +709,7 @@ function maintenanceRow(item,opened,clock) {
   if (item.members?.length) {
     const members = label('','ul','maintenance-members');
     for (const pool of item.members) {
-      const status = reasons[pool.dailyReason] || reasons[pool.reason] || (!pool.healthy && deckT("异常"));
+      const status = scheduledReason(pool.dailyReason,daily?.status) || reasons[pool.reason] || (!pool.healthy && deckT("异常"));
       const member = label('','li');
       const backup = pool.backupAt ? deckT("最近备份") + ' ' + fmtShortTs(pool.backupAt) : deckT("暂无备份记录");
       member.append(label(poolName(pool.scope),'strong'),label(versionLabel(pool.current)),

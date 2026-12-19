@@ -79,9 +79,13 @@ def validate(phase, payload):
         seen.add((component, scope))
 
 
-def manage(cfg, phase, payload):
+def require_local(cfg):
     ensure(os.name == "posix" and os.geteuid() == 0 and os.getuid() == 0, "forbidden")
     ensure(cfg.features.maintenance and cfg.features.scheduled_updates, "unavailable")
+
+
+def manage(cfg, phase, payload):
+    require_local(cfg)
     validate(phase, payload)
     from . import lifecycle as life, portal_admin_roster as roster, pool_registry
 
@@ -184,11 +188,17 @@ def manage(cfg, phase, payload):
             return dict(ok=True, schema=1, changed=len(pending))
 
 
-def command(cfg, phase):
+def command(cfg, phase, binding=None):
     try:
         raw = sys.stdin.buffer.read(65537)
         ensure(0 < len(raw) <= 65536, "invalid")
-        result = manage(cfg, phase, json.loads(raw, object_pairs_hook=m.unique))
+        payload = json.loads(raw, object_pairs_hook=m.unique)
+        if binding is None:
+            result = manage(cfg, phase, payload)
+        else:
+            from . import owner_schedule
+
+            result = owner_schedule.manage(cfg, phase, payload, binding)
     except Exception as exc:
         reason = (
             str(exc)

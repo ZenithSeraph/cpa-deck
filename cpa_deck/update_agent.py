@@ -1,7 +1,7 @@
 """Root-owned, socket-activated updater. Runs outside the service being replaced."""
 
 import argparse
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from hashlib import sha256
 import hmac
@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from . import __version__, release_feed as feed, schedules, update_install as install, updates
 from . import maintenance_window as window
 from .managed import daily, maintenance as m, settings
+from .managed.daily import acquire
 from .managed.maintenance import Rejected, encode, ensure
 from .managed.settings import trusted
 
@@ -127,22 +128,6 @@ def exclusive(folder):
             fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Rejected("busy") from None
-        yield
-
-
-@contextmanager
-def acquire(lock, scheduled):
-    """Only retry lock acquisition. Never replay a check, grant, or activation."""
-    with ExitStack() as stack:
-        for delay in (0, 5, 15, 30) if scheduled else (0,):
-            if delay:
-                time.sleep(delay)
-            try:
-                stack.enter_context(lock())
-                break
-            except Rejected as exc:
-                if not scheduled or delay == 30 or str(exc) != "busy":
-                    raise
         yield
 
 
@@ -293,7 +278,7 @@ class Agent:
                 clock["times"]["deck"],
                 clock.get("reserve", {}).get("deck", 1),
             ):
-                problem = problem or "window"
+                problem = problem or ("window" if clock["deckActive"] else "clock_window")
             else:
                 enabled.extend(
                     a
@@ -590,7 +575,7 @@ class Agent:
             return self.execute(state, actor, mode, scheduled=True)
 
 
-def load(path):
+def read_binding(path):
     binding = read(path)
     ensure(
         binding["profile"] in ("managed", "standalone") and re.fullmatch(HEX, binding["key"]),
@@ -599,6 +584,12 @@ def load(path):
     trusted(binding["state"], private=True, directory=True)
     config = binding["config"]
     trusted(config)
+    return binding
+
+
+def load(path):
+    binding = read_binding(path)
+    config = binding["config"]
     if binding["profile"] == "managed":
         cfg = settings.load(config)
         settings.activate(cfg)

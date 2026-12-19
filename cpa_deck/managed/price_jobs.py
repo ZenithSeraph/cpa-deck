@@ -1,6 +1,6 @@
 """Independent native Billing reference task. No component upgrade or service restart."""
 
-from datetime import date, datetime
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -9,7 +9,6 @@ import secrets
 import signal
 import sys
 import time
-from zoneinfo import ZoneInfo
 
 from .. import schedules, maintenance_window as window
 from . import daily, maintenance as m
@@ -110,6 +109,19 @@ def binding(cfg, rows):
     return sha256(encode([cfg.site.price_unit, cfg.site.price_source, rows])).hexdigest()
 
 
+def verify_grant(cfg, rows, grant, actor):
+    ensure(
+        grant.get("actor") == actor and grant.get("mapping") == binding(cfg, rows),
+        "changed",
+    )
+    if grant.get("source") == "local-root":
+        from .owner_policy import verify_owner
+
+        verify_owner(cfg, actor)
+    else:
+        ensure(set(grant) == {"actor", "mapping"} and m.allowed(actor), "forbidden")
+
+
 def stamp(value):
     try:
         t = int(datetime.fromisoformat(value).timestamp())
@@ -188,12 +200,13 @@ def results(cfg):
     return state.get("pools", {})
 
 
-def public_pool(slug, row):
+def public_pool(slug, row, *, since=None):
     valid = row.get("ok") is True
     total = row.get("advertised")
     pending = len(row.get("pending") or [])
     stamp = row.get("refreshedAt")
-    stale = bool(stamp and time.time() - stamp > STALE)
+    start = stamp or since
+    stale = bool(start and time.time() - start > STALE)
     return dict(
         scope=slug,
         ok=valid,
@@ -231,9 +244,12 @@ def view(cfg, pools, legacy=None):
         stamp, tz, nxt, running = schedules.calendars([timer])[timer]
         ensure(running and stamp == clock and tz == schedules.canonical_zone(zone), "changed")
         result.update(bound=True, at=clock, timezone=zone, nextAt=nxt)
-        if grant and (grant["mapping"] != identity or not m.allowed(grant["actor"])):
-            problem = "changed"
-            active = False
+        if grant:
+            try:
+                verify_grant(cfg, rows, grant, grant["actor"])
+            except Exception:
+                problem = "changed"
+                active = False
         if pools:
             actions.append("refresh")
             if not grant:
@@ -245,14 +261,24 @@ def view(cfg, pools, legacy=None):
     if latest.get("status") == "running" and time.time() - latest["updated"] > 270:
         latest = dict(latest, status="interrupted", reason="review")
     missed = read(state_file(cfg, "prices-skip.json"))
-    if missed.get("updated", 0) > latest.get("updated", 0):
+    if missed.get("updated", 0) > latest.get("updated", 0) and not (
+        missed.get("reason") == "busy"
+        and schedules.claimed_today(state, daily.site_day(missed["updated"], zone), zone)
+    ):
         latest = missed
     result.update(
         automatic=active,
         reason=problem,
         actions=actions,
         last=latest,
-        pools=[public_pool(k, state.get("pools", {}).get(k, {})) for k in pools],
+        pools=[
+            public_pool(
+                k,
+                state.get("pools", {}).get(k, {}),
+                since=state.get("enabledAt") if grant else None,
+            )
+            for k in pools
+        ],
         expected=sha256(
             encode([identity, state, clock, zone, window.policy(cfg), actions])
         ).hexdigest(),
@@ -281,24 +307,26 @@ def execute(cfg, job):
     if action == "refresh":
         refresh(cfg, state, rows, job)
         return
-    ensure(action in ("disable_prices", "enable_prices"), "invalid")
-    state.update(
-        grant=(
-            dict(actor=job["actor"], mapping=binding(cfg, rows))
-            if action == "enable_prices"
-            else None
-        ),
-        change=job["id"],
+    set_policy(cfg, state, rows, job)
+
+
+def set_policy(cfg, state, rows, job):
+    """The caller has confirmed the scope and holds the maintenance locks."""
+    ensure(job["action"] in ("disable_prices", "enable_prices"), "invalid")
+    grant = None
+    if job["action"] == "enable_prices":
+        grant = dict(actor=job["actor"], mapping=binding(cfg, rows))
+        if job.get("source") == "local-root":
+            grant["source"] = "local-root"
+        verify_grant(cfg, rows, grant, job["actor"])
+    persist(
+        cfg,
+        dict(state, grant=grant, change=job["id"], enabledAt=int(time.time()) if grant else None),
     )
-    persist(cfg, state)
 
 
 def receipt(job, status, reason=""):
     return dict(id=job["id"], updated=int(time.time()), status=status, reason=reason)
-
-
-def day(now, zone):
-    return (datetime.fromtimestamp(now, ZoneInfo(zone)).date() - date(1970, 1, 1)).days
 
 
 class Expired(BaseException):
@@ -329,13 +357,12 @@ def refresh(cfg, state, rows, job):
     scheduled = job.get("scheduled")
 
     def authorize():
-        ensure(m.allowed(job["actor"]), "forbidden")
         ensure(rows and rows == targets(), "changed")
         if scheduled:
-            ensure(
-                state["grant"] == dict(actor=job["actor"], mapping=binding(cfg, rows)), "changed"
-            )
+            verify_grant(cfg, rows, state["grant"], job["actor"])
             window.guard(cfg, "prices")
+        else:
+            ensure(m.allowed(job["actor"]), "forbidden")
 
     completed = []
 
@@ -350,7 +377,7 @@ def refresh(cfg, state, rows, job):
 
     now = int(time.time())
     zone, _ = schedules.managed_clock(cfg)
-    state.update(day=day(now, zone), claimedAt=now, last=receipt(job, "running"))
+    state.update(day=daily.site_day(now, zone), claimedAt=now, last=receipt(job, "running"))
     persist(cfg, state)
     try:
         authorize()
@@ -400,13 +427,13 @@ def scheduled(cfg):
         proof="",
     )
     try:
-        with daily.exclusive(cfg):
+        with daily.dispatch(cfg, "prices") as today:
             state = read(state_file(cfg))
             grant = state.get("grant")
             if not grant:
                 return 0
             zone, times = schedules.managed_clock(cfg)
-            if schedules.claimed_today(state, day(time.time(), zone), zone):
+            if schedules.claimed_today(state, today, zone):
                 return 0
             life.idle()
             verify_service(cfg)
@@ -417,6 +444,7 @@ def scheduled(cfg):
                 "changed",
             )
             job["actor"] = grant["actor"]
+            job["source"] = grant.get("source", "access")
             m.record(cfg, job, "running")
             try:
                 refresh(cfg, state, targets(), job)

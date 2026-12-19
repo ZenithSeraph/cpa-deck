@@ -595,7 +595,11 @@ def activate_portal(src, cfg, registry, approve, owner, schedule):
             "grant changed",
         )
         price_jobs.persist(
-            cfg, dict(grant=dict(actor=actor, mapping=price_jobs.binding(cfg, rows)))
+            cfg,
+            dict(
+                grant=dict(actor=actor, mapping=price_jobs.binding(cfg, rows)),
+                enabledAt=int(time.time()),
+            ),
         )
     start_portal(cfg, approve)
 

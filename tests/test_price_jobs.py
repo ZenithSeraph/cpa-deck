@@ -209,11 +209,88 @@ class PriceJobs(unittest.TestCase):
         self.assertEqual(jobs.scheduled(self.cfg), 0)
         self.worker.assert_called_once()
 
+    def test_wait_checks_new_clock_and_revocation_before_refresh(self):
+        self.act("enable_prices")
+        for event in ("edit", "revoke"):
+            self.idle.side_effect = [m.Rejected("busy"), nullcontext()]
+
+            def change(_):
+                if event == "edit":
+                    self.cfg.site.price_time = "03:05:00"
+                else:
+                    jobs.persist(self.cfg, dict(jobs.read(self.state), grant=None))
+
+            with patch.object(jobs.time, "sleep", side_effect=change):
+                self.assertEqual(jobs.scheduled(self.cfg), 1 if event == "edit" else 0)
+            self.cfg.site.price_time = "02:35:00"
+            self.worker.assert_not_called()
+            self.assertNotIn("claimedAt", jobs.read(self.state))
+
+    def test_price_wait_finds_existing_claim_and_never_retries_remote_call(self):
+        self.act("enable_prices")
+        self.worker.side_effect = m.Rejected("busy")
+        self.idle.side_effect = [m.Rejected("busy"), nullcontext(), nullcontext()]
+        with patch.object(jobs.time, "sleep") as pause:
+            self.assertEqual(jobs.scheduled(self.cfg), 1)
+            self.assertEqual(jobs.scheduled(self.cfg), 0)
+            pause.assert_called_once_with(5)
+        self.worker.assert_called_once()
+        self.assertEqual(self.view()["last"]["status"], "failed")
+
+    def test_busy_keeps_previous_catalog_and_shows_the_missed_run_until_success(self):
+        self.act("enable_prices")
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        last = self.view()["pools"][0]["refreshedAt"]
+        state = self.state.read_bytes()
+        self.idle.side_effect = m.Rejected("busy")
+        self.now.return_value += 86400
+        self.enterContext(
+            patch.object(jobs.time, "monotonic", side_effect=lambda: self.now.return_value)
+        )
+
+        def delay(dt):
+            self.now.return_value += dt
+
+        with patch.object(jobs.time, "sleep", side_effect=delay):
+            self.assertEqual(jobs.scheduled(self.cfg), 75)
+            self.assertEqual(self.now.return_value - last, 86450)
+            self.assertEqual(self.state.read_bytes(), state)
+            item = self.view()
+            self.assertEqual(item["last"]["status"], "skipped")
+            self.assertEqual(item["pools"][0]["refreshedAt"], last)
+            self.assertFalse(item["pools"][0]["stale"])
+            self.now.return_value += 86400
+            self.assertEqual(jobs.scheduled(self.cfg), 75)
+            self.assertTrue(self.view()["pools"][0]["stale"])
+            self.worker.assert_called_once()
+        self.idle.side_effect = None
+        self.now.return_value += 60
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.assertEqual(self.view()["last"]["status"], "succeeded")
+        self.assertFalse(self.view()["pools"][0]["stale"])
+
+    def test_missed_first_catalog_does_not_remain_fresh_forever(self):
+        self.act("enable_prices")
+        self.assertFalse(self.view()["pools"][0]["stale"])
+        self.now.return_value += jobs.STALE + 1
+        item = self.view()
+        self.assertTrue(item["pools"][0]["stale"])
+        self.assertIsNone(item["pools"][0]["refreshedAt"])
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.now.return_value += 60
+        self.idle.side_effect = m.Rejected("busy")
+        with patch.object(jobs.time, "sleep"):
+            self.assertEqual(jobs.scheduled(self.cfg), 75)
+        self.assertEqual(self.view()["last"]["status"], "succeeded")
+
     def test_no_active_price_lock_reentry_when_busy(self):
         self.act("enable_prices")
         original = self.state.read_bytes()
         self.idle.side_effect = m.Rejected("busy")
-        self.assertEqual(jobs.scheduled(self.cfg), 75)
+        with patch.object(jobs.time, "sleep") as sleep:
+            self.assertEqual(jobs.scheduled(self.cfg), 75)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertAlmostEqual(sum(c.args[0] for c in sleep.call_args_list), 50, places=1)
         self.assertEqual(self.state.read_bytes(), original)
         self.worker.assert_not_called()
         self.assertEqual(self.view()["last"]["reason"], "busy")

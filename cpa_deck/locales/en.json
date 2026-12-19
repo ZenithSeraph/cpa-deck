@@ -1230,6 +1230,10 @@
     "Billing 名单核对恢复": "Billing membership check recovered"
   },
   "admins": {
+    "开启 Deck 自动任务前，请在维护时段内为它留足时间。": "Allow enough time in the maintenance window before enabling scheduled Deck tasks.",
+    "其他维护任务占用，本次已跳过。": "Skipped because another maintenance task held the lock.",
+    "等待首次刷新": "Awaiting first refresh",
+    "最近调度": "Last scheduled run",
     "离线演示仅供预览，不会执行操作。": "This offline preview does not run any tasks.",
     "结束预览": "Close preview",
     "参阅发行包中的更新服务指南。": "See the update service guide in the release.",

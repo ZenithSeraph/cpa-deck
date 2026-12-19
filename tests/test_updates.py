@@ -101,6 +101,16 @@ class AgentTests(unittest.TestCase):
     def perform(self, action, **kwargs):
         return self.apply(self.preview(action, **kwargs))
 
+    def test_manual_deck_outside_window_is_not_a_failed_run(self):
+        self.clock.update(window="01:00-04:00", reserve={"deck": 15})
+        row = self.view()["item"]
+        self.assertEqual(row["reason"], "clock_window")
+        self.assertTrue(row["healthy"])
+        self.assertFalse(row["daily"]["updates"] or row["daily"]["checkOnly"])
+        self.assertEqual(row["daily"]["status"], "")
+        self.assertEqual(row["actions"], ["check", "schedule"])
+        self.toggle.assert_not_called()
+
     def test_unstarted_deck_conflict_only_blocks_daily_activation(self):
         self.clock["times"]["billing"] = self.clock["times"]["deck"]
         row = self.view()["item"]

@@ -51,6 +51,32 @@ price_source = "https://models.dev/catalog.json"
 
 覆盖率分母是该池**当前可用模型数**。暂停上游后目录可能缩小。受保护的缺价项只在明细列出。未知数量显示 `—`。币种、保护或刷新回读异常会提示失败，超过 27 小时的目录标为过期。最近有效时间不代表本次成功。
 
+## 已绑定站点的本机接管
+
+从 0.6.3 起，已绑定分时更新服务的 Linux 主机可用 `maintenance-schedule`。适用于负责该站点的本机 root 和已登记的唯一在任所有者。普通总管理员仍用网页。命令不会创建登录会话，也不允许从命令行更新 Deck、修改时区或改变组件升级授权。
+
+先在维护任务空闲时核对当前版本、配置和绑定。价格服务已存在时，可以保留同名定时器和当前时刻，只将配套服务换成同版生成的 `price-daily` 命令。首次配置 `price_time` 填当前时刻，允许保留秒数。无需将 `prices` 手工加入更新器绑定。核对原任务已经退出，别让旧脚本和新服务同时运行。切换、回退均要同步该服务的解释器与配置路径。原任务今天已运行时，请在当天新旧时刻都过去后再授权。
+
+用权限为 0600 的本地文件保存请求。`ownerMemberId` 从现有管理员名册取值，下面的 ID 和时刻只作示例。`timing` 和 `prices` 至少提供一项。`times` 只写要改的项目，未写入的保留原秒数。`timezone` 要与当前时区一致。省略 `window` 保持原值，空字符串撤销时段。`prices` 只管理独立参考价任务，省略不变，`false` 撤销。需关闭刷价但入口已不可用时，可以仅提交 `prices: false`。
+
+```json
+{"schema":1,"ownerMemberId":"member-00000000000000000000000000000000","timing":{"timezone":"Etc/UTC","times":{"cpa":"02:05","keeper":"02:35","billing":"03:05","prices":"03:35"},"window":"02:00-04:00"},"prices":true}
+```
+
+```sh
+sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-schedule preview "$BINDING" < request.json
+# 核对预览后，把 ticket 加入原请求，另存为 confirmed.json
+sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-schedule apply "$BINDING" < confirmed.json
+```
+
+`BINDING` 指向正在使用的受保护更新器绑定文件。预览只读，核对 `previous`、`proposed`、`pools`、`deckActive` 和 `changed`。如无变更，无须提交。确认票据 120 秒有效，勿发到聊天或日志。成功返回 `ok=true`。变更后核对各项下一次**完整日期**、唯一触发器、授权、业务调用计数和当日认领，确认没有 `clocks.pending` 或遗留保护。操作记录标记为 `local-root`。若状态变化请重新预览，出现 `review` 先按下文核查。
+
+### 忙锁和价格来源
+
+组件任务在维护时段已配置时最多等锁 300 秒，其余组件计划和参考价最多等 50 秒。两把锁共用一次等待预算，每轮释放已取得的锁。只有取得锁后才会认领，跨日或日历变更就停止。本次没拿到锁会留下 `<component>-skip.json`，不会创建备份或覆盖当天已完成的结果。已启动的业务不会自动重试。首次授权后超过 27 小时仍无有效目录也会显示过期。
+
+刷新只更新 Billing 的原生参考目录。请先核对站点来源和实际匹配结果，不能假设参考价一定对应指定供应商。已有自定义价仍会优先使用。需要撤销时先保留原费率，在隔离环境验证缺价保护和替代费率。没有可靠匹配的模型可能被拦截，后续请求的费率也可能改变。Deck 不会替你删除或改写这些价格。
+
 ## 调时中断与恢复
 
 仅设置 `Persistent=false` 不足以防止重载后立即执行已过的日历。改时需要 `systemctl`、支持 JSON 的 `busctl` 和系统 D-Bus。Deck 检查服务空闲，给相关服务添加临时否定条件，核对条件已生效，再改日历。成功或回滚时均核对服务调用标识、实际启动时间和下次日期，最后移除保护。靠近触发时间时请稍后再试。

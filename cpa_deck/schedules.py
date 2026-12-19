@@ -89,7 +89,7 @@ def proposed(times):
     return result
 
 
-def validate(body, current):
+def validate(body, current, *, allow_unchanged=False):
     keys = {"timezone", "times"}
     ensure(
         type(body) is dict
@@ -122,7 +122,8 @@ def validate(body, current):
             if name in active:
                 ensure(window.fits(period, active[name], minutes), "window")
     ensure(
-        times != current["times"]
+        allow_unchanged
+        or times != current["times"]
         or zone != current["timezone"]
         or period != current.get("window", ""),
         "changed",
@@ -300,7 +301,7 @@ def dropin(clock, zone):
     ).encode()
 
 
-def apply(timers, folder, preview, desired):
+def apply(timers, folder, preview, desired, *, confirm=None):
     # The caller owns the scheduling and component locks. Site-selected unit names
     # originate in the root-owned binding and never in a browser request.
     before = actual(timers)
@@ -325,7 +326,7 @@ def apply(timers, folder, preview, desired):
             previous = path.read_bytes()
             ensure(previous == dropin(before["times"][key], before["timezone"]), "changed")
         changes[name] = (path, previous, dropin(desired["times"][key], desired["timezone"]))
-    if not changes:
+    if not changes and confirm is None:
         ensure("window" in desired and desired["window"] != preview.get("window"), "changed")
         atomic(folder / "clocks.json", encode(desired))
         return
@@ -356,7 +357,8 @@ def apply(timers, folder, preview, desired):
         return verified_future(after, active)
 
     def restart(plan):
-        run("systemctl", "daemon-reload")
+        if changes:
+            run("systemctl", "daemon-reload")
         if active:
             run("systemctl", "restart", *active.values())
         return settled(lambda: readback(plan))
@@ -374,6 +376,10 @@ def apply(timers, folder, preview, desired):
                         written.append((path, previous, content))
             restart(desired)
             atomic(next_file, encode(dict(**desired, changed=int(time.time()))))
+            # Commit a local owner's matching policy while the clocks are still
+            # guarded. A failed final check must restore the previous calendars.
+            if confirm is not None:
+                confirm()
         except Exception as exc:
             failure = exc
             begin()

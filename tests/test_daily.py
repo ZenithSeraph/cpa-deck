@@ -76,6 +76,7 @@ class DailyTests(unittest.TestCase):
         )
         for module in (m, d):
             self.enterContext(patch.object(module, "trusted"))
+        self.enterContext(patch.object(d.schedules, "trusted"))
         self.enterContext(patch.object(m, "exchange", side_effect=self.exchange))
         self.roles = self.enterContext(patch.object(m, "allowed", return_value=True))
         self.sleep = self.enterContext(patch.object(d.time, "sleep"))
@@ -599,6 +600,128 @@ class DailyTests(unittest.TestCase):
         self.registry[0]["port"] += 1
         self.t.return_value += 86400
         self.assertEqual(d.run(self.cfg), 1)
+        self.assertEqual(self.actions, [])
+
+    def test_partial_locks_return_before_wait_and_share_one_budget(self):
+        self.with_window()
+        self.enable(self.keeper, "enable_backup")
+        self.t.return_value += 10
+        original = self.life.lock.side_effect
+        start = self.t.return_value
+        attempts = []
+        self.enterContext(
+            patch.object(d.time, "monotonic", side_effect=lambda: self.t.return_value)
+        )
+
+        def busy(stack, path):
+            if path in self.life.LOCKS:
+                if len(attempts) % 2 == 0 or path == "prices":
+                    attempts.append(path)
+                    self.t.return_value += 1
+                    raise Busy
+            original(stack, path)
+
+        def wait(delay):
+            self.assertEqual(self.locks, [])
+            self.t.return_value += delay
+
+        self.life.lock.side_effect = busy
+        self.sleep.side_effect = wait
+        with self.assertRaisesRegex(m.Rejected, "busy"):
+            d.run(self.cfg, "keeper")
+        # One last non-blocking attempt may finish at the boundary.
+        self.assertLessEqual(self.t.return_value - start, 301)
+        self.assertEqual(set(attempts), set(self.life.LOCKS))
+        self.assertFalse(self.locks)
+        self.assertFalse(self.actions)
+        self.assertNotIn("claimedAt", d.rules(self.cfg)[self.keeper])
+
+    def test_wait_deducts_budget_before_first_check(self):
+        self.with_window()
+        self.enable(self.keeper)
+        self.t.return_value = 21000 * 86400 + 3 * 3600 + 39 * 60
+        original = self.life.lock.side_effect
+
+        def lock(stack, path):
+            if self.t.return_value % 3600 < 40 * 60:
+                raise Busy
+            original(stack, path)
+
+        self.life.lock.side_effect = lock
+        self.sleep.side_effect = lambda dt: setattr(
+            self.t, "return_value", self.t.return_value + dt
+        )
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(d.rules(self.cfg)[self.keeper]["reason"], "window")
+
+    def test_window_waits_for_lock_before_claim_then_only_runs_once(self):
+        self.with_window()
+        self.enable(self.keeper, "enable_backup")
+        start = self.t.return_value
+        original = self.life.lock.side_effect
+
+        def delayed(stack, path):
+            if self.t.return_value < start + 300:
+                raise Busy
+            return original(stack, path)
+
+        def tick(delay):
+            self.assertFalse(self.locks)
+            self.assertNotIn("claimedAt", d.rules(self.cfg)[self.keeper])
+            self.t.return_value += delay
+
+        self.life.lock.side_effect = delayed
+        self.sleep.side_effect = tick
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertAlmostEqual(self.t.return_value, start + 300, places=1)
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(self.actions, [(*self.keeper, "backup"), (*self.second, "backup")])
+
+    def test_missed_component_has_no_claim_and_does_not_mask_success(self):
+        self.with_window()
+        self.enable(self.keeper, "enable_backup")
+        original = self.life.lock.side_effect
+        self.life.lock.side_effect = Busy
+        self.t.return_value += 30
+        with self.assertRaisesRegex(m.Rejected, "busy"):
+            d.run(self.cfg, "keeper")
+        self.assertAlmostEqual(sum(c.args[0] for c in self.sleep.call_args_list), 300, places=1)
+        self.assertNotIn("claimedAt", d.rules(self.cfg)[self.keeper])
+        self.life.lock.side_effect = original
+
+        def state():
+            return next(
+                r["daily"] for r in d.view(self.cfg, self.pools) if r["component"] == "keeper"
+            )
+
+        self.assertEqual(state()["reason"], "busy")
+        self.t.return_value += 60
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.life.lock.side_effect = Busy
+        self.t.return_value += 60
+        with self.assertRaisesRegex(m.Rejected, "busy"):
+            d.run(self.cfg, "keeper")
+        self.assertEqual(state()["status"], "backed_up")
+        self.assertTrue(state()["backupSucceeded"])
+
+    def test_reject_wait_across_midnight_and_never_replay_business_busy(self):
+        self.enable(self.cpa)
+        self.t.return_value = 21000 * 86400 - 2
+        self.life.lock.side_effect = [Busy, None, None, None]
+        self.sleep.side_effect = lambda dt: setattr(
+            self.t, "return_value", self.t.return_value + dt
+        )
+        with self.assertRaisesRegex(m.Rejected, "changed"):
+            d.run(self.cfg, "cpa")
+        self.assertNotIn("claimedAt", d.rules(self.cfg)[self.cpa])
+        self.life.lock.side_effect = None
+        self.sleep.reset_mock()
+        with patch.object(d, "process_component", side_effect=m.Rejected("busy")) as call:
+            with self.assertRaisesRegex(m.Rejected, "busy"):
+                d.run(self.cfg, "cpa")
+            call.assert_called_once()
+            self.sleep.assert_not_called()
         self.assertEqual(self.actions, [])
 
     def test_old_queued_job_and_lock_conflict(self):

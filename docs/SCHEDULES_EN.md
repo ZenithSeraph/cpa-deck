@@ -51,6 +51,32 @@ Each pool receives one native refresh followed by readback. Deck does not run in
 
 Coverage counts **currently advertised models**. A paused upstream can shrink the list. Protected missing prices appear only in details. Unknown counts show `—`. Currency, protection or readback errors are failures. Catalogs older than 27 hours are stale. An earlier valid catalog is not proof of success today.
 
+## Local handover on an already bound host
+
+Starting in 0.6.3, `maintenance-schedule` lets root on a managed Linux host act for the single active registered owner with an existing split timer binding. Other global admins use the web interface. The command creates no login session and cannot enable Deck updates, change the timezone or grant component upgrades.
+
+Wait for idle tasks and verify the running release, configuration and binding. To reuse an existing price timer, keep its name and current time and install the matching generated `price-daily` service command. Set `price_time` to the actual original time, including seconds. The agent discovers it without adding `prices` to the binding. Retire the old executor before proceeding. Switch and restore the service interpreter and config with each release. If the old task ran today, authorize the new one only after both times have passed.
+
+Use private files with mode 0600. Replace the example `ownerMemberId` with the ID from the administrator roster. Supply `timing` or `prices` or both. Include just the clocks to change under `times`. Omitted clocks keep their seconds. Keep `timezone` equal to the live timezone. Omit `window` to keep it or use an empty string to clear it. The optional `prices` boolean controls only reference refresh. A request with `prices` set to `false` and no `timing` can withdraw the grant even if the service is unavailable.
+
+```json
+{"schema":1,"ownerMemberId":"member-00000000000000000000000000000000","timing":{"timezone":"Etc/UTC","times":{"cpa":"02:05","keeper":"02:35","billing":"03:05","prices":"03:35"},"window":"02:00-04:00"},"prices":true}
+```
+
+```sh
+sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-schedule preview "$BINDING" < request.json
+# Review the preview. Add its ticket to the original request in confirmed.json.
+sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" maintenance-schedule apply "$BINDING" < confirmed.json
+```
+
+Use the active protected updater binding for `BINDING`. Preview is read-only. Review `previous`, `proposed`, `pools`, `deckActive` and `changed`. Skip confirmation if nothing changes. Tickets last 120 seconds. Keep them out of logs and chat. On `ok=true`, verify the full next dates, unique triggers, grants, invocation counts and daily claims. Check for leftover guards or `clocks.pending`. The audit source is `local-root`. Preview again after any change. Investigate a `review` response before retrying.
+
+### Lock waits and price sources
+
+Scheduled components with a window wait up to 300 seconds. Other component schedules and reference refresh wait up to 50 seconds. Both locks share the budget. Each failed attempt releases any partial locks. A new date or changed schedule stops the dispatch. A missed lock leaves `<component>-skip.json` without a claim, a new backup or any change to today's completed results. Started operations are never retried automatically. A first catalog still missing 27 hours after enrollment is also overdue.
+
+Refresh only updates the native Billing reference catalog. Check the configured source and actual matches. A rate may belong to a different provider than expected. Existing custom prices keep priority. Save them and test removal in isolation before changing anything. An unmatched model may become unavailable and future charges may change. Deck does not delete or rewrite those prices.
+
 ## Interrupted edits
 
 `Persistent=false` alone does not prevent an elapsed calendar from firing on reload. Edits require `systemctl`, JSON-capable `busctl` and the system bus. Deck checks for idle services, adds temporary negative conditions and verifies that they are loaded before changing calendars. Both commit and rollback check invocation IDs, actual process start times and the next date before lifting protection. Retry later if a trigger is imminent.

@@ -31,6 +31,7 @@ def run(args=None):
             "maintenance-worker",
             "maintenance-daily",
             "maintenance-policy",
+            "maintenance-schedule",
             "maintenance-units",
         ],
     )
@@ -75,13 +76,15 @@ def run(args=None):
             with (target / name).open("x", encoding="utf8") as handle:
                 handle.write(text)
         return 0
-    if ns.action == "maintenance-policy":
+    if ns.action in ("maintenance-policy", "maintenance-schedule"):
         from .owner_policy import command
 
+        clocks = ns.action == "maintenance-schedule"
         require(
-            len(ns.args) == 1 and sys.flags.isolated, "use isolated Python and preview or apply"
+            len(ns.args) == (2 if clocks else 1) and sys.flags.isolated,
+            "use isolated Python, preview or apply, and a binding path for schedules",
         )
-        return command(cfg, ns.args[0])
+        return command(cfg, *ns.args)
     if ns.action == "maintenance-daily":
         from .daily import COMPONENTS, run as daily_run
 

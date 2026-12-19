@@ -662,6 +662,7 @@ def inspect_managed_language(browser):
                     )
                     deck["daily"]["checkOnly"] = True
                 if stale_offer:
+                    deck["reason"] = "clock_window"
                     deck["candidate"] = ""
                     deck["actions"] = [a for a in deck["actions"] if a != "upgrade"]
                 times = {entry["component"]: entry["daily"]["at"] for entry in items}
@@ -699,7 +700,9 @@ def inspect_managed_language(browser):
                         timezone=schedule["timezone"],
                         nextAt=1735689600,
                         expected="example",
-                        last=dict(status="succeeded", updated=1735689600),
+                        last=dict(status="skipped", reason="busy", updated=1735776000)
+                        if stale_offer
+                        else dict(status="succeeded", updated=1735689600),
                         pools=[
                             dict(
                                 scope=key,
@@ -1089,6 +1092,16 @@ def inspect_managed_language(browser):
         expect(page.locator("#maintenance-status")).to_contain_text("Check for updates again")
         expect(deck.locator('[data-maintenance="upgrade"]')).to_have_count(0)
         expect(deck.locator('[data-maintenance="check"]')).to_be_enabled()
+        expect(deck.locator(".maintenance-issue")).to_have_count(0)
+        expect(deck.locator(".maintenance-plan")).to_contain_text("Manual")
+        expect(deck.locator(".maintenance-more")).not_to_contain_text("Next run")
+        expect(price.locator(".maintenance-version")).to_have_text("Skipped")
+        expect(price.locator(".maintenance-issue")).to_have_count(0)
+        price.locator(".maintenance-toggle").click()
+        expect(price.locator(".maintenance-more")).to_contain_text("held the lock")
+        expect(price.locator(".maintenance-more")).to_contain_text("Last verified catalog")
+        fits(page)
+        price.locator(".maintenance-toggle").click()
         stale_offer = False
         page.locator("#refreshBtn").click()
         deck.locator('[data-maintenance="upgrade"]').click()
