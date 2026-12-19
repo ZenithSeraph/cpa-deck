@@ -102,10 +102,14 @@ class LanguageTests(TestCase):
             self.assertEqual(labels.keys - phrases(area, entry).keys(), set(), (area, entry))
 
     def test_server_messages_in_console(self):
-        messages = Messages()
+        messages, installer = Messages(), Messages()
         for source in PACKAGE.rglob("*.py"):
-            messages.visit(ast.parse(source.read_bytes()))
+            collector = installer if source == PACKAGE / "managed" / "setup.py" else messages
+            collector.visit(ast.parse(source.read_bytes()))
         self.assertEqual(messages.keys - phrases("internal", "app.js").keys(), set())
+        # The short-lived installer has a separate server-rendered dictionary and language switch.
+        catalog = json.loads((LOCALES / "en.json").read_bytes())
+        self.assertEqual(installer.keys, set(catalog["setup"]) | {"中文"})
 
     def test_export_and_http_share_runtime(self):
         with TemporaryDirectory() as target, redirect_stdout(StringIO()):

@@ -1,0 +1,81 @@
+# 组件维护与账号重置
+
+[English](MAINTENANCE_EN.md) · [托管安装](MANAGED.md)
+
+两项开关独立，默认关闭。公开页无操作入口。独立模式可在需要的每个 `[[pools]]` 下设置 `banked_reset = true`，无需授权主机维护。托管模式按需合并以下配置，不要重复新增表头。
+
+```toml
+[features]
+maintenance = true
+banked_reset = true
+
+[paths]
+maintenance_adapter = "/usr/local/libexec/deck-components"
+```
+
+## 按账号使用 Banked Reset
+
+只需 `banked_reset`，无需维护权限。总管理员可以操作所有启用池，池管理员只能操作获授权池。到号池概览展开账号额度详情，点该账号的「查询重置」或「使用重置」。核对所属池、账号、可用次数及到期时间，确认后仅使用一次。没有整池操作。成功无法撤销。
+
+使用 CPA v8 的文件型 Codex OAuth 凭据，须能唯一识别当前账号。Deck 从 CPA 读取账号目录，通过 `/v8/management/requests/api-call` 访问固定的 Codex 查询和消费接口，成功后才为该账号请求 `/v8/management/routing/cooldown/reset`。后者只清除本地冷却。此流程无需 Keeper 或 Billing。可用次数来自实时查询，有多次时可选择，默认按到期时间排序。具体资格由 [Codex 重置规则](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex) 决定。
+
+`POST /ops-pool-api/<slug>/quota/reset` 仅接受预览与确认。确认有效期 120 秒，绑定当前管理员、池、凭据版本、可用记录及选中的一次。提交前复查授权和账号。浏览器不接收令牌、原始凭据索引或券号。手动停用的账号不参与，自动暂停的账号只有在暂停标记仍匹配时才可申请。重置不会直接启用账号。
+
+提交前在操作库的 `deck_resets` 记录不可重复的摘要、操作者标识及结果。遇到超时、结果不明或本地恢复失败，先查 Codex 使用记录，禁止自动重试或删除防重记录。关闭开关只关闭 Deck 的按钮和专用接口，原生工具另有权限策略。
+
+## 本池额度保护
+
+托管模式开启 `quota_refresh` 和 `quota_guard` 后，所有有本池管理权的管理员都能切换保护。启用后，确认共享额度耗尽时自动暂停，额度恢复后再启用。关闭时可等待额度恢复，也可选择立即恢复仍由本池保护暂停的账号。额度用尽后继续请求可能消耗 credit。策略或暂停名单已变时请刷新后重新确认。
+
+管理员可直接在本池 CPA 管理页启停账号。确认成功后，Deck 移除对应自动暂停标记，手动停用的账号不会被自动启用。保护仍开启时，新一次确认额度耗尽可能再次触发暂停。此开关与 Banked Reset 分开，保护程序不会自动消费重置次数。
+
+## 总管理员维护
+
+仅允许在管理门户检查、备份、升级和回退。CPA 影响全部启用池，Keeper 和 Billing 每次仅影响一个池。先核对版本和范围，再确认。局部故障或新数据不兼容时停止。关闭页面后任务继续，重新打开可查看结果。程序回退不得覆盖账本。运行前先在隔离环境测试故障恢复。
+
+使用 root 持有的独立可执行适配器（0700，父目录不可由其他用户写入，禁用链接）。只允许访问这三个组件的专属资源。不能接入整机快照、通用命令执行器或会触发其他业务的服务。它处于受信任边界内，Deck 无法限制错误配置的特权脚本。启动前运行托管 `check`。在维护任务结束前不要变更服务或发布版本。
+
+### 适配器协议
+
+可执行文件无参数，从标准输入读一个 JSON，标准输出只写一个 JSON，退出码 0。下列示例每组为一问一答。尖括号需替换。限制为输入 16 KiB、输出 64 KiB。`status` 只读本地、无锁、6 秒内返回，列出实际接入的启用目标。`run` 由独立 systemd 任务在维护锁与价格锁下执行，最长 900 秒。不要重复获取这些锁。工作目录为 `/`，只有系统 PATH 和 LANG。
+
+```jsonl
+{"schema":1,"op":"status","pools":["spruce"]}
+{"schema":1,"items":[{"component":"billing","scope":"spruce","current":"1.0.0","candidate":"1.1.0","healthy":true,"actions":["check","backup","upgrade"],"revision":"<64 lowercase hex>","reason":"no_backup","point":"","pointVersion":"","backupAt":0}]}
+
+{"schema":1,"op":"run","pools":["spruce"],"component":"billing","scope":"spruce","action":"upgrade","expected":"<revision>","point":"","id":"<32 lowercase hex>"}
+{"schema":1,"ok":true,"reason":""}
+```
+
+`cpa` 固定 `all`，`keeper` 和 `billing` 固定单池 slug。`revision` 应覆盖全部影响执行的状态。回退点 ID 为 32 位小写十六进制，备份时间为 Unix 秒，无回退点时使用示例空值。仅回退传入点 ID。执行前必须复核目标、版本、摘要、操作 ID、备份及数据兼容性。失败返回 `ok=false`，原因限定为 `busy changed unavailable no_backup incompatible new_data unhealthy failed`。不可执行的动作应从 `actions` 移除。不得返回原始记录、路径、密钥或归档。
+
+### 本地软链接适配器
+
+已预置多个受信任单文件版本时可使用内置适配器。以下脚本为 `maintenance_adapter`，使用发行版环境。目录、文件和配置均由 root 管理，清单 0600，独立状态目录 0700。目标链接须为指向清单内文件的绝对符号链接。
+
+```sh
+#!/bin/sh
+exec /opt/example/deck/bin/python -I -B -m cpa_deck.managed.link_adapter /etc/example/components.toml
+```
+
+```toml
+[[target]]
+component = "billing"
+scope = "spruce"
+link = "/opt/example/billing/current"
+state = "/var/lib/example/billing"
+hook = "/usr/local/libexec/example-billing"
+candidate = "1.1.0"
+[target.versions."1.0.0"]
+file = "/opt/example/billing/1.0.0/plugin"
+sha256 = "<verified digest>"
+[target.versions."1.1.0"]
+file = "/opt/example/billing/1.1.0/plugin"
+sha256 = "<verified digest>"
+```
+
+每个目标配备独立的 0700 `hook`。它从标准输入读 `phase, component, scope, pools, version, file, point`，成功返回 0。`health` 检查实际运行版本和健康，`compatible` 在切换前验证当前数据可被目标程序安全使用，有疑问即拒绝。两者须快速只读。`snapshot` 在指定专用目录建立一致性数据备份，`verify` 验证该备份，`activate` 仅重启目标服务并等待就绪。不要用空操作代替校验。
+
+适配器校验 SHA-256，升级时先备份当前程序并验证数据快照，再原子切换软链接。激活失败时仅在兼容性复核通过后切回旧程序。不会写回历史数据库。备份保留由运营者负责。容器及非链接部署需使用上述协议另接适配器。
+
+回退 Deck 时等任务结束，保留 `jobs/maintenance.sqlite3` 和操作库，恢复旧配置、wheel 与同版页面。旧版本不能读取新增的配置键。

@@ -4,6 +4,9 @@ The installed Billing plugin owns its business routes, even on CPA v8.
 """
 
 KEYS = "/v8/management/config/access/api-keys"
+CREDENTIALS = "/v8/management/credentials"
+API_CALL = "/v8/management/requests/api-call"
+COOLDOWN_RESET = "/v8/management/routing/cooldown/reset"
 PLUGINS = "/v8/management/plugins"
 BILLING_CONFIG = "/v8/management/config/plugins/configs/cpa-key-billing"
 BILLING = "/v0/management/plugins/cpa-key-billing"

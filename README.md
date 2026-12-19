@@ -4,9 +4,11 @@
 
 [English](README.en.md) · [首次安装](docs/INSTALL.md) · [托管模式](docs/MANAGED.md) · [配置参考](docs/CONFIGURATION.md) · [升级与回滚](docs/UPGRADE.md) · [兼容性与共享前端](docs/COMPATIBILITY.md) · [更新记录](CHANGELOG.md)
 
+[新主机安装首池](docs/SETUP.md) · [已有 CPA 接入 Deck](docs/INSTALL.md) · [按账号使用 Banked Reset 和维护组件](docs/MAINTENANCE.md)
+
 ![CPA Deck 桌面管理页。切换号池、查看额度和运行摘要](docs/images/console.png)
 
-CPA Deck 是独立的第三方项目。需要已有的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 实例。Deck 不参与客户端请求转发，现有 API 地址和 Key 可继续使用。管理登录只支持 Cloudflare Access。
+CPA Deck 是独立的第三方项目。可以连接已有的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)，也可以在新主机上引导安装。Deck 不参与客户端请求转发，现有 API 地址和 Key 可继续使用。管理登录只支持 Cloudflare Access。
 
 ## 先在本机试用
 
@@ -52,10 +54,15 @@ py -3.12 -m venv .venv
 | 你的环境 | 建议 |
 | --- | --- |
 | 想先看界面 | 运行上面的本机演示，无需账号或服务器 |
+| 新服务器还没装 CPA | 运行[首池向导](docs/SETUP.md)，用总管理员身份在页面确认安装 CPA、Billing、Keeper 和管理页 |
 | 已有一套或多套 CPA | 从 [独立模式](docs/INSTALL.md) 开始。普通用户运行，默认只读接入 CPA |
 | 已有标准化的 Linux 多池主机，需要控制服务或自动保护账号 | 阅读 [托管模式](docs/MANAGED.md)。需 root 权限，并核对目录、角色、网关和回滚条件 |
 
-两种模式使用同一个安装包和同一套界面。托管能力和公开访问默认关闭。已有独立安装可以直接升级，保留原配置和状态。
+**同一个安装包，两种用法。** 独立模式只连接现有实例。托管模式可以创建和管理本机服务。首池向导下载固定版本，后续建池复用本机已验证的程序、插件和镜像。常规安装和升级不会自动拉取这些组件。
+
+只有 CPA 也能用独立模式管理原生 Key，并按需启用单个 Codex 账号的 Banked Reset。需要预算、并发或账单统计时接入 Billing，需要批量额度和缓存历史时接入 Keeper。托管建池采用完整组合。
+
+总管理员可配置所有池、分配权限和维护组件。池管理员可切换本池额度保护、恢复本池自动暂停的账号、手动启停账号，或对单个账号确认一次重置。每项操作都由服务端按授权和功能开关检查。
 
 ## 页面预览
 
@@ -83,7 +90,7 @@ py -3.12 -m venv .venv
 3. 用 Access 登录邮箱初始化唯一总管理员。先验证本地拒绝未认证访问，再接入域名、验证登录和池权限。
 4. 逐项启用所需的写入、账本或额度功能。公开页面之前务必按 [公开字段说明](docs/CONFIGURATION.md#公开范围) 检查可见数据。
 
-已在隔离 Debian 13 环境使用 CLIProxyAPI 8.1.31、Key Billing 1.5.6 和 Usage Keeper 2.2.3 验证基础组合。其他版本、服务适配范围及实测边界见 [兼容性说明](docs/COMPATIBILITY.md)。这些程序由部署者单独安装。
+已在隔离 Debian 13 环境使用 CLIProxyAPI 8.1.31、Key Billing 1.5.6 和 Usage Keeper 2.2.3 验证基础组合。其他版本、服务适配范围及实测边界见 [兼容性说明](docs/COMPATIBILITY.md)。
 
 ## 维护与参与
 
@@ -92,6 +99,10 @@ py -3.12 -m venv .venv
 - [安全边界和漏洞报告](SECURITY.md)　了解登录校验、限流、写入失败和隐私风险。
 - [本地测试与贡献](CONTRIBUTING.md)　欢迎提交可复现的问题和改进建议。请使用虚构数据，移除凭据和部署信息。
 - 自研代码使用 [MIT 许可证](LICENSE)。图标、依赖、项目名称与其他素材见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+
+## 致谢
+
+感谢 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、[CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center)、[Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 和 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 的作者、维护者与贡献者。Deck 优先使用 CPA 原生管理接口，并通过 Billing 与 Keeper 提供计费和用量功能。上游项目各自独立，使用和分发请遵循原项目许可。
 
 ## 支持项目
 

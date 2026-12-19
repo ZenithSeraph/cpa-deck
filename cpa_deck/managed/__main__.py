@@ -22,10 +22,12 @@ def run(args=None):
             "render-gateway",
             "render-includes",
             "init",
+            "setup",
             "pools",
             "probe",
             "prices",
             "pool-worker",
+            "maintenance-worker",
         ],
     )
     parser.add_argument("args", nargs="*")
@@ -40,9 +42,19 @@ def run(args=None):
     if ns.action == "init":
         require(len(ns.args) == 1, "provide the Access owner email")
         return preflight.initialize(ns.args[0])
+    if ns.action == "setup":
+        require(len(ns.args) == 1, "provide a first pool slug")
+        from .setup import serve
+
+        return serve(cfg, ns.args[0])
     if ns.action == "render-includes":
         require(len(ns.args) == 1, "provide a new private output directory")
         return preflight.render_includes(ns.args[0])
+    if ns.action == "maintenance-worker":
+        require(cfg.features.maintenance and len(ns.args) == 1, "maintenance is unavailable")
+        from .maintenance import worker
+
+        return worker(cfg, ns.args[0])
     if ns.action == "pool-worker":
         require(cfg.features.lifecycle, "lifecycle is disabled")
         from .lifecycle import main

@@ -1,5 +1,5 @@
 /* Navigation follows the pool list returned by the verified Access session. */
-const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限")};
+const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("组件维护")};
 const legacyViews = {overview:'pools',history:'pools',operations:'pools'};
 let workspaceView = 'pools';
 let workspacePool = scopedPoolId || readPreference('opsPool', '');
@@ -27,7 +27,7 @@ function prepareAdmins() {
     }
     adminBundle = import('/ops/admins.js?v=0.3.0').catch(() => {
       adminBundle = null;
-      const status = document.getElementById(workspaceView === 'registry' ? 'registry-status' : 'page-message');
+      const status = document.getElementById(workspaceView === 'registry' ? 'registry-status' : workspaceView === 'maintenance' ? 'maintenance-status' : 'page-message');
       status.dataset.error = 'true';
       status.textContent = deckT("管理页面加载失败，请重试。");
     });
@@ -37,6 +37,7 @@ function prepareAdmins() {
 if (scopedAdmin) {
   adminView.remove();
   registryView.remove();
+  document.getElementById('maintenance-view').remove();
   document.querySelectorAll('[data-global-view]').forEach(node => { node.hidden = true; });
 } else {
   for (const link of [adminLink, registryLink]) {
@@ -198,14 +199,14 @@ function setMenu(open) {
   if (open) rail.querySelector('[aria-current="page"]')?.focus({preventScroll:true});
   menuToggle.textContent = open ? deckT("收起") : deckT("菜单");
 }
-window.isAdminView = (view = workspaceView) => view === 'admins' || view === 'registry';
+window.isAdminView = (view = workspaceView) => view === 'admins' || view === 'registry' || view === 'maintenance';
 window.workspaceUpdate = workspaceApplyView;
 window.workspaceNavigate = function (view, pool, updateHash = true) {
   if (modalMutationPending || managementAccessBlocked) return;
   const section = view === "history" || view === "operations" ? view : null;
   if (Object.hasOwn(legacyViews, view)) view = legacyViews[view];
   if ((!deckHost() && view === 'host') || !Object.hasOwn(workspaceNames, view) || (scopedAdmin && (view === 'host' || window.isAdminView(view))) ||
-      (view === 'registry' && !canManagePools)) view = 'pools';
+      (view === 'maintenance' && !canMaintain) || (view === 'registry' && !canManagePools)) view = 'pools';
   const previousView = workspaceView, previousPool = workspacePool;
   if (pool) workspaceSelectPool(pool);
   pendingSection = section;

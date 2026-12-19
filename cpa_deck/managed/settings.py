@@ -52,12 +52,14 @@ class Features:
     native: bool = False
     native_write: bool = False
     maintenance_checks: bool = False
+    maintenance: bool = False
     host: bool = False
     actions: bool = False
     diagnostics: bool = False
     monitor: bool = False
     quota_refresh: bool = False
     quota_guard: bool = False
+    banked_reset: bool = False
     lifecycle: bool = False
     prices: bool = False
 
@@ -93,6 +95,7 @@ class Paths:
     cpa_binary: str = "/usr/local/bin/cliproxy-current"
     api_log: str = "/var/log/nginx/cpa-api-access.log"
     maintenance_alerts: str = ""
+    maintenance_adapter: str = ""
     maintenance_lock: str = "/run/cpa-deck-maintenance/job.lock"
     price_lock: str = "/run/cpa-billing-price-refresh/job.lock"
     internal_root: str = "/var/www/cpa-deck/internal"
@@ -336,8 +339,9 @@ def parse(raw: bytes, source: str) -> Config:
         ),
         "invalid gateway settings",
     )
+    require(not ft.maintenance or paths.maintenance_adapter, "maintenance adapter is required")
     for name, value in vars(paths).items():
-        if name in {"maintenance_alerts", "origin_policy"} and not value:
+        if name in {"maintenance_alerts", "origin_policy", "maintenance_adapter"} and not value:
             continue
         require(
             re.fullmatch(r"/[A-Za-z0-9_+./-]+", value)

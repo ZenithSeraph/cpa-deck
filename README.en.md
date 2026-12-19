@@ -4,6 +4,8 @@
 
 **Manage multiple [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) instances from one dashboard.** Delegate pools to different operators, manage native API keys and track spending. Readers can check usage on a separate, opt-in public site.
 
+[Install your first pool](docs/SETUP_EN.md) · [Connect an existing CPA](docs/INSTALL_EN.md) · [Per-account resets and component maintenance](docs/MAINTENANCE_EN.md)
+
 ![Pool overview with account quotas](docs/images/console-en.png)
 
 ## Try it locally
@@ -35,7 +37,11 @@ Try switching between pools, expanding the health details and filtering 72-hour 
 ## Choose a deployment
 
 - **Standalone** runs as an unprivileged service on Linux. Connect existing pools, optionally add CPA Key Billing and Usage Keeper, and configure separate HTTPS links for native panels. Start with the [installation guide](docs/INSTALL_EN.md).
-- **Managed** is an opt-in profile in the same wheel. It integrates with an existing Linux host, systemd and Nginx. It requires root privileges and extra dependencies. Follow the [managed guide](docs/MANAGED_EN.md), review [the example configuration](examples/managed.toml) and enable only the capabilities you need.
+- **Managed** uses the same wheel and dashboard. Root access lets Deck create or operate local services. On a new Linux x86-64 host, [install the first pool](docs/SETUP_EN.md) from a temporary, Access-protected page. For existing deployments, see [managed mode](docs/MANAGED_EN.md). Adding a pool reuses local artifacts. A normal Deck upgrade downloads no components.
+
+Standalone needs only CPA for native keys and optional per-account Codex resets. Add Billing for budgets, concurrency and ledger reports. Add Keeper for bulk quota data and history. Managed pool creation uses the full stack.
+
+Global admins manage roles, pools and components. Pool admins can manage credentials, change protection, resume automatically paused accounts and confirm one reset on one account within their own pools. Every operation requires the corresponding server-side grant and feature.
 
 [Check offline installation files](docs/OFFLINE_EN.md) before switching releases. Verify Deck, pinned dependencies and optional files without starting a service.
 
@@ -52,6 +58,10 @@ Both profiles require Cloudflare Access for administrators. Pool permissions are
 [Desktop usage in Chinese](docs/images/usage.png) · [Mobile console](docs/images/console-mobile.png) · [Member management](docs/images/members.png)
 
 CPA Deck is an independent third-party project. External services and panels retain their own licenses. See [third-party notices](THIRD_PARTY_NOTICES.md) and the [MIT license](LICENSE).
+
+## Acknowledgments
+
+Thank you to the maintainers and contributors of [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center), [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) and [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper). Deck uses CPA’s own interfaces first and relies on Billing and Keeper for their specialized features.
 
 If CPA Deck helps you run your pools, a ⭐ on GitHub helps other operators find it. [Feedback and contributions](CONTRIBUTING.md#contributing) are welcome.
 

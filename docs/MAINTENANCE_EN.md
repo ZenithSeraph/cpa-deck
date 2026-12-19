@@ -1,0 +1,81 @@
+# Component maintenance and account resets
+
+[简体中文](MAINTENANCE.md) · [Managed installation](MANAGED_EN.md)
+
+Both features default to off. Public pages have no controls. Standalone supports `banked_reset = true` inside each authorized `[[pools]]` entry without host permissions. For managed Linux, merge the desired keys into these sections without duplicating headers.
+
+```toml
+[features]
+maintenance = true
+banked_reset = true
+
+[paths]
+maintenance_adapter = "/usr/local/libexec/deck-components"
+```
+
+## Use a banked reset for one account
+
+Only `banked_reset` is required. Global administrators can select any active pool. Pool administrators can select only their own pools. Expand the account list on the overview, then select **Check resets** or **Use reset** beside one account. Review the pool, account, balance and expiry. Confirming spends at most one reset. A successful redemption cannot be undone. There is no bulk operation.
+
+Use a uniquely identifiable file-backed Codex OAuth account in CPA v8. Deck reads the CPA directory and uses `/v8/management/requests/api-call` for fixed Codex balance and consumption requests. Only a confirmed reset leads to `/v8/management/routing/cooldown/reset`, which clears local routing cooldown. Neither Keeper nor Billing is needed. Choose among live, available credits sorted by expiry. See [Codex reset rules](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex).
+
+`POST /ops-pool-api/<slug>/quota/reset` accepts preview and confirmation only. A confirmation lasts 120 seconds and binds the admin, pool, credential revision, available credits and selection. The server checks authorization and identity again before submitting. Tokens, credential indices and credit IDs stay server-side. Manually disabled accounts are excluded. Automatically paused accounts must match their pause records. A redemption never enables an account directly.
+
+Before submitting, Deck records a unique digest, operator identifier and outcome in `deck_resets` in the operations database. For timeouts, uncertain outcomes or local recovery failures, check Codex usage history first. Never retry automatically or delete the deduplication record. This switch controls the Deck action and its API. Native tools have separate policies.
+
+## Pool quota protection
+
+With managed `quota_refresh` and `quota_guard` enabled, every administrator of a pool can change its protection. Deck pauses accounts when shared quota runs out and resumes them after recovery. When disabling protection, wait for recovery or confirm immediate restoration of automatically paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set changed.
+
+Manual CPA status changes take precedence. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Keeping protection on can pause an account again if a subsequent check confirms exhaustion. Protection never consumes banked resets.
+
+## Global administrator maintenance
+
+Only global administrators can check, back up, upgrade or roll back components. CPA affects all active pools. Keeper and Billing target one pool at a time. Review versions and scope before confirming. Jobs continue after closing the browser. Reopen the page for results. Stop on incompatible data or failed checks. A program rollback must preserve live ledgers. Rehearse recovery in isolation.
+
+Provide a dedicated root-owned executable (0700, protected parents, no links). Limit it to these three components. Never connect host-wide snapshots, command runners or services that affect other workloads. The adapter is trusted code. Deck cannot constrain a misconfigured privileged script. Run managed `check` before activation. Finish maintenance before replacing the service or release.
+
+### Adapter protocol
+
+The executable takes no arguments, reads one JSON request from stdin, writes one JSON response to stdout and exits with code 0. Each pair below shows a request and response. Replace angle brackets. Input is limited to 16 KiB and output to 64 KiB. Local read-only `status` runs without locks, must respond within six seconds and lists only configured active targets. A separate systemd worker performs `run` under the maintenance and pricing locks for up to 900 seconds. Do not take those locks again. The working directory is `/`. Only system PATH and LANG are set.
+
+```jsonl
+{"schema":1,"op":"status","pools":["spruce"]}
+{"schema":1,"items":[{"component":"billing","scope":"spruce","current":"1.0.0","candidate":"1.1.0","healthy":true,"actions":["check","backup","upgrade"],"revision":"<64 lowercase hex>","reason":"no_backup","point":"","pointVersion":"","backupAt":0}]}
+
+{"schema":1,"op":"run","pools":["spruce"],"component":"billing","scope":"spruce","action":"upgrade","expected":"<revision>","point":"","id":"<32 lowercase hex>"}
+{"schema":1,"ok":true,"reason":""}
+```
+
+Use `all` for `cpa` and one pool slug for `keeper` or `billing`. Cover all action-relevant state in `revision`. Use 32 lowercase hex digits for point IDs, Unix seconds for backup times and the empty values shown above if absent. Only rollback passes a point ID. Revalidate scope, revision, hashes, request ID, backups and compatibility before mutation. Return `ok=false` with one of `busy changed unavailable no_backup incompatible new_data unhealthy failed` on failure. Remove unsafe actions from `actions`. Never return logs, paths, credentials or archives.
+
+### Local symlink adapter
+
+Use the bundled adapter for pre-staged, trusted single-file releases. The `maintenance_adapter` wrapper uses the release environment. Root must own the catalog (0600), private per-target state directory (0700) and program files. The active link must point to an absolute path in the catalog.
+
+```sh
+#!/bin/sh
+exec /opt/example/deck/bin/python -I -B -m cpa_deck.managed.link_adapter /etc/example/components.toml
+```
+
+```toml
+[[target]]
+component = "billing"
+scope = "spruce"
+link = "/opt/example/billing/current"
+state = "/var/lib/example/billing"
+hook = "/usr/local/libexec/example-billing"
+candidate = "1.1.0"
+[target.versions."1.0.0"]
+file = "/opt/example/billing/1.0.0/plugin"
+sha256 = "<verified digest>"
+[target.versions."1.1.0"]
+file = "/opt/example/billing/1.1.0/plugin"
+sha256 = "<verified digest>"
+```
+
+Supply a dedicated 0700 `hook` per target. It reads `phase, component, scope, pools, version, file, point` as JSON on stdin and exits 0 on success. `health` checks the running version and readiness. `compatible` must reject any doubt about the target's ability to use live data. Both must be fast and read-only. `snapshot` makes a consistent component-specific backup in the point directory. `verify` checks that backup. `activate` restarts only this target and waits for readiness. Never stub checks in production.
+
+The adapter verifies SHA-256, creates a verified program and data backup before upgrading and switches the symlink atomically. If activation fails, it switches back only after rechecking compatibility. It never restores old databases. Operators manage backup retention. Container deployments and other layouts require their own adapter.
+
+Before rolling Deck back, finish pending jobs and retain `jobs/maintenance.sqlite3` and the operations database. Restore the original configuration, wheel and matching UI. Older releases reject the new keys.

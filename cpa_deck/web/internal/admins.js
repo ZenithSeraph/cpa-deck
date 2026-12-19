@@ -355,6 +355,7 @@ registryForm.addEventListener('submit', event => {
 
 let reading;
 export function activate() {
+  if (workspaceView === 'maintenance') return refreshMaintenance();
   if (workspaceView === 'registry') return refreshRegistry();
   if (reading || saving || editor.open) return reading;
   add.disabled = true;
@@ -365,6 +366,7 @@ export function activate() {
 }
 
 window.clearAdminView = () => {
+  clearMaintenance();
   clearRegistry();
   editor.close();
   form.reset();
@@ -374,3 +376,125 @@ window.clearAdminView = () => {
   document.querySelector('#pool-list').replaceChildren();
   add.disabled = true;
 };
+
+// This module is loaded only on global administration pages.
+const maint = id => document.getElementById('maintenance-' + id);
+const verbs = {check:deckT("检查"), backup:deckT("备份"), upgrade:deckT("升级"), rollback:deckT("回退")};
+const components = {cpa:'CLIProxyAPI', keeper:'Usage Keeper', billing:'Billing'};
+const reasons = {
+  busy:deckT("有任务正在运行，请稍后刷新。"), changed:deckT("状态已变化，请刷新后重新确认。"),
+  no_backup:deckT("没有已验证的回退点。"), incompatible:deckT("当前数据与目标版本不兼容。"),
+  new_data:deckT("有新增数据，已阻止回退。"), unhealthy:deckT("健康检查未通过。"),
+  unavailable:deckT("暂时无法读取维护状态。"), failed:deckT("操作未完成，请核对服务状态。")
+};
+const phases = {queued:deckT("已排队"), running:deckT("执行中"), succeeded:deckT("已完成"), failed:deckT("失败"), interrupted:deckT("已中断")};
+const maintApi = '/ops-api/maintenance';
+const visibleMaintenance = () => canMaintain && workspaceView === 'maintenance' && !managementAccessBlocked;
+let maintenanceEpoch = 0, maintenanceBusy = false, maintenanceTimer;
+function clearMaintenance() {
+  maintenanceEpoch++;
+  clearTimeout(maintenanceTimer);
+  maintenanceBusy = false;
+  maint('dialog').close();
+  maint('confirm').onclick = null;
+  maint('list').replaceChildren();
+  for (const key of ['target','title','impact','status']) maint(key).textContent = '';
+}
+function targetTitle(item) {
+  const scope = item.component === 'cpa' ? deckT("全部启用池") : poolDefinitions[item.scope]?.name || item.scope;
+  return components[item.component] + ' · ' + scope;
+}
+function drawMaintenance({items,job}) {
+  const status = maint('status'), list = maint('list');
+  const note = job ? [targetTitle(job), verbs[job.action], phases[job.status], fmtTs(job.updated), reasons[job.reason]].filter(Boolean).join(' · ')
+    : items.length ? '' : deckT("尚未接入任何组件。");
+  message(status, note, ['failed','interrupted'].includes(job?.status));
+  status.hidden = !note;
+  if (jobRunning(job)) {
+    list.replaceChildren();
+    maintenanceTimer = setTimeout(refreshMaintenance, 3500);
+    return;
+  }
+  list.replaceChildren(...items.map(item => {
+    const row = label('', 'section','maintenance-row');
+    const summary = label('','div');
+    summary.append(label(targetTitle(item),'strong'));
+    const versions = [item.current || '—', item.candidate && item.candidate !== item.current && ('→ ' + item.candidate),
+      !item.healthy && deckT("异常")].filter(Boolean).join(' ');
+    summary.append(label(versions,'p','maintenance-version'));
+    if (item.backupAt) summary.append(label(deckT("备份 {0} · {1}",item.pointVersion,fmtTs(item.backupAt)),'p'));
+    if (item.reason) summary.append(label(reasons[item.reason],'p'));
+    else {
+      const missing = [];
+      if (!item.candidate && !item.actions.includes('upgrade')) missing.push(deckT("暂无候选版本"));
+      if (!item.backupAt && !item.actions.includes('rollback')) missing.push(deckT("暂无回退点"));
+      if (missing.length) summary.append(label(missing.join(' · '),'p'));
+    }
+    const controls = label('', 'div', 'admin-actions');
+    for (const action of Object.keys(verbs)) {
+      const b = button(verbs[action], () => previewMaintenance(item, action));
+      b.disabled = !item.actions.includes(action);
+      b.dataset.maintenance = action;
+      if (!b.disabled && action === 'upgrade') b.classList.add('btn-primary');
+      controls.append(b);
+    }
+    row.append(summary,controls);
+    return row;
+  }));
+}
+function maintenanceError(error) {
+  maint('status').hidden = false;
+  message(maint('status'), reasons[error.message] || reasons.unavailable, true);
+}
+async function refreshMaintenance() {
+  if (!visibleMaintenance() || maintenanceBusy || maint('dialog').open) return;
+  clearTimeout(maintenanceTimer);
+  const epoch = maintenanceEpoch;
+  maintenanceBusy = true;
+  try {
+    const payload = await request(null, maintApi);
+    if (maintenanceEpoch === epoch && visibleMaintenance()) drawMaintenance(payload);
+  } catch (error) {
+    if (maintenanceEpoch === epoch) {
+      maint('list').replaceChildren();
+      maintenanceError(error);
+    }
+  } finally { if (maintenanceEpoch === epoch) maintenanceBusy = false; }
+}
+async function previewMaintenance({component, scope, expected},action) {
+  if (!visibleMaintenance() || maintenanceBusy) return;
+  const epoch = maintenanceEpoch;
+  const valid = () => epoch === maintenanceEpoch && visibleMaintenance();
+  const data = {component, scope, expected, action};
+  maintenanceBusy = true;
+  try {
+    const {item, pools, ticket} = await request({...data,phase:'preview'},maintApi);
+    if (!valid()) return;
+    const dialog = maint('dialog'), confirm = maint('confirm');
+    maint('title').textContent = verbs[action] + ' · ' + targetTitle(item);
+    const version = action === 'upgrade' ? item.candidate : action === 'rollback' ? item.pointVersion : '';
+    const names = component === 'cpa' ? pools.map(s => poolDefinitions[s]?.name || s).join(', ') : scope;
+    maint('target').textContent = [item.current, version && ('→ ' + version), names].filter(Boolean).join(' · ');
+    maint('impact').textContent = action === 'check' ? deckT("检查当前组件状态。") :
+      action === 'backup' ? deckT("创建并验证此组件的专用备份。") :
+      deckT("切换程序可能短暂中断服务。保留当前数据，兼容性检查失败时停止。");
+    confirm.textContent = deckT("确认{0}",verbs[action]);
+    confirm.onclick = async () => {
+      if (!valid() || maintenanceBusy) return;
+      maintenanceBusy = true;
+      dialog.close();
+      maint('list').replaceChildren();
+      maint('status').hidden = false;
+      message(maint('status'),deckT("正在提交…"));
+      try {
+        const result = await request({...data,phase:'apply',ticket},maintApi);
+        if (valid()) drawMaintenance({items:[],job:result.job});
+      } catch (error) {
+        if (valid()) maintenanceError(error);
+      } finally { if (valid()) maintenanceBusy = false; }
+    };
+    maint('cancel').onclick = () => dialog.close();
+    dialog.showModal();
+  } catch (error) { if (valid()) maintenanceError(error); }
+  finally { if (valid()) maintenanceBusy = false; }
+}

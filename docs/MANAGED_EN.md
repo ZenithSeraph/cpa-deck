@@ -1,12 +1,14 @@
 # Managed mode
 
+[Optional maintenance and account resets](MAINTENANCE_EN.md)
+
 [简体中文](MANAGED.md) · [Overview](../README.en.md) · [Standalone install](INSTALL_EN.md) · [Shared UI](COMPATIBILITY_EN.md)
 
-Use this profile for an existing multi-pool CPA, Billing and Keeper host that needs system-level integration. **The managed service runs as root.** Prefer the standalone profile for basic key management and usage. Both profiles use the same wheel and UI. They have separate settings and state. Keep one writer per pool. Additional capabilities start disabled.
+**On a clean host, start with the [first-pool installer](SETUP_EN.md)** and leave the registry absent. Use this profile for an existing multi-pool CPA, Billing and Keeper host that needs system-level integration. **The managed service runs as root.** Prefer the standalone profile for basic key management and usage. Both profiles use the same wheel and UI. They have separate settings and state. Keep one writer per pool. Additional capabilities start disabled.
 
 ## 1. Check the host
 
-Start with at least one working pool. You need Linux with systemd, glibc, Python 3.11–3.14, Nginx and a dedicated admin hostname protected by Cloudflare Access. The example gateway needs HTTP/2, SSL, `auth_request`, `sub_filter` and `gzip_static`. Operators manage ingress restrictions, certificates, backups, log rotation and third-party components. Back up an existing installation before continuing.
+The regular server needs one working pool. The [first-pool installer](SETUP_EN.md) can create it. You need Linux with systemd, glibc, Python 3.11–3.14, Nginx and a dedicated admin hostname protected by Cloudflare Access. The example gateway needs HTTP/2, SSL, `auth_request`, `sub_filter` and `gzip_static`. Operators manage ingress restrictions, certificates, backups, log rotation and third-party components. Back up an existing installation before continuing.
 
 Review [examples/managed.toml](../examples/managed.toml). Set absolute paths under `[paths]`. Preserve the unit name in `site.unit` and existing ports and credentials.
 
@@ -51,15 +53,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.3.1.tar.gz
-cd cpa-deck-0.3.1
+tar -xzf cpa-deck-0.4.0.tar.gz
+cd cpa-deck-0.4.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.3.1-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.3.1-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.3.1
+  --wheel ../cpa_deck-0.4.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.4.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.4.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -82,7 +84,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.3.1`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.4.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -130,7 +132,9 @@ Recheck and restart Deck after changes under `[features]`. Review the gateway an
 | `native`, `native_write` | Protected same-origin CPAMC, Billing and Keeper routes. Writes also require `native`, `keys` and `billing`. Only supported routes are proxied. Check the exact panel versions. |
 | `host`, `actions` | Host metrics and predefined global-admin operations. Actions require host metrics. Check Docker, unit names and systemd first. |
 | `diagnostics` | Allow authorized operators to run live model checks using `site.diagnostic_model`. **These may incur charges.** |
-| `quota_refresh`, `quota_guard` | Scheduled and manual refresh plus pausing and resuming accounts on confirmed general windows. Guard requires refresh. Existing policies remain in place. Unconfigured pools default to protection when the feature is enabled. Only global admins can change the policy. |
+| `quota_refresh`, `quota_guard` | Scheduled and manual refresh plus pausing and resuming accounts on confirmed general windows. Guard requires refresh. Existing policies remain in place. Unconfigured pools default to protection when the feature is enabled. Global admins and admins of this pool can toggle protection and confirm immediate recovery. Manual CPA changes take precedence. |
+| `banked_reset` | Allow one Codex reset on an authorized account via CPA, independently of quota protection. |
+| `maintenance` | Global admins only. Configure `paths.maintenance_adapter` as described in the [adapter guide](MAINTENANCE_EN.md). |
 | `maintenance_checks` | Limited local health endpoints, described below. |
 | `prices` | Enable `deck_managed prices` with a trusted HTTPS `site.price_source`. Review pricing and unpriced model policy. Schedule updates separately. |
 | `lifecycle` | Create, enable or disable pools. Requires `host`, `prices` and private Docker network `site.bridge`. Can change services, Docker, Nginx and local data. Test recovery first. |
@@ -157,7 +161,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.3.1",
+  "venv": "/opt/cpa-deck/managed-releases/0.4.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import secrets
 import threading
 import time
-from . import __version__
+from . import __version__, banked
 from .config import check, email, label, strict
 from .metrics import collect, Keeper, summarize
 from .native import Native, budget, key_id
@@ -102,6 +102,38 @@ class Service:
             self.cache[pool.id] = (time.monotonic(), stack, public)
             return stack
 
+    def reset_client(self, p):
+        def call(path, method, data):
+            return self.native[p.id].call(path, method, data)[0]
+
+        return banked.Resets({"slug": p.id, "id": p.number}, call, self.state.db, self.mutation)
+
+    def redeem(self, actor, slug, body, verify_actor):
+        p = self.config.pools.get(slug)
+        if p is None or not p.banked_reset:
+            raise Problem("missing", 404)
+
+        def allowed():
+            try:
+                return verify_actor() == actor and p in self.authorized(actor)[1]
+            except Exception:
+                return False
+
+        if not allowed():
+            raise Problem("forbidden", 403)
+        try:
+            result = self.reset_client(p).redeem(body, version([self.salt, actor]), allowed)
+        except banked.Refused as exc:
+            code = {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(str(exc), 409)
+            return {"resetStatus": str(exc)}, code
+        except Exception:
+            return {
+                "resetStatus": "unknown" if body.get("phase") == "apply" else "unavailable"
+            }, 503
+        if not allowed():
+            raise Problem("forbidden", 403)
+        return result, 200
+
     def public(self, slug):
         for pool in self.config.pools.values():
             if pool.public_slug == slug and self.state.enabled(pool):
@@ -138,6 +170,7 @@ class Service:
                     role="admin",
                     links=self.links(p),
                     writable=p.keys_write,
+                    bankedReset=p.banked_reset,
                     billing=p.billing,
                     limits=p.billing_write,
                 )
@@ -193,7 +226,16 @@ class Service:
             jobs = [
                 self.workers.submit(self.snapshot, p, params.get("refresh") == "1") for p in pools
             ]
-            stacks = [job.result() for job in jobs]
+            stacks = [
+                banked.for_admin(job.result(), self.reset_client(pool))
+                if pool.banked_reset
+                else job.result()
+                for pool, job in zip(pools, jobs)
+            ]
+            if any(pool.banked_reset for pool in pools):
+                _, current = self.authorized(actor)
+                if not all(pool in current for pool in pools):
+                    raise Problem("forbidden", 403)
             return dict(
                 role="pool-admin" if slug else "full-admin",
                 generatedAt=int(time.time()),

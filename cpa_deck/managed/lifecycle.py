@@ -276,6 +276,10 @@ def submit(data):
     STATE.mkdir(mode=0o700, exist_ok=True)
     with ExitStack() as stack:
         lock(stack, STATE / "submit.lock")
+        if CONFIG.features.maintenance:
+            from .maintenance import busy, last
+
+            check(not busy(last(CONFIG)), "已有维护任务正在进行，请稍后重试")
         if JOB.exists():
             last = json.loads(JOB.read_bytes())
             if last["status"] in ("running", "queued"):

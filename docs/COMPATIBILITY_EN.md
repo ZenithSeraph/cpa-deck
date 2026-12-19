@@ -1,12 +1,14 @@
 # Compatibility and shared dashboards
 
+[Optional maintenance and account resets](MAINTENANCE_EN.md)
+
 [简体中文](COMPATIBILITY.md) · [Standalone](INSTALL_EN.md) · [Managed](MANAGED_EN.md) · [Upgrades](UPGRADE_EN.md)
 
 ## Supported integrations
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.3.1 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
+| Deck 0.4.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Optional read-only access to SQLite `request_events`. |
@@ -61,15 +63,18 @@ The application version and `2.0.0-portal` UI revision are independent. See [rou
 | `GET keys?pool=…` and `GET keys/limits?pool=…` | Authorized member and key identifiers, versions, budgets and concurrency. |
 | `POST members/update`, `keys/create`, `keys/delete`, `keys/limits` | Use request IDs and current versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
 | `GET/POST admins` and `GET/POST pools` | Global prefix only. Standalone supports delegated roles and previewing a change to an existing pool before applying it. |
+| `POST quota/reset` | Pool prefix only. Both profiles support `banked_reset`. |
+| `POST quota/guard` | Managed. Global and assigned pool admins can toggle protection or confirm recovery. |
+| `GET/POST /ops-api/maintenance` | Managed global administrators only. Limited to CPA, Keeper and Billing. |
 | `/<slug>/` and `/ops-public-api/<slug>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack. Optional `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
 
-Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits` and `writable`. Compatible older backends may omit capabilities. Managed features can add host metrics, events, pricing, protection, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
+Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits`, `writable` and `bankedReset`. Compatible older backends may omit capabilities. Managed features can add host metrics, events, pricing, protection, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
 
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
 ## Verification boundaries
 
-0.3.1 adds [offline file verification](OFFLINE_EN.md) and keeps the 0.3.0 runtime interfaces, schema and dashboards. Digest checks cannot establish that a release will install or start on a particular target. Run preflight and a recovery drill on a compatible host.
+0.4.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

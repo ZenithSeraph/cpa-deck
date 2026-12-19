@@ -146,7 +146,7 @@ def _check_free(p):
             raise RuntimeError(f"本地端口 {port} 已占用或不可绑定") from None
 
 
-def preflight(pool, action):
+def preflight(pool, action, *, first_install=False):
     p = _Pool(pool)
     _require(action in ("create", "enable", "disable"), "号池操作无效")
     if action == "create":
@@ -163,7 +163,8 @@ def preflight(pool, action):
             )
         _require(not _has_keeper(p), "同名 Keeper 已存在")
         _check_free(p)
-        _artifacts(p)
+        if not first_install:
+            _artifacts(p)
     else:
         for directory in p.dirs:
             _trusted(directory, directory=True)
@@ -187,6 +188,7 @@ def _configuration(p, management):
         "server": {"host": "127.0.0.1", "port": p.port},
         "management": {
             "allow-remote": True,
+            "disable-auto-update-panel": True,
             "secret-key": bcrypt.hashpw(management.encode(), bcrypt.gensalt()).decode(),
         },
         "access": {"api-keys": [f"sk-{p.slug.upper()}-bootstrap-{secrets.token_hex(24)}"]},
@@ -305,12 +307,12 @@ def _write(path, data, owned=None):
         stream.write(data if isinstance(data, bytes) else data.encode())
 
 
-def provision(pool):
+def provision(pool, *, seed=None):
     p = _Pool(pool)
     _require(
         S.new_port_first <= p.port <= S.new_port_last and p.slug not in _pending, "号池创建事务无效"
     )
-    plugin, page, image, uid, gid = _artifacts(p)
+    plugin, page, image, uid, gid = _artifacts(p) if seed is None else seed
     owned = []
     _pending[p.slug] = {"port": p.port, "paths": owned, "started": False}
     for path in p.dirs:

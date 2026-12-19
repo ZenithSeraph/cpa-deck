@@ -141,6 +141,12 @@ def valid_body(route, body):
             and isinstance(body["items"], list)
             and bool(body["items"])
         )
+    if route == "credentials/status" or (
+        route.startswith("credentials/") and route.endswith("/status")
+    ):
+        expected = {"names", "disabled"} if route == "credentials/status" else {"disabled"}
+        if set(body) != expected or type(body["disabled"]) is not bool:
+            return False
     if route in ("credentials", "credentials/status"):
         names = body.get("names")
         return (
@@ -152,6 +158,36 @@ def valid_body(route, body):
             )
         )
     return True
+
+
+def confirmed_credentials(route, body, targets, raw):
+    """Keeper addresses a single status by index and a batch by credential filenames."""
+    try:
+        reply = json.loads(raw)
+        if not isinstance(reply, dict):
+            raise ValueError
+        if route not in ("credentials", "credentials/status"):
+            index = reply.get("auth_index")
+            if (
+                targets == [index]
+                and isinstance(index, str)
+                and index
+                and type(body.get("disabled")) is bool
+                and reply.get("disabled") is body["disabled"]
+            ):
+                return [], index
+        else:
+            names = reply.get("names")
+            if (
+                type(reply.get("affected")) is int
+                and isinstance(names, list)
+                and len(names) == len(set(names)) == len(targets) == reply["affected"]
+                and set(names) == set(targets)
+            ):
+                return names, ""
+    except (ValueError, TypeError, RecursionError):
+        pass
+    raise KeeperViewError(502, "Credential change was not confirmed")
 
 
 def call(opener, url, method="GET", payload=None, *, timeout=10):

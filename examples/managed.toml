@@ -26,6 +26,10 @@ monitor = false
 native = false
 native_write = false
 maintenance_checks = false
+# Optional, independent of read-only health checks. See docs/MAINTENANCE_EN.md.
+maintenance = false
+# Allow individual Codex redemptions by administrators of the selected pool.
+banked_reset = false
 host = false
 actions = false
 diagnostics = false
@@ -66,6 +70,7 @@ keeper_root = "/opt"
 cpa_binary = "/usr/local/bin/cliproxy-current"
 api_log = "/var/log/nginx/cpa-api-access.log"
 maintenance_alerts = ""
+maintenance_adapter = ""
 maintenance_lock = "/run/cpa-deck-maintenance/job.lock"
 price_lock = "/run/cpa-billing-price-refresh/job.lock"
 internal_root = "/var/www/cpa-deck/internal"

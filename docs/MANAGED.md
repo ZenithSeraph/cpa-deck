@@ -1,14 +1,16 @@
 # 托管模式
 
+[可选组件维护与账号重置](MAINTENANCE.md)
+
 [English](MANAGED_EN.md) · [中文首页](../README.md)
 
-适合已经运行 CPA 多池、Billing 和 Keeper，且需要在同一台 Linux 主机管理服务的维护者。只想登记现有 CPA、发 Key 或展示用量时，优先选 [独立模式](INSTALL.md)。
+**新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.3.1 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.4.0 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
-需要 Python 3.11–3.14、glibc、systemd、Nginx 和受 Cloudflare Access 保护的管理域名。示例网关需要 HTTP/2、SSL、`auth_request`、`sub_filter` 和 `gzip_static`。部署者维护证书、入口限制、日志轮换、备份及第三方组件。已有环境先完成 [升级与回滚](#升级与回滚) 中的备份。首次安装也需要至少一个可用池。
+需要 Python 3.11–3.14、glibc、systemd、Nginx 和受 Cloudflare Access 保护的管理域名。示例网关需要 HTTP/2、SSL、`auth_request`、`sub_filter` 和 `gzip_static`。部署者维护证书、入口限制、日志轮换、备份及第三方组件。已有环境先完成 [升级与回滚](#升级与回滚) 中的备份。常规服务需要至少一个可用池，可通过[首池向导](SETUP.md)创建。
 
 | 对象 | 约定 |
 | --- | --- |
@@ -53,15 +55,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.3.1.tar.gz
-cd cpa-deck-0.3.1
+tar -xzf cpa-deck-0.4.0.tar.gz
+cd cpa-deck-0.4.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.3.1-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.3.1-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.3.1
+  --wheel ../cpa_deck-0.4.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.4.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.4.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -84,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.3.1`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.4.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -132,7 +134,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 | `native`、`native_write` | 开放 CPAMC、Billing、Keeper 的同源受保护入口。原生写入还要求同时开启 `native`、`keys` 和 `billing`。只允许受支持的路由，不保证所有版本的插件页面均可用 |
 | `host`、`actions` | 主机指标、预定义服务操作。操作依赖主机指标，只有全局管理员能执行。核对 Docker、systemd、服务名和环境后再开放 |
 | `diagnostics` | 允许获授权的管理员发起真实模型检查。需填写 `site.diagnostic_model`，**可能产生费用** |
-| `quota_refresh`、`quota_guard` | 定时及手动刷新、按已确认通用窗口暂停或恢复账号。保护依赖刷新。沿用已有策略，开启保护后无自定义策略的池默认受保护。仅全局管理员可更改保护策略 |
+| `quota_refresh`、`quota_guard` | 定时及手动刷新、按已确认通用窗口暂停或恢复账号。保护依赖刷新。沿用已有策略，开启保护后无自定义策略的池默认受保护。总管理员及本池管理员均可切换保护和确认立即恢复。CPA 原生手动启停优先 |
+| `banked_reset` | 允许管理员通过 CPA 查询并使用本池单个账号的 Banked Reset，独立于额度保护 |
+| `maintenance` | 总管理员维护三个组件，须设置 `paths.maintenance_adapter`，见[权限与适配器](MAINTENANCE.md) |
 | `maintenance_checks` | 为本机维护工具开放有限健康信息，见下节 |
 | `prices` | 允许通过 `deck_managed prices` 更新价格。需指定受信的 HTTPS `site.price_source`。先核对计价与未定价模型策略，外部定时器由部署者维护 |
 | `lifecycle` | 建池、启用或停用池。依赖 `host`、`prices` 和私有 Docker 网桥 `site.bridge`，会变更系统服务、Docker、网关和本机数据。确认可回退后再开 |
@@ -159,7 +163,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.3.1",
+  "venv": "/opt/cpa-deck/managed-releases/0.4.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

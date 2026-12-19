@@ -12,7 +12,7 @@ from threading import RLock
 
 from .auth import unique
 from .config import check, strict
-from .cpa_api import BILLING, KEYS, PLUGINS, active_billing
+from .cpa_api import API_CALL, BILLING, KEYS, PLUGINS, active_billing
 from .state import Problem, expect, version
 
 PERIODS = (86400, 604800, 2592000)
@@ -28,7 +28,7 @@ def scope(key):
 
 
 def exchange(port, path, headers, method="GET", body=None):
-    connection = HTTPConnection("127.0.0.1", port, timeout=4)
+    connection = HTTPConnection("127.0.0.1", port, timeout=40 if path == API_CALL else 4)
     try:
         data = json.dumps(body, allow_nan=False).encode() if body is not None else None
         connection.request(method, path, data, {"Content-Type": "application/json", **headers})

@@ -16,8 +16,8 @@
 .admin-row small { display: block; font-size: 13px; color: var(--muted); margin-top: 3px; }
 .admin-row .admin-actions { justify-content: flex-end; }
 .admin-page [hidden], :is(#admin-form,#registry-form) [hidden] { display: none !important; }
-:is(#admin-dialog,#registry-dialog) { inset: 0; margin: auto; padding: 22px; color: var(--text); background: var(--panel); border: 1px solid var(--line-strong); border-radius: 12px; width: min(460px, calc(100% - 28px)); max-height: 90vh; max-height: 90dvh; overscroll-behavior: contain; }
-:is(#admin-dialog,#registry-dialog)::backdrop { background: rgb(0 0 0 / .62); }
+:is(#admin-dialog,#registry-dialog,#maintenance-dialog) { inset: 0; margin: auto; padding: 22px; color: var(--text); background: var(--panel); border: 1px solid var(--line-strong); border-radius: 12px; width: min(460px, calc(100% - 28px)); max-height: 90vh; max-height: 90dvh; overscroll-behavior: contain; }
+:is(#admin-dialog,#registry-dialog,#maintenance-dialog)::backdrop { background: rgb(0 0 0 / .62); }
 :is(#admin-form,#registry-form) { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; overflow-wrap: anywhere; }
 :is(#admin-form,#registry-form) h2, :is(#admin-form,#registry-form) p { margin: 0; }
 :is(#admin-form,#registry-form) label { display: grid; gap: 6px; font-size: 13px; min-width: 0; }
@@ -34,7 +34,7 @@
   .admin-row .admin-actions:empty { display: none; }
   .admin-row .admin-actions { grid-column: 1/-1; margin-top: 4px; justify-content: flex-start; }
   .admin-actions .btn { min-height: 40px; padding-inline: 10px; }
-  :is(#admin-dialog,#registry-dialog) { padding: 18px; }
+  :is(#admin-dialog,#registry-dialog,#maintenance-dialog) { padding: 18px; }
   :is(#admin-form,#registry-form) input, :is(#admin-form,#registry-form) select { font-size: 16px; }
 }
 
@@ -55,4 +55,14 @@
   #registry-list { grid-template-columns: minmax(0,1fr) auto auto; }
   #registry-list .admin-row { align-items: center; }
   #registry-list .admin-actions { grid-column: auto; margin: 0; }
+}
+
+.maintenance-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px; border-top:1px solid var(--line); padding:20px 0; }
+.maintenance-row strong { font-size:17px; }
+.maintenance-row p { margin:6px 0 0; color:var(--muted); font-size:15px; }
+.maintenance-version { font-variant-numeric:tabular-nums; }
+.maintenance-row > div,#maintenance-dialog { overflow-wrap:anywhere; }
+#maintenance-dialog .admin-actions { justify-content:flex-end; margin-top:20px; }
+@media(max-width:520px) {
+  .maintenance-row .admin-actions { display:grid; grid-template-columns:repeat(2,1fr); width:100%; }
 }

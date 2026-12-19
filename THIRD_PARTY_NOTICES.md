@@ -8,7 +8,7 @@ CPA Deck 是独立的第三方管理界面及服务，与下列项目及服务�
 
 ## 独立安装的项目与服务
 
-[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、[CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center)、[Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 和 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 是独立项目。Deck 可接入其接口、链接、文件和本机服务。发行包没有捆绑其服务、控制面板或配置。请按采用版本的上游许可证使用和再分发。Cloudflare、OpenAI 和支付宝等在线服务适用各自的服务条款。
+[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、[CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center)、[Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 和 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 是独立项目。Deck 可接入其接口、链接、文件和本机服务。发行包没有捆绑其服务、控制面板或配置。首次安装向导经总管理员确认后会从原项目获取指定版本，保留上游程序的许可义务。请按采用版本的上游许可证使用和再分发。Cloudflare、OpenAI 和支付宝等在线服务适用各自的服务条款。
 
 ## 依赖与素材
 

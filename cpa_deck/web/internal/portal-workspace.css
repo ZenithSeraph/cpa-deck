@@ -469,3 +469,11 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
 .pool-choice header { flex-wrap: wrap; align-items: center; }
 .pool-choice .deck-language { margin-left: auto; }
 :lang(en) .topbar .overview-heading { overflow-wrap: anywhere; }
+
+.quota-account-credit .account-reset { margin-top: 6px; font-size: 14px; white-space: normal; max-width: 100%; }
+.quota-account-row.native-only { grid-template-columns:minmax(0,1fr) auto; align-items:center; }
+.quota-account-row.native-only strong { overflow-wrap:anywhere; }
+.reset-confirm p { line-height:1.65; }
+.reset-confirm label { display:grid; gap:8px; }
+.reset-confirm select { font:inherit; min-width:0; width:100%; color:inherit; background:var(--bg,#111); border:1px solid var(--line); border-radius:8px; padding:10px; }
+.reset-confirm > div { display:flex; flex-wrap:wrap; gap:10px; justify-content:flex-end; }

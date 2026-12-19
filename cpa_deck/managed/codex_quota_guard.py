@@ -102,16 +102,14 @@ def delegated_edit(cfg, targets, *, all_files=False):
     with pool_lock(cfg["id"]):
         with ops_runtime.db() as db:
             locked = db.execute(
-                "SELECT p.auth_index,p.name_hash FROM codex_quota_pauses p "
-                "LEFT JOIN codex_quota_policy s ON s.pool=p.pool AND s.slug=? "
-                "WHERE p.pool=? AND coalesce(s.enabled,1)=1",
-                (cfg["slug"], str(cfg["id"])),
+                "SELECT auth_index,name_hash FROM codex_quota_pauses WHERE pool=?",
+                (str(cfg["id"]),),
             ).fetchall()
         names = {value.strip() for value in targets if isinstance(value, str) and value.strip()}
         hashes = {_digest(name) for name in names}
         if locked and (all_files or not names or any(i in names or h in hashes for i, h in locked)):
             raise ProtectedAccount(
-                "所选账号受额度保护，已取消本次操作。额度恢复后会自动启用，或请总管理员处理。"
+                "所选账号受额度保护，已取消本次操作。额度恢复后会自动启用，或在本池额度保护中确认恢复。"
             )
         yield
 
@@ -147,7 +145,16 @@ def policy(cfg):
     }
 
 
-def configure(cfg, action, expected, get_rows, request, epoch):
+def configure(cfg, action, expected, get_rows, request, epoch, *, authorize=None):
+    def verify():
+        if authorize and not authorize():
+            raise PermissionError("pool access changed")
+
+    def checked_request(operation, target):
+        if operation == "status":
+            verify()
+        return request(operation, target)
+
     """Serialize with CPA status edits. An explicit resume applies only to owned pauses at confirmation."""
     if not current().features.quota_guard:
         raise PermissionError("guard is disabled")
@@ -161,7 +168,9 @@ def configure(cfg, action, expected, get_rows, request, epoch):
             raise ValueError("invalid quota policy action")
         if (resume and not before["paused"]) or (enabled and before["enabled"]):
             return None
+        verify()
         rows = get_rows(cfg) if resume else []
+        verify()
         if enabled != before["enabled"]:
             with ops_runtime.db() as db:
                 db.execute(
@@ -175,7 +184,7 @@ def configure(cfg, action, expected, get_rows, request, epoch):
                 continue
             try:
                 if _transition(
-                    cfg, row, None, False, request, epoch, int(time.time()), immediate=True
+                    cfg, row, None, False, checked_request, epoch, int(time.time()), immediate=True
                 ):
                     resumed += 1
             except Exception:
@@ -352,6 +361,21 @@ def tracked(cfg, rows):
                 continue
         result.append(row)
     return result
+
+
+def verified_pauses(cfg, rows):
+    """Only finalized, unchanged pause records permit explicit recovery or a banked reset."""
+    owned = pauses(cfg["id"])
+    for row in rows:
+        marker = owned.get(row["identity"])
+        row["autoPaused"] = bool(
+            row["disabled"]
+            and marker
+            and marker["version"]
+            and marker["version"] == row["revision"]
+            and marker["binding"] == _binding(cfg, row)
+        )
+    return rows
 
 
 def prepare(cfg, rows, request, epoch):

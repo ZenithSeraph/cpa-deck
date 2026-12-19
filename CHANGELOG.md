@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.4.0
+
+- 新增[首池安装向导](docs/SETUP.md)。在新 Linux x86-64 主机上，按固定摘要获取 CPA、CPAMC、Billing 和 Keeper。已有部署升级不会触发安装。
+- 两种模式均可按账号查询和确认一次 [Banked Reset](docs/MAINTENANCE.md)。直接使用 CPA v8，每次重新核对授权、账号与可用次数。
+- 托管模式中，池管理员可管理本池额度保护和恢复自动暂停的账号。原生页面的手动启停优先。
+- 组件任务仅总管理员可用。支持校验、专属备份、版本切换和保留实时数据的程序回退。账号操作需重新核对授权与具体重置次数。
+- [First-pool setup](docs/SETUP_EN.md) verifies fixed upstream releases. [Global component maintenance and per-account Codex resets](docs/MAINTENANCE_EN.md) are independently opt-in. Pool admins can change protection and resume eligible accounts in their pools. Update the UI and wheel together. Keep the previous configuration for rollback.
+
 ## 0.3.1
 
 - 新增[离线核验工具](docs/OFFLINE.md)。安装或回滚前可检查 Deck wheel、锁定依赖和自选配套文件，支持目录与 ZIP。

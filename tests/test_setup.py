@@ -1,0 +1,319 @@
+"""Only generated tokens, synthetic archives, loopback HTTP and simulated host resources."""
+
+from dataclasses import replace
+from hashlib import sha256
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tarfile
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from cpa_deck.managed import seed, settings, setup
+from tests.managed_support import config_text, registry_row
+from tests.support import Issuer, MEMBER, OWNER
+
+
+def config(root):
+    cfg = settings.parse(config_text().encode(), "/etc/cpa-deck/managed.toml")
+    return replace(
+        cfg,
+        site=replace(cfg.site, existing_ports={}, bridge="192.0.2.1"),
+        paths=replace(
+            cfg.paths,
+            **{
+                key: str(root / key)
+                for key in (
+                    "registry",
+                    "database",
+                    "key_meta",
+                    "jobs",
+                    "cpa_binary",
+                    "roster",
+                    "native_root",
+                    "config_root",
+                    "data_root",
+                    "backups",
+                    "keeper_root",
+                )
+            },
+        ),
+    )
+
+
+class PortalTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cfg = config(Path(temp.name))
+        self.registry = dict(version=1, pools=[registry_row("spruce", 8400)])
+        self.app = setup.Setup(self.cfg, self.registry)
+        self.issuer = Issuer(self.cfg.site)
+        self.roster = {
+            addr: dict(
+                globalAdmin=owner,
+                memberId="member-" + key * 32,
+                identity="example",
+                poolRoles={"spruce": "admin"},
+            )
+            for addr, owner, key in [(OWNER, True, "a"), (MEMBER, False, "b")]
+        }
+        self.app.auth._read_roster = lambda: self.roster
+        self.app.auth._key_for = lambda kid: self.issuer.key.public_key()
+        self.server = setup.LocalServer(("127.0.0.1", 0), setup.Handler)
+        self.server.app = self.app
+        loop = Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
+        loop.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.install = Mock()
+        mocker = patch.object(seed, "install", self.install)
+        mocker.start()
+        self.addCleanup(mocker.stop)
+
+    def http(self, route=setup.ROUTE, who=OWNER, *, body=None, headers=None):
+        h = {
+            "Host": self.cfg.site.portal_host,
+            "X-Forwarded-Proto": "https",
+            "Origin": "https://" + self.cfg.site.portal_host,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        if who:
+            h["Cf-Access-Jwt-Assertion"] = self.issuer.assertion(who)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+        try:
+            conn.request(
+                "POST" if body is not None else "GET", route, body, {**h, **(headers or {})}
+            )
+            res = conn.getresponse()
+            raw = res.read()
+            self.assertIn("no-store", res.headers["Cache-Control"])
+            return res.status, raw.decode()
+        finally:
+            conn.close()
+
+    def test_all_stages_localized(self):
+        for stage in setup.COPY:
+            for en in (True, False):
+                html = setup.page(en, self.registry["pools"][0], stage, failed_at="check").decode()
+                if en:
+                    self.assertNotRegex(html.replace("中文", ""), r"[\u3400-\u9fff]")
+                else:
+                    self.assertIn(setup.COPY[stage], html)
+                self.assertEqual('name="ticket"' in html, stage == "ready")
+
+    def test_owner_only_bilingual_ephemeral_and_single_submission(self):
+        self.assertEqual(self.http(who=None)[0], 403)
+        self.assertEqual(self.http(who=MEMBER)[0], 403)
+        self.assertEqual(self.http("/ops-api/maintenance")[0], 404)
+        self.assertEqual(self.http(setup.ROUTE + "?pool=other")[0], 404)
+        for change in (dict(exp=1), dict(iss="https://other.example.com"), dict(aud=["other"])):
+            self.assertEqual(
+                self.http(headers={"Cf-Access-Jwt-Assertion": self.issuer.assertion(**change)})[0],
+                403,
+            )
+        self.assertEqual(self.http(headers={"X-Forwarded-Proto": "http"})[0], 403)
+        self.assertIn("下载并安装", self.http()[1])
+        code, page = self.http(setup.ROUTE + "?lang=en")
+        self.assertEqual(code, 200)
+        self.assertIn("Download and install", page)
+        self.assertNotIn(OWNER, page)
+        self.assertNotIn(self.cfg.paths.registry, page)
+        ticket = re.search('name="ticket" value="([^"]+)"', page)[1]
+        body = f"ticket={ticket}&confirm=yes"
+        for extra in (
+            {"Origin": "https://other.example.com"},
+            {"Host": "example.com"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Content-Type": "text/plain"},
+        ):
+            self.assertEqual(self.http(body=body, headers=extra)[0], 403)
+        for other in (
+            body + "&command=other",
+            body[:-1],
+            "ticket=" + ticket,
+            "ticket="
+            + self.app.ticket("member-" + "a" * 32, int(time.time()) - 200)
+            + "&confirm=yes",
+        ):
+            self.assertEqual(self.http(body=other)[0], 409)
+        self.assertEqual(self.http(who=MEMBER, body=body)[0], 403)
+        self.roster[OWNER]["globalAdmin"] = False
+        self.assertEqual(self.http(body=body)[0], 403)
+        self.roster[OWNER]["globalAdmin"] = True
+        self.install.assert_not_called()
+        self.assertEqual(self.http(body=body)[0], 303)
+        self.app.worker.join(2)
+        self.assertIn("First pool ready", self.http(setup.ROUTE + "?lang=en")[1])
+        self.assertEqual(self.http(body=body)[0], 409)
+        self.install.assert_called_once()
+
+    def test_grant_rechecked_before_install_and_no_worker_output_in_page(self):
+        def reject(cfg, registry, approve, progress):
+            self.roster[OWNER]["enabled"] = False
+            self.assertFalse(approve())
+            progress("download")
+            raise RuntimeError("private detail")
+
+        self.install.side_effect = reject
+        self.app.run("member-" + "a" * 32, self.issuer.assertion())
+        self.roster[OWNER]["enabled"] = True
+        _, page = self.http()
+        self.assertIn("安装未完成", page)
+        self.assertNotIn("private detail", page)
+        self.assertNotIn('name="ticket"', page)
+
+
+class ArtifactTests(unittest.TestCase):
+    def test_only_fixed_https_github_redirects(self):
+        follow = seed.ReleaseRedirect()
+        for addr in [
+            "https://github.com.example.com/download",
+            "http://github.com/setup",
+            "https://@github.com/",
+            "https://127.0.0.1/",
+            "file:///etc/",
+        ]:
+            with self.assertRaises(ValueError):
+                follow.redirect_request(None, None, 302, "", {}, addr)
+
+    def test_asset_digest_size_single_regular_member_and_platform(self):
+        fake = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00"
+
+        def fetch(*, names=("artifact",), size=0, alter=False, symlink=False, data=fake):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                for name in names:
+                    member = tarfile.TarInfo(name)
+                    if symlink:
+                        member.type = tarfile.SYMTYPE
+                        member.linkname = "other"
+                    else:
+                        member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            raw = buf.getvalue()
+            a = replace(
+                seed.CPA,
+                size=len(raw) + size,
+                member="artifact",
+                unpacked=len(data),
+                digest="a" * 64 if alter else sha256(raw).hexdigest(),
+            )
+            source = io.BytesIO(raw)
+            source.status = 200
+            with (
+                TemporaryDirectory() as tmp,
+                patch.object(seed.urllib.request, "build_opener") as opener,
+            ):
+                opener.return_value.open.return_value = source
+                return seed.download(a, Path(tmp)).read_bytes()
+
+        self.assertEqual(fetch(), fake)
+        for invalid in (
+            dict(names=("../artifact",)),
+            dict(names=("artifact", "artifact")),
+            dict(size=-1),
+            dict(size=1),
+            dict(alter=True),
+            dict(symlink=True),
+            dict(data=bytes(20)),
+        ):
+            with self.assertRaises(ValueError):
+                fetch(**invalid)
+
+    def test_keeper_manifest_and_local_image_are_independently_pinned(self):
+        service = Mock()
+        service._run.side_effect = ["", "other"]
+        with self.assertRaises(ValueError):
+            seed.keeper(service)
+        self.assertIn("@sha256:", service._run.call_args_list[0].args[-1])
+        service._run.side_effect = ["", seed.IMAGE]
+        self.assertEqual(seed.keeper(service), seed.IMAGE)
+
+    def test_empty_host_gate(self):
+        with TemporaryDirectory() as tmp, patch.object(seed, "trusted"):
+            root = Path(tmp)
+            cfg = config(root)
+            seed.check_empty(cfg)
+            for field in ("registry", "database", "key_meta", "jobs", "cpa_binary"):
+                path = root / field
+                path.write_bytes(b"existing")
+                with self.assertRaises(ValueError):
+                    seed.check_empty(cfg)
+                self.assertEqual(path.read_bytes(), b"existing")
+                path.unlink()
+
+
+@unittest.skipUnless(os.name == "posix", "requires Linux filesystem semantics")
+class InstallationTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.cfg = config(self.root)
+        self.registry = dict(version=1, pools=[registry_row("spruce", 8400)])
+        self.binary, self.version = seed.binary_paths(self.cfg)
+        self.service = Mock()
+        self.service._run.side_effect = ["", seed.IMAGE]
+        self.service.health.side_effect = lambda _: self.assertEqual(
+            self.binary.read_bytes(), b"cli-proxy-api"
+        )
+
+        def fake(asset, stage):
+            p = stage / (asset.member or asset.filename)
+            p.write_bytes(p.name.encode())
+            return p
+
+        for mocker in (
+            patch.object(seed, "requirements"),
+            patch.object(seed, "trusted"),
+            patch.object(seed, "download", side_effect=fake),
+        ):
+            mocker.start()
+            self.addCleanup(mocker.stop)
+
+    def provision(self, approve=lambda: True):
+        with TemporaryDirectory(dir=self.root) as tmp:
+            seed.provision(
+                self.cfg, self.registry, self.service, Path(tmp), approve, lambda _: None
+            )
+
+    def test_installs_one_verified_pool_once(self):
+        self.provision()
+        self.assertTrue(self.binary.is_symlink())
+        self.assertEqual(json.loads(Path(self.cfg.paths.registry).read_bytes()), self.registry)
+        self.assertEqual(self.service.provision.call_args.kwargs["seed"][2], seed.IMAGE)
+        self.service.health.assert_called_once()
+        self.service.commit_create.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.provision()
+        self.service.provision.assert_called_once()
+
+    def test_failed_health_rolls_back_only_the_attempt(self):
+        self.service.health.side_effect = RuntimeError("offline")
+        with self.assertRaises(RuntimeError):
+            self.provision()
+        self.service.rollback_create.assert_called_once()
+        self.assertFalse(self.binary.is_symlink() or self.version.exists())
+        self.assertFalse(Path(self.cfg.paths.registry).exists())
+
+    def test_concurrent_registration_is_not_overwritten(self):
+        registry = Path(self.cfg.paths.registry)
+        self.service.health.side_effect = lambda _: registry.write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            self.provision()
+        self.assertEqual(registry.read_bytes(), b"existing")
+        self.service.rollback_create.assert_called_once()
+
+    def test_revocation_before_start_rolls_back(self):
+        with self.assertRaises(ValueError):
+            self.provision(Mock(side_effect=[True, True, True, False]))
+        self.service.start.assert_not_called()
+        self.service.rollback_create.assert_called_once()
+        self.assertFalse(self.binary.is_symlink() or self.version.exists())

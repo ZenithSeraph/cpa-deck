@@ -13,6 +13,8 @@ name = "Spruce"
 port = 8317
 management_file = "/etc/cpa-deck/spruce.management"
 keys_write = false
+# Enable individual Codex account resets via CPA v8. Confirm consumption in the UI.
+banked_reset = false
 billing = false
 billing_write = false
 # api_url = "https://api.example.com/v1"

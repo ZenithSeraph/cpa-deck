@@ -138,6 +138,10 @@ def check(*, startup=False):
 
     config = current()
     p = config.paths
+    if config.features.maintenance:
+        from .maintenance import preflight
+
+        preflight(config, startup)
     trusted(p.registry)
     registry = pool_registry.load_registry()
     require(registry == peer_policy.REGISTRY, "registry changed during check")

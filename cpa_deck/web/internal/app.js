@@ -99,6 +99,7 @@ function updateControl(button, name, label, busy = false) {
 const poolDefinitions = Object.create(null);
 const poolSlugById = Object.create(null);
 let canManagePools = false;
+let canMaintain = false;
 let deckOptions = {};
 // Missing capabilities identify an older portal. Managed features are explicitly granted.
 const deckFeature = name => !deckOptions.managed || deckOptions.features?.[name] === true;
@@ -109,6 +110,9 @@ const deckVersions = new Map();
 const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
   deckOptions = data.capabilities || {};
+  canMaintain = !scopedAdmin && data.role === 'full-admin' && data.accessMode === 'https'
+    && deckOptions.managed === true && deckOptions.features?.maintenance === true;
+  document.getElementById('maintenance-link').hidden = !canMaintain;
   document.querySelector('[data-workspace-view="host"]').hidden = scopedAdmin || !deckHost();
   if (!deckHost() && workspaceView === 'host') window.workspaceNavigate('pools');
   if (!deckOptions.standalone) return;
@@ -357,7 +361,7 @@ function freshAccessScope(data) {
     ids.add(pool.id);
     entries[pool.slug] = {id:pool.id, name:pool.name};
     if (data.capabilities?.standalone) Object.assign(entries[pool.slug], {
-      links:pool.links || {}, writable:pool.writable === true, billing:pool.billing !== false, limits:pool.limits === true
+      links:pool.links || {}, bankedReset:pool.bankedReset === true, writable:pool.writable === true, billing:pool.billing !== false, limits:pool.limits === true
     });
   }
   const slugs = Object.keys(entries);
@@ -399,6 +403,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
     ...Object.entries(entries).map(([slug, pool]) => new Option(pool.name, slug)));
   filter.value = entries[selected] ? selected : '';
   if (!scopedAdmin) {
+    if (!alreadyVerified && canMaintain && location.hash === '#maintenance') window.workspaceNavigate('maintenance');
     if (!alreadyVerified && canManagePools && location.hash === '#registry') window.workspaceNavigate('registry');
     if (window.isAdminView()) {
       workspaceSelectPool(workspacePool);
@@ -418,7 +423,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
 function clearManagementView(message) {
   if (!managementAccessBlocked) {
     managementAccessBlocked = true;
-    canManagePools = false;
+    canManagePools = canMaintain = false;
     managementAccessEpoch += 1;
     window.clearAdminView?.();
     managementRequests.forEach(controller => controller.abort());
@@ -1005,8 +1010,93 @@ function quotaWindowText(window, cached) {
   return `<strong>${deckT("剩余 {0}", escapeHtml(remaining))}</strong><span>${deckT("恢复 {0}", escapeHtml(reset))}</span>`;
 }
 
+function mayReset(stack) {
+  return httpsAccess && (deckOptions.standalone ? deckPool(stack?.id)?.bankedReset === true :
+    deckOptions.managed === true && deckOptions.features?.banked_reset === true);
+}
+
+function resetControl(stack, account) {
+  if (!mayReset(stack) ||
+      !/^[a-f0-9]{64}$/.test(account.resetRef || '')) return '';
+  const action = account.resetCredits > 0 ? deckT("使用重置") : deckT("查询重置");
+  return `<button type="button" class="btn account-reset" data-reset-account="${account.resetRef}" data-reset-pool="${escapeHtml(stack.id)}" aria-label="${escapeHtml(deckT("{0} · {1}", action, account.label))}">${action}</button>`;
+}
+
+const resetResults = {
+  empty: deckT("此账号目前没有可用的 Banked Reset。"),
+  changed: deckT("账号或重置次数已变化，请刷新后重新确认。"),
+  recorded: deckT("这次重置已提交。请先核对使用记录，切勿重复提交。"),
+  reset: deckT("已使用一次 Banked Reset。额度更新可能稍有延迟。"),
+  recovery: deckT("已使用一次重置，但本地恢复失败。请检查账号状态，勿再次重置。"),
+  ineligible: deckT("当前额度不符合重置条件，请稍后核对。"),
+  unknown: deckT("结果尚未确认。请先查看 Codex 重置记录，切勿重复提交。"),
+  unavailable: deckT("无法核对该账号的可用重置次数，请刷新后再试。"),
+};
+
+async function openAccountReset(button) {
+  if (managementAccessBlocked || modalMutationPending || !httpsAccess) return;
+  const stack = poolById(button.dataset.resetPool);
+  const ref = button.dataset.resetAccount;
+  const account = stack?.quotaSummary?.accounts?.find(row => row.resetRef === ref);
+  const slug = poolSlugById[stack?.id];
+  if (!account || !slug || !mayReset(stack) || (scopedAdmin && slug !== scopedPoolSlug)) return;
+  const endpoint = `/ops-pool-api/${encodeURIComponent(slug)}/quota/reset`;
+  const title = deckT("账号重置 · Banked Reset");
+  const identity = [stack.name, account.label, account.planLabel].filter(Boolean).join(' · ');
+  const epoch = managementAccessEpoch;
+  const send = body => fetchWithTimeout(endpoint, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ref, ...body})
+  }, 55000);
+  const notice = text => openModal(title, identity, `<p class="modal-note guard-result" role="status">${escapeHtml(text)}</p>`);
+  const active = () => epoch === managementAccessEpoch && !managementAccessBlocked;
+  notice(deckT("正在核对这个账号的可用次数…"));
+  const pending = els.modalBody.firstElementChild;
+  let preview;
+  try { preview = await send({phase:'preview'}); } catch {}
+  if (!active() || !pending.isConnected) return;
+  const info = preview?.data || {};
+  if (!preview?.ok || info.resetStatus !== 'preview' || !info.resetTicket) {
+    notice(resetResults[info.resetStatus] || resetResults.unavailable);
+    return;
+  }
+  const choices = info.resetChoices?.length ? info.resetChoices : [{ticket:info.resetTicket}];
+  const expiry = info.resetExpires ? deckT("最早到期 {0}", fmtTs(info.resetExpires)) : deckT("未提供到期时间");
+  openModal(title, identity, `<div class="reset-confirm">
+    <p>${deckT("可用 {0} 次",fmtNumber(info.resetAvailable))}${choices.length > 1 ? '' : ' · ' + escapeHtml(expiry)}</p>
+    ${choices.length > 1 ? `<label>${deckT("选择要使用的一次重置")}<select id="reset-choice"></select></label>` : ''}
+    <p>${deckT("仅为上述账号使用一次重置。成功后无法撤销。")}</p>
+    <div><button class="btn" type="button" id="reset-cancel">${deckT("取消")}</button>
+    <button class="btn btn-primary" type="button" id="reset-apply">${deckT("确认使用一次")}</button></div>
+  </div>`);
+  const choice = document.getElementById('reset-choice');
+  if (choice) choices.forEach((item, i) => {
+    choice.add(new Option(deckT("第 {0} 次 · 到期 {1}", i+1, fmtTs(item.expires)), String(i)));
+  });
+  const cancel = document.getElementById('reset-cancel');
+  const apply = document.getElementById('reset-apply');
+  cancel.onclick = closeModal;
+  apply.onclick = async () => {
+    if (!active() || modalMutationPending || apply.disabled) return;
+    apply.disabled = cancel.disabled = modalMutationPending = els.modalClose.disabled = true;
+    apply.textContent = deckT("正在提交…");
+    let reply;
+    const selected = choices[choice ? choice.selectedIndex : 0];
+    if (choice) choice.disabled = true;
+    try { reply = await send({phase:'apply', ticket:selected.ticket}); } catch {}
+    finally { modalMutationPending = els.modalClose.disabled = false; }
+    if (!active()) return;
+    notice(resetResults[reply?.data?.resetStatus] || resetResults.unknown);
+    void load(true);
+  };
+}
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-reset-account]');
+  if (button && button.isConnected) void openAccountReset(button);
+});
+
 function resetCreditText(account) {
   if (!account.cached) return `<strong>${deckT("无缓存")}</strong>`;
+  if (account.resetCredits == null) return `<strong>${deckT("未提供")}</strong>`;
   const credits = Number(account.resetCredits || 0);
   return `<strong>${deckT("剩余 {0} 次", fmtNumber(credits))}</strong>`;
 }
@@ -1025,11 +1115,17 @@ function showQuotaWindow(item, account = {}) {
 
 function renderQuotaAccounts(stack, quota) {
   const accounts = quota.accounts || [];
-  if (!accounts.length) return '';
+  const notice = mayReset(stack) && quota.resetUnavailable
+    ? `<p class="quota-status-line">${deckT("暂时无法读取 CPA 账号。")}</p>` : '';
+  if (!accounts.length) return notice;
   return `<details class="quota-account-details" data-detail-id="quota-${escapeHtml(stack.id)}">
     <summary>${deckT("账号额度详情 · {0} 个账号{1}", fmtNumber(accounts.length), controlIcon('chevron-down'))}</summary>
-    <div class="quota-account-list">
+    ${notice}<div class="quota-account-list">
       ${accounts.map(account => {
+        if (account.nativeOnly) return `<div class="quota-account-row native-only">
+          <div class="quota-account-main"><strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
+            <span>${escapeHtml(account.planLabel || '')}${account.autoPaused ? ' ' + deckT("· 额度耗尽，已自动暂停") : ''}</span>
+          </div>${resetControl(stack,account)}</div>`;
         const visible = [account.primary, account.secondary].filter(item => showQuotaWindow(item, account));
         const cacheText = account.refreshedAt ? fmtShortTs(account.refreshedAt) : (account.cached ? '--' : deckT("无缓存"));
         return `<div class="quota-account-row">
@@ -1047,7 +1143,7 @@ function renderQuotaAccounts(stack, quota) {
           </div>
           <div class="quota-account-credit">
             <span>${deckT("主动重置")}</span>
-            ${resetCreditText(account)}
+            ${resetControl(stack, account) || resetCreditText(account)}
           </div>
         </div>`;
       }).join('')}
@@ -1056,7 +1152,7 @@ function renderQuotaAccounts(stack, quota) {
 }
 
 function canSetQuotaGuard(stack) {
-  return deckFeature('quota_guard') && httpsAccess && !scopedAdmin && Boolean(stack?.quotaGuard?.version) && stack.quotaSummary?.refresh?.enabled !== false;
+  return deckFeature('quota_guard') && httpsAccess && (!scopedAdmin || (deckOptions.managed && poolSlugById[stack?.id] === scopedPoolSlug)) && Boolean(stack?.quotaGuard?.version) && stack.quotaSummary?.refresh?.enabled !== false;
 }
 
 function renderQuotaGuard(stack) {
@@ -1071,7 +1167,7 @@ function renderQuotaGuard(stack) {
     : !known ? deckT("暂时无法读取保护设置。")
     : guard.enabled ? deckT("通用额度耗尽时暂停，确认额度恢复后自动启用。")
     : deckT("额度用尽后仍可请求，可能消耗账号 credit。");
-  const count = paused ? deckT("已自动暂停 {0} 个账号。{1}{2}", fmtNumber(paused), stopped || !known ? '' : deckT("确认额度恢复后自动启用。"), scopedAdmin && !stopped && known && guard.enabled ? deckT("暂停期间仅总管理员可手动启用。") : '') : '';
+  const count = paused ? deckT("已自动暂停 {0} 个账号。{1}", fmtNumber(paused), stopped || !known ? '' : deckT("确认额度恢复后自动启用。")) : '';
   const editable = canSetQuotaGuard(stack);
   const id = escapeHtml(stack.id);
   const control = editable
@@ -1091,7 +1187,7 @@ function openQuotaGuard(button) {
   const resumeOnly = button.hasAttribute('data-guard-resume');
   const enable = !enabled && !resumeOnly;
   const title = resumeOnly ? deckT("立即恢复已暂停账号") : enable ? deckT("开启额度保护") : deckT("关闭额度保护");
-  const note = enable ? deckT("检查确认通用额度耗尽后，账号会暂停，池管理员不能手动启用。确认额度恢复后自动启用。检查有延迟，在途请求仍可能消耗 credit。")
+  const note = enable ? deckT("检查确认通用额度耗尽后，账号会暂停。确认额度恢复后自动启用。检查有延迟，在途请求仍可能消耗 credit。")
     : resumeOnly ? deckT("将立即恢复本池由额度保护暂停的 {0} 个账号。额度用尽后继续请求可能消耗账号 credit。", fmtNumber(paused))
     : deckT("关闭后，通用额度用尽的账号仍可继续请求，可能消耗账号 credit。");
   const choice = enabled && paused ? `<label><input type="checkbox" name="resume"><span>${deckT("立即恢复本池自动暂停的 {0} 个账号", fmtNumber(paused))}<small>${deckT("不勾选时，等待额度恢复后自动启用。")}</small></span></label>` : '';
@@ -1178,9 +1274,14 @@ function quotaPlanGroups(quota, windows) {
 }
 
 function renderQuotaSummary(stack) {
+  if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable && mayReset(stack)) {
+    const info = stack.quotaSummary || {};
+    const message = info.resetUnavailable ? deckT("暂时无法读取 CPA 账号。") : deckT("暂无可用的 Codex OAuth 账号。");
+    return `<div class="quota-summary"><strong>Codex OAuth</strong>${renderQuotaAccounts(stack, info) || `<p class="quota-status-line">${message}</p>`}</div>`;
+  }
   if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable)
     return `<div class="quota-summary"><strong>${deckT("Codex OAuth 额度")}</strong><p class="quota-status-line">${deckT("未接入 Usage Keeper 或额度缓存不可读。")}</p></div>`;
-  if (stack.emptyPool && stack.ok) return `<div class="quota-summary empty-quota"><div class="quota-summary-head"><div class="quota-title-block"><strong>${deckT("暂无上游账号")}</strong><span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div></div><p>${deckT("加入上游后显示额度与可用容量。")}</p>${renderQuotaGuard(stack)}</div>`;
+  if (stack.emptyPool && stack.ok && !stack.quotaSummary?.accounts?.length) return `<div class="quota-summary empty-quota"><div class="quota-summary-head"><div class="quota-title-block"><strong>${deckT("暂无上游账号")}</strong><span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div></div><p>${deckT("加入上游后显示额度与可用容量。")}</p>${renderQuotaGuard(stack)}</div>`;
   const quota = stack.quotaSummary || {};
   const windows = (quota.windows || []).filter(item => showQuotaWindow(item));
   const refresh = quota.refresh || {};
@@ -1214,7 +1315,7 @@ function renderQuotaSummary(stack) {
   const buttonText = refreshing ? deckT("刷新中") : deckT("刷新额度");
   const statusClass = freshness.ok ? 'ok' : 'warn';
   const capacity = quota.capacity || {};
-  const accountDetails = deckOptions.standalone ? '' : renderQuotaGuard(stack) + renderQuotaAccounts(stack, quota);
+  const accountDetails = (deckOptions.standalone ? '' : renderQuotaGuard(stack)) + renderQuotaAccounts(stack, quota);
   let summary = deckT("缓存详情");
   if (capacity.available) {
     summary = deckT("预计可用 {0} / {1} 个账号", fmtNumber(capacity.readyAccounts), fmtNumber(capacity.totalAccounts));
@@ -1938,7 +2039,7 @@ function loadOperations() {
 }
 
 function renderCompatibility(stack) {
-  if (stack.emptyPool && stack.ok) return '';
+  if (stack.emptyPool && stack.ok && !stack.quotaSummary?.accounts?.length) return '';
   const card = { ...(stack.modelCompatibility || {}) };
   const checks = card.historyAvailable !== false && card.historyScopeVerified === true ? card.checks || [] : [];
   const running = pendingDiagnostics.has(String(stack.id)) || (operationsPayload?.jobs || []).some(job => String(job.pool) === String(stack.id) && ['queued', 'running'].includes(job.status));

@@ -17,6 +17,8 @@ WRITES = {
     "keys/limits": "billing",
     "quota/refresh": "quota_refresh",
     "quota/guard": "quota_guard",
+    "quota/reset": "banked_reset",
+    "maintenance": "maintenance",
     "diagnostics": "diagnostics",
     "pools": "lifecycle",
     "action": "actions",

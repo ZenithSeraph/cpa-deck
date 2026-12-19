@@ -51,6 +51,7 @@ from . import (
 from . import codex_quota_guard as quota_guard
 from .boundary import RequestBoundary, request_actor
 from .portal_auth import PortalAuth
+from .. import banked
 from .settings import current
 
 CONFIG = current()
@@ -2056,7 +2057,7 @@ def read_quota_cache_items(auth_rows, opener, api_base, timeout=8):
 
 def read_quota_cache_summary(cfg, auth_rows, opener, api_base, timeout=8):
     return summarize_quota_cache(
-        auth_rows, read_quota_cache_items(auth_rows, opener, api_base, timeout=timeout)
+        auth_rows, read_quota_cache_items(auth_rows, opener, api_base, timeout=timeout), cfg=cfg
     )
 
 
@@ -2131,7 +2132,7 @@ def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline):
     }
 
 
-def update_quota_guard(data):
+def update_quota_guard(data, authorize=None):
     if (
         set(data) != {"pool", "action", "expectedVersion"}
         or data.get("action") not in ("enable", "disable-wait", "disable-resume")
@@ -2149,10 +2150,13 @@ def update_quota_guard(data):
                 cfg,
                 data["action"],
                 data["expectedVersion"],
-                quota_codex_accounts,
+                lambda current: list(reset_client(current).rows().values()),
                 lambda action, target: codex_credential_request(cfg, action, target),
                 parse_time_to_epoch,
+                authorize=authorize,
             )
+        except PermissionError:
+            return 403, {"ok": False}
         except Exception:
             invalidate_status_cache()
             return 503, {"ok": False, "error": "未确认额度保护设置，请刷新后核对。"}
@@ -2703,7 +2707,7 @@ def is_quota_summary_window(row):
     return key in ("rate_limit.primary_window", "rate_limit.secondary_window")
 
 
-def summarize_quota_cache(auth_rows, cache_items):
+def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
     # Match exactly one cache entry to each enabled or automatically paused identity.
     auth_rows = list({r["identity"]: r for r in auth_rows if r.get("identity")}.values())
     auth_count = len(auth_rows)
@@ -2725,6 +2729,10 @@ def summarize_quota_cache(auth_rows, cache_items):
     accounts = [
         quota_account_detail(row, items_by_auth.get(row.get("identity"))) for row in auth_rows
     ]
+    if cfg and F.banked_reset:
+        for row, account in zip(auth_rows, accounts):
+            if ref := banked.reference(cfg, row):
+                account["resetRef"] = ref
     plans = {}
     for account in accounts:
         plan = account["plan"]
@@ -2832,6 +2840,36 @@ def summarize_quota_cache(auth_rows, cache_items):
     }
 
 
+def reset_client(cfg):
+    def call(path, method, data):
+        key = read_env_value(
+            os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"), "CPA_MANAGEMENT_KEY"
+        )
+        if not key:
+            raise RuntimeError("CPA management credential unavailable")
+        status, _, raw = native_management._exchange(
+            method,
+            path,
+            b"" if data is None else json.dumps(data).encode(),
+            "application/json",
+            key,
+            {},
+            upstream_port=cfg["port"],
+        )
+        if status != 200:
+            raise RuntimeError("CPA management request failed")
+        return json.loads(raw, object_pairs_hook=peer_policy.unique_object)
+
+    return banked.Resets(
+        cfg,
+        call,
+        ops_runtime.db,
+        MUTATION_LOCK,
+        quota_guard.verified_pauses,
+        lambda: quota_guard.pool_lock(cfg["id"]),
+    )
+
+
 def usage_quota_summary(cfg):
     try:
         auth_rows = quota_codex_accounts(cfg)
@@ -2853,14 +2891,14 @@ def usage_quota_summary(cfg):
             cfg,
         )
     if not auth_rows:
-        return attach_quota_refresh_status(summarize_quota_cache(auth_rows, []), cfg)
+        return attach_quota_refresh_status(summarize_quota_cache(auth_rows, [], cfg=cfg), cfg)
     try:
         with usage_keeper_session(cfg) as (opener, api_base):
             return attach_quota_refresh_status(
                 read_quota_cache_summary(cfg, auth_rows, opener, api_base), cfg
             )
     except Exception as exc:
-        default = summarize_quota_cache(auth_rows, [])
+        default = summarize_quota_cache(auth_rows, [], cfg=cfg)
         default.update(
             {
                 "ok": False,
@@ -5402,6 +5440,7 @@ def pool_quota_summary(value, cfg):
             "cachedAccounts",
             "missingAccounts",
             "pausedAccounts",
+            "resetUnavailable",
             "oldestRefresh",
         ),
     )
@@ -5422,6 +5461,8 @@ def pool_quota_summary(value, cfg):
                 "refreshedAt",
                 "refreshedAtText",
                 "resetCredits",
+                "resetRef",
+                "nativeOnly",
                 "capacityStatus",
                 "autoPaused",
             ),
@@ -5511,7 +5552,7 @@ def pool_business_stack(value, cfg):
     result["keyDirectory"] = [pool_key_row(item) for item in pool_rows(value.get("keyDirectory"))]
     result["keyUsage"] = pool_key_usage(value.get("keyUsage"))
     result["quotaSummary"] = pool_quota_summary(value.get("quotaSummary"), cfg)
-    result["quotaGuard"] = pool_fields(value.get("quotaGuard"), ("enabled",))
+    result["quotaGuard"] = pool_fields(value.get("quotaGuard"), ("enabled", "paused", "version"))
     result["httpHealth"] = pool_fields(
         value.get("httpHealth"),
         ("available", "sampleSize", "clientErrors", "serverErrors", "cancelled"),
@@ -6115,6 +6156,13 @@ def pool_response_payload(payload, code, cfg):
             "started",
             "requestId",
             "operationStatus",
+            "resetStatus",
+            "resetAvailable",
+            "resumed",
+            "unconfirmed",
+            "resetExpires",
+            "resetTicket",
+            "resetChoices",
             "replayed",
             "keyId",
             "identity",
@@ -6577,6 +6625,16 @@ class Handler(RequestBoundary, LegacyHandler):
                 # The per-pool operations timeline is read fresh even on cache hits.
                 brief["operations"] = data["operations"]
             data = dict(brief, unchanged=True)
+        elif F.banked_reset:
+            # Add only to a fresh, authorized administrative response, never to public/monitor reads.
+            stacks = []
+            for stack in data.get("cliproxyStacks", []):
+                cfg = stack_by_id(stack["id"])
+                if not cfg or (args and cfg != args[0]) or not self._can_admin_pool(cfg["slug"]):
+                    self._send(403, {"ok": False})
+                    return
+                stacks.append(banked.for_admin(stack, reset_client(cfg)))
+            data = dict(data, cliproxyStacks=stacks)
         self._send(200, data, compact=compact)
 
     def _send(self, code, payload, *, compact=False):
@@ -6607,7 +6665,13 @@ class Handler(RequestBoundary, LegacyHandler):
                     payload["capabilities"] = {
                         "managed": True,
                         "version": __version__,
-                        "features": vars(F),
+                        "features": {
+                            **vars(F),
+                            **{
+                                key: bool(peer["globalAdmin"] and getattr(F, key))
+                                for key in ("maintenance", "administrators", "lifecycle", "actions")
+                            },
+                        },
                         "publicAliases": PUBLIC.aliases,
                         "publicPools": [x["slug"] for x in pools if PUBLIC.includes(x["slug"])],
                     }
@@ -6782,6 +6846,54 @@ class Handler(RequestBoundary, LegacyHandler):
             self._send(409, {"ok": False})
             return
         self._send(200, {"ok": True})
+
+    def _portal_maintenance(self):
+        from . import maintenance
+
+        if (
+            not F.maintenance
+            or not self._is_portal_request()
+            or self.path != "/ops-api/maintenance"
+        ):
+            self._send(404, {"ok": False, "error": "unavailable"})
+            return
+        self._response_scope = "global"
+        principal = self._principal()
+        actor = principal and principal.get("memberId")
+
+        def authorized():
+            peer = self._principal()
+            return bool(
+                actor
+                and peer
+                and peer.get("accessMode") == "https"
+                and peer.get("enabled") is True
+                and peer.get("memberId") == actor
+                and peer.get("globalAdmin") is True
+            )
+
+        if not authorized() or (
+            self.command == "POST"
+            and self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
+        ):
+            self._send(403, {"ok": False, "error": "forbidden"})
+            return
+        if not self._require_management_origin():
+            return
+        data = None
+        if self.command == "POST":
+            data = self._read_json_body(max_bytes=2048)
+            if data is None:
+                return
+        try:
+            result = maintenance.api(CONFIG, list(peer_policy.POOLS), actor, data, authorized)
+        except maintenance.Rejected as exc:
+            reason = str(exc)
+            code = {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(reason, 409)
+            result = code, {"ok": False, "error": reason}
+        except Exception:
+            result = 503, {"ok": False, "error": "unavailable"}
+        self._send(*result)
 
     def _portal_pools(self):
         if not self._is_portal_request():
@@ -7139,6 +7251,7 @@ class Handler(RequestBoundary, LegacyHandler):
                 edit = (
                     quota_guard.pool_lock(cfg["id"])
                     if self._access_role() == "full-admin"
+                    or (method == "PATCH" and route.endswith("/status"))
                     else quota_guard.delegated_edit(cfg, targets)
                 )
             try:
@@ -7154,8 +7267,11 @@ class Handler(RequestBoundary, LegacyHandler):
                         authorized=lambda: self._can_admin_pool(cfg["slug"]),
                     )
                     if targets and result and (method == "DELETE" or route.endswith("/status")):
-                        quota_guard.operator_changed(cfg["id"], targets)
                         invalidate_status_cache()
+                        names, index = keeper_scope.confirmed_credentials(
+                            route, body, targets, result[1]
+                        )
+                        quota_guard.operator_changed(cfg["id"], names, index)
             except quota_guard.ProtectedAccount as exc:
                 raise keeper_scope.KeeperViewError(403, str(exc)) from exc
             if result and method != "GET" and route.startswith("pricing/"):
@@ -7210,6 +7326,9 @@ class Handler(RequestBoundary, LegacyHandler):
             return
         parsed = urlparse(self.path)
         if self._keeper_page(parsed) or self._portal_dispatch(parsed.path, parsed.query):
+            return
+        if parsed.path == "/ops-api/maintenance":
+            self._portal_maintenance()
             return
         if parsed.path == "/ops-api/pools":
             self._portal_pools()
@@ -7294,6 +7413,9 @@ class Handler(RequestBoundary, LegacyHandler):
         parsed = urlparse(self.path)
         if self._keeper_page(parsed):
             return
+        if parsed.path == "/ops-api/maintenance":
+            self._portal_maintenance()
+            return
         if parsed.path == "/ops-api/pools":
             self._portal_pools()
             return
@@ -7314,7 +7436,14 @@ class Handler(RequestBoundary, LegacyHandler):
                 return
             data = self._read_json_body(max_bytes=1024)
             if data is not None:
-                self._send(*update_quota_guard(data))
+                with MUTATION_LOCK:
+                    if self._access_role() != "full-admin":
+                        self._send(403, {"ok": False})
+                        return
+                    status, result = update_quota_guard(
+                        data, lambda: self._access_role() == "full-admin"
+                    )
+                self._send(status, result)
             return
         if parsed.path == "/ops-api/members/update":
             self._response_scope = "global"
@@ -7336,6 +7465,79 @@ class Handler(RequestBoundary, LegacyHandler):
             data = self._read_json_body()
             if data is not None:
                 self._update_portal_member(data, cfg)
+            return
+        if suffix == "quota/guard":
+            if (
+                not F.quota_guard
+                or self.path != f"/ops-pool-api/{cfg['slug']}/quota/guard"
+                or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
+            ):
+                self._send(403, {"ok": False})
+                return
+            actor = (self._principal() or {}).get("memberId")
+            data = self._read_json_body(max_bytes=1024)
+            if data is None:
+                return
+
+            def authorize_guard():
+                peer = self._principal() or {}
+                return (
+                    actor
+                    and peer.get("memberId") == actor
+                    and peer.get("accessMode") == "https"
+                    and peer_policy.can_admin(peer, cfg["slug"])
+                    and stack_by_id(cfg["id"]) == cfg
+                )
+
+            if not authorize_guard() or data.get("pool") != cfg["id"]:
+                self._send(403, {"ok": False})
+                return
+            status, result = update_quota_guard(data, authorize_guard)
+            self._send(status, result)
+            return
+        if suffix == "quota/reset":
+            if not F.banked_reset or self.path != "/ops-pool-api/" + cfg["slug"] + "/quota/reset":
+                self._send(404, {"ok": False})
+                return
+            if self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]:
+                self._send(403, {"ok": False})
+                return
+            actor = (self._principal() or {}).get("memberId")
+            data = self._read_json_body(max_bytes=1024)
+            if data is None:
+                return
+
+            def authorize_reset():
+                peer = self._principal()
+                return bool(
+                    peer
+                    and peer.get("accessMode") == "https"
+                    and peer.get("memberId") == actor
+                    and peer_policy.can_admin(peer, cfg["slug"])
+                )
+
+            try:
+                reply = reset_client(cfg).redeem(data, actor, authorize_reset)
+            except banked.Refused as exc:
+                reason = str(exc)
+                code = {"forbidden": 403, "invalid": 400}.get(reason, 409)
+                self._send(code, {"ok": False, "resetStatus": reason})
+            except Exception:
+                self._send(
+                    503,
+                    {
+                        "ok": False,
+                        "resetStatus": "unknown" if data.get("phase") == "apply" else "unavailable",
+                    },
+                )
+            else:
+                if reply["resetStatus"] in ("reset", "recovery") and QUOTA_REFRESH_ENABLED:
+                    # Only the existing bulk cache and guard can resume an automatic pause.
+                    try:
+                        start_quota_refresh(cfg, trigger="manual")
+                    except Exception:
+                        pass
+                self._send(200, {"ok": True, **reply})
             return
         if suffix in ("quota/refresh", "diagnostics"):
             data = self._read_json_body()

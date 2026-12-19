@@ -15,7 +15,7 @@ from email.policy import default as email_policy
 from functools import partial
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from ..cpa_api import BILLING, BILLING_CONFIG, PLUGINS
+from ..cpa_api import API_CALL, BILLING, BILLING_CONFIG, PLUGINS
 from . import codex_quota_guard, peer_policy
 from . import native_panel_config as panel_config
 
@@ -206,7 +206,6 @@ _AUTH_FIELDS = frozenset(
     )
 )
 BILLING_BASE = "/plugins/cpa-key-billing"
-API_CALL = "/v8/management/requests/api-call"
 # These exact method/path pairs use the same CPA handlers and payloads.
 # Do not rewrite other legacy requests or any plugin-defined business paths.
 _V8_TARGETS = {
@@ -1718,7 +1717,9 @@ def proxy_request(handler, upstream_secret, *, transport=None):
     )
     edit = contextlib.nullcontext()
     if (
-        kind in ("status", "fields", "upload", "delete", "refresh", "oauth")
+        # Both administrator roles may change status. _forward serializes a manual
+        # status write with the guard and releases only the acknowledged target.
+        kind in ("fields", "upload", "delete", "refresh", "oauth")
         and suffix not in ("/routing/cooldown/reset", "/reset-quota")
         and handler._access_role() != "full-admin"
     ):

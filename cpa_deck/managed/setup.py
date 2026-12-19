@@ -1,0 +1,255 @@
+"""Short-lived first-run UI. The normal managed server never registers these routes."""
+
+from html import escape
+import json
+from ..assets import LOCALES
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import hmac
+import os
+import secrets
+from threading import Thread
+import time
+
+from . import preflight, seed
+from .portal_auth import PortalAuth
+from .settings import load, require, trusted
+
+
+TRANSLATIONS = json.loads((LOCALES / "en.json").read_bytes())["setup"]
+ROUTE = "/ops/setup/"
+COPY = {
+    "ready": "安装第一个号池",
+    "check": "正在检查本机环境",
+    "download": "正在下载并校验发行文件",
+    "install": "正在创建独立服务",
+    "verify": "正在核对服务和账本",
+    "done": "首池已就绪",
+    "failed": "安装未完成",
+}
+STYLE = """
+*{box-sizing:border-box} body{margin:0;background:#0c0f11;color:#edf0ef;font:16px/1.6 system-ui,sans-serif}
+main{margin:clamp(24px,8vh,100px) auto;padding:0 22px;max-width:640px}
+header,li{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{color:#bdc7c8;font-weight:600}a{color:#8fd6c3}h1{font-size:clamp(25px,5vw,36px);line-height:1.25;
+margin:42px 0 10px;letter-spacing:-.02em}p{margin:12px 0;color:#b8c1c4}
+strong{overflow-wrap:anywhere}ul{padding:2px 18px;margin:28px 0;background:#151a1d;border-radius:14px}
+li{min-height:52px;border-bottom:1px solid #2c3539}li:last-child{border:0}span{font-variant-numeric:tabular-nums;color:#bcc7cc}
+label{display:flex;gap:10px;align-items:baseline;margin:26px 0 18px}input{accent-color:#8fd6c3}
+button{width:100%;min-height:48px;font:inherit;font-weight:600;color:#081a16;background:#97d9c8;
+cursor:pointer;border:0;border-radius:10px}button:hover{background:#b4e9dc}
+:focus-visible{outline:3px solid #c7fdee;outline-offset:4px}
+"""
+
+
+def page(english, pool, state, ticket="", failed_at=""):
+    def t(zh, en=None):
+        return (en or TRANSLATIONS[zh]) if english else zh
+
+    lang = t("zh-Hans", "en")
+    path = ROUTE + t("", "?lang=en")
+    other = ROUTE + t("?lang=en", "?lang=zh")
+    title = t(COPY[state])
+    lines = [
+        ("CLIProxyAPI", seed.CPA.version),
+        ("Key Billing", seed.BILLING.version),
+        ("Usage Keeper", seed.KEEPER_VERSION),
+        ("CPAMC", seed.PANEL.version),
+    ]
+    versions = "".join(f"<li>{name}<span>{version}</span></li>" for name, version in lines)
+    status = ""
+    if state == "ready":
+        body = f"""<p>{t("从原项目下载并核对固定版本。启动 CPA、Billing、Keeper 及本机中继，创建独立凭据。不会配置公网入口。")}</p>
+        <form action="{path}" method="post">
+        <input type="hidden" name="ticket" value="{ticket}">
+        <label><input type="checkbox" name="confirm" value="yes" required>{t("我确认在这台新主机上安装并启用开机启动。")}</label>
+        <button type="submit">{t("下载并安装")}</button></form>"""
+    elif state == "done":
+        body = (
+            "<p>"
+            + t(
+                "已通过健康检查。请在终端结束安装向导，然后按托管指南配置网关、接入账号并启动 Deck。"
+            )
+            + "</p>"
+        )
+    elif state == "failed":
+        body = (
+            "<p>"
+            + t("失败阶段")
+            + " · "
+            + t(COPY[failed_at])
+            + "</p><p>"
+            + t("请在本机核实服务、文件和回退结果。向导不会自动重试。")
+            + "</p>"
+        )
+    else:
+        status = '<meta http-equiv="refresh" content="4">'
+        body = "<p>" + t("请保持终端运行。可以离开页面，稍后再查看。") + "</p>"
+    return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">{status}
+    <title>{title} · CPA Deck</title><style>{STYLE}</style></head><body>
+    <main><header>CPA Deck<a href="{other}">{t("English", "中文")}</a></header>
+    <h1 role="status">{title}</h1><strong>{escape(pool["name"])} · {pool["port"]}</strong>
+    <ul>{versions}</ul>{body}</main></body></html>""".encode()
+
+
+class Setup:
+    def __init__(self, cfg, registry):
+        self.cfg = cfg
+        self.registry = registry
+        self.auth = PortalAuth(cfg.site.issuer, cfg.site.audience, cfg.paths.roster)
+        self.key = secrets.token_bytes(32)
+        self.state = "ready"
+        self.failed_at = ""
+        self.deadline = time.monotonic() + 900
+        self.worker = None
+
+    def actor(self, token):
+        peer = self.auth.principal(token)
+        if not peer or not peer["globalAdmin"] or peer.get("accessMode") != "https":
+            return None
+        return peer["memberId"]
+
+    def ticket(self, actor, stamp):
+        value = f"{actor}.{stamp}".encode()
+        return f"{stamp}." + hmac.new(self.key, value, "sha256").hexdigest()
+
+    def progress(self, state):
+        self.state = state
+
+    def run(self, actor, token):
+        def approve():
+            return self.actor(token) == actor and load(self.cfg.source) == self.cfg
+
+        try:
+            seed.install(self.cfg, self.registry, approve, self.progress)
+        except Exception as err:
+            self.failed_at = self.state
+            self.state = "failed"
+            print("Setup stopped:", self.failed_at, type(err).__name__, flush=True)
+        else:
+            self.state = "done"
+            print("First pool installed and verified.", flush=True)
+        finally:
+            self.deadline = time.monotonic() + 300
+
+    def start(self, actor, token, body):
+        # Requests are serialized by HTTPServer. The worker owns all host mutations.
+        if self.state != "ready" or time.monotonic() >= self.deadline:
+            return False
+        stamp = body.removeprefix(b"ticket=").partition(b".")[0]
+        if len(stamp) != 10 or not stamp.isdigit() or not 0 <= time.time() - int(stamp) <= 120:
+            return False
+        expected = f"ticket={self.ticket(actor, int(stamp))}&confirm=yes".encode()
+        if not hmac.compare_digest(body, expected) or self.actor(token) != actor:
+            return False
+        self.state = "check"
+        self.worker = Thread(target=self.run, args=(actor, token), daemon=False)
+        self.worker.start()
+        return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 6
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        )
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(body)))
+        if code == 303:
+            self.send_header("Location", self.path)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def handle_setup(self):
+        app = self.server.app
+        host = app.cfg.site.portal_host
+
+        def values(name):
+            return self.headers.get_all(name, [])
+
+        if self.path not in (ROUTE, ROUTE + "?lang=en", ROUTE + "?lang=zh"):
+            return self.reply(404)
+        tokens = values("Cf-Access-Jwt-Assertion")
+        if (
+            values("Host") != [host]
+            or values("X-Forwarded-Proto") != ["https"]
+            or len(tokens) != 1
+            or values("Transfer-Encoding")
+            or values("Sec-Fetch-Site") not in ([], ["same-origin"], ["none"])
+            and self.command == "POST"
+        ):
+            return self.reply(403)
+        actor = app.actor(tokens[0])
+        if not actor:
+            return self.reply(403)
+        if self.command == "GET":
+            return self.reply(
+                200,
+                page(
+                    self.path.endswith("lang=en"),
+                    app.registry["pools"][0],
+                    app.state,
+                    app.ticket(actor, int(time.time())),
+                    app.failed_at,
+                ),
+            )
+        sizes = values("Content-Length")
+        if (
+            values("Origin") != ["https://" + host]
+            or values("Content-Type") != ["application/x-www-form-urlencoded"]
+            or len(sizes) != 1
+            or len(sizes[0]) > 3
+            or not sizes[0].isascii()
+            or not sizes[0].isdigit()
+            or not 0 < int(sizes[0]) <= 256
+        ):
+            return self.reply(403)
+        raw = self.rfile.read(int(sizes[0]))
+        if len(raw) != int(sizes[0]) or not app.start(actor, tokens[0], raw):
+            return self.reply(409)
+        self.reply(303)
+
+    do_GET = do_POST = handle_setup
+
+
+class LocalServer(HTTPServer):
+    def handle_error(self, request, client_address):
+        # Never log headers, URL parameters, signed download URLs or third-party output.
+        pass
+
+
+def serve(cfg, slug):
+    require(os.geteuid() == 0, "privileged installation required")
+    # This dedicated CLI process must never follow a caller's remote Docker or systemd context.
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(
+        PATH="/usr/sbin:/usr/bin:/sbin:/bin",
+        LANG="C.UTF-8",
+        HOME="/root",
+        DOCKER_HOST="unix:///var/run/docker.sock",
+    )
+    registry = seed.first_registry(cfg, slug)
+    seed.check_empty(cfg)
+    preflight.proxy_tokens(cfg.paths)
+    preflight.validate_roster(registry)
+    trusted(cfg.paths.roster, private=True)
+    # Use the tunnel's normal loopback destination while the permanent gateway is absent.
+    with LocalServer(("127.0.0.1", cfg.site.portal_port), Handler) as server:
+        server.timeout = 1
+        app = server.app = Setup(cfg, registry)
+        print("Open the Access-protected portal at /ops/setup/ within 15 minutes.", flush=True)
+        while time.monotonic() < app.deadline or (app.worker and app.worker.is_alive()):
+            server.handle_request()
+    return 0 if app.state == "done" else 1

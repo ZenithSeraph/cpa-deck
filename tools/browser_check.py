@@ -383,9 +383,49 @@ def inspect_managed_language(browser):
         with redirect_stdout(StringIO()):
             export(target, "https://usage.example.com", "Etc/UTC", "UTC", "Example Group")
         names = {"demo": "Spruce", "ocean": "Ocean", "ridge": "Ridge"}
+        mode = "global"
+        guard_calls = []
 
         def respond(route):
             url = route.request.url
+            path = urlsplit(url).path
+            if url.startswith(address + "/") and path == "/ops-pool-api/demo/quota/guard":
+                guard_calls.append(route.request.post_data_json)
+                return route.fulfill(json=dict(ok=True, resumed=1, unconfirmed=0))
+            if url.startswith(address + "/") and path == "/ops-api/maintenance":
+                if mode != "global":
+                    errors.append("scoped maintenance access")
+                    return route.abort()
+                item = dict(
+                    component="cpa",
+                    scope="all",
+                    current="1.0",
+                    candidate="1.1",
+                    actions=["check", "upgrade"],
+                    healthy=True,
+                    expected="test",
+                )
+                return route.fulfill(
+                    json=dict(ok=True, items=[item], pools=["demo"], item=item, ticket="test")
+                )
+            if url.startswith(address + "/") and path == "/ops-pool-api/demo/quota/reset":
+                payload = route.request.post_data_json
+                assert payload["ref"] == "a" * 64
+                if payload["phase"] == "preview":
+                    return route.fulfill(
+                        json=dict(
+                            ok=True,
+                            resetStatus="preview",
+                            resetTicket="test",
+                            resetAvailable=2,
+                            resetChoices=[
+                                dict(ticket="test", expires=4102444800),
+                                dict(ticket="second", expires=4133980800),
+                            ],
+                        )
+                    )
+                assert payload["ticket"] == "second"
+                return route.fulfill(json=dict(ok=True, resetStatus="reset"))
             if not url.startswith(address + "/") or route.request.method != "GET":
                 errors.append("unexpected managed request")
                 return route.abort()
@@ -405,11 +445,23 @@ def inspect_managed_language(browser):
                             native=True,
                             diagnostics=True,
                             quota_guard=True,
+                            maintenance=True,
+                            banked_reset=True,
                             quota_refresh=True,
                             lifecycle=True,
                             administrators=True,
                         ),
                     )
+                    if mode != "global":
+                        data["pools"] = [
+                            dict(p, bankedReset=True) for p in data["pools"] if p["slug"] == "demo"
+                        ]
+                        data.update(role="pool-admin", canManagePools=False)
+                        data["capabilities"]["features"].update(
+                            maintenance=False, administrators=False, lifecycle=False
+                        )
+                    if mode == "standalone":
+                        data["capabilities"] = {"standalone": True}
                 for pool in data.get("pools", []):
                     pool["name"] = names[pool["slug"]]
                 if path.endswith("/status"):
@@ -421,6 +473,8 @@ def inspect_managed_language(browser):
                         quota["accounts"] = [
                             dict(
                                 label="Account A",
+                                resetCredits=2,
+                                resetRef="a" * 64,
                                 planLabel="Pro 200",
                                 plan="pro-200",
                                 cached=True,
@@ -429,6 +483,10 @@ def inspect_managed_language(browser):
                                 secondary=dict(label="7 天", windowSeconds=604800, remainingPct=52),
                             )
                         ]
+                        if mode == "standalone":
+                            quota["sourceAvailable"] = False
+                            quota["accounts"][0]["nativeOnly"] = True
+                            quota["accounts"][0]["autoPaused"] = False
                         stack["modelCompatibility"] = dict(model="Example Lite", advertised=True)
                     data["host"] = dict(hostname="host.example.com", uptimeSeconds=3602)
                     data["system"] = {"cpu": {"cores": 2, "usedPct": 13}}
@@ -472,6 +530,20 @@ def inspect_managed_language(browser):
         details.locator("summary").click()
         expect(details).to_contain_text("7 days")
         expect(details).not_to_contain_text("5 hours")
+        details.locator(".account-reset").click()
+        expect(page.locator("#reset-apply")).to_be_visible()
+        english_ui(page)
+        page.locator("#reset-choice").select_option("1")
+        page.locator("#reset-apply").click()
+        expect(page.locator(".guard-result")).to_contain_text("One banked reset was used")
+        page.keyboard.press("Escape")
+        page.goto(address + "/ops/?lang=en#maintenance")
+        expect(page.locator("#maintenance-view")).to_be_visible()
+        expect(page.locator('[data-maintenance="rollback"]')).to_be_disabled()
+        page.locator('[data-maintenance="upgrade"]').click()
+        expect(page.locator("#maintenance-dialog")).to_contain_text("1.1")
+        english_ui(page)
+        page.locator("#maintenance-cancel").click()
         english_ui(page)
         page.goto(address + "/ops/?lang=en#host")
         expect(page.locator("#hostView")).to_be_visible()
@@ -481,6 +553,27 @@ def inspect_managed_language(browser):
         page.locator("#registry-add").click()
         expect(page.locator("#registry-dialog")).to_be_visible()
         english_ui(page)
+        mode = "scoped"
+        page.goto(address + "/ops/pools/demo/?lang=en")
+        expect(page.locator("#maintenance-link")).to_be_hidden()
+        switch = page.locator(".guard-switch:visible").first
+        switch.click()
+        form = page.locator("#quotaGuardForm")
+        form.locator("[name=resume]").check()
+        english_ui(page)
+        form.locator("[type=submit]").click()
+        expect(form).to_be_hidden()
+        assert guard_calls == [dict(action="disable-resume", expectedVersion="sample", pool="8001")]
+        mode = "standalone"
+        page.goto(address + "/ops/pools/demo/?lang=en&fresh=1")
+        scoped = page.locator(".quota-account-details:visible").first
+        scoped.locator("summary").click()
+        expect(page.locator(".guard-switch")).to_have_count(0)
+        expect(page.locator("#maintenance-link")).to_be_hidden()
+        scoped.locator(".native-only .account-reset").click()
+        expect(page.locator("#reset-choice")).to_be_visible()
+        english_ui(page)
+        page.locator("#reset-cancel").click()
         page.close()
         assert not errors, errors
         print("Managed export, profile, pool tools and quota protection OK", flush=True)

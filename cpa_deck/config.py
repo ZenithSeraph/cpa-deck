@@ -96,6 +96,7 @@ class Pool:
     enabled: bool = True
     billing_namespace: str = ""
     api_url: str = ""
+    banked_reset: bool = False
 
     @property
     def number(self):
@@ -115,7 +116,15 @@ class Config:
 
 def pool_config(row):
     required = {"id", "name", "port", "management_file"}
-    bools = {"keys_write", "billing", "billing_write", "public_quota", "public_ranking", "enabled"}
+    bools = {
+        "keys_write",
+        "banked_reset",
+        "billing",
+        "billing_write",
+        "public_quota",
+        "public_ranking",
+        "enabled",
+    }
     optional = {
         "legacy_credentials",
         "billing_namespace",

@@ -30,6 +30,7 @@
 | `enabled` | 默认 true。首次登记时的初始开关。页面操作后，数据库中的启停状态优先 |
 | `api_url` | 选填，提供给新 Key 持有人的 HTTPS Base URL。路径必须以 `/v1` 结尾，不带用户信息、查询参数或片段 |
 | `keys_write` | 默认 false。启用后授权人员可以创建和撤销原生 CPA Key。成员简称和姓名只在 Deck 管理端保存，编辑资料不需要此项 |
+| `banked_reset` | 默认 false。管理员可按账号查询和确认消耗一次 Codex 重置。直接使用 CPA v8，无需 Billing、Keeper 或 `keys_write`。详见[账号重置](MAINTENANCE.md) |
 | `billing` | 默认 false。开启后读取本池 Billing 插件中的预算和并发配置 |
 | `billing_write` | 默认 false，依赖 `billing`。单 Key 预算为 0.01 至 1,000,000 美元，最多两位小数。并发为 0 至 10000 的整数。Key 变动时同步当前非空集合并复核保留项的原有策略 |
 | `billing_namespace` | 迁移时可指定既有预算命名空间，例 `"8317"`。默认按 `id`。只识别对应的独占计划，不重命名或接管其他计划 |

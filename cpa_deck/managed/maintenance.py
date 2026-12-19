@@ -1,0 +1,429 @@
+"""Global-only maintenance. Never accept executable names, service names or URLs over HTTP."""
+
+from contextlib import ExitStack, closing
+from hashlib import sha256
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import selectors
+import signal
+import sqlite3
+import subprocess
+import time
+
+from .settings import require, trusted
+
+ACTIONS = ("check", "backup", "upgrade", "rollback")
+REASONS = (
+    "",
+    "busy",
+    "changed",
+    "unavailable",
+    "no_backup",
+    "incompatible",
+    "new_data",
+    "unhealthy",
+    "failed",
+)
+VERSION = r"v?[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}(?:[-+][0-9A-Za-z.-]{1,24})?"
+KEY = secrets.token_bytes(32)
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+
+
+class Rejected(Exception):
+    pass
+
+
+def ensure(ok, reason="unavailable"):
+    if not ok:
+        raise Rejected(reason)
+
+
+def encode(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
+
+
+def unique(pairs):
+    result = dict(pairs)
+    ensure(len(result) == len(pairs))
+    return result
+
+
+def executable(cfg):
+    path = cfg.paths.maintenance_adapter
+    require(
+        cfg.features.maintenance and trusted(path, private=True).st_mode & 0o100,
+        "invalid maintenance executable",
+    )
+    return path
+
+
+def exchange(cfg, payload):
+    """One bounded local protocol. No shell, inherited secrets or stderr in the response."""
+    raw = encode(payload)
+    ensure(len(raw) <= 16384)
+    deadline = time.monotonic() + (6 if payload["op"] == "status" else 900)
+    with (
+        subprocess.Popen(
+            [executable(cfg)],
+            cwd="/",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=ENV,
+            start_new_session=True,
+            bufsize=0,
+        ) as process,
+        selectors.DefaultSelector() as selector,
+    ):
+        try:
+            selector.register(process.stdin, selectors.EVENT_WRITE)
+            selector.register(process.stdout, selectors.EVENT_READ)
+            output = bytearray()
+            while selector.get_map():
+                events = selector.select(max(0, deadline - time.monotonic()))
+                ensure(events and time.monotonic() < deadline)
+                for key, _ in events:
+                    if key.fileobj is process.stdin:
+                        raw = raw[os.write(key.fd, raw[:4096]) :]
+                        if not raw:
+                            selector.unregister(key.fileobj)
+                            process.stdin.close()
+                    else:
+                        block = os.read(key.fd, 8192)
+                        if not block:
+                            selector.unregister(key.fileobj)
+                        output.extend(block)
+                        ensure(len(output) <= 65536)
+            ensure(process.wait(timeout=max(0, deadline - time.monotonic())) == 0)
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    reply = json.loads(output, object_pairs_hook=unique)
+    ensure(type(reply) is dict and type(reply.get("schema")) is int and reply["schema"] == 1)
+    return reply
+
+
+def targets(cfg, pools):
+    items = exchange(cfg, dict(schema=1, op="status", pools=pools))["items"]
+    ensure(type(items) is list and len(items) <= 2 * len(pools) + 1)
+    result = {}
+    for item in items:
+        component, scope = item["component"], item["scope"]
+        key = (component, scope)
+        ensure(
+            key not in result
+            and (
+                (component == "cpa" and scope == "all" and pools)
+                or (component in ("keeper", "billing") and scope in pools)
+            )
+        )
+        actions = item["actions"]
+        ensure(
+            type(actions) is list
+            and len(actions) == len(set(actions))
+            and set(actions) <= set(ACTIONS)
+        )
+        ensure(type(item["healthy"]) is bool and item["reason"] in REASONS)
+        ensure(re.fullmatch("[a-f0-9]{64}", item["revision"]))
+        for field in ("current", "candidate", "pointVersion"):
+            ensure(item[field] == "" or re.fullmatch(VERSION, item[field]))
+        ensure(type(item["backupAt"]) is int and 0 <= item["backupAt"] <= 253402300799)
+        point = item["point"]
+        ensure(point == "" or re.fullmatch("[a-f0-9]{32}", point))
+        ensure(bool(point) == bool(item["pointVersion"]) == bool(item["backupAt"]))
+        allowed = [a for a in ACTIONS if a in actions]
+        if "upgrade" in allowed:
+            ensure(
+                item["healthy"]
+                and item["current"]
+                and item["candidate"]
+                and item["candidate"] != item["current"]
+            )
+        if "rollback" in allowed:
+            ensure(
+                point
+                and item["pointVersion"] != item["current"]
+                and item["reason"] not in ("incompatible", "new_data", "no_backup")
+            )
+        public = {
+            field: item[field]
+            for field in (
+                "component",
+                "scope",
+                "current",
+                "candidate",
+                "pointVersion",
+                "backupAt",
+                "healthy",
+                "reason",
+            )
+        }
+        public["actions"] = allowed
+        public["expected"] = sha256(encode([public, pools, point, item["revision"]])).hexdigest()
+        result[key] = (public, item["revision"], point)
+    return result
+
+
+def journal(cfg):
+    return Path(cfg.paths.jobs) / "maintenance.sqlite3"
+
+
+def last(cfg):
+    path = journal(cfg)
+    if not path.exists():
+        return None
+    trusted(path.parent, directory=True)
+    trusted(path, private=True)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        row = db.execute("SELECT body FROM maintenance ORDER BY rowid DESC LIMIT 1").fetchone()
+    if not row:
+        return None
+    job = json.loads(row[0])
+    if job["status"] in ("queued", "running") and time.time() - job["created"] > 990:
+        job.update(status="interrupted", reason="failed")
+    return job
+
+
+def record(cfg, job, status, reason=""):
+    job.update(status=status, reason=reason, updated=int(time.time()))
+    path = journal(cfg)
+    trusted(path.parent, directory=True)
+    if path.exists():
+        trusted(path, private=True)
+    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS maintenance (id TEXT PRIMARY KEY, body BLOB NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO maintenance VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            (job["id"], encode(job)),
+        )
+        db.execute(
+            "DELETE FROM maintenance WHERE rowid <= (SELECT max(rowid)-500 FROM maintenance)"
+        )
+
+
+def busy(job):
+    return job and job["status"] in ("queued", "running")
+
+
+def preflight(cfg, startup):
+    executable(cfg)
+    if not startup:
+        require(not busy(last(cfg)), "outstanding maintenance job")
+
+
+def public_job(job):
+    if job:
+        return {
+            k: job[k]
+            for k in (
+                "id",
+                "component",
+                "scope",
+                "action",
+                "created",
+                "updated",
+                "status",
+                "reason",
+            )
+        }
+
+
+def plan(cfg, pools, request):
+    key = (request["component"], request["scope"])
+    row, revision, point = targets(cfg, pools).get(key, (None, None, None))
+    ensure(
+        row and request["action"] in row["actions"] and row["expected"] == request["expected"],
+        "changed",
+    )
+    return row, revision, point if request["action"] == "rollback" else ""
+
+
+def signature(prefix, actor, request, previous):
+    return hmac.new(KEY, encode([prefix, actor, request, previous]), "sha256").hexdigest()
+
+
+def api(cfg, pools, actor, data, authorize):
+    ensure(cfg.features.maintenance and authorize(), "forbidden")
+    job = last(cfg)
+    if data is None:
+        rows = [] if busy(job) else [row for row, _, _ in targets(cfg, pools).values()]
+        return 200, dict(ok=True, items=rows, job=public_job(job), pools=pools)
+    phase = data.get("phase")
+    fields = {"action", "component", "scope", "expected"}
+    ensure(
+        phase in ("preview", "apply")
+        and set(data) == fields | {"phase"} | ({"ticket"} if phase == "apply" else set())
+        and all(type(value) is str for value in data.values()),
+        "invalid",
+    )
+    request = {k: data[k] for k in fields}
+    ensure(
+        data["action"] in ACTIONS
+        and data["component"] in ("cpa", "keeper", "billing")
+        and (data["scope"] == "all" if data["component"] == "cpa" else data["scope"] in pools)
+        and re.fullmatch("[a-f0-9]{64}", data["expected"]),
+        "invalid",
+    )
+    previous = job and job["id"]
+    if phase == "apply":
+        ticket = data["ticket"]
+        ensure(re.fullmatch(r"[0-9]{10}\.[a-f0-9]{32}\.[a-f0-9]{64}", ticket), "invalid")
+        stamp, nonce, mac = ticket.split(".")
+        ensure(0 <= time.time() - int(stamp) <= 120, "changed")
+        if job and nonce == previous:
+            ensure(
+                hmac.compare_digest(
+                    job["proof"], sha256(encode([actor, request, ticket])).hexdigest()
+                ),
+                "changed",
+            )
+            return 200, dict(ok=True, job=public_job(job))
+        ensure(
+            hmac.compare_digest(mac, signature(stamp + "." + nonce, actor, request, previous)),
+            "changed",
+        )
+    ensure(not busy(job), "busy")
+    row, _, _ = plan(cfg, pools, request)
+    ensure(authorize(), "forbidden")
+    if phase == "preview":
+        prefix = str(int(time.time())) + "." + secrets.token_hex(16)
+        return 200, dict(
+            ok=True,
+            item=row,
+            pools=pools,
+            ticket=prefix + "." + signature(prefix, actor, request, previous),
+        )
+    job = dict(
+        **request,
+        actor=actor,
+        created=int(time.time()),
+        id=nonce,
+        proof=sha256(encode([actor, request, ticket])).hexdigest(),
+    )
+    submit(cfg, job, previous, authorize)
+    return 202, dict(ok=True, job=public_job(job))
+
+
+def submit(cfg, job, previous, authorize):
+    from . import lifecycle as life
+
+    folder = journal(cfg).parent
+    folder.mkdir(mode=0o700, exist_ok=True)
+    trusted(folder, directory=True)
+    try:
+        with ExitStack() as stack:
+            life.lock(stack, folder / "submit.lock")
+            active = last(cfg)
+            ensure((active and active["id"]) == previous and not busy(active), "busy")
+            for lock in life.LOCKS:
+                life.lock(stack, lock)
+            if life.JOB.exists():
+                other = json.loads(life.JOB.read_bytes())
+                ensure(not busy(other) or time.time() - life.JOB.stat().st_mtime > 900, "busy")
+            ensure(authorize(), "forbidden")
+            record(cfg, job, "queued")
+        try:
+            life.command(
+                "systemd-run",
+                "--quiet",
+                "--collect",
+                "--unit=cpa-deck-maintenance-" + job["id"],
+                "--property=UMask=0077",
+                "--property=RuntimeMaxSec=960",
+                *cfg.command("maintenance-worker", job["id"]),
+                timeout=6,
+            )
+        except subprocess.TimeoutExpired:
+            # A lost acknowledgement may mean the independent service has already started.
+            return
+        except Exception:
+            with ExitStack() as stack:
+                life.lock(stack, folder / "submit.lock")
+                latest = last(cfg)
+                if latest and latest["id"] == job["id"] and latest["status"] == "queued":
+                    record(cfg, job, "failed", "unavailable")
+            raise
+    except life.Conflict:
+        raise Rejected("busy") from None
+
+
+def allowed(actor):
+    from .portal_admin_roster import read_roster
+
+    accounts = read_roster()[1].values()
+    matches = [a for a in accounts if a["memberId"] == actor]
+    return (
+        len(matches) == 1
+        and matches[0].get("globalAdmin") is True
+        and matches[0].get("enabled", True) is True
+    )
+
+
+def execute(cfg, job):
+    from . import pool_registry
+
+    ensure(allowed(job["actor"]), "forbidden")
+    pools = [p["slug"] for p in pool_registry.active_pools()]
+    before, revision, point = plan(cfg, pools, job)
+    ensure(allowed(job["actor"]), "forbidden")
+    reply = exchange(
+        cfg,
+        dict(
+            schema=1,
+            op="run",
+            pools=pools,
+            action=job["action"],
+            component=job["component"],
+            scope=job["scope"],
+            expected=revision,
+            point=point,
+            id=job["id"],
+        ),
+    )
+    reason = reply.get("reason")
+    ensure(reason in REASONS and type(reply.get("ok")) is bool)
+    ensure(reply["ok"] and not reason, reason or "failed")
+    after = targets(cfg, pools)[job["component"], job["scope"]][0]
+    ensure(after["healthy"], "unhealthy")
+    expected = {"upgrade": before["candidate"], "rollback": before["pointVersion"]}.get(
+        job["action"], before["current"]
+    )
+    ensure(after["current"] == expected, "changed")
+    if job["action"] == "backup":
+        ensure(
+            after["backupAt"] >= job["created"] and after["pointVersion"] == after["current"],
+            "no_backup",
+        )
+
+
+def worker(cfg, job_id):
+    from . import lifecycle as life
+
+    with ExitStack() as stack:
+        life.lock(stack, journal(cfg).parent / "submit.lock")
+        job = last(cfg)
+        ensure(job and job["id"] == job_id and job["status"] == "queued", "changed")
+        record(cfg, job, "running")
+    try:
+        with ExitStack() as stack:
+            for lock in life.LOCKS:
+                life.lock(stack, lock)
+            life.idle()
+            execute(cfg, job)
+    except Exception as exc:
+        reason = "busy" if isinstance(exc, life.Conflict) else "failed"
+        if isinstance(exc, Rejected) and str(exc) in REASONS:
+            reason = str(exc)
+        record(cfg, job, "failed", reason)
+        return 1
+    record(cfg, job, "succeeded")
+    return 0

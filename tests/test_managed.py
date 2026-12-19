@@ -25,6 +25,76 @@ def setUpModule():
 
 
 class SettingsTests(unittest.TestCase):
+    def test_setup_validates_first_pool_in_the_active_registry_context(self):
+        from dataclasses import replace
+        from cpa_deck.managed import seed
+
+        new = replace(cfg, site=replace(cfg.site, existing_ports={}, bridge="192.0.2.1"))
+        with patch.object(settings, "_active", new):
+            self.assertEqual(seed.first_registry(new, "spruce")["pools"][0]["port"], 8400)
+            for slug in ("root", "bad/name", "../pool", ""):
+                with self.assertRaises(ValueError):
+                    seed.first_registry(replace(new, public=settings.Public()), slug)
+
+    def test_first_pool_writes_real_config_and_units_without_a_reference_pool(self):
+        from dataclasses import replace
+        import yaml
+        from cpa_deck.managed import pool_service as svc, seed
+
+        with TemporaryDirectory() as tmp:
+            local = Path(tmp)
+            paths = replace(
+                cfg.paths,
+                config_root="/config",
+                data_root="/data",
+                native_root="/native",
+                keeper_root="/keeper",
+                cpa_binary="/usr/local/bin/example-cpa",
+            )
+            site = replace(cfg.site, bridge="192.0.2.1", existing_ports={})
+            new = replace(cfg, site=site, paths=paths)
+            with (
+                patch.object(settings, "_active", new),
+                patch.object(svc, "P", paths),
+                patch.object(svc, "S", site),
+                patch.object(svc, "CONFIG", new),
+                patch.object(svc, "ROOT", local),
+                patch.object(svc, "BRIDGE", site.bridge),
+                patch.object(svc.os, "chown", create=True),
+                patch.object(svc, "_run") as run,
+                patch.object(svc, "_artifacts", side_effect=AssertionError),
+            ):
+                pool = seed.first_registry(new, "spruce")["pools"][0]
+                p = svc._Pool(pool)
+                for path in (*p.dirs, *p.units):
+                    self.assertTrue(path.is_relative_to(local))
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                plugin = local / "plugin"
+                page = local / "page"
+                plugin.write_bytes(b"sample")
+                page.write_bytes(b"<title>sample</title>")
+                self.addCleanup(svc._pending.pop, p.slug, None)
+                svc.provision(pool, seed=(plugin, page, seed.IMAGE, 0, 0))
+                config = yaml.safe_load((p.config / "config.yaml").read_text())
+                self.assertEqual(config["server"], dict(host="127.0.0.1", port=8400))
+                self.assertTrue(config["management"]["disable-auto-update-panel"])
+                self.assertEqual(len(config["access"]["api-keys"]), 1)
+                self.assertTrue(config["plugins"]["enabled"])
+                self.assertEqual(p.binary.read_bytes(), plugin.read_bytes())
+                self.assertEqual(p.page.read_bytes(), page.read_bytes())
+                container = json.loads(p.compose.read_text())["services"]["keeper"]
+                self.assertEqual(
+                    (container["image"], container["pull_policy"]), (seed.IMAGE, "never")
+                )
+                self.assertEqual(container["ports"], ["127.0.0.1:8410:8080"])
+                self.assertIn("ExecStart=" + p.cpa_cmd, p.units[0].read_text())
+                self.assertIn("ExecStart=" + p.relay_cmd, p.units[1].read_text())
+                self.assertNotIn(config["access"]["api-keys"][0], p.units[0].read_text())
+                run.assert_called_once_with(
+                    "docker", "compose", "-f", str(p.compose), "config", "--quiet"
+                )
+                svc.commit_create(pool)
+
     def test_strict_features_and_example(self):
         base = config_text()
 
@@ -367,6 +437,263 @@ class AccessTests(unittest.TestCase):
                 self.request("/ops-pool-api/ocean/keys/limits", self.headers(), "POST", {})[0], 403
             )
             op.assert_not_called()
+
+    def test_maintenance_and_account_reset_are_separate_grants(self):
+        from dataclasses import replace
+        from cpa_deck.managed import maintenance
+
+        route = "/ops-api/maintenance"
+        path = "/ops-pool-api/spruce/quota/reset"
+        owner = self.headers("owner")
+        pool = self.headers("single")
+        self.assertEqual(self.request(route, owner)[0], 404)
+        self.assertEqual(self.request(path, owner, "POST", {})[0], 403)
+        features = replace(cfg.features, maintenance=True, banked_reset=True)
+        config = replace(cfg, features=features)
+        with (
+            patch.object(server, "F", features),
+            patch.object(server, "CONFIG", config),
+            patch.object(settings, "_active", config),
+            patch.object(maintenance, "api", return_value=(200, dict(ok=True, items=[]))) as api,
+            patch.object(
+                server.banked.Resets,
+                "redeem",
+                autospec=True,
+                return_value={
+                    "resetStatus": "preview",
+                    "resetTicket": "sample",
+                    "resetAvailable": 1,
+                },
+            ) as redeem,
+        ):
+            for h in (pool, self.headers("multi")):
+                self.assertFalse(
+                    self.request("/ops-access", h)[1]["capabilities"]["features"]["maintenance"]
+                )
+                self.assertEqual(self.request(route, h)[0], 403)
+                self.assertEqual(self.request(route, h, "POST", {})[0], 403)
+            api.assert_not_called()
+            self.assertEqual(self.request(route, owner)[0], 200)
+            self.assertEqual(self.request(route, owner, "POST", {})[0], 200)
+            self.assertEqual(api.call_count, 2)
+            for other in (
+                path.replace("spruce", "ocean"),
+                path + "?pool=ocean",
+                "/ops-api/quota/reset",
+            ):
+                self.assertGreaterEqual(self.request(other, pool, "POST", {})[0], 400)
+            self.assertEqual(
+                self.request(path, {**pool, "Origin": "https://other.example.com"}, "POST", {})[0],
+                403,
+            )
+            redeem.assert_not_called()
+            for h, slug in (
+                (pool, "spruce"),
+                (owner, "spruce"),
+                (owner, "ocean"),
+                (self.headers("multi"), "ocean"),
+            ):
+                code, body = self.request(
+                    path.replace("spruce", slug), h, "POST", {"phase": "preview"}
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(body["resetTicket"], "sample")
+                self.assertEqual(redeem.call_args.args[0].cfg["slug"], slug)
+                self.assertEqual(body["resetAvailable"], 1)
+
+    def test_delegated_guard_rechecks_the_live_grant_and_resumes_only_owned_pauses(self):
+        from dataclasses import replace
+        from cpa_deck.managed import codex_quota_guard as guard
+
+        target = server.stack_by_id("spruce")
+        pool = target["id"]
+        root = "/ops-pool-api/spruce/"
+        path = root + "quota/guard"
+        h = self.headers("single")
+        auto = dict(identity="c" * 16, file_name="auto.json", account_id="first")
+        manual = dict(identity="d" * 16, file_name="manual.json", account_id="second")
+        files = [
+            dict(
+                auth_index=r["identity"],
+                name=r["file_name"],
+                id_token=dict(chatgpt_account_id=r["account_id"]),
+                disabled=True,
+                runtime_only=False,
+                provider="codex",
+                source="file",
+                account_type="oauth",
+                modtime="v1",
+            )
+            for r in (auto, manual)
+        ]
+
+        def clear():
+            with server.ops_runtime.db() as conn:
+                conn.execute("delete from codex_quota_policy where pool=?", (pool,))
+                conn.execute(
+                    "delete from codex_quota_pauses where pool=? and auth_index=?",
+                    (pool, auto["identity"]),
+                )
+
+        self.addCleanup(clear)
+        guard._record(target, auto, [604800], int(time.time()))
+        guard._version(target, auto, "v1")
+        writes = []
+
+        def exchange(method, endpoint, body, *_args, upstream_port):
+            self.assertEqual(upstream_port, target["port"])
+            if method == "GET":
+                self.assertTrue(endpoint.startswith("/v8/management/credentials"))
+                return 200, {}, json.dumps({"files": files}).encode()
+            self.assertEqual((method, endpoint), ("PATCH", "/v8/management/credentials/status"))
+            writes.append(json.loads(body))
+            files[0].update(disabled=False, modtime="v2")
+            return 200, {}, b"{}"
+
+        before = guard.policy(target)
+        command = dict(pool=pool, action="disable-wait", expectedVersion=before["version"])
+        shared = {"sourceAvailable": False, "accounts": []}
+        stack = dict(id=pool, name="Spruce", quotaGuard=before, quotaSummary=shared)
+        status = dict(ok=True, cliproxyStacks=[stack])
+        features = replace(cfg.features, banked_reset=True)
+        with (
+            patch.object(server, "F", features),
+            patch.object(server, "QUOTA_REFRESH_ENABLED", True),
+            patch.object(server, "read_env_value", return_value="sample"),
+            patch.object(server.native_management, "_exchange", side_effect=exchange) as native,
+            patch.object(server, "build_pool_status_payload", return_value=status),
+            patch.object(server, "emit_event"),
+            patch.object(server, "quota_codex_accounts", side_effect=AssertionError),
+        ):
+            code, view = self.request(root + "status", h)
+            self.assertEqual(code, 200)
+            card = view["cliproxyStacks"][0]
+            self.assertEqual(card["quotaGuard"], before)
+            self.assertEqual(len(card["quotaSummary"]["accounts"]), 1)
+            self.assertEqual(shared["accounts"], [])
+            self.assertNotIn("chatgpt_account_id", json.dumps(view))
+            self.assertEqual(native.call_count, 1)
+            native.reset_mock()
+            for uri, data in [
+                ("/ops-api/quota/guard", command),
+                (path.replace("spruce", "ocean"), command),
+                (path + "?pool=ocean", command),
+                (path, dict(command, pool=server.stack_by_id("ocean")["id"])),
+                (path, dict(command, force=True)),
+            ]:
+                self.assertGreaterEqual(self.request(uri, h, "POST", data)[0], 400)
+            self.assertEqual(guard.policy(target), before)
+            self.assertEqual(self.request(path, h, "POST", command)[0], 200)
+            self.assertFalse(guard.policy(target)["enabled"])
+            with (
+                self.assertRaises(guard.ProtectedAccount),
+                guard.delegated_edit(target, ["auto.json"]),
+            ):
+                self.fail("pause bypass")
+            self.assertEqual(self.request(path, h, "POST", command)[0], 409)
+            native.assert_not_called()
+            command.update(action="disable-resume", expectedVersion=guard.policy(target)["version"])
+            code, resp = self.request(path, h, "POST", command)
+            self.assertEqual((code, resp.get("resumed"), resp.get("unconfirmed")), (200, 1, 0))
+            self.assertEqual(
+                writes, [dict(auth_index=auto["identity"], name="auto.json", disabled=False)]
+            )
+            self.assertTrue(files[1]["disabled"])
+            command.update(action="enable", expectedVersion=guard.policy(target)["version"])
+            self.assertEqual(self.request(path, h, "POST", command)[0], 200)
+            self.assertTrue(guard.policy(target)["enabled"])
+            command.update(action="disable-wait", expectedVersion=guard.policy(target)["version"])
+            parse = server.peer_policy.unique_object
+
+            def revoke(pairs):
+                data = parse(pairs)
+                if data.get("pool") == pool:
+                    self.accounts["single@example.com"]["enabled"] = False
+                return data
+
+            with patch.object(server.peer_policy, "unique_object", side_effect=revoke):
+                self.assertEqual(self.request(path, h, "POST", command)[0], 403)
+                self.assertTrue(guard.policy(target)["enabled"])
+
+    def test_pool_admin_manual_status_overrides_only_its_own_pause(self):
+        from cpa_deck.managed import codex_quota_guard as guard
+
+        target = server.stack_by_id("spruce")
+        other = server.stack_by_id("ocean")
+        account = dict(identity="e" * 16, file_name="paused.json", account_id="example")
+        for current in (target, other):
+            guard._record(current, account, [604800], int(time.time()))
+            self.addCleanup(guard._forget, current["id"], account["identity"])
+        path = "/pool-native/spruce/v8/management/credentials/status"
+        headers = {**self.headers("single"), "X-Ops-Pool": "spruce", "X-Real-IP": "192.0.2.2"}
+        command = {"name": "paused.json", "disabled": True}
+        with (
+            patch.object(server, "read_env_value", return_value="sample"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(
+                server.native_management, "_exchange", return_value=(200, {}, b'{"status":"ok"}')
+            ) as native,
+        ):
+            self.assertEqual(
+                self.request(
+                    path.replace("spruce", "ocean"),
+                    {**headers, "X-Ops-Pool": "ocean"},
+                    "PATCH",
+                    command,
+                )[0],
+                403,
+            )
+            native.assert_not_called()
+            code, out = self.request(path, headers, "PATCH", command)
+            self.assertEqual(code, 200, out)
+            self.assertEqual(native.call_args.kwargs["upstream_port"], target["port"])
+            self.assertNotIn(account["identity"], guard.pauses(target["id"]))
+            self.assertIn(account["identity"], guard.pauses(other["id"]))
+            guard._record(target, account, [604800], int(time.time()))
+            self.assertEqual(
+                self.request(path, headers, "PATCH", dict(command, disabled=False))[0], 200
+            )
+            self.assertNotIn(account["identity"], guard.pauses(target["id"]))
+            self.assertIn(account["identity"], guard.pauses(other["id"]))
+
+    def test_keeper_manual_status_acknowledgments_are_exact(self):
+        from cpa_deck.managed import keeper_scope
+
+        route = "credentials/abcd/status"
+        body = {"disabled": True}
+        self.assertTrue(keeper_scope.valid_body(route, body))
+        self.assertFalse(keeper_scope.valid_body(route, {"disabled": 1}))
+        self.assertEqual(
+            keeper_scope.confirmed_credentials(
+                route, body, ["abcd"], b'{"auth_index":"abcd","disabled":true}'
+            ),
+            ([], "abcd"),
+        )
+        for raw in (
+            b"{}",
+            b"[]",
+            b'{"auth_index":"other","disabled":true}',
+            b'{"auth_index":"abcd","disabled":false}',
+        ):
+            with self.assertRaises(keeper_scope.KeeperViewError):
+                keeper_scope.confirmed_credentials(route, body, ["abcd"], raw)
+        names = ["a.json", "b.json"]
+        batch = dict(body, names=names)
+        for route in ("credentials", "credentials/status"):
+            self.assertEqual(
+                keeper_scope.confirmed_credentials(
+                    route, batch, names, json.dumps(dict(names=names, affected=2))
+                ),
+                (names, ""),
+            )
+            for invalid in (
+                dict(names=names, affected=1),
+                dict(names=["a.json"], affected=1),
+                dict(names=["a.json", "c.json"], affected=2),
+                dict(names=names, affected=True),
+            ):
+                with self.assertRaises(keeper_scope.KeeperViewError):
+                    keeper_scope.confirmed_credentials(route, batch, names, json.dumps(invalid))
 
     def test_proof_alone_never_becomes_global(self):
         h = {"Host": cfg.site.public_host, "X-Ops-Proxy-Proof": self.proofs["X-Ops-Proxy-Proof"]}
