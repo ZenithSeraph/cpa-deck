@@ -1,14 +1,16 @@
 # Upgrade, rollback and recovery
 
+Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and rollback eligibility. An upgrade does not take over old jobs. Before rolling back, disable the new policies, drain jobs and restore the previous configuration and adapter. Keep current data, journals and recovery points.
+
 [简体中文](UPGRADE.md) · [First install](INSTALL_EN.md) · [Managed upgrades](MANAGED_EN.md#upgrades-and-rollback)
 
 ## Choose the right procedure
 
-**Standalone 0.1.0, 0.2.0, 0.3.0 and 0.3.1 can upgrade directly to 0.4.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone 0.1.0, 0.2.0, 0.3.0, 0.3.1 and 0.4.0 can upgrade directly to 0.5.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
-### Upgrading to 0.4.0
+### Upgrading to 0.5.0
 
 [Maintenance and account resets](MAINTENANCE_EN.md) default to off. Upgrades never run the first-pool installer. Deploy the managed UI with the wheel. If protection is enabled, review grants before upgrading. Pool administrators can now toggle protection and confirm recovery in their pools.
 

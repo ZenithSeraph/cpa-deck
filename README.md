@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [首次安装](docs/INSTALL.md) · [托管模式](docs/MANAGED.md) · [配置参考](docs/CONFIGURATION.md) · [升级与回滚](docs/UPGRADE.md) · [兼容性与共享前端](docs/COMPATIBILITY.md) · [更新记录](CHANGELOG.md)
 
-[新主机安装首池](docs/SETUP.md) · [已有 CPA 接入 Deck](docs/INSTALL.md) · [按账号使用 Banked Reset 和维护组件](docs/MAINTENANCE.md)
+[图形引导 · 接入现有 CPA 或从零安装](docs/GUIDE.md) · [每日备份与自动升级](docs/DAILY.md) · [按账号使用 Banked Reset 和维护组件](docs/MAINTENANCE.md)
 
 ![CPA Deck 桌面管理页。切换号池、查看额度和运行摘要](docs/images/console.png)
 
@@ -54,8 +54,8 @@ py -3.12 -m venv .venv
 | 你的环境 | 建议 |
 | --- | --- |
 | 想先看界面 | 运行上面的本机演示，无需账号或服务器 |
-| 新服务器还没装 CPA | 运行[首池向导](docs/SETUP.md)，用总管理员身份在页面确认安装 CPA、Billing、Keeper 和管理页 |
-| 已有一套或多套 CPA | 从 [独立模式](docs/INSTALL.md) 开始。普通用户运行，默认只读接入 CPA |
+| 新服务器还没装 CPA | 打开[初始引导](docs/GUIDE.md)，选择「从零安装」，确认安装 Deck、CPA、Billing、Keeper 和管理页 |
+| 已有一套或多套 CPA | 在[初始引导](docs/GUIDE.md)选择「已有 CPA」，只读接入本机服务。也可[手动配置多池](docs/INSTALL.md) |
 | 已有标准化的 Linux 多池主机，需要控制服务或自动保护账号 | 阅读 [托管模式](docs/MANAGED.md)。需 root 权限，并核对目录、角色、网关和回滚条件 |
 
 **同一个安装包，两种用法。** 独立模式只连接现有实例。托管模式可以创建和管理本机服务。首池向导下载固定版本，后续建池复用本机已验证的程序、插件和镜像。常规安装和升级不会自动拉取这些组件。

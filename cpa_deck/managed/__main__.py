@@ -28,6 +28,8 @@ def run(args=None):
             "prices",
             "pool-worker",
             "maintenance-worker",
+            "maintenance-daily",
+            "maintenance-units",
         ],
     )
     parser.add_argument("args", nargs="*")
@@ -50,6 +52,25 @@ def run(args=None):
     if ns.action == "render-includes":
         require(len(ns.args) == 1, "provide a new private output directory")
         return preflight.render_includes(ns.args[0])
+    if ns.action == "maintenance-units":
+        from pathlib import Path
+        from .daily import units
+
+        require(
+            cfg.features.scheduled_updates and len(ns.args) == 1, "supply a new output directory"
+        )
+        target = Path(ns.args[0])
+        rendered = units(sys.executable, cfg.source)
+        target.mkdir(mode=0o700)
+        for name, text in rendered.items():
+            with (target / name).open("x", encoding="utf8") as handle:
+                handle.write(text)
+        return 0
+    if ns.action == "maintenance-daily":
+        require(not ns.args and cfg.features.scheduled_updates, "daily maintenance unavailable")
+        from .daily import run as daily_run
+
+        return daily_run(cfg)
     if ns.action == "maintenance-worker":
         require(cfg.features.maintenance and len(ns.args) == 1, "maintenance is unavailable")
         from .maintenance import worker

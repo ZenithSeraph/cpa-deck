@@ -104,6 +104,21 @@ class LanguageTests(TestCase):
     def test_server_messages_in_console(self):
         messages, installer = Messages(), Messages()
         for source in PACKAGE.rglob("*.py"):
+            if source.name in {"guide.py", "first_install.py"}:
+                # Browser strings use paired literals. Terminal prompts are bilingual by design.
+                for node in ast.walk(ast.parse(source.read_bytes())):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == "t"
+                    ):
+                        if len(node.args) == 1 and isinstance(node.args[0], ast.Starred):
+                            continue
+                        self.assertEqual(len(node.args), 2)
+                        for value in node.args:
+                            self.assertIsInstance(value, ast.Constant)
+                            self.assertIsInstance(value.value, str)
+                continue
             collector = installer if source == PACKAGE / "managed" / "setup.py" else messages
             collector.visit(ast.parse(source.read_bytes()))
         self.assertEqual(messages.keys - phrases("internal", "app.js").keys(), set())

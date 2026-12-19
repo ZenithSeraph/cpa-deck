@@ -1,5 +1,7 @@
 # Install the first pool on a clean host
 
+For a first installation, use the [setup guide](GUIDE_EN.md) to connect to existing CPA in read-only mode or install the full stack on a new host. The manual steps follow.
+
 [简体中文](SETUP.md) · [Managed guide](MANAGED_EN.md) · [Existing CPA](INSTALL_EN.md)
 
 For hosts with CPA, a registry, members, jobs or existing data, use the connection or [upgrade guide](UPGRADE_EN.md). On a new managed host a global administrator can confirm the following fixed releases in a temporary Deck page. The installer retrieves and verifies them, creates the pool and checks its services.

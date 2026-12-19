@@ -15,6 +15,16 @@ from zoneinfo import ZoneInfo
 from cpa_deck import __version__
 
 
+RESERVED_SLUGS = frozenset(
+    """
+    api ops opsapi portal public admin admins administrator assets static status health
+    auth oauth login logout access account keeper usage management billing pool pools
+    home root localhost nginx apache apache2 docker containerd systemd ssh sshd cron
+    dbus mysql redis postgresql cliproxy cpa proxy default all www v1 v2 v3
+""".split()
+)
+
+
 @dataclass(frozen=True)
 class Site:
     portal_host: str
@@ -53,6 +63,7 @@ class Features:
     native_write: bool = False
     maintenance_checks: bool = False
     maintenance: bool = False
+    scheduled_updates: bool = False
     host: bool = False
     actions: bool = False
     diagnostics: bool = False
@@ -339,6 +350,7 @@ def parse(raw: bytes, source: str) -> Config:
         ),
         "invalid gateway settings",
     )
+    require(not ft.scheduled_updates or ft.maintenance, "scheduled updates require maintenance")
     require(not ft.maintenance or paths.maintenance_adapter, "maintenance adapter is required")
     for name, value in vars(paths).items():
         if name in {"maintenance_alerts", "origin_policy", "maintenance_adapter"} and not value:

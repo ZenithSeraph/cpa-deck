@@ -1,5 +1,7 @@
 # Compatibility and shared dashboards
 
+New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the adapter and [timer handover](DAILY_EN.md). The separate portal created by the guide listens on loopback. Configure the full gateway and reload mechanism before enabling pool creation.
+
 [Optional maintenance and account resets](MAINTENANCE_EN.md)
 
 [简体中文](COMPATIBILITY.md) · [Standalone](INSTALL_EN.md) · [Managed](MANAGED_EN.md) · [Upgrades](UPGRADE_EN.md)
@@ -8,7 +10,7 @@
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.4.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
+| Deck 0.5.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). The demo also runs on other supported Python platforms. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Optional read-only access to SQLite `request_events`. |
@@ -74,7 +76,7 @@ Standalone reports `capabilities.standalone=true` and pool-level `links`, `billi
 
 ## Verification boundaries
 
-0.4.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
+0.5.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

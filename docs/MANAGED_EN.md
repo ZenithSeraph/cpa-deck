@@ -1,5 +1,7 @@
 # Managed mode
 
+New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the adapter and [timer handover](DAILY_EN.md). The separate portal created by the guide listens on loopback. Configure the full gateway and reload mechanism before enabling pool creation.
+
 [Optional maintenance and account resets](MAINTENANCE_EN.md)
 
 [简体中文](MANAGED.md) · [Overview](../README.en.md) · [Standalone install](INSTALL_EN.md) · [Shared UI](COMPATIBILITY_EN.md)
@@ -53,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.4.0.tar.gz
-cd cpa-deck-0.4.0
+tar -xzf cpa-deck-0.5.0.tar.gz
+cd cpa-deck-0.5.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.4.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.4.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.4.0
+  --wheel ../cpa_deck-0.5.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.5.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.5.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -84,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.4.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.5.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -161,7 +163,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.4.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.5.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.5.0
+
+- [初始引导](docs/GUIDE.md)支持两种起点。已有 CPA 可只读接入，新主机可确认安装 Deck、CPA、CPAMC、Billing 与 Keeper。
+- 总管理员可按目标启用[每日备份与自动升级](docs/DAILY.md)。升级前复核恢复点，自动轮转保护当前备份、回退源和在途任务。已有部署默认不接管旧定时器。
+- [Guided setup](docs/GUIDE_EN.md) connects to existing CPA instances or installs the full stack. [Scheduled maintenance](docs/DAILY_EN.md) adds opt-in backups, CPA and Keeper updates, and verified recovery point rotation.
+
 ## 0.4.0
 
 - 新增[首池安装向导](docs/SETUP.md)。在新 Linux x86-64 主机上，按固定摘要获取 CPA、CPAMC、Billing 和 Keeper。已有部署升级不会触发安装。

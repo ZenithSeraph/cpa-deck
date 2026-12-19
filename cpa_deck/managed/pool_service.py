@@ -509,7 +509,10 @@ def _check_keys(p, management):
 
 
 def health(pool):
-    p = _Pool(pool)
+    verify_pool(_Pool(pool))
+
+
+def verify_pool(p):
     _ready(p)
     for unit in p.names:
         _run("systemctl", "is-enabled", "--quiet", unit)

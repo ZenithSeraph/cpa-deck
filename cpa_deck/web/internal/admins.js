@@ -380,14 +380,21 @@ window.clearAdminView = () => {
 // This module is loaded only on global administration pages.
 const maint = id => document.getElementById('maintenance-' + id);
 const verbs = {check:deckT("检查"), backup:deckT("备份"), upgrade:deckT("升级"), rollback:deckT("回退")};
+const schedules = {
+  enable_daily:deckT("启用自动升级"), disable_daily:deckT("暂停自动升级"),
+  enable_backup:deckT("启用每日备份"), disable_backup:deckT("暂停每日备份")
+};
 const components = {cpa:'CLIProxyAPI', keeper:'Usage Keeper', billing:'Billing'};
 const reasons = {
+  capacity:deckT("没有足够的安全回收空间。"), protected:deckT("检测到受保护的文件，请核对恢复点。"),
+  review:deckT("需要人工核对，自动任务已暂停。"), forbidden:deckT("授权已失效。"),
   busy:deckT("有任务正在运行，请稍后刷新。"), changed:deckT("状态已变化，请刷新后重新确认。"),
   no_backup:deckT("没有已验证的回退点。"), incompatible:deckT("当前数据与目标版本不兼容。"),
+  candidate_incompatible:deckT("候选版本不兼容，已阻止升级。"),
   new_data:deckT("有新增数据，已阻止回退。"), unhealthy:deckT("健康检查未通过。"),
   unavailable:deckT("暂时无法读取维护状态。"), failed:deckT("操作未完成，请核对服务状态。")
 };
-const phases = {queued:deckT("已排队"), running:deckT("执行中"), succeeded:deckT("已完成"), failed:deckT("失败"), interrupted:deckT("已中断")};
+const phases = {unchanged:deckT("无需更新"), updated:deckT("已升级"), backed_up:deckT("已备份"), queued:deckT("已排队"), running:deckT("执行中"), succeeded:deckT("已完成"), failed:deckT("失败"), interrupted:deckT("已中断")};
 const maintApi = '/ops-api/maintenance';
 const visibleMaintenance = () => canMaintain && workspaceView === 'maintenance' && !managementAccessBlocked;
 let maintenanceEpoch = 0, maintenanceBusy = false, maintenanceTimer;
@@ -422,7 +429,12 @@ function drawMaintenance({items,job}) {
     const versions = [item.current || '—', item.candidate && item.candidate !== item.current && ('→ ' + item.candidate),
       !item.healthy && deckT("异常")].filter(Boolean).join(' ');
     summary.append(label(versions,'p','maintenance-version'));
-    if (item.backupAt) summary.append(label(deckT("备份 {0} · {1}",item.pointVersion,fmtTs(item.backupAt)),'p'));
+    if (item.latest) {
+      const latest = item.latest;
+      summary.append(label([deckT("最新备份 · {0} · {1}",latest.version,fmtTs(latest.created)),
+        latest.reused && deckT("已复核并复用")].filter(Boolean).join(' · '),'p'));
+      if (item.actions.includes('rollback')) summary.append(label(deckT("回退版本 · {0}",item.pointVersion),'p'));
+    } else if (item.backupAt) summary.append(label(deckT("备份 {0} · {1}",item.pointVersion,fmtTs(item.backupAt)),'p'));
     if (item.reason) summary.append(label(reasons[item.reason],'p'));
     else {
       const missing = [];
@@ -437,6 +449,21 @@ function drawMaintenance({items,job}) {
       b.dataset.maintenance = action;
       if (!b.disabled && action === 'upgrade') b.classList.add('btn-primary');
       controls.append(b);
+    }
+    const daily = item.daily;
+    if (daily) {
+      if (daily.status) summary.append(label([deckT("最近定时任务"),
+        daily.status === "failed" && daily.backupSucceeded ? deckT("升级检查失败，独立备份已完成") : phases[daily.status],
+        fmtTs(daily.updated), reasons[daily.reason]].filter(Boolean).join(' · '),'p'));
+      for (const [supported, enabled, type] of [[item.automatic,daily.updates,'daily'],[item.snapshots,daily.backups,'backup']]) {
+        if (!supported && !enabled) continue;
+        const action = (enabled ? 'disable_' : 'enable_') + type;
+        const target = {...item, expected:enabled ? daily.revoke : daily.expected};
+        const b = button(schedules[action], () => previewMaintenance(target, action));
+        b.dataset.maintenance = action;
+        b.disabled = !enabled && (!item.healthy || !item.actions.includes(type === 'daily' ? 'check' : 'backup'));
+        controls.append(b);
+      }
     }
     row.append(summary,controls);
     return row;
@@ -471,14 +498,19 @@ async function previewMaintenance({component, scope, expected},action) {
     const {item, pools, ticket} = await request({...data,phase:'preview'},maintApi);
     if (!valid()) return;
     const dialog = maint('dialog'), confirm = maint('confirm');
-    maint('title').textContent = verbs[action] + ' · ' + targetTitle(item);
+    const title = verbs[action] || schedules[action];
+    maint('title').textContent = title + ' · ' + targetTitle(item);
     const version = action === 'upgrade' ? item.candidate : action === 'rollback' ? item.pointVersion : '';
     const names = component === 'cpa' ? pools.map(s => poolDefinitions[s]?.name || s).join(', ') : scope;
     maint('target').textContent = [item.current, version && ('→ ' + version), names].filter(Boolean).join(' · ');
-    maint('impact').textContent = action === 'check' ? deckT("检查当前组件状态。") :
+    maint('impact').textContent = action === 'enable_daily' ? deckT("每日检查，有更高的兼容版本时先验证恢复点，再切换程序。") :
+      action === 'enable_backup' ? deckT("每日验证组件备份。状态相同且未过期时复用恢复点。") :
+      action.startsWith('disable_') ? deckT("暂停后不再执行此定时操作，保留已有数据。") :
+      action === 'check' ? deckT("检查当前组件状态。") :
       action === 'backup' ? deckT("创建并验证此组件的专用备份。") :
       deckT("切换程序可能短暂中断服务。保留当前数据，兼容性检查失败时停止。");
-    confirm.textContent = deckT("确认{0}",verbs[action]);
+    if (action === 'rollback' && item.daily?.updates) maint('impact').textContent += ' ' + deckT("回退将暂停此目标的自动升级。");
+    confirm.textContent = deckT("确认{0}",title);
     confirm.onclick = async () => {
       if (!valid() || maintenanceBusy) return;
       maintenanceBusy = true;
@@ -488,6 +520,10 @@ async function previewMaintenance({component, scope, expected},action) {
       message(maint('status'),deckT("正在提交…"));
       try {
         const result = await request({...data,phase:'apply',ticket},maintApi);
+        if (valid() && result.changed) {
+          maintenanceBusy = false;
+          return await refreshMaintenance();
+        }
         if (valid()) drawMaintenance({items:[],job:result.job});
       } catch (error) {
         if (valid()) maintenanceError(error);

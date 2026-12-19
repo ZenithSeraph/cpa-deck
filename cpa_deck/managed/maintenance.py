@@ -24,7 +24,12 @@ REASONS = (
     "unavailable",
     "no_backup",
     "incompatible",
+    "candidate_incompatible",
     "new_data",
+    "capacity",
+    "protected",
+    "forbidden",
+    "review",
     "unhealthy",
     "failed",
 )
@@ -165,6 +170,28 @@ def targets(cfg, pools):
                 "reason",
             )
         }
+        if "latest" in item:
+            latest = item["latest"]
+            ensure(type(latest) is dict and type(latest["reused"]) is bool)
+            ensure(re.fullmatch(VERSION, latest["version"]))
+            ensure(
+                all(
+                    type(latest[k]) is int and latest[k] >= 0
+                    for k in ("created", "verifiedAt", "bytes")
+                )
+            )
+            ensure(0 < latest["created"] <= latest["verifiedAt"] <= 253402300799)
+            public["latest"] = {
+                k: latest[k] for k in ("version", "created", "verifiedAt", "bytes", "reused")
+            }
+        if (
+            item.get("automatic") is True
+            and component in ("cpa", "keeper")
+            and getattr(cfg.features, "scheduled_updates", False)
+        ):
+            public["automatic"] = True
+        if item.get("snapshots") is True and getattr(cfg.features, "scheduled_updates", False):
+            public["snapshots"] = True
         public["actions"] = allowed
         public["expected"] = sha256(encode([public, pools, point, item["revision"]])).hexdigest()
         result[key] = (public, item["revision"], point)
@@ -254,6 +281,15 @@ def signature(prefix, actor, request, previous):
 def api(cfg, pools, actor, data, authorize):
     ensure(cfg.features.maintenance and authorize(), "forbidden")
     job = last(cfg)
+    if getattr(cfg.features, "scheduled_updates", False):
+        from . import daily
+
+        if data is None and not busy(job):
+            return 200, dict(
+                ok=True, items=daily.view(cfg, pools), job=public_job(job), pools=pools
+            )
+        if data is not None and data.get("action") in daily.CONTROLS:
+            return daily.control(cfg, pools, actor, data, authorize)
     if data is None:
         rows = [] if busy(job) else [row for row, _, _ in targets(cfg, pools).values()]
         return 200, dict(ok=True, items=rows, job=public_job(job), pools=pools)
@@ -330,6 +366,10 @@ def submit(cfg, job, previous, authorize):
                 other = json.loads(life.JOB.read_bytes())
                 ensure(not busy(other) or time.time() - life.JOB.stat().st_mtime > 900, "busy")
             ensure(authorize(), "forbidden")
+            if job["action"] == "rollback":
+                from .daily import suspend
+
+                suspend(cfg, job)
             record(cfg, job, "queued")
         try:
             life.command(
@@ -368,12 +408,15 @@ def allowed(actor):
     )
 
 
-def execute(cfg, job):
+def execute(cfg, job, recheck=None):
     from . import pool_registry
 
     ensure(allowed(job["actor"]), "forbidden")
     pools = [p["slug"] for p in pool_registry.active_pools()]
     before, revision, point = plan(cfg, pools, job)
+    if recheck:
+        ensure(before.get("snapshots" if job["action"] == "backup" else "automatic"), "changed")
+        recheck()
     ensure(allowed(job["actor"]), "forbidden")
     reply = exchange(
         cfg,
@@ -398,11 +441,19 @@ def execute(cfg, job):
         job["action"], before["current"]
     )
     ensure(after["current"] == expected, "changed")
-    if job["action"] == "backup":
-        ensure(
-            after["backupAt"] >= job["created"] and after["pointVersion"] == after["current"],
-            "no_backup",
-        )
+    if job["action"] == "backup" or (job["action"] == "upgrade" and (recheck or "latest" in after)):
+        latest = after.get("latest")
+        if latest:
+            ensure(
+                latest["verifiedAt"] >= job["created"] and latest["version"] == before["current"],
+                "no_backup",
+            )
+        else:
+            ensure(
+                after["backupAt"] >= job["created"] and after["pointVersion"] == before["current"],
+                "no_backup",
+            )
+    return after
 
 
 def worker(cfg, job_id):

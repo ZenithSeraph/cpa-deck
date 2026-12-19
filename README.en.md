@@ -4,7 +4,7 @@
 
 **Manage multiple [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) instances from one dashboard.** Delegate pools to different operators, manage native API keys and track spending. Readers can check usage on a separate, opt-in public site.
 
-[Install your first pool](docs/SETUP_EN.md) · [Connect an existing CPA](docs/INSTALL_EN.md) · [Per-account resets and component maintenance](docs/MAINTENANCE_EN.md)
+[Guided setup for existing and new hosts](docs/GUIDE_EN.md) · [Daily backups and automatic updates](docs/DAILY_EN.md) · [Per-account resets and component maintenance](docs/MAINTENANCE_EN.md)
 
 ![Pool overview with account quotas](docs/images/console-en.png)
 
@@ -37,7 +37,7 @@ Try switching between pools, expanding the health details and filtering 72-hour 
 ## Choose a deployment
 
 - **Standalone** runs as an unprivileged service on Linux. Connect existing pools, optionally add CPA Key Billing and Usage Keeper, and configure separate HTTPS links for native panels. Start with the [installation guide](docs/INSTALL_EN.md).
-- **Managed** uses the same wheel and dashboard. Root access lets Deck create or operate local services. On a new Linux x86-64 host, [install the first pool](docs/SETUP_EN.md) from a temporary, Access-protected page. For existing deployments, see [managed mode](docs/MANAGED_EN.md). Adding a pool reuses local artifacts. A normal Deck upgrade downloads no components.
+- **Managed** uses the same wheel and dashboard. Root access lets Deck create or operate local services. On a new Linux x86-64 host, [install Deck and the first pool](docs/GUIDE_EN.md) from a temporary, Access-protected page. For existing deployments, see [managed mode](docs/MANAGED_EN.md). Adding a pool reuses local artifacts. A normal Deck upgrade downloads no components.
 
 Standalone needs only CPA for native keys and optional per-account Codex resets. Add Billing for budgets, concurrency and ledger reports. Add Keeper for bulk quota data and history. Managed pool creation uses the full stack.
 

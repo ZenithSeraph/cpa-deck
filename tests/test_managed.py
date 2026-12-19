@@ -448,7 +448,9 @@ class AccessTests(unittest.TestCase):
         pool = self.headers("single")
         self.assertEqual(self.request(route, owner)[0], 404)
         self.assertEqual(self.request(path, owner, "POST", {})[0], 403)
-        features = replace(cfg.features, maintenance=True, banked_reset=True)
+        features = replace(
+            cfg.features, maintenance=True, scheduled_updates=True, banked_reset=True
+        )
         config = replace(cfg, features=features)
         with (
             patch.object(server, "F", features),
@@ -467,9 +469,9 @@ class AccessTests(unittest.TestCase):
             ) as redeem,
         ):
             for h in (pool, self.headers("multi")):
-                self.assertFalse(
-                    self.request("/ops-access", h)[1]["capabilities"]["features"]["maintenance"]
-                )
+                grants = self.request("/ops-access", h)[1]["capabilities"]["features"]
+                self.assertFalse(grants["maintenance"])
+                self.assertFalse(grants["scheduled_updates"])
                 self.assertEqual(self.request(route, h)[0], 403)
                 self.assertEqual(self.request(route, h, "POST", {})[0], 403)
             api.assert_not_called()

@@ -103,6 +103,17 @@ class Setup:
         self.deadline = time.monotonic() + 900
         self.worker = None
 
+    max_body = 256
+
+    def render(self, english, actor):
+        return page(
+            english,
+            self.registry["pools"][0],
+            self.state,
+            self.ticket(actor, int(time.time())),
+            self.failed_at,
+        )
+
     def actor(self, token):
         peer = self.auth.principal(token)
         if not peer or not peer["globalAdmin"] or peer.get("accessMode") != "https":
@@ -196,13 +207,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             return self.reply(
                 200,
-                page(
-                    self.path.endswith("lang=en"),
-                    app.registry["pools"][0],
-                    app.state,
-                    app.ticket(actor, int(time.time())),
-                    app.failed_at,
-                ),
+                app.render(self.path.endswith("lang=en"), actor),
             )
         sizes = values("Content-Length")
         if (
@@ -212,7 +217,7 @@ class Handler(BaseHTTPRequestHandler):
             or len(sizes[0]) > 3
             or not sizes[0].isascii()
             or not sizes[0].isdigit()
-            or not 0 < int(sizes[0]) <= 256
+            or not 0 < int(sizes[0]) <= app.max_body
         ):
             return self.reply(403)
         raw = self.rfile.read(int(sizes[0]))

@@ -41,7 +41,7 @@ if [[ $profile = standalone ]]; then
   install -d -m 0750 -o root -g cpa-deck /etc/cpa-deck
   install -d -m 0700 -o cpa-deck -g cpa-deck /var/lib/cpa-deck
   install -d -m 0700 -o root -g root /var/backups/cpa-deck
-  if [[ ! -e /etc/cpa-deck/deck.toml ]]; then
+  if [[ ${CPA_DECK_GUIDED:-0} != 1 && ! -e /etc/cpa-deck/deck.toml ]]; then
     install -m 0640 -o root -g cpa-deck "$here/../examples/deck.toml" /etc/cpa-deck/deck.toml
   fi
 fi

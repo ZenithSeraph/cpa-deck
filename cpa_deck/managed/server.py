@@ -6669,7 +6669,13 @@ class Handler(RequestBoundary, LegacyHandler):
                             **vars(F),
                             **{
                                 key: bool(peer["globalAdmin"] and getattr(F, key))
-                                for key in ("maintenance", "administrators", "lifecycle", "actions")
+                                for key in (
+                                    "maintenance",
+                                    "scheduled_updates",
+                                    "administrators",
+                                    "lifecycle",
+                                    "actions",
+                                )
                             },
                         },
                         "publicAliases": PUBLIC.aliases,

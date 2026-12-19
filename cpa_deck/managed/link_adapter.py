@@ -15,6 +15,7 @@ import tomllib
 
 from .maintenance import ENV, VERSION, Rejected, encode, ensure, unique
 from .settings import trusted
+from .recovery import Store, fingerprint
 
 
 def digest(path):
@@ -36,7 +37,7 @@ def switch(link, previous, target):
 
 
 class Component:
-    def __init__(self, config, pools):
+    def __init__(self, config, pools, store=None):
         self.config = config
         self.component = config["component"]
         self.scope = config["scope"]
@@ -64,8 +65,14 @@ class Component:
         self.candidate = config.get("candidate", "")
         ensure(not self.candidate or self.candidate in self.versions)
         self.pointer = self.state / "latest.json"
+        self.store = store
+        self.key = f"{self.component}/{self.scope}"
+        self.meta = {}
         self.point = {}
-        if self.pointer.exists():
+        if store:
+            ensure(not os.path.lexists(self.pointer), "review")
+            self.read_points()
+        elif self.pointer.exists():
             trusted(self.pointer, private=True)
             self.point = json.loads(self.pointer.read_bytes(), object_pairs_hook=unique)
             ensure(
@@ -74,12 +81,18 @@ class Component:
             )
             ensure([self.component, self.scope] == self.point["target"])
 
+    def read_points(self):
+        self.meta = self.store.catalog["targets"].get(self.key, {})
+        pid = self.meta.get("rollback") or self.meta.get("latest")
+        if pid:
+            self.point = self.store.inspect(self.key, pid, full=False)
+
     def verify(self, version):
         path = self.versions[version]
         ensure(digest(path) == self.config["versions"][version]["sha256"], "changed")
         return path
 
-    def hook_ok(self, phase, version, point=None):
+    def event(self, phase, version, point=None):
         # The local operator owns the data compatibility and service health checks.
         # A hook sees exactly one target. It receives no browser input or command line.
         event = dict(
@@ -91,9 +104,12 @@ class Component:
             file=str(self.versions[version]),
             point=str(point) if point else "",
         )
+        return encode(event)
+
+    def hook_ok(self, phase, version, point=None):
         result = subprocess.run(
             [str(self.hook)],
-            input=encode(event),
+            input=self.event(phase, version, point),
             cwd="/",
             env=ENV,
             timeout=120,
@@ -113,20 +129,39 @@ class Component:
                 if self.hook_ok("compatible", self.candidate):
                     actions.append("upgrade")
                 else:
-                    reason = "incompatible"
+                    reason = "candidate_incompatible"
         if old and old != self.current:
-            if self.point["pools"] == self.pools and self.hook_ok(
-                "compatible", old, self.state / self.point["id"]
-            ):
+            eligible = old in self.versions and self.point["pools"] == self.pools
+            if self.store:
+                eligible = (
+                    eligible
+                    and self.meta.get("rollback") == self.point["id"]
+                    and (
+                        self.meta.get("successor")
+                        == self.config["versions"][self.current]["sha256"]
+                        and self.point["identity"] == self.config["versions"][old]["sha256"]
+                    )
+                )
+            root = self.store.root if self.store else self.state
+            if eligible and self.hook_ok("compatible", old, root / self.point["id"]):
                 actions.append("rollback")
             else:
                 reason = "incompatible"
         elif not old and not reason:
             reason = "no_backup"
+        extras = {}
+        if self.store:
+            if self.meta.get("pending"):
+                actions, reason = [], "review"
+            if self.meta:
+                extras["latest"] = self.store.summary(self.key)
+            extras["snapshots"] = True
+            extras["automatic"] = self.component in ("keeper", "cpa")
         revision = sha256(
-            encode([self.config, self.pools, self.current, self.point, actions])
+            encode([self.config, self.pools, self.current, self.point, self.meta, actions])
         ).hexdigest()
         return dict(
+            **extras,
             component=self.component,
             scope=self.scope,
             current=self.current,
@@ -173,7 +208,92 @@ class Component:
         os.replace(f.name, self.pointer)
         return folder
 
+    def live_state(self):
+        # The local hook must fingerprint ALL restore inputs using a consistent view.
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                [str(self.hook)],
+                input=self.event("fingerprint", self.current),
+                cwd="/",
+                env=ENV,
+                timeout=120,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+            )
+            ensure(result.returncode == 0 and output.tell() <= 4096, "no_backup")
+            output.seek(0)
+            report = fingerprint(json.loads(output.read(4096), object_pairs_hook=unique))
+        ensure(set(report) == set(self.config["coverage"]) and "program" not in report, "no_backup")
+        ensure(self.link.readlink() == self.verify(self.current), "changed")
+        return report
+
+    def protected(self, action, previous):
+        store, key = self.store, self.key
+        source = self.point["id"] if action == "rollback" else ""
+        version = self.point["version"] if source else self.candidate
+        identity = self.config["versions"][self.current]["sha256"]
+
+        def snapshot(folder):
+            copy = folder / "program"
+            with previous.open("rb") as src, copy.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            ensure(self.hook_ok("snapshot", self.current, folder), "no_backup")
+
+        def validate(folder):
+            return digest(folder / "program") == identity and self.hook_ok(
+                "verify", self.current, folder
+            )
+
+        if source:
+            store.inspect(key, source)
+            ensure(self.hook_ok("verify", version, store.root / source), "no_backup")
+        if action != "backup":
+            target = self.verify(version)
+        point = store.capture(
+            key,
+            self.current,
+            identity,
+            self.pools,
+            self.live_state,
+            snapshot,
+            validate,
+            estimate=previous.stat().st_size + self.config.get("snapshot_bytes", 0),
+            switching=action != "backup",
+        )
+        if action == "backup":
+            return
+        folder = store.root / (source or point)
+        ensure(self.hook_ok("compatible", version, folder), "incompatible")
+        ensure(store.inspect(key, point)["objects"] == self.live_state(), "changed")
+        ensure(self.verify(version) == target, "changed")
+        store.begin(key, point, source)
+        switch(self.link, previous, target)
+        try:
+            ensure(
+                self.hook_ok("activate", version) and self.hook_ok("health", version), "unhealthy"
+            )
+            ensure(self.link.readlink() == self.verify(version), "changed")
+        except Exception:
+            store.inspect(key, point)
+            ensure(self.hook_ok("compatible", self.current, store.root / point), "incompatible")
+            switch(self.link, target, self.verify(self.current))
+            ensure(
+                self.hook_ok("activate", self.current) and self.hook_ok("health", self.current),
+                "unhealthy",
+            )
+            store.finish(key, point)
+            raise
+        store.finish(key, point, self.config["versions"][version]["sha256"])
+
     def run(self, request):
+        if self.store:
+            with self.store.writer():
+                self.read_points()
+                self.execute(request)
+        else:
+            self.execute(request)
+
+    def execute(self, request):
         row = self.status()
         action = request["action"]
         ensure(row["revision"] == request["expected"] and action in row["actions"], "changed")
@@ -181,6 +301,9 @@ class Component:
         previous = self.verify(self.current)
         if action == "check":
             ensure(row["healthy"], "unhealthy")
+            return
+        if self.store:
+            self.protected(action, previous)
             return
         if action == "backup":
             self.backup()
@@ -229,11 +352,12 @@ def dispatch(config, request):
     entries = config["target"]
     for attr in ("link", "state"):
         ensure(len({str(Path(e[attr])) for e in entries}) == len(entries))
+    store = Store(**config["recovery"]) if "recovery" in config else None
     targets = {}
     for entry in entries:
         if entry["component"] in ("keeper", "billing") and entry["scope"] not in pools:
             continue
-        target = Component(entry, pools)
+        target = Component(entry, pools, store)
         key = (target.component, target.scope)
         ensure(key not in targets)
         targets[key] = target

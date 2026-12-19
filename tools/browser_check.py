@@ -401,7 +401,19 @@ def inspect_managed_language(browser):
                     scope="all",
                     current="1.0",
                     candidate="1.1",
-                    actions=["check", "upgrade"],
+                    actions=["check", "upgrade", "backup"],
+                    automatic=True,
+                    snapshots=True,
+                    daily=dict(
+                        updates=False,
+                        backups=True,
+                        expected="preview",
+                        revoke="pause",
+                        updated=1735689600,
+                        reason="unavailable",
+                        status="failed",
+                        backupSucceeded=True,
+                    ),
                     healthy=True,
                     expected="test",
                 )
@@ -540,6 +552,13 @@ def inspect_managed_language(browser):
         page.goto(address + "/ops/?lang=en#maintenance")
         expect(page.locator("#maintenance-view")).to_be_visible()
         expect(page.locator('[data-maintenance="rollback"]')).to_be_disabled()
+        expect(
+            page.get_by_text("Update check failed. Separate backup completed.", exact=False).first
+        ).to_be_visible()
+        page.locator('[data-maintenance="enable_daily"]').click()
+        expect(page.locator("#maintenance-dialog")).to_contain_text("Check daily")
+        page.locator("#maintenance-cancel").click()
+        expect(page.locator('[data-maintenance="disable_backup"]')).to_be_visible()
         page.locator('[data-maintenance="upgrade"]').click()
         expect(page.locator("#maintenance-dialog")).to_contain_text("1.1")
         english_ui(page)
@@ -714,6 +733,72 @@ def exercise(browser, english=False):
         assert not errors, errors
 
 
+def inspect_first_run(browser, screenshots=False):
+    from cpa_deck.managed.guide import Guide
+    from tests.test_setup import config
+
+    class Preview(Guide):
+        def actor(self, token):
+            return "owner"
+
+        def run(self, actor, token):
+            self.state = "done"
+
+    with TemporaryDirectory() as temp:
+        for lang, width, mode in (
+            ("zh", 1280, "new"),
+            ("en", 360, "existing"),
+            ("zh", 320, "existing"),
+            ("en", 1280, "new"),
+        ):
+            app = Preview(config(Path(temp)), OWNER, ())
+            page = browser.new_page(viewport={"width": width, "height": 816})
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+            def render(route):
+                if urlsplit(route.request.url).path != "/ops/setup/":
+                    return route.abort()
+                if route.request.method == "POST":
+                    assert app.start("owner", "synthetic", route.request.post_data_buffer)
+                    if app.worker:
+                        app.worker.join(1)
+                return route.fulfill(
+                    content_type="text/html; charset=utf-8", body=app.render(lang == "en", "owner")
+                )
+
+            page.route("**/*", render)
+            page.goto("https://deck.example.com/ops/setup/?lang=" + lang)
+            fits(page)
+            if screenshots and (width, lang) in ((1280, "zh"), (360, "en")):
+                page.screenshot(
+                    path=ROOT
+                    / "docs/images"
+                    / ("setup.png" if width == 1280 else "setup-mobile.png")
+                )
+            page.locator('button[value="' + mode + '"]').click()
+            page.locator('[name="slug"]').fill("spruce")
+            if mode == "new":
+                page.locator('[name="api"]').fill("api.example.com")
+                page.locator('[name="writes"]').check()
+            fits(page)
+            page.locator('button[value="review"]').click()
+            expect(page.locator("h1")).to_have_text(
+                "Review and install" if lang == "en" else "核对后安装"
+            )
+            fits(page)
+            page.locator('[name="confirm"]').check()
+            page.locator('button[value="install"]').click()
+            expect(page.locator("h1")).to_have_text(
+                "Installation complete" if lang == "en" else "安装完成"
+            )
+            expect(page.locator("body")).to_contain_text("18743" if mode == "new" else "8740")
+            fits(page)
+            assert not errors and app.plan[0] == mode
+            page.close()
+    print("First-run guide in both languages and both modes OK", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", action="store_true")
@@ -733,6 +818,7 @@ def main():
             if args.only in (None, "language"):
                 inspect_language(browser, args.screenshots)
                 inspect_managed_language(browser)
+                inspect_first_run(browser, args.screenshots)
                 exercise(browser, english=True)
         finally:
             browser.close()

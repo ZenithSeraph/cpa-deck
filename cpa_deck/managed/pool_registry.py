@@ -6,17 +6,10 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .settings import current
+from .settings import RESERVED_SLUGS, current
 
 REGISTRY_PATH = Path(current().paths.registry)
-_RESERVED = frozenset(
-    """
-    api ops opsapi portal public admin admins administrator assets static status health
-    auth oauth login logout access account keeper usage management billing pool pools
-    home root localhost nginx apache apache2 docker containerd systemd ssh sshd cron
-    dbus mysql redis postgresql cliproxy cpa proxy default all www v1 v2 v3
-""".split()
-)
+_RESERVED = RESERVED_SLUGS
 _PORTS = range(current().site.new_port_first, current().site.new_port_last + 1)
 _SLUG = re.compile(r"[a-z][a-z0-9]{1,19}")
 

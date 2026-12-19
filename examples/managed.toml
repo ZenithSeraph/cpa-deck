@@ -28,6 +28,8 @@ native_write = false
 maintenance_checks = false
 # Optional, independent of read-only health checks. See docs/MAINTENANCE_EN.md.
 maintenance = false
+# Allow global administrators to opt targets into a separately installed daily timer.
+scheduled_updates = false
 # Allow individual Codex redemptions by administrators of the selected pool.
 banked_reset = false
 host = false

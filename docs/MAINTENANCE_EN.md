@@ -76,6 +76,6 @@ sha256 = "<verified digest>"
 
 Supply a dedicated 0700 `hook` per target. It reads `phase, component, scope, pools, version, file, point` as JSON on stdin and exits 0 on success. `health` checks the running version and readiness. `compatible` must reject any doubt about the target's ability to use live data. Both must be fast and read-only. `snapshot` makes a consistent component-specific backup in the point directory. `verify` checks that backup. `activate` restarts only this target and waits for readiness. Never stub checks in production.
 
-The adapter verifies SHA-256, creates a verified program and data backup before upgrading and switches the symlink atomically. If activation fails, it switches back only after rechecking compatibility. It never restores old databases. Operators manage backup retention. Container deployments and other layouts require their own adapter.
+The adapter verifies SHA-256, creates a verified program and data backup before upgrading and switches the symlink atomically. If activation fails, it switches back only after rechecking compatibility. It never restores old databases. Legacy symlink deployments manage retention unless they opt into [recovery point rotation](DAILY_EN.md). The guided full installation has a built-in adapter for the Keeper container. Custom layouts need an adapter.
 
 Before rolling Deck back, finish pending jobs and retain `jobs/maintenance.sqlite3` and the operations database. Restore the original configuration, wheel and matching UI. Older releases reject the new keys.

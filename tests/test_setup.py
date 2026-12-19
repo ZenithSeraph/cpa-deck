@@ -15,7 +15,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from cpa_deck.managed import seed, settings, setup
+from cpa_deck.managed import seed, settings, setup, first_install, guide
 from tests.managed_support import config_text, registry_row
 from tests.support import Issuer, MEMBER, OWNER
 
@@ -97,6 +97,74 @@ class PortalTests(unittest.TestCase):
             return res.status, raw.decode()
         finally:
             conn.close()
+
+    def use_guide(self):
+        app = guide.Guide(self.cfg, OWNER, ())
+        app.auth = self.app.auth
+        self.server.app = app
+        self.app = app
+
+    def step(self, payload, expected=303):
+        code, page = self.http(setup.ROUTE + "?lang=en")
+        self.assertEqual(code, 200)
+        self.assertNotIn(OWNER, page)
+        self.assertNotRegex(page.replace("中文", ""), r"[\u3400-\u9fff]")
+        ticket = re.search('name="ticket" value="([^"]+)"', page)[1]
+        body = f"ticket={ticket}&{payload}"
+        self.assertEqual(self.http(body=body)[0], expected)
+        if expected == 303:
+            self.assertEqual(self.http(body=body)[0], 409)
+        return page
+
+    def test_guide_new_stack_and_immutable_confirmation(self):
+        self.use_guide()
+        self.assertEqual(self.http(who=MEMBER)[0], 403)
+        self.assertIn("已有 CPA", self.http()[1])
+        self.assertIn("Connect an existing CPA", self.step("go=new"))
+        self.step("go=review&slug=root&api=api.example.com")
+        self.assertTrue(self.app.invalid)
+        self.step("go=review&slug=spruce&api=deck.example.com")
+        self.assertTrue(self.app.invalid)
+        self.step("go=review&slug=spruce&api=api.example.com&writes=yes")
+        self.assertEqual(self.app.plan, ("new", "spruce", "api.example.com", True))
+        self.step("go=install&confirm=yes&cmd=upgrade", 409)
+        with patch.object(first_install, "install") as install:
+            page = self.step("go=install&confirm=yes")
+            self.app.worker.join(2)
+            install.assert_called_once()
+        self.assertIn("Management writes", page)
+        self.assertIn("CPAMC", page)
+        self.assertIn("127.0.0.1:18743", self.http()[1])
+
+    def test_guide_existing_rejects_port_secret_and_switch(self):
+        self.use_guide()
+        self.step("go=new")
+        self.step("go=back")
+        self.step("go=existing")
+        self.step("go=review&slug=spruce&port=8443", 409)
+        self.step("go=review&slug=spruce&writes=yes", 409)
+        self.step("go=review&slug=spruce&key=example", 409)
+        self.step("go=review&slug=spruce")
+        self.assertEqual(self.app.plan, ("existing", "spruce", "", False))
+        self.step("go=new", 409)
+        with patch.object(first_install, "install") as install:
+            page = self.step("go=install&confirm=yes")
+            self.app.worker.join(2)
+            install.assert_called_once()
+        self.assertIn("Read only", page)
+        self.assertNotIn("CPAMC", page)
+        self.assertIn("127.0.0.1:8740", self.http()[1])
+        self.install.assert_not_called()
+
+    def test_guide_all_progress_and_failure_messages(self):
+        self.use_guide()
+        self.app.plan = ("new", "spruce", "api.example.com", False)
+        for step in guide.STATES:
+            self.app.state = step
+            self.app.failed_at = "deck"
+            page = self.http(setup.ROUTE + "?lang=en")[1]
+            self.assertNotRegex(page.replace("中文", ""), r"[\u3400-\u9fff]")
+            self.assertNotIn(OWNER, page)
 
     def test_all_stages_localized(self):
         for stage in setup.COPY:
