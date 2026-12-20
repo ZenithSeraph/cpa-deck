@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import secrets
+import sqlite3
 import threading
 import time
 from . import __version__, updates, banked
@@ -81,6 +82,9 @@ class Service:
         self.keeper = {p.id: Keeper(p) for p in config.pools.values()}
         self.locks = {p: threading.Lock() for p in config.pools}
         self.cache = {}
+        self.published = {}
+        self.queued = set()
+        self.queue_lock = threading.Lock()
         self.mutation = threading.Lock()
         self.logins = codex_login.Logins()
         self.workers = ThreadPoolExecutor(max_workers=6)
@@ -94,34 +98,72 @@ class Service:
     def scheduler(self):
         while not self.stop.is_set():
             for p in self.config.pools.values():
-                if p.public_slug and self.state.enabled(p) and not self.stop.is_set():
-                    try:
-                        self.workers.submit(self.snapshot, p)
-                    except RuntimeError:
-                        return
+                self.queue_public(p)
             self.stop.wait(25)
+
+    def queue_public(self, pool):
+        if not pool.public_slug or self.stop.is_set():
+            return
+        with self.queue_lock:
+            if pool.id in self.queued:
+                return
+            self.queued.add(pool.id)
+            try:
+                self.workers.submit(self._refresh_public, pool)
+            except RuntimeError:  # shutdown raced with submission
+                self.queued.discard(pool.id)
+
+    def _refresh_public(self, pool):
+        with self.locks[pool.id]:
+            with self.queue_lock:
+                self.queued.discard(pool.id)
+            try:
+                if self.stop.is_set() or not self.state.enabled(pool):
+                    return
+            except (sqlite3.Error, OSError):
+                # Fail closed for this pool. A transient read error must not
+                # terminate the periodic refresh loop for all public pools.
+                return
+            if not self.stop.is_set():
+                self._snapshot(pool)
+
+    def invalidate(self, pool, *, admin_only=False, refresh=True):
+        with self.locks[pool.id]:
+            self.cache.pop(pool.id, None)
+            if not admin_only:
+                self.published.pop(pool.id, None)
+        if refresh and not admin_only:
+            self.queue_public(pool)
 
     def snapshot(self, pool, force=False):
         with self.locks[pool.id]:
-            entry = self.cache.get(pool.id)
-            if entry and time.monotonic() - entry[0] < (3 if force else 20):
-                return entry[1]
-            try:
-                stack, public = collect(self.state, self.native[pool.id], self.keeper[pool.id])
-            except Exception:
-                stack, public = (
-                    dict(
-                        id=pool.number,
-                        name=pool.name,
-                        publicSlug=pool.id,
-                        unavailable=True,
-                        ok=False,
-                        statusText="数据不可用",
-                    ),
-                    None,
-                )
-            self.cache[pool.id] = (time.monotonic(), stack, public)
-            return stack
+            return self._snapshot(pool, force)
+
+    def _snapshot(self, pool, force=False):
+        entry = self.cache.get(pool.id)
+        if entry and time.monotonic() - entry[0] < (3 if force else 20):
+            return entry[1]
+        try:
+            stack, public = collect(self.state, self.native[pool.id], self.keeper[pool.id])
+        except Exception:
+            stack, public = (
+                dict(
+                    id=pool.number,
+                    name=pool.name,
+                    publicSlug=pool.id,
+                    unavailable=True,
+                    ok=False,
+                    statusText="数据不可用",
+                ),
+                None,
+            )
+        stamp = time.monotonic()
+        self.cache[pool.id] = (stamp, stack)
+        if public:
+            self.published[pool.id] = (stamp, public)
+        else:
+            self.published.pop(pool.id, None)
+        return stack
 
     def reset_client(self, p):
         def call(path, method, data):
@@ -153,7 +195,7 @@ class Service:
                     call,
                 )
                 if reply["loginStatus"] in ("connected", "review"):
-                    self.cache.pop(slug, None)
+                    self.invalidate(pool)
         except codex_login.Refused as exc:
             code = {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(str(exc), 409)
             return dict(ok=False, loginStatus=str(exc)), code
@@ -197,10 +239,10 @@ class Service:
     def public(self, slug):
         for pool in self.config.pools.values():
             if pool.public_slug == slug and self.state.enabled(pool):
-                cached = self.cache.get(pool.id)
-                if not cached or not cached[2] or time.monotonic() - cached[0] > 120:
+                cached = self.published.get(pool.id)
+                if not cached or time.monotonic() - cached[0] > 120:
                     raise Problem("not-ready", 503)
-                return cached[2]
+                return cached[1]
         raise Problem("missing", 404)
 
     def authorized(self, actor):
@@ -458,8 +500,7 @@ class Service:
             cmd.update(action="enable", pool=pid, enabled=enabled)
         self.state.change(actor, cmd)
         if route == "pools":
-            with self.locks[pid]:
-                self.cache.pop(pid, None)
+            self.invalidate(p, refresh=enabled)
             return dict(
                 job=dict(status="succeeded", action=body["action"], slug=pid, message="已保存")
             )
@@ -491,8 +532,11 @@ class Service:
             if route == "members/update":
                 strict(body, base | {"alias", "fullname", "expectedVersion", "memberId"})
                 check(type(body["expectedVersion"]) is int)
-                self.state.update_member(actor, p.id, client.keys()[0], {**body, **cmd})
-                result = {}
+                if self.state.update_member(actor, p.id, client.keys()[0], {**body, **cmd}):
+                    # Public ranks use anonymous member IDs, never names or
+                    # aliases. Their existing lifetime must not be extended.
+                    self.invalidate(p, admin_only=True)
+                return {}
             else:
                 if route == "keys/create":
                     strict(
@@ -546,6 +590,5 @@ class Service:
                         poolName=p.name,
                         alias=body["alias"],
                     )
-            with self.locks[p.id]:
-                self.cache.pop(p.id, None)
+            self.invalidate(p, admin_only=route == "keys/limits")
             return result

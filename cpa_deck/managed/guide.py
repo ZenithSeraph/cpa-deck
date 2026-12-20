@@ -193,10 +193,10 @@ class Guide(setup.Setup):
                 ),
             ),
             "quota_guard": (
-                t("额度保护", "Quota protection"),
+                t("账号自动启停", "Auto-pause & resume"),
                 t(
-                    "额度用尽暂停账号，确认恢复后启用。需要自动刷新额度。",
-                    "Pause exhausted accounts and resume after recovery. Requires automatic quota refresh.",
+                    "Codex 账号额度用尽时暂停，恢复后启用。需自动刷新额度。",
+                    "Pause Codex accounts when quota runs out and resume when it recovers. Requires automatic quota refresh.",
                 ),
             ),
             "banked_reset": (
@@ -328,8 +328,8 @@ class Guide(setup.Setup):
                 error = t("请从列表中选择时区。", "Choose a time zone from the list.")
             if self.invalid == "requires":
                 error = t(
-                    "原生写入需要成员、Key 与预算功能。额度保护需要自动刷新额度。",
-                    "Native writes require member, key and budget management. Quota protection requires automatic refresh.",
+                    "原生写入需要成员、Key 与预算功能。账号自动启停需要自动刷新额度。",
+                    "Native writes require member, key and budget management. Auto-pause and resume requires automatic quota refresh.",
                 )
             if self.invalid == "times":
                 error = t(

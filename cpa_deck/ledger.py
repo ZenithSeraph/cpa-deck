@@ -20,7 +20,9 @@ TOKEN_FIELDS = (
     "cache_write_tokens",
     "billed_output_tokens",
 )
-PRICE_SOURCES = ("custom", "builtin", "reference")
+# Billing persists Fast-mode costs in total_cost and marks the source. Do
+# not apply the multiplier again or certify unknown suffixes as complete.
+PRICE_SOURCES = ("custom", "builtin", "reference", "custom:x2.5", "builtin:x2.5", "reference:x2.5")
 REQUIRED_COLUMNS = frozenset(
     (
         "at",
@@ -159,13 +161,11 @@ def _read_query(cutoff24):
     # A known-price zero is an exact ledger amount, not proof of token detail.
     recorded_zero = (
         "(" + token_sum + ")=0 AND r.total_cost=0 AND "
-        "((r.accounting_quality IS '' AND coalesce(price_basis(r.price_source),'') IN ("
-        + sources
-        + ")) "
+        "((r.accounting_quality IS '' AND coalesce(r.price_source,'') IN (" + sources + ")) "
         "OR (r.failed!=0 AND coalesce(r.accounting_quality,'') IN ('','complete')))"
     )
     quality_issue = (
-        "(coalesce(r.accounting_quality,'')!='complete' OR coalesce(price_basis(r.price_source),'') NOT IN ("
+        "(coalesce(r.accounting_quality,'')!='complete' OR coalesce(r.price_source,'') NOT IN ("
         + sources
         + ")) "
         "AND NOT (" + recorded_zero + ")"
@@ -192,8 +192,8 @@ def _read_query(cutoff24):
         )
     return (
         "SELECT " + ",".join(fields) + " FROM request_events r"
-        " WHERE r.at>=? AND r.at<? GROUP BY r.scope,model"
-        " ORDER BY r.scope,model LIMIT ?"
+        # A source column named model takes precedence over our expression's alias in GROUP BY.
+        " WHERE r.at>=? AND r.at<? GROUP BY 1,2 ORDER BY 1,2 LIMIT ?"
     )
 
 
@@ -222,14 +222,6 @@ def read_usage(path, scope_map, cutoffs, *, now, introduced_at=None, retention_d
             con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             con.execute("PRAGMA query_only=ON")
             con.execute("PRAGMA temp_store=MEMORY")
-            con.create_function(
-                "price_basis",
-                1,
-                lambda value: value.split(":x")[0]
-                if isinstance(value, str)
-                and re.fullmatch(r"(custom|builtin|reference)(:x[1-9][0-9]*(\.[0-9]+)?)?", value)
-                else "",
-            )
             con.execute("PRAGMA trusted_schema=OFF")
             con.execute("BEGIN")
             columns = {row[1] for row in con.execute("PRAGMA table_info(request_events)")}

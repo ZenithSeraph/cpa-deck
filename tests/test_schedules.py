@@ -97,6 +97,7 @@ class ScheduleSummaryTests(unittest.TestCase):
         deck["enabledAt"] -= 1
         pending = self.report()
         self.assertEqual((pending["total"], pending["unconfirmed"]), (3, 1))
+        self.assertEqual(pending["missing"], ["deck"])
         self.assertEqual(pending["lastFinishedAt"], self.end - 90)
         self.assertNotIn("remaining", pending)
         deck["enabledAt"] = self.end + 1
@@ -117,6 +118,7 @@ class ScheduleSummaryTests(unittest.TestCase):
         self.assertEqual(self.report()["remaining"], 90)
         price["lastScheduled"]["startedAt"] = None
         self.assertEqual(self.report()["unconfirmed"], 1)
+        self.assertEqual(self.report()["missing"], ["prices"])
         price["lastScheduled"].update(startedAt=self.end - 45, updated=self.end, status="running")
         self.assertEqual(self.report()["unconfirmed"], 0)
         del price["lastScheduled"]

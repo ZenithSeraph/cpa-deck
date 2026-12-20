@@ -216,17 +216,26 @@ def journal(cfg):
     return Path(cfg.paths.jobs) / "maintenance.sqlite3"
 
 
-def last(cfg):
+def journal_entry(cfg, job_id=None):
     path = journal(cfg)
     if not path.exists():
         return None
     trusted(path.parent, directory=True)
     trusted(path, private=True)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-        row = db.execute("SELECT body FROM maintenance ORDER BY rowid DESC LIMIT 1").fetchone()
+        if job_id is None:
+            row = db.execute("SELECT body FROM maintenance ORDER BY rowid DESC LIMIT 1").fetchone()
+        else:
+            row = db.execute("SELECT body FROM maintenance WHERE id=?", (job_id,)).fetchone()
     if not row:
         return None
-    job = json.loads(row[0])
+    return json.loads(row[0], object_pairs_hook=unique)
+
+
+def last(cfg):
+    job = journal_entry(cfg)
+    if not job:
+        return None
     heartbeat = job["updated"] if job.get("completed") is not None else job["created"]
     if job["status"] in ("queued", "running") and time.time() - heartbeat > 990:
         job.update(status="interrupted", reason="failed")

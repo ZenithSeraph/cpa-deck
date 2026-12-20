@@ -6,7 +6,7 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.md)
 
-## 0.6.4 的范围
+## 0.6.5 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
@@ -29,7 +29,7 @@
 
 - 使用账本中记录的币种、金额和价格来源，不按当前价格重算。24 小时与 72 小时窗口均含起点、不含采样时刻。时间戳按纳秒读取。只能部分计价时标明不完整，未知金额和已确认的零值分开。
 - 按 `billing_model` 分组，空值回退到 `upstream_model`。数据库缺表、字段不符、查询超时、记录异常或超过分组上限时，用量可能不可用。覆盖状态取决于配置的接入日期与保留期，不证明采集过程中从未中断。
-- Keeper 按套餐显示实际缓存窗口。按 [OpenAI 共享用量规则](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)，Pro 各档和 Business Premium 的通用额度只展示周窗口。Plus 和 Business Standard 可同时展示 5 小时与周窗口。独立模型或功能限制不折入通用额度。同一账号同一窗口的重复项只计一次，互相冲突的窗口不作有效读数。普通页面刷新只读取已有数据。托管模式可另行开启主动刷新与保护。网络错误、上游服务错误事件与账本失败记录代表不同的指标。
+- Keeper 按套餐显示实际缓存窗口。按 [OpenAI 共享用量规则](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)，Pro 各档和 Business Premium 的通用额度只展示周窗口。Plus 和 Business Standard 可同时展示 5 小时与周窗口。独立模型或功能限制不折入通用额度。同一账号同一窗口的重复项只计一次，互相冲突的窗口不作有效读数。普通页面刷新只读取已有数据。托管模式可另行开启主动刷新和账号自动启停。网络错误、上游服务错误事件与账本失败记录代表不同的指标。
 - 预算周期按 Billing 处理，30 天不是自然月。独占单一美元窗口以外的复杂限制在原生插件处理。修改同一周期的金额需保留窗口 ID 和已有周期锚点。并发 0 表示不设上限。
 - 默认通过浏览器本地时区显示时间。统计窗口按绝对时刻计算，不随显示时区变化。
 
@@ -54,7 +54,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.6.4` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.6.5` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -66,17 +66,17 @@ python3 tools/export_ui.py --output ./exported \
 | `POST members/update`、`keys/create`、`keys/delete`、`keys/limits` | 变更使用请求编号和当前版本。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
 | `GET/POST admins`、`GET/POST pools` | 仅全局前缀。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
 | `POST quota/reset` | 仅按池前缀。两个模式都支持，需启用 `banked_reset` |
-| `POST quota/guard` | 托管模式。总管理员和本池管理员均可切换保护或确认恢复 |
+| `POST quota/guard` | 托管模式。总管理员和本池管理员均可切换账号自动启停或确认恢复 |
 | `GET/POST /ops-api/maintenance` | 仅总管理员。两种模式绑定本机更新服务后均可更新 Deck。托管模式另可启用 CPA、Keeper、Billing 维护 |
 | `/<slug>/`、`/ops-public-api/<slug>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`，可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
 
-独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable`、`bankedReset` 控制显示。省略 `capabilities` 时保留原有兼容后端的入口与交互。托管后端还可提供主机指标、网关与上游事件、价格检查、自动保护、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
+独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable`、`bankedReset` 控制显示。省略 `capabilities` 时保留原有兼容后端的入口与交互。托管后端还可提供主机指标、网关与上游事件、价格检查、账号自动启停、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
 
 `portal-native-scope.js` 仅供已有受保护代理集成，处理浏览器路径与存储前缀。脚本中的会话标记是公开常量，不能作为认证依据。代理必须自己验证 Access、实际身份、池权限和上游目标，并在服务端处理凭据。独立后端不提供该代理，不会用此标记登录。
 
 ## 验证边界
 
-0.6.4 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.6.5 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

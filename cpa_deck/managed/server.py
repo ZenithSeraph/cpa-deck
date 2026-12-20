@@ -41,7 +41,7 @@ from ..cpa_api import (
     plan_members,
 )
 from ..plans import PLANS as QUOTA_PLAN_LABELS
-from ..plans import shared_windows, subscription
+from ..plans import latest_samples, shared_windows, subscription
 from .upstream import gate
 from . import (
     billing_usage,
@@ -2188,13 +2188,13 @@ def update_quota_guard(data, authorize=None):
         or data.get("action") not in ("enable", "disable-wait", "disable-resume")
         or not isinstance(data.get("expectedVersion"), str)
     ):
-        return 400, {"ok": False, "error": "请确认号池和额度保护操作。"}
+        return 400, {"ok": False, "error": "请确认号池和自动启停设置。"}
     with MUTATION_LOCK:
         cfg = stack_by_id(data["pool"])
         if not cfg or cfg["id"] != data["pool"]:
             return 404, {"ok": False, "error": "号池已变更，请刷新。"}
         if not QUOTA_REFRESH_ENABLED:
-            return 409, {"ok": False, "error": "系统额度刷新已停用，暂时无法更改额度保护。"}
+            return 409, {"ok": False, "error": "自动刷新额度已关闭，无法更改自动启停设置。"}
         try:
             change = quota_guard.configure(
                 cfg,
@@ -2209,7 +2209,7 @@ def update_quota_guard(data, authorize=None):
             return 403, {"ok": False}
         except Exception:
             invalidate_status_cache()
-            return 503, {"ok": False, "error": "未确认额度保护设置，请刷新后核对。"}
+            return 503, {"ok": False, "error": "未确认自动启停设置，请刷新后核对。"}
         if change is None:
             return 409, {"ok": False, "error": "设置或暂停名单已更新，请重新确认。"}
         with QUOTA_REFRESH_LOCK:
@@ -2234,7 +2234,7 @@ def update_quota_guard(data, authorize=None):
         "quota_guard",
         cfg["id"],
         "warning" if change["unconfirmed"] else "succeeded",
-        {"title": "额度保护已开启" if enabled else "额度保护已关闭", "detail": detail},
+        {"title": "账号自动启停已开启" if enabled else "账号自动启停已关闭", "detail": detail},
     )
     return 200, {"ok": True, "pool": cfg["id"], **change}
 
@@ -2563,12 +2563,6 @@ def start_quota_scheduler():
     threading.Thread(target=quota_scheduler_loop, daemon=True).start()
 
 
-def quota_cache_item_auth_index(item):
-    if not isinstance(item, dict):
-        return ""
-    return str(item.get("auth_index") or item.get("authIndex") or "")
-
-
 def quota_reset_credit_count(quota):
     if not isinstance(quota, dict):
         return None
@@ -2762,22 +2756,15 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
     auth_rows = list({r["identity"]: r for r in auth_rows if r.get("identity")}.values())
     auth_count = len(auth_rows)
     by_window = {}
-    items_by_auth = {}
-
-    def cache_time(entry):
-        return parse_time_to_epoch(entry.get("refreshed_at") or entry.get("refreshedAt")) or 0
-
-    for item in cache_items or []:
-        if not isinstance(item, dict):
-            continue
-        index = quota_cache_item_auth_index(item)
-        if not isinstance(index, str) or not index:
-            continue
-        previous = items_by_auth.get(index)
-        if previous is None or cache_time(item) > cache_time(previous):
-            items_by_auth[index] = item
+    samples = latest_samples(
+        cache_items,
+        {row["identity"] for row in auth_rows},
+        time.time() + 5,
+        legacy_time=parse_time_to_epoch,
+    )
     accounts = [
-        quota_account_detail(row, items_by_auth.get(row.get("identity"))) for row in auth_rows
+        quota_account_detail(row, samples.get(row["identity"], (None, None))[1])
+        for row in auth_rows
     ]
     if cfg and F.banked_reset:
         for row, account in zip(auth_rows, accounts):
@@ -2787,12 +2774,9 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
     for account in accounts:
         plan = account["plan"]
         plans[plan] = plans.get(plan, 0) + 1
-    active_indexes = {row.get("identity") for row in auth_rows}
     cached_auths = set()
     oldest_refresh = None
-    for auth_index, item in items_by_auth.items():
-        if auth_index not in active_indexes:
-            continue
+    for auth_index, (stamp, item) in samples.items():
         quota = item.get("quota") or {}
         rows = quota.get("quota") if isinstance(quota, dict) else []
         if not auth_index or not isinstance(rows, list):
@@ -2845,7 +2829,7 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
         if usable_rows:
             cached_auths.add(auth_index)
             refreshed = item.get("refreshed_at") or item.get("refreshedAt")
-            stamp, prior = cache_time(item), parse_time_to_epoch(oldest_refresh)
+            prior = parse_time_to_epoch(oldest_refresh)
             if stamp and (not prior or stamp < prior):
                 oldest_refresh = refreshed
 
@@ -4514,7 +4498,7 @@ def build_alerts(stacks, infrastructure):
                     "severity": "warn",
                     "scope": stack["name"],
                     "target": stack["id"],
-                    "title": f"{stack['name']}：额度保护操作未完成",
+                    "title": f"{stack['name']}：自动暂停或恢复未完成",
                     "detail": "请核对 Codex 账号状态，系统将在下次刷新时复查。",
                 }
             )
@@ -6106,7 +6090,7 @@ def pool_operations_snapshot(cfg, snapshot=None):
         "key_limits": "修改 Key 使用限制",
         "diagnostic": "本池接口检查",
         "quota_refresh": "本池额度刷新",
-        "quota_guard": "本池额度保护设置",
+        "quota_guard": "本池账号自动启停",
     }
     events = []
     for row in pool_rows(snapshot.get("events")):
@@ -7666,7 +7650,7 @@ class Handler(RequestBoundary, LegacyHandler):
                 or self._access_role() != "full-admin"
                 or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
             ):
-                self._send(403, {"ok": False, "error": "仅总管理员可从门户设置额度保护。"})
+                self._send(403, {"ok": False, "error": "请在有管理权限的号池内设置账号自动启停。"})
                 return
             if parsed.query or parsed.params:
                 self._send(400, {"ok": False, "error": "请在当前号池内操作。"})

@@ -30,13 +30,15 @@ maintenance_minutes = { cpa = 15, keeper = 10, billing = 10, prices = 10, deck =
 
 Use whole minutes from 1 to 180. Saved clocks and windows take precedence over initial settings. If a switch cannot fit, a separately authorized backup can still run with sufficient time. Open **Manage** to review checks, upgrades and backups by pool. A verified pre-upgrade recovery point can satisfy that day's backup. If the wave stopped after a partial upgrade, check versions and receipts before reauthorizing. Daily backup coverage is marked overdue after 27 hours without an effective point. Retiming does not replay a claimed day.
 
-Custom component adapters must advertise `timeGuard=true` per target. Immediately before the first step that may interrupt service, check `switchBy` on scheduled upgrades. This Unix timestamp already deducts the budgets of this and subsequent targets. At or after the cutoff return `{"ok":false,"reason":"window"}` before switching. The original nine-field request remains unchanged without a window. External Deck activators support manual installation or scheduled checks only when using a window. Advertise only capabilities you enforce.
+Custom component adapters must advertise `timeGuard=true` per target. Immediately before the first step that may interrupt service, check `switchBy` on scheduled upgrades. This Unix timestamp already deducts the budgets of this and subsequent targets. At or after the cutoff return `{"ok":false,"reason":"window"}` before switching. The original nine-field request remains unchanged without a window. External Deck activators need [verified and registered window support](UPDATES_EN.md) for scheduled installs within a window. Manual installation and scheduled checks remain available without it.
 
 ## Reading the latest run
 
 **Automatic tasks** shows the most recently opened maintenance window in the site timezone. Overnight windows use their opening date. Only jobs scheduled by Deck count. A job first enabled after its scheduled time counts from the next window. While work is incomplete, the summary shows when the last task ended. When all jobs succeed, it shows how early or late they finished. It reports no component updates only when the checks support that conclusion.
 
 Expand a component to see checks, backups and upgrades by pool. Elapsed time starts when work is claimed or a job is created. It excludes earlier lock waits and gaps between scheduled jobs. It does not measure downtime. A timer activation, a manual refresh or an earlier success cannot stand in for a scheduled result. After the window closes, missing results are marked as unconfirmed.
+
+If an admin already requested a manual price refresh that day, the timer records a skip when it runs. The manual result remains visible. Repeated dispatches preserve an existing scheduled result. If a lock wait, preflight or earlier component runs past local midnight, unclaimed work skips that turn and leaves the new day's slot available. Work already claimed finishes safely under the original window rules.
 
 ## Billing reference prices
 
@@ -59,7 +61,9 @@ Coverage counts **currently advertised models**. A paused upstream can shrink th
 
 ## Local handover on an already bound host
 
-Starting in 0.6.3, `maintenance-schedule` lets root on a managed Linux host act for the single active registered owner with an existing split timer binding. Other global admins use the web interface. The command creates no login session and cannot enable Deck updates, change the timezone or grant component upgrades.
+The `maintenance-schedule` command lets root on a managed Linux host act for the single active registered owner with an existing split timer binding. Other global admins use the web interface. The command creates no login session and cannot install a release immediately, change the timezone or grant component upgrades.
+
+Starting in 0.6.5, each of Deck's two settings has its own preview and confirmation. Use the same `schema` and `ownerMemberId` but replace `timing` and `prices` with one `deck` field. First use `"deck":{"at":"02:20"}` to change the preset alone, choosing a suitable local five-minute slot. Then use a fresh ticket for `"deck":{"mode":"upgrade"}`. The other modes are `check` for checks only and `manual` to stop scheduling. A clock edit never grants installation. A disabled updater must first be enabled in the console. The updater rechecks authorization on scheduled runs. Old price receipts without a source count only when the same local job ID confirms the source, status and times.
 
 Wait for idle tasks and verify the running release, configuration and binding. To reuse an existing price timer, keep its name and current time and install the matching generated `price-daily` service command. Set `price_time` to the actual original time, including seconds. The agent discovers it without adding `prices` to the binding. Retire the old executor before proceeding. Switch and restore the service interpreter and config with each release. If the old task ran today, authorize the new one only after both times have passed.
 

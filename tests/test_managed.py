@@ -1410,6 +1410,32 @@ class MixedSubscriptions(unittest.TestCase):
                 [True, False, False, True, False, True, None],
             )
 
+    def test_quota_cache_uses_the_latest_unambiguous_observation(self):
+        from cpa_deck.managed.codex_quota_guard import exhausted
+
+        now = int(time.time())
+        row = dict(key="rate_limit.primary_window", windowSeconds=604800, usedPercent=100)
+        old = dict(
+            auth_index="one",
+            refreshedAt=now - 0.9,
+            status="completed",
+            quota=dict(subscription={"plan": "pro"}, quota=[row]),
+        )
+        new = dict(
+            old, refreshedAt=now - 0.1, quota=dict(old["quota"], quota=[dict(row, usedPercent=5)])
+        )
+        for entries in ([old, new], [new, old]):
+            data = server.summarize_quota_cache([dict(identity="one")], entries)
+            self.assertEqual(data["windows"][0]["remainingPct"], 95)
+            self.assertFalse(exhausted(data["accounts"][0], now))
+            conflicting = dict(old, refreshedAt=new["refreshedAt"])
+            data = server.summarize_quota_cache(
+                [dict(identity="one")], [*entries, conflicting, new]
+            )
+            self.assertEqual(data["windows"], [])
+            self.assertEqual(data["capacity"]["unknownAccounts"], 1)
+            self.assertIsNone(exhausted(data["accounts"][0], now))
+
     def test_conflicting_cache_samples_never_trigger_a_pause_or_resume(self):
         from cpa_deck.managed.codex_quota_guard import exhausted
 

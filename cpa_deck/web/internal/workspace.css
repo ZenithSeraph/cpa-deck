@@ -62,15 +62,12 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 .quota-summary p, .quota-bar-label span, .quota-bar-label b, .quota-bar-stats span { font-size: 13px; line-height: 1.6; }
 .quota-capacity { border: 0; margin-top: 18px; padding: 0; }
 .quota-capacity strong { font-size: 14px; text-wrap: balance; word-break: keep-all; overflow-wrap: anywhere; }
-.quota-guard { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 16px; margin-top: 16px; }
-.quota-guard strong, .guard-state, .guard-switch { font-size: 14px; font-weight: 550; line-height: 22px; }
-.quota-guard p { margin: 3px 0 0; color: var(--muted); }
-.guard-switch { display: inline-flex; gap: 10px; align-items: center; color: var(--text); background: transparent; border: 0; border-radius: 6px; min-height: 44px; padding: 0; cursor: pointer; }
-.guard-switch i { display: flex; width: 38px; padding: 3px; border-radius: 20px; background: var(--line-strong); }
-.guard-switch i::after { content: ""; background: var(--text); width: 16px; height: 16px; border-radius: 50%; }
-.guard-switch[aria-checked="true"] i { justify-content: flex-end; background: var(--text); }
-.guard-switch[aria-checked="true"] i::after { background: var(--bg); }
-.quota-guard [data-guard-resume] { grid-column: 1 / -1; justify-self: start; }
+.guard-state, :is(.guard-switch,.maintenance-switch) { font-size: 14px; font-weight: 550; line-height: 22px; }
+:is(.guard-switch,.maintenance-switch) { display: inline-flex; gap: 10px; align-items: center; color: var(--text); background: transparent; border: 0; border-radius: 6px; min-height: 44px; padding: 0; cursor: pointer; }
+:is(.guard-switch,.maintenance-switch) i { display: flex; width: 38px; padding: 3px; border-radius: 20px; background: var(--line-strong); }
+:is(.guard-switch,.maintenance-switch) i::after { content: ""; background: var(--text); width: 16px; height: 16px; border-radius: 50%; }
+:is(.guard-switch,.maintenance-switch)[aria-checked="true"] i { justify-content: flex-end; background: var(--text); }
+:is(.guard-switch,.maintenance-switch)[aria-checked="true"] i::after { background: var(--bg); }
 .modal:has(#quotaGuardForm, .guard-result) { width: min(470px, 100%); }
 #quotaGuardForm { display: grid; gap: 16px; font-size: 14px; line-height: 1.65; }
 #quotaGuardForm label { display: flex; gap: 10px; cursor: pointer; align-items: flex-start; }
@@ -245,10 +242,6 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 .credential-result .secret-box > strong, .credential-result .secret-box > code { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 @media (max-width: 760px) {
   .quota-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; }
-  .quota-guard { row-gap: 2px; margin-top: 10px; }
-  .quota-guard > div { display: contents; }
-  .quota-guard p { grid-area: 2 / 1 / auto / -1; margin: 0; }
-  .quota-guard [data-guard-resume] { margin-top: 8px; }
   .guard-actions .btn { min-height: 42px; }
   .host-view .telemetry-info { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; padding-block: 18px; }
   .host-view .telemetry-item:last-child:nth-child(odd) { grid-column: 1/-1; }

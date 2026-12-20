@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import sys
 import time
 from zoneinfo import ZoneInfo
@@ -21,6 +22,7 @@ from . import maintenance_window as window
 from .managed import daily, maintenance as m, settings
 from .managed.daily import acquire
 from .managed.maintenance import Rejected, encode, ensure
+from .managed.recovery import walk
 from .managed.settings import trusted
 
 DEFAULT = "/etc/cpa-deck/update-agent.json"
@@ -157,6 +159,26 @@ def preparing(folder, job_id):
         raise
 
 
+def download_identity(folder):
+    """An external installer may use the handoff directory for recovery material."""
+    ensure(stat.S_ISDIR(folder.lstat().st_mode) and not folder.is_mount(), "review")
+
+    # Compare the exact inventory including inode, size and write time. No
+    # point-in-time backup, changed tree or replaced directory may be pruned.
+    def identity(path):
+        info = path.lstat()
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mode,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    return identity(folder), {p: identity(p) for p, _ in walk(folder)}
+
+
 def parse_request(data):
     ensure(type(data) is dict, "invalid")
     phase, action = data.get("phase"), data.get("action")
@@ -213,6 +235,50 @@ class Agent:
         )
         authorized(self.binding, self.cfg, actor, token)
 
+    def set_mode(self, state, actor, action, clock, *, source="web"):
+        """Apply one confirmed policy. A timer alone never authorizes installation."""
+        mode = POLICIES[action]
+        was_active = bool(state.get("mode") and clock and clock["deckActive"])
+        if not mode:
+            state.update(mode="", grant="")
+            state.pop("grantSource", None)
+            state.pop("guardedHook", None)
+            self.persist(state)
+        else:
+            ensure(clock and not schedules.conflicts(clock), "clock_conflict")
+            ensure(
+                window.fits(
+                    clock.get("window", ""),
+                    clock["times"]["deck"],
+                    clock.get("reserve", {}).get("deck", 1),
+                ),
+                "clock_window",
+            )
+            if mode == "upgrade" and clock.get("window"):
+                ensure(install.window_capable(self.binding), "window_unsupported")
+        schedules.set_deck_timer(self.timers, clock, bool(mode))
+        if mode:
+            if not was_active:
+                state["enabledAt"] = int(time.time())
+            state.update(mode=mode, grant=actor, grantSource=source)
+            if mode == "upgrade" and clock.get("window") and self.binding.get("hook"):
+                state["guardedHook"] = self.binding["hookWindow"]["sha256"]
+            else:
+                state.pop("guardedHook", None)
+
+    def hook_allowed(self, state, period):
+        """A guarded grant can never silently fall back to a legacy installer."""
+        if "guardedHook" in state:
+            return bool(
+                period
+                and self.binding.get("hook")
+                and install.window_capable(self.binding)
+                and self.binding["hookWindow"]["sha256"] == state["guardedHook"]
+            )
+        if state.get("mode") == "upgrade" and period and self.binding.get("hook"):
+            return False
+        return not period or install.window_capable(self.binding)
+
     def locks(self):
         return daily.exclusive(self.cfg) if self.managed else nullcontext()
 
@@ -226,6 +292,12 @@ class Agent:
         if self.split:
             from .managed import pool_registry
 
+            zone, saved = schedules.managed_clock(self.cfg)
+            ensure(
+                schedules.canonical_zone(zone) == clock["timezone"]
+                and all(clock["times"].get(k) == v for k, v in saved.items()),
+                "changed",
+            )
             count = len(pool_registry.active_pools())
             active = {key[0] for key, rule in daily.rules(self.cfg).items() if daily.active(rule)}
             if "prices" in self.timers and price_jobs.enabled(self.cfg):
@@ -270,24 +342,25 @@ class Agent:
         enabled = ["check"]
         if candidate and not state.get("review"):
             enabled.append("upgrade")
+        blockers = []
         if clock and not state.get("review"):
             if schedules.conflicts(clock):
-                problem = problem or "clock_conflict"
-            elif not window.fits(
+                blockers.append("clock_conflict")
+            if not window.fits(
                 clock.get("window", ""),
                 clock["times"]["deck"],
                 clock.get("reserve", {}).get("deck", 1),
             ):
-                problem = problem or ("window" if clock["deckActive"] else "clock_window")
-            else:
-                enabled.extend(
-                    a
-                    for a in ("enable_daily", "enable_check")
-                    if POLICIES[a] != effective_mode
-                    and not (
-                        a == "enable_daily" and clock.get("window") and self.binding.get("hook")
-                    )
-                )
+                blockers.append("window" if clock["deckActive"] else "clock_window")
+            can_check = not blockers
+            if not self.hook_allowed(state, clock.get("window")):
+                blockers.append("window_unsupported")
+            if blockers:
+                problem = problem or blockers[0]
+            elif effective_mode != "upgrade":
+                enabled.append("enable_daily")
+            if can_check and effective_mode != "check":
+                enabled.append("enable_check")
             enabled.append("schedule")
         if mode or drift:
             enabled.append("disable_daily")
@@ -309,7 +382,7 @@ class Agent:
             if k in clock
         }
         expected = feed.fingerprint(
-            [__version__, self.binding, self.config_hash, state, times, candidate]
+            [__version__, self.binding, self.config_hash, state, times, candidate, blockers]
         )
         last = state.get("scheduled", {})
         row = dict(
@@ -326,6 +399,7 @@ class Agent:
             daily=dict(
                 updates=effective_mode == "upgrade",
                 checkOnly=effective_mode == "check",
+                blockers=blockers,
                 enabledAt=state.get("enabledAt", 0) if effective_mode else 0,
                 status=last.get("result") or last.get("status", ""),
                 startedAt=last.get("created", 0),
@@ -366,7 +440,8 @@ class Agent:
         job = state["job"]
         job.update(
             status="skipped"
-            if error == "window" and not job.get("activation")
+            if (error == "window" or (error == "busy" and job.get("notStarted")))
+            and not job.get("activation")
             else "failed"
             if error
             else "succeeded",
@@ -382,6 +457,8 @@ class Agent:
             state["review"] = True
         if revoked or state.get("review"):
             state.update(mode="", grant="")
+            state.pop("grantSource", None)
+            state.pop("guardedHook", None)
         if revoked:
             state.pop("release", None)
         self.persist(state)
@@ -398,20 +475,28 @@ class Agent:
         # The receipt is durable before the HTTP response. A lost client never resubmits work.
         job = state["job"]
         announced = False
+
+        def verify():
+            self.authorize(actor)
+            if scheduled and state.get("grantSource") == "local-root":
+                from .managed import owner_policy
+
+                ensure(self.managed, "forbidden")
+                owner_policy.verify_owner(self.cfg, actor)
+
         try:
             with acquire(self.locks, scheduled):
-                self.authorize(actor)
+                verify()
                 if reply:
                     reply(202, dict(ok=True, job=m.public_job(job)))
                     announced = True
-                if scheduled:
-                    window.guard(self.cfg, "deck")
-                    if action == "upgrade" and self.binding.get("hook") and window.policy(self.cfg):
-                        raise Rejected("window_unsupported")
+                deadline = window.guard(self.cfg, "deck") if scheduled else None
+                if scheduled and action == "upgrade":
+                    ensure(self.hook_allowed(state, deadline), "window_unsupported")
                 if action == "check" or scheduled:
                     state.pop("release", None)
                     release = feed.latest("deck")
-                    self.authorize(actor)
+                    verify()
                     state.update(release=release, checked=int(time.time()))
                     current, new = feed.version(__version__), feed.version(release["version"])
                     if action == "check" or new <= current:
@@ -422,14 +507,18 @@ class Agent:
                 release = state["release"]
                 with preparing(self.folder, job["id"]) as target:
                     prepared = install.fetch(release, target, self.managed)
-                    self.authorize(actor)
+                    verify()
                     hook = self.binding.get("hook")
                     if self.managed:
                         from .managed import lifecycle
 
                         lifecycle.idle()
                     if scheduled:
-                        window.guard(self.cfg, "deck")
+                        ensure(window.guard(self.cfg, "deck") == deadline, "changed")
+                        if hook and deadline is not None:
+                            ensure(install.window_capable(self.binding), "window_unsupported")
+                            downloads = download_identity(target)
+                            job["switchBy"] = deadline
                 # From this point the directory may contain a backup or a live
                 # handoff. Preserve it even if activation cannot be confirmed.
                 job.update(
@@ -446,7 +535,7 @@ class Agent:
                         target,
                         prepared,
                         release,
-                        lambda: self.authorize(actor),
+                        verify,
                         **(
                             {"before_stop": lambda: window.guard(self.cfg, "deck")}
                             if scheduled and self.managed and window.policy(self.cfg)
@@ -457,13 +546,33 @@ class Agent:
                         state["webHash"] = updated
             if hook:
                 # An external switcher must own its locks, recheck idleness and verify rollback.
-                self.authorize(actor)
-                install.external(hook, target, release, job["id"])
+                verify()
+                if deadline is None:
+                    install.external(hook, target, release, job["id"])
+                else:
+                    skipped = install.external(
+                        hook,
+                        target,
+                        release,
+                        job["id"],
+                        switch_by=deadline,
+                        proof=self.binding.get("hookWindow"),
+                    )
+                    if skipped:
+                        ensure(skipped in ("busy", "window"), "review")
+                        ensure(download_identity(target) == downloads, "review")
+                        shutil.rmtree(target)
+                        job.pop("activation")
+                        job["notStarted"] = True
+                        return self.finish(state, skipped)
             state.pop("release", None)
             job["result"] = "updated"
             return self.finish(state)
         except Exception as exc:
             issue = reason(exc)
+            if scheduled and issue == "busy" and not job.get("activation"):
+                # The updater lock is held and this exact attempt was never handed off.
+                job["notStarted"] = True
             if action == "upgrade" and not job.get("activation"):
                 state.pop("release", None)
             completed = self.finish(state, issue)
@@ -510,11 +619,8 @@ class Agent:
                 desired = schedules.validate(request["timing"], view["schedule"])
                 window.verify_change(self.cfg, view["schedule"], desired)
                 ensure(
-                    not (
-                        desired.get("window")
-                        and self.binding.get("hook")
-                        and state.get("mode") == "upgrade"
-                    ),
+                    state.get("mode") != "upgrade"
+                    or self.hook_allowed(state, desired.get("window")),
                     "window_unsupported",
                 )
             if data["phase"] == "preview":
@@ -537,21 +643,18 @@ class Agent:
                             "changed",
                         )
                         window.verify_change(self.cfg, current, desired)
+                        ensure(
+                            state.get("mode") != "upgrade"
+                            or self.hook_allowed(state, desired.get("window")),
+                            "window_unsupported",
+                        )
                         schedules.apply(self.timers, self.clocks, current, desired)
                 else:
                     self.authorize(actor)
                     if action == "enable_manual":
                         state.pop("clockOnly", None)
                     else:
-                        mode = POLICIES[action]
-                        if not mode:
-                            state.update(mode="", grant="")
-                            self.persist(state)
-                        was_enabled = state.get("mode") and view["schedule"].get("deckActive")
-                        schedules.set_deck_timer(self.timers, view["schedule"], bool(mode))
-                        if mode and not was_enabled:
-                            state["enabledAt"] = int(time.time())
-                        state.update(mode=mode, grant=actor if mode else "")
+                        self.set_mode(state, actor, action, view["schedule"])
                 self.finish(state)
             except Exception as exc:
                 self.finish(state, reason(exc))
@@ -560,6 +663,7 @@ class Agent:
             return True
 
     def scheduled(self):
+        started = int(time.time())
         with acquire(lambda: exclusive(self.folder), True):
             state = self.state()
             ensure(state.get("job", {}).get("status") != "running", "review")
@@ -574,6 +678,11 @@ class Agent:
             day = day_number(now, zone)
             if schedules.claimed_today(state, day, zone):
                 return state.get("scheduled", {}).get("status") != "failed"
+            if day_number(started, zone) != day:
+                if not schedules.claimed_today(state, day_number(started, zone), zone):
+                    state["scheduled"] = dict(status="skipped", reason="day_changed", updated=now)
+                    self.persist(state)
+                return True
             actor = state["grant"]
             state.update(day=day, claimedAt=now)
             self.operation(state, actor, mode, secrets.token_hex(16), scheduled=True)

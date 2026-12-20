@@ -109,7 +109,7 @@ def delegated_edit(cfg, targets, *, all_files=False):
         hashes = {_digest(name) for name in names}
         if locked and (all_files or not names or any(i in names or h in hashes for i, h in locked)):
             raise ProtectedAccount(
-                "所选账号受额度保护，已取消本次操作。额度恢复后会自动启用，或在本池额度保护中确认恢复。"
+                "所选账号已自动暂停。可等待额度恢复，或在本池概览确认恢复后再操作。"
             )
         yield
 

@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from cpa_deck import managed, schedules
+from cpa_deck import maintenance_window, managed, schedules
 from cpa_deck.managed import (
     daily,
     maintenance as m,
@@ -60,6 +60,7 @@ class PriceJobs(unittest.TestCase):
         )
         self.commands = self.enterContext(patch.object(schedules, "run", side_effect=self.system))
         self.last = None
+        self.write_journal = m.record
         self.enterContext(patch.object(m, "record", side_effect=self.record))
         self.enterContext(patch.object(m, "last", side_effect=lambda _: self.last))
         self.enterContext(patch.object(jobs, "trusted"))
@@ -203,6 +204,56 @@ class PriceJobs(unittest.TestCase):
             queue.assert_called_once()
             self.worker.assert_called_once()
 
+    def test_legacy_price_receipt_uses_only_the_matching_timer_job(self):
+        self.now.return_value = int(datetime(2026, 1, 3, 2, 35, tzinfo=timezone.utc).timestamp())
+        self.act("enable_prices")
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        schedule = dict(window="02:00-04:00", timezone="Etc/UTC")
+        job = self.last
+        stored = jobs.read(self.state)
+        del stored["last"]["scheduled"]
+        jobs.persist(self.cfg, stored)
+        baseline = self.state.read_bytes()
+
+        def report():
+            return maintenance_window.summary([self.view()], schedule, self.now.return_value + 5400)
+
+        self.assertEqual(report()["unconfirmed"], 1)
+        self.assertEqual(report()["missing"], ["prices"])
+        with patch.object(m, "trusted"):
+            self.write_journal(self.cfg, job, "succeeded")
+            self.write_journal(self.cfg, dict(job, id="b" * 32, scheduled=False), "succeeded")
+            self.assertEqual(report()["completed"], 1)
+            self.assertTrue(self.view()["last"]["scheduled"])
+            self.assertNotIn("actor", self.view()["last"])
+            for changes in (
+                dict(scheduled=False),
+                dict(scheduled=1),
+                dict(component="keeper"),
+                dict(action="check"),
+                dict(scope="spruce"),
+                dict(created=self.now.return_value + 1),
+                dict(status="failed"),
+                dict(reason="window"),
+                dict(id="c" * 32),
+            ):
+                with (
+                    self.subTest(changes),
+                    patch.object(m, "journal_entry", return_value={**job, **changes}),
+                ):
+                    self.assertEqual(report()["unconfirmed"], 1)
+            with patch.object(
+                m, "journal_entry", side_effect=jobs.sqlite3.OperationalError("busy")
+            ):
+                self.assertEqual(report()["unconfirmed"], 1)
+            self.assertEqual(self.state.read_bytes(), baseline)
+            self.now.return_value += 60
+            self.act("refresh")
+            with patch.object(m, "journal_entry", side_effect=AssertionError):
+                self.assertFalse(self.view()["last"]["scheduled"])
+                self.assertEqual(report()["completed"], 1)
+        self.assertEqual(self.worker.call_count, 2)
+
     def test_manual_refresh_keeps_only_previous_automatic_timing_and_outcome(self):
         self.act("enable_prices")
         self.assertEqual(jobs.scheduled(self.cfg), 0)
@@ -214,6 +265,8 @@ class PriceJobs(unittest.TestCase):
             view = self.view()
             self.assertFalse(view["last"]["scheduled"])
             self.assertEqual(view["lastScheduled"], timing)
+            self.assertEqual(jobs.scheduled(self.cfg), 0)
+            self.assertEqual(self.view()["lastScheduled"], timing)
         self.now.return_value += 86400
         self.assertEqual(jobs.scheduled(self.cfg), 0)
         self.assertNotIn("lastScheduled", self.view())
@@ -242,6 +295,78 @@ class PriceJobs(unittest.TestCase):
             self.act("refresh", expected=old)
         self.assertEqual(jobs.scheduled(self.cfg), 0)
         self.worker.assert_called_once()
+
+    def test_timer_reports_manual_dedup_without_replacing_its_receipt(self):
+        midnight = 21000 * 86400
+        self.now.return_value = midnight + 3600
+        self.cfg.site.maintenance_window = "02:00-04:00"
+        self.act("enable_prices")
+        self.now.return_value = midnight + 7800
+        self.act("refresh")
+        original = self.view()["last"]
+        schedule = dict(window=self.cfg.site.maintenance_window, timezone="Etc/UTC")
+
+        def report():
+            return maintenance_window.summary([self.view()], schedule, midnight + 14401)
+
+        self.assertEqual(report()["unconfirmed"], 1)
+        self.now.return_value = midnight + 9300
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.assertEqual(self.view()["last"], original)
+        self.assertEqual(self.view()["lastScheduled"]["reason"], "manual")
+        summary = report()
+        self.assertEqual(
+            (summary["completed"], summary["skipped"], summary["unconfirmed"]), (0, 1, 0)
+        )
+        saved = self.state.read_bytes()
+        self.now.return_value += 1
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.assertEqual(self.state.read_bytes(), saved)
+        self.worker.assert_called_once()
+
+    def test_midnight_during_timer_preflight_cannot_claim_tomorrow(self):
+        self.cfg.site.maintenance_window = "23:00-01:00"
+        self.cfg.site.price_time = "23:59:59"
+        midnight = 21000 * 86400
+        self.now.return_value = midnight - 3600
+        self.clock.return_value = {self.timer: ("23:59:59", "Etc/UTC", midnight + 86399, True)}
+        self.act("enable_prices")
+        self.now.return_value = midnight - 1
+
+        def slow_read(*args):
+            self.now.return_value += 2
+            return self.clock.return_value
+
+        self.clock.side_effect = slow_read
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.clock.side_effect = None
+        self.worker.assert_not_called()
+        self.assertNotIn("claimedAt", jobs.read(self.state))
+        self.assertTrue(self.view()["automatic"])
+        self.assertEqual(self.view()["last"]["reason"], "day_changed")
+        self.assertEqual(self.view()["last"]["status"], "skipped")
+        self.now.return_value = midnight + 86399
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.worker.assert_called_once()
+        self.assertEqual(self.view()["last"]["status"], "succeeded")
+
+    def test_midnight_during_lock_wait_is_a_skip_not_a_failed_refresh(self):
+        self.act("enable_prices")
+        self.now.return_value = 21000 * 86400 - 1
+        self.idle.side_effect = [m.Rejected("busy"), nullcontext()]
+        with patch.object(
+            jobs.time,
+            "sleep",
+            side_effect=lambda seconds: setattr(
+                self.now, "return_value", self.now.return_value + seconds
+            ),
+        ):
+            self.assertEqual(jobs.scheduled(self.cfg), 0)
+        latest = self.view()["last"]
+        self.assertEqual((latest["status"], latest["reason"]), ("skipped", "day_changed"))
+        self.assertNotIn("claimedAt", jobs.read(self.state))
+        self.worker.assert_not_called()
 
     def test_wait_checks_new_clock_and_revocation_before_refresh(self):
         self.act("enable_prices")

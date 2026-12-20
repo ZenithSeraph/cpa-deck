@@ -146,6 +146,7 @@ def provision(
     config=None,
     runtime=None,
     hook=None,
+    hook_window_sha256=None,
     timers=None,
     path=agent.DEFAULT,
     state=agent.DEFAULT_STATE,
@@ -161,6 +162,10 @@ def provision(
     env = install.ROOT / ("managed-current" if managed else "current")
     python = absolute(runtime or str(env / "bin/python"))
     ensure(os.geteuid() == 0 and (not runtime or hook) and (not timers or managed), "invalid")
+    proof = None
+    period = ""
+    if hook_window_sha256 is not None:
+        proof = hook_proof(managed, hook, hook_window_sha256)
     trusted(Path(python).resolve(strict=True))
     trusted(config)
     if managed:
@@ -189,7 +194,7 @@ def provision(
                 period = window.policy(cfg)
                 ensure(
                     window.fits(period, validate_time(clock), window.reserve(cfg, "deck"))
-                    and not (hook and mode == "upgrade" and period),
+                    and not (hook and mode == "upgrade" and period and not proof),
                     "invalid",
                 )
             ensure(
@@ -217,6 +222,8 @@ def provision(
     if hook:
         ensure(trusted(absolute(hook)).st_mode & stat.S_IXUSR, "protected")
         profiles["hook"] = hook
+        if proof:
+            profiles["hookWindow"] = proof
     else:
         ensure(
             Path(config) == Path("/etc/cpa-deck") / ("managed.toml" if managed else "deck.toml"),
@@ -244,6 +251,8 @@ def provision(
             actor = profiles["owner"]
             ensure(actor == updates.identity(owner), "forbidden")
         initial = dict(mode=mode, grant=actor)
+        if mode == "upgrade" and proof and timers and period:
+            initial["guardedHook"] = proof["sha256"]
     preflight(path, folder)
     for parent in (path.parent, folder.parent, schedules.SYSTEM, updates.SOCKET.parent):
         trusted(parent, directory=True)
@@ -290,6 +299,52 @@ def provision(
         raise
 
 
+def hook_proof(managed, hook, checksum):
+    ensure(managed and hook, "invalid")
+    proof = dict(schema=2, sha256=checksum)
+    ensure(
+        install.window_capable(dict(hook=absolute(hook), hookWindow=proof)), "window_unsupported"
+    )
+    return proof
+
+
+def bind_hook_window(path, checksum):
+    """Pin a verified external protocol while disarmed. None withdraws the pin."""
+    ensure(os.getuid() == os.geteuid() == 0, "forbidden")
+    path = Path(absolute(str(path)))
+    original = agent.read_binding(path)
+    ensure(
+        original["profile"] == "managed"
+        and original.get("hook")
+        and original["timers"].get("deck") == TIMER,
+        "incompatible",
+    )
+    folder = Path(original["state"])
+    with agent.exclusive(folder):
+        ensure(agent.read_binding(path) == original, "changed")
+        cfg = settings.load(original["config"])
+        updater = agent.Agent(path, original, cfg)
+        state = agent.read(updater.file)
+        ensure(
+            not state.get("mode")
+            and not state.get("grant")
+            and not state.get("review")
+            and state.get("job", {}).get("status") not in ("running", "queued", "interrupted")
+            and not os.path.lexists(updater.clocks / "clocks.pending"),
+            "review",
+        )
+        changed = dict(original)
+        if checksum is None:
+            changed.pop("hookWindow", None)
+        else:
+            changed["hookWindow"] = hook_proof(True, original["hook"], checksum)
+        ensure(not schedules.actual({"deck": TIMER})["deckActive"], "changed")
+        ensure(agent.read_binding(path) == original and updater.state() == state, "changed")
+        if changed != original:
+            schedules.atomic(path, encode(changed))
+        ensure(agent.read_binding(path) == changed, "review")
+
+
 def rebind_config(path, previous, replacement):
     """Root-only utility for an external activator holding the deployment locks.
 
@@ -334,6 +389,7 @@ def main():
     parser.add_argument("--config")
     parser.add_argument("--runtime", help="Stable Python executable for a custom deployment")
     parser.add_argument("--hook", help="Root-controlled custom activation program")
+    parser.add_argument("--hook-window-sha256", help="Pin a verified schema 2 activator")
     parser.add_argument("--binding", default=agent.DEFAULT)
     parser.add_argument("--state", default=agent.DEFAULT_STATE)
     for name in daily.COMPONENTS:
@@ -350,6 +406,7 @@ def main():
             path=args.binding,
             state=args.state,
             hook=args.hook,
+            hook_window_sha256=args.hook_window_sha256,
             timers=timers or None,
         )
     except Exception:

@@ -214,7 +214,7 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
   const previousView = workspaceView, previousPool = workspacePool;
   if (pool) workspaceSelectPool(pool);
   if (codexFlow && (view !== 'pools' || codexFlow.pool !== workspacePool)) closeModal();
-  if (document.querySelector('#modalBody [data-settings-for]') && (view !== previousView || previousPool !== workspacePool)) closeModal();
+  if (document.getElementById('quotaGuardForm') && (view !== previousView || previousPool !== workspacePool)) closeModal();
   pendingSection = section;
   if (window.isAdminView() && workspaceView !== view) {
     window.clearAdminView?.();

@@ -45,11 +45,11 @@ Start [guided setup](docs/GUIDE_EN.md) with the release files or a fresh GitHub 
 - **Standalone** runs as an unprivileged service on Linux. Connect existing pools, optionally add CPA Key Billing and Usage Keeper, and configure separate HTTPS links for native panels. Start with the [installation guide](docs/INSTALL_EN.md).
 - **Managed** uses the same wheel and dashboard. Root access lets Deck create or operate local services. On a new Linux x86-64 host, [install Deck and the first pool](docs/GUIDE_EN.md) from a temporary, Access-protected page. For existing deployments, see [managed mode](docs/MANAGED_EN.md). Adding a pool reuses local artifacts. A normal Deck upgrade downloads no components.
 
-**CPA alone works.** In Pool overview, authorized admins can add a Codex account, review pool settings or confirm a per-account Banked Reset. Issue native API keys in Members & keys. Key Billing adds budgets and concurrency limits. Connect the same plugin's ledger for 24/72-hour usage, costs and rankings. Usage Keeper adds cached account quotas and totals by plan.
+**CPA alone works.** In Pool overview, copy the configured base URL. Authorized admins can add a Codex account or confirm a per-account Banked Reset. Issue native API keys in Members & keys. Key Billing adds budgets and concurrency limits. Connect the same plugin's ledger for 24/72-hour usage, costs and rankings. Usage Keeper adds cached account quotas and totals by plan.
 
 Global administrators make one update decision per component for all active pools. Opt into backups, upgrades and Billing reference refresh separately. Set [local times and a maintenance window](docs/SCHEDULES_EN.md). Deck updates are off by default. Choose manual updates, daily checks or automatic installation.
 
-Global admins manage roles, pools and components. Pool admins can manage credentials, change protection, resume automatically paused accounts and confirm one reset on one account within their own pools. Every operation requires the corresponding server-side grant and feature.
+Global admins manage roles, pools and components. In Pool overview, admins of a pool can turn on **Auto-pause & resume**. Deck pauses each Codex account when its quota runs out and resumes it when quota returns. Pool admins can also manage credentials, change an account’s status manually or confirm a single reset. Every operation requires the corresponding server-side grant and feature.
 
 [Check offline installation files](docs/OFFLINE_EN.md) before switching releases. Verify Deck, pinned dependencies and optional files without starting a service.
 

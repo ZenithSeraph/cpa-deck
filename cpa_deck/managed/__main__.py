@@ -86,14 +86,17 @@ def run(args=None):
         )
         return command(cfg, *ns.args)
     if ns.action == "maintenance-daily":
-        from .daily import COMPONENTS, run as daily_run
+        from .daily import COMPONENTS, DayChanged, run as daily_run
 
         require(
             cfg.features.scheduled_updates
             and (not ns.args or (len(ns.args) == 1 and ns.args[0] in COMPONENTS)),
             "daily maintenance unavailable",
         )
-        return daily_run(cfg, *ns.args)
+        try:
+            return daily_run(cfg, *ns.args)
+        except DayChanged:
+            return 0  # recorded skip, without claiming the new local day
     if ns.action == "maintenance-worker":
         require(cfg.features.maintenance and len(ns.args) == 1, "maintenance is unavailable")
         from .maintenance import worker

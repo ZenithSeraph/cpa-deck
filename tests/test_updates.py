@@ -122,6 +122,148 @@ class AgentTests(unittest.TestCase):
         self.clock["times"]["deck"] = "06:00:00"
         self.assertIn("enable_daily", self.view()["item"]["actions"])
 
+    def window_setup(self):
+        hook = self.root / "switch.exe"
+        hook.write_bytes(b"sample protocol 2")
+        self.binding.update(profile="managed", hook=str(hook))
+        self.path.write_text(json.dumps(self.binding), encoding="utf8")
+        self.clock.update(window="04:00-06:00", reserve={"deck": 15})
+        self.agent = a.Agent(self.path, self.binding, NS())
+        self.enterContext(patch.object(self.agent, "locks", side_effect=nullcontext))
+        self.enterContext(patch.object(managed, "lifecycle", NS(idle=lambda: None), create=True))
+        self.enterContext(patch.object(install, "trusted", return_value=NS(st_mode=0o700)))
+        self.deadline = int(a.time.time()) + 3 * 86400
+        self.guard = self.enterContext(patch.object(a.window, "guard", return_value=self.deadline))
+        self.run = self.enterContext(patch.object(install, "run"))
+        self.hook = hook
+
+    def enable_guarded_hook(self):
+        self.window_setup()
+        self.binding["hookWindow"] = dict(schema=2, sha256=install.digest(self.hook))
+        self.path.write_text(json.dumps(self.binding), encoding="utf8")
+        self.perform("enable_daily")
+        self.assertEqual(self.agent.state()["guardedHook"], install.digest(self.hook))
+
+    def test_missing_installer_protocol_does_not_hide_check_only_or_time_edit(self):
+        self.window_setup()
+        item = self.view()["item"]
+        self.assertEqual(item["daily"]["blockers"], ["window_unsupported"])
+        self.assertEqual(item["reason"], "window_unsupported")
+        self.assertNotIn("enable_daily", item["actions"])
+        self.assertIn("enable_check", item["actions"])
+        self.clock["times"]["deck"] = "06:00:00"
+        row = self.view()["item"]
+        self.assertEqual(row["daily"]["blockers"], ["clock_window", "window_unsupported"])
+        self.assertIn("schedule", row["actions"])
+        self.assertNotIn("enable_check", row["actions"])
+        self.clock["times"]["deck"] = "05:00:00"
+        self.perform("enable_check")
+        self.assertTrue(self.agent.scheduled())
+        self.assertEqual(self.agent.state()["scheduled"]["result"], "available")
+        self.fetch.assert_not_called()
+        self.run.assert_not_called()
+
+    def reply_v2(self, reason=None, change=False):
+        def execute(hook, *, data, timeout):
+            sent = json.loads(data)
+            self.assertEqual(
+                set(sent),
+                {
+                    "schema",
+                    "op",
+                    "current",
+                    "version",
+                    "id",
+                    "directory",
+                    "hashes",
+                    "expected",
+                    "switchBy",
+                },
+            )
+            job = self.agent.state()["job"]
+            self.assertTrue(job["activation"] and job["scheduled"])
+            self.assertEqual(sent["schema"], 2)
+            self.assertEqual((job["switchBy"], sent["switchBy"]), (self.deadline, self.deadline))
+            self.assertEqual(job["digest"], sent["expected"])
+            self.assertEqual(job["id"], sent["id"])
+            if change:
+                (Path(sent["directory"]) / "recovery").write_text("keep")
+            result = {k: sent[k] for k in ("schema", "version", "id", "switchBy")}
+            result.update(
+                dict(ok=False, activated=False, reason=reason)
+                if reason
+                else dict(ok=True, healthy=True, backupVerified=True)
+            )
+            return json.dumps(result).encode()
+
+        self.run.side_effect = execute
+
+    def test_confirmed_pre_switch_skip_does_not_disable_or_repeat(self):
+        self.enable_guarded_hook()
+        self.fetch.side_effect = lambda _, folder, managed: (folder / "download").write_bytes(
+            b"new"
+        )
+        self.reply_v2("busy")
+        self.assertTrue(self.agent.scheduled())
+        state = self.agent.state()
+        self.assertEqual(state["mode"], "upgrade")
+        self.assertEqual(state["scheduled"]["status"], "skipped")
+        self.assertEqual(state["scheduled"]["reason"], "busy")
+        self.assertFalse((self.root / state["job"]["id"]).exists())
+        self.assertTrue(self.agent.scheduled())
+        self.run.assert_called_once()
+        self.reply_v2()
+        with patch.object(a.time, "time", return_value=a.time.time() + 86400):
+            self.assertTrue(self.agent.scheduled())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.agent.state()["scheduled"]["result"], "updated")
+
+    def test_changed_download_is_preserved_even_on_negative_receipt(self):
+        self.enable_guarded_hook()
+        self.reply_v2("window", change=True)
+        self.assertFalse(self.agent.scheduled())
+        state = self.agent.state()
+        self.assertTrue(state["review"])
+        self.assertFalse(state["mode"])
+        self.assertEqual((self.root / state["job"]["id"] / "recovery").read_text(), "keep")
+
+    def test_guarded_grant_never_sends_legacy_protocol_on_drift(self):
+        self.enable_guarded_hook()
+        self.guard.return_value = None
+        self.assertFalse(self.agent.scheduled())
+        self.assertEqual(self.agent.state()["job"]["reason"], "window_unsupported")
+        self.guard.return_value = self.deadline
+        self.hook.write_bytes(b"replaced")
+        with patch.object(a.time, "time", return_value=a.time.time() + 86400):
+            self.assertFalse(self.agent.scheduled())
+        self.run.assert_not_called()
+        self.latest.assert_not_called()
+        self.perform("disable_daily")
+        self.assertFalse(self.clock["deckActive"])
+
+    def test_lost_external_reply_requires_review(self):
+        self.enable_guarded_hook()
+        self.run.side_effect = OSError()
+        self.assertFalse(self.agent.scheduled())
+        state = self.agent.state()
+        self.assertTrue(state["review"])
+        self.assertTrue((self.root / state["job"]["id"]).is_dir())
+        self.assertFalse(state["grant"])
+
+    def test_local_authority_rechecked_after_download_and_before_activation(self):
+        from cpa_deck.managed import owner_policy
+
+        self.enable_guarded_hook()
+        self.agent.persist(dict(self.agent.state(), grantSource="local-root"))
+        with patch.object(
+            owner_policy, "verify_owner", side_effect=["owner", "owner", Rejected("forbidden")]
+        ):
+            self.assertFalse(self.agent.scheduled())
+        self.fetch.assert_called_once()
+        self.run.assert_not_called()
+        self.assertFalse(self.agent.state()["grant"])
+        self.assertFalse(self.clock["deckActive"])
+
     def test_preview_and_disconnect_do_not_repeat_upgrade(self):
         self.assertNotIn("upgrade", self.view()["item"]["actions"])
         self.latest.assert_not_called()
@@ -383,6 +525,28 @@ class AgentTests(unittest.TestCase):
         self.latest.assert_not_called()
         self.assertFalse(self.agent.state()["grant"])
         self.assertEqual(self.view()["item"]["reason"], "timer_mismatch")
+
+    def test_waiting_for_the_update_lock_does_not_take_the_next_site_day(self):
+        self.clock.update(timezone="Asia/Tokyo", times=dict(deck="23:59:59"))
+        self.perform("enable_check")
+        with patch.object(a.time, "time", return_value=1735743599) as now:
+
+            def wait(*args):
+                now.return_value += 2
+                return nullcontext()
+
+            with patch.object(a, "exclusive", side_effect=wait):
+                self.assertTrue(self.agent.scheduled())
+            self.latest.assert_not_called()
+            self.assertNotIn("claimedAt", self.agent.state())
+            last = self.view()["item"]["daily"]
+            self.assertTrue(last["checkOnly"])
+            self.assertEqual((last["status"], last["reason"]), ("skipped", "day_changed"))
+            now.return_value += 86400 - 2
+            self.assertTrue(self.agent.scheduled())
+            self.assertTrue(self.agent.scheduled())
+            self.latest.assert_called_once_with("deck")
+            self.switch.assert_not_called()
         self.assertIn("disable_daily", self.view()["item"]["actions"])
 
     def test_disabled_timer_requires_confirmation_before_resuming(self):
@@ -470,10 +634,15 @@ class AgentTests(unittest.TestCase):
             patch.object(self.agent, "locks", side_effect=Rejected("busy")) as acquire,
             patch.object(a.time, "sleep") as sleep,
         ):
-            self.assertFalse(self.agent.scheduled())
+            self.assertTrue(self.agent.scheduled())
             self.assertEqual(acquire.call_count, 4)
             self.assertEqual(sleep.call_count, 3)
             self.assertEqual(self.view()["job"]["reason"], "busy")
+            self.assertEqual(self.view()["job"]["status"], "skipped")
+            self.assertTrue(self.agent.state()["job"]["notStarted"])
+            self.assertEqual(self.agent.state()["mode"], "upgrade")
+            self.assertTrue(self.agent.scheduled())
+            self.assertEqual(acquire.call_count, 4)
         self.switch.assert_called_once()
 
     def test_no_replay_if_busy_after_activation_began(self):
@@ -483,6 +652,68 @@ class AgentTests(unittest.TestCase):
             self.assertFalse(self.agent.scheduled())
             sleep.assert_not_called()
         self.switch.assert_called_once()
+        self.assertTrue(self.agent.state()["review"])
+        self.assertEqual(self.agent.state()["job"]["status"], "failed")
+
+    def test_updater_lock_never_overwrites_another_receipt(self):
+        self.perform("enable_daily")
+        before = self.agent.state()
+        with (
+            patch.object(a, "exclusive", side_effect=Rejected("busy")),
+            patch.object(a.time, "sleep"),
+            self.assertRaisesRegex(Rejected, "busy"),
+        ):
+            self.agent.scheduled()
+        self.assertEqual(self.agent.state(), before)
+        self.latest.assert_not_called()
+
+    def test_unverified_installer_response_never_means_not_started(self):
+        self.enable_guarded_hook()
+        release = offer()
+        current = self.agent.state()
+        reply = dict(
+            schema=2,
+            id=current["job"]["id"],
+            version=release["version"],
+            switchBy=self.deadline,
+            activated=False,
+            ok=False,
+            reason="busy",
+        )
+
+        def invoke():
+            return install.external(
+                str(self.hook),
+                self.root,
+                release,
+                reply["id"],
+                switch_by=self.deadline,
+                proof=self.binding["hookWindow"],
+            )
+
+        with patch.object(a.time, "time", return_value=self.deadline):
+            self.assertEqual(invoke(), "window")
+        self.run.assert_not_called()
+        for mutation in (
+            dict(activated=0),
+            dict(activated=True),
+            dict(version=__version__),
+            dict(schema=2.0),
+            dict(switchBy=float(self.deadline)),
+            dict(switchBy=self.deadline - 1),
+            dict(id="wrong"),
+            dict(reason="failed"),
+            dict(extra=1),
+            dict(ok=0),
+        ):
+            self.run.return_value = json.dumps({**reply, **mutation}).encode()
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(Rejected, "review"):
+                invoke()
+        self.run.return_value = json.dumps(reply).encode()
+        self.assertEqual(invoke(), "busy")
+        self.hook.write_bytes(b"changed before handoff")
+        with self.assertRaisesRegex(Rejected, "window_unsupported"):
+            invoke()
 
     def test_clock_only_binding_requires_separate_consent(self):
         self.agent.persist(dict(clockOnly=True))

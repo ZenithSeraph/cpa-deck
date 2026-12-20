@@ -3,6 +3,7 @@
 import argparse
 from contextlib import redirect_stdout
 from io import StringIO
+import re
 import time
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -77,6 +78,7 @@ def screenshot(page, name, save):
     if width in (1440, 390):
         path = ROOT / "docs" / "images" / (name + ("-mobile" if width == 390 else "") + ".png")
         path.parent.mkdir(parents=True, exist_ok=True)
+        page.evaluate("window.scrollTo({top:0, behavior:'instant'})")
         page.screenshot(path=str(path), animations="disabled")
 
 
@@ -321,6 +323,11 @@ def inspect_demo(browser, save):
                 page.locator('[data-target="keeper-all"] .maintenance-toggle').click()
                 fits(page)
             screenshot(page, "maintenance", save)
+            deck_switch = page.locator('[data-target="deck-all"] [role="switch"]')
+            deck_switch.click()
+            expect(page.locator("#maintenance-impact")).to_contain_text("不会执行操作")
+            page.locator("#maintenance-confirm").click()
+            expect(deck_switch).to_have_attribute("aria-checked", "false")
             page.locator('[data-target="billing-all"] [data-maintenance="upgrade"]').click()
             expect(page.locator("#maintenance-impact")).to_contain_text("不会执行操作")
             page.locator("#maintenance-confirm").click()
@@ -720,7 +727,8 @@ def inspect_managed_language(browser):
                 if stale_offer:
                     deck["reason"] = "clock_window"
                     deck["candidate"] = ""
-                    deck["actions"] = [a for a in deck["actions"] if a != "upgrade"]
+                    deck["actions"] = ["check", "schedule"]
+                    deck["daily"]["blockers"] = ["clock_window", "window_unsupported"]
                 times = {entry["component"]: entry["daily"]["at"] for entry in items}
                 times["prices"] = "04:55:00"
                 schedule = dict(
@@ -944,6 +952,9 @@ def inspect_managed_language(browser):
                 if path.endswith("/status"):
                     for stack in data["cliproxyStacks"]:
                         stack["name"] = names[stack["publicSlug"]]
+                        stack["apiExternalUrl"] = (
+                            f"https://api.example.com/api/{stack['publicSlug']}/v1"
+                        )
                         stack["quotaGuard"] = dict(version="sample", enabled=True, paused=1)
                         quota = stack["quotaSummary"]
                         quota["refresh"] = dict(enabled=True, refreshing=False)
@@ -979,6 +990,12 @@ def inspect_managed_language(browser):
                                     )
                                 for plan in quota["plans"]:
                                     plan.update(count=1)
+                            elif stack["publicSlug"] == "ocean":
+                                stack["quotaGuard"]["enabled"] = False
+                            else:
+                                # A stale endpoint for another pool is never copied.
+                                stack["apiExternalUrl"] = "https://api.example.com/api/ocean/v1"
+                                stack.update(emptyPool=True, quotaGuard=None)
                             stack["checks"] = [
                                 dict(key=key, label=key, ok=True, detail="Ready")
                                 for key in (
@@ -1006,6 +1023,10 @@ def inspect_managed_language(browser):
                                     autoPaused=False,
                                 )
                             )
+                            if stack.get("emptyPool"):
+                                quota.update(
+                                    accounts=[], windows=[], plans=[], capacity={}, codexAccounts=0
+                                )
                         if mode == "standalone":
                             quota["sourceAvailable"] = False
                             quota["accounts"][0]["nativeOnly"] = True
@@ -1054,6 +1075,23 @@ def inspect_managed_language(browser):
         page = browser.new_page(viewport={"width": 360, "height": 820}, service_workers="block")
         watch(page, errors)
         page.route("**/*", respond)
+        page.goto(address + "/ops/?lang=zh")
+        toggle = page.locator(".quota-heading:visible").first.get_by_role("switch")
+        expect(toggle).to_have_text("账号自动启停")
+        expect(toggle).to_have_attribute("title", re.compile("Codex.*额度.*恢复"))
+        page.set_viewport_size(dict(width=320, height=820))
+        fits(page)
+        assert toggle.evaluate("""button => {
+          const title = button.closest('.quota-heading').querySelector('strong');
+          const row = button.getBoundingClientRect(), text = title.getBoundingClientRect();
+          return row.top < text.bottom && row.bottom > text.top;
+        }""")
+        toggle.click()
+        expect(page.locator("#modalTitle")).to_have_text("关闭账号自动启停")
+        expect(page.locator("#quotaGuardForm")).to_contain_text("手动停用的账号保持停用")
+        expect(page.locator("#quotaGuardForm [name=resume]")).not_to_be_checked()
+        page.keyboard.press("Escape")
+        page.set_viewport_size(dict(width=360, height=820))
         page.goto(address + "/ops/?lang=en")
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text("Codex · 0/2")
@@ -1066,12 +1104,59 @@ def inspect_managed_language(browser):
         expect(page.locator("#publicConsole")).to_have_attribute(
             "href", "https://usage.example.com/demo/?lang=en"
         )
-        expect(page.locator(".guard-notice:visible").first).to_contain_text("resume automatically")
-        page.locator(".pool-settings-btn:visible").first.click()
-        expect(page.locator(".quota-guard:visible").first).to_contain_text("resume automatically")
-        expect(page.locator('[data-setting-link="maintenance"]')).to_be_visible()
+        expect(page.locator(".guard-notice:visible").first).to_contain_text("Auto-resume")
+        expect(page.locator("[data-pool-settings],[data-setting-link]")).to_have_count(0)
+        endpoint = page.locator(".pool-endpoint:visible").first
+        address_text = "https://api.example.com/api/demo/v1"
+        expect(endpoint.locator("code")).to_have_text(address_text)
+        copy_url = endpoint.get_by_role("button", name="Copy base URL")
+        expect(copy_url).to_have_attribute("data-copy", address_text)
+        page.evaluate(
+            "Object.defineProperty(navigator, 'clipboard', {value: {writeText: text => window.copied = text}})"
+        )
+        copy_url.dblclick()
+        assert page.evaluate("window.copied") == address_text
+        switch = page.locator(".quota-heading:visible").first.get_by_role("switch")
+        expect(switch).to_have_text("Auto-pause & resume")
+        expect(switch).to_be_checked()
+        switch.click()
+        expect(page.locator("#quotaGuardForm")).to_be_visible()
         english_ui(page)
         page.keyboard.press("Escape")
+        assert guard_calls == []
+        expect(copy_url).to_be_visible()
+        switch.click()
+        page.evaluate("poolById(workspacePool).quotaGuard.version = 'newer'")
+        page.locator("#quotaGuardForm [type=submit]").click()
+        expect(page.locator(".guard-result")).to_contain_text(
+            "Auto-pause settings or account status changed"
+        )
+        assert guard_calls == []
+        page.keyboard.press("Escape")
+        page.evaluate("poolById(workspacePool).quotaGuard.version = 'sample'")
+        for width in (320, 768, 1000, 1280, 360):
+            page.set_viewport_size(dict(width=width, height=820))
+            fits(page)
+            expect(copy_url).to_be_visible()
+            expect(switch).to_be_visible()
+        switch.click()
+        page.evaluate("workspaceNavigate('pools', 'ocean')")
+        expect(page.locator("#quotaGuardForm")).to_have_count(0)
+        expect(endpoint.locator("code")).to_have_text("https://api.example.com/api/ocean/v1")
+        expect(switch).not_to_be_checked()
+        page.locator("[data-guard-resume]:visible").click()
+        expect(page.locator("#quotaGuardForm [name=resume]")).to_have_count(0)
+        expect(page.locator("#quotaGuardForm [type=submit]")).to_be_visible()
+        page.keyboard.press("Escape")
+        page.evaluate("workspaceNavigate('pools', 'ridge')")
+        expect(switch).to_have_count(0)
+        expect(endpoint).to_have_count(0)
+        expect(page.locator(".guard-notice:visible")).to_contain_text("unavailable")
+        expect(page.locator("[data-codex-pool]:visible")).to_be_visible()
+        fits(page)
+        page.evaluate("workspaceNavigate('pools', 'demo')")
+        expect(switch).to_be_checked()
+        assert guard_calls == []
         add = page.locator("[data-codex-pool]:visible").first
         add.click()
         form = page.locator(".codex-connect")
@@ -1124,14 +1209,18 @@ def inspect_managed_language(browser):
         expect(page.locator("#maintenance-view")).to_be_visible()
         expect(page.locator(".maintenance-group")).to_have_count(5)
         expect(page.locator(".maintenance-row")).to_have_count(5)
-        expect(page.locator(".maintenance-clock")).to_have_text(
-            [
-                "Daily at 03:30 UTC",
-                "Daily at 04:00:05 UTC",
-                "Daily at 04:30 UTC",
-                "Daily at 04:55 UTC",
-            ]
-        )
+        clocks = page.locator(".maintenance-clock")
+        expect(clocks).to_have_text(["03:30", "04:00:05", "04:30", "04:55"])
+        expect(clocks.first).to_have_attribute("aria-label", "Daily at 03:30 UTC")
+        deck = page.locator('[data-target="deck-all"]')
+        deck_switch = deck.get_by_role("switch", name="Auto-update · CPA Deck")
+        expect(deck_switch).to_be_visible()
+        expect(deck_switch).to_have_attribute("aria-checked", "false")
+        deck_switch.click()
+        expect(page.locator("#maintenance-impact")).to_contain_text("05:00 UTC")
+        page.locator("#maintenance-cancel").click()
+        expect(deck_switch).to_have_attribute("aria-checked", "false")
+        assert not deck_updates
         expect(page.locator(".maintenance-more:visible")).to_have_count(0)
         expect(
             page.locator('[data-target="billing-all"] [data-maintenance="enable_daily"]')
@@ -1193,7 +1282,6 @@ def inspect_managed_language(browser):
         assert len(schedule_edits) == 1
         expect(page.locator(".maintenance-progress")).to_contain_text("Completed 3/4")
         expect(page.locator(".maintenance-progress")).to_contain_text("1 failed")
-        deck = page.locator('[data-target="deck-all"]')
         stale_offer = True
         page.locator("#refreshBtn").click()
         expect(page.locator("#maintenance-status")).to_contain_text("Check for updates again")
@@ -1205,6 +1293,14 @@ def inspect_managed_language(browser):
         expect(deck.locator(".maintenance-issue")).to_have_count(0)
         expect(deck.locator(".maintenance-plan")).to_contain_text("Manual")
         expect(deck.locator(".maintenance-more")).not_to_contain_text("Next run")
+        expect(deck_switch).to_be_disabled()
+        deck.locator(".maintenance-adjust").click()
+        expect(page.locator('[name="deck-hour"]')).to_be_focused()
+        page.locator("#maintenance-cancel").click()
+        assert len(schedule_edits) == 1
+        deck.locator(".maintenance-toggle").click()
+        expect(deck.locator(".maintenance-more")).to_contain_text("installer")
+        deck.locator(".maintenance-toggle").click()
         expect(price.locator(".maintenance-version")).to_have_text("Skipped")
         expect(price.locator(".maintenance-issue")).to_have_count(0)
         price.locator(".maintenance-toggle").click()
@@ -1242,7 +1338,9 @@ def inspect_managed_language(browser):
         page.locator("#maintenance-cancel").click()
         deck.locator(".maintenance-toggle").click()
         panel = page.locator('[data-target="cpa-all"]')
-        expect(panel.locator(".maintenance-clock")).to_contain_text("03:40 Europe/Paris")
+        expect(panel.locator(".maintenance-clock")).to_have_attribute(
+            "aria-label", "Daily at 03:40 Europe/Paris"
+        )
         panel.locator(".maintenance-toggle").click()
         expect(panel.locator('[data-maintenance="rollback"]')).to_be_disabled()
         expect(panel.locator(".maintenance-info")).to_contain_text("12s")
@@ -1264,9 +1362,28 @@ def inspect_managed_language(browser):
         expect(progress).to_contain_text("Completed 4/4")
         expect(progress).to_contain_text("12m 34s early")
         expect(progress).to_contain_text("No component updates available")
-        for width in (320, 390, 820, 1280, 1440):
+        for width in (320, 390, 480, 600, 820, 1180, 1280, 1440):
             page.set_viewport_size(dict(width=width, height=840))
             fits(page)
+            buttons = panel.locator(".maintenance-main > .admin-actions .btn")
+            tops = buttons.evaluate_all("els=>els.map(el=>el.getBoundingClientRect().top)")
+            assert len(tops) == 3 and max(tops) - min(tops) < 1, (width, tops)
+            if page.locator("#maintenance-list").evaluate("el=>el.clientWidth") > 690:
+                for selector in (
+                    ".maintenance-name",
+                    ".maintenance-mode",
+                    ".maintenance-when",
+                    '[data-maintenance="check"], .maintenance-main [data-maintenance="refresh"]',
+                    ".maintenance-toggle",
+                ):
+                    starts = page.locator(".maintenance-main " + selector).evaluate_all(
+                        "els=>els.map(el=>el.getBoundingClientRect().left)"
+                    )
+                    assert len(starts) == 5 and max(starts) - min(starts) < 1, (
+                        width,
+                        selector,
+                        starts,
+                    )
         page.set_viewport_size(dict(width=360, height=820))
         page.goto(address + "/ops/?lang=en#members")
         page.locator(".member-person summary").first.click()
@@ -1323,10 +1440,7 @@ def inspect_managed_language(browser):
         with page.expect_response("**/codex/connect"):
             page.locator(".codex-connect form button[type=button]").click()
         assert codex_steps[-2:] == ["start", "cancel"]
-        page.locator(".pool-settings-btn:visible").first.click()
-        expect(
-            page.locator('[data-setting-link="maintenance"],[data-setting-link="registry"]')
-        ).to_have_count(0)
+        expect(page.locator(".pool-endpoint:visible code")).to_have_text(address_text)
         switch = page.locator(".guard-switch:visible").first
         switch.click()
         form = page.locator("#quotaGuardForm")
@@ -1348,7 +1462,7 @@ def inspect_managed_language(browser):
         page.locator("#reset-cancel").click()
         page.close()
         assert not errors, errors
-        print("Managed export, profile, pool tools and quota protection OK", flush=True)
+        print("Managed export, profile, pool tools and account auto-pause/resume OK", flush=True)
 
 
 def authenticated(browser, server, actor, width, errors):
@@ -2361,6 +2475,9 @@ def inspect_first_run(browser, screenshots=False):
             page.locator('[name="deck_time"]').fill("06:15")
             if mode == "new":
                 page.locator('[name="api"]').fill("api.example.com")
+                expect(page.locator('[name="quota_guard"]').locator("..")).to_contain_text(
+                    "Auto-pause & resume" if lang == "en" else "账号自动启停"
+                )
                 expect(page.locator("input:checked")).to_have_count(0)
                 page.locator('[name="writes"]').check()
                 page.locator('[name="native_write"]').check()

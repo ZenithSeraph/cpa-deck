@@ -1,6 +1,6 @@
 """Component recovery points. Only indexed, byte-verified files in a private store can expire."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from hashlib import file_digest, sha256
 import json
 import os
@@ -81,6 +81,18 @@ def inventory(folder, flush=False):
         files[path.relative_to(folder).as_posix()] = None if size is None else [size, digest(path)]
     ensure(any(v and v[0] for v in files.values()), "no_backup")
     return files
+
+
+def _remove_verified(root, files):
+    # Only names in the just-verified manifest. Never sweep a directory tree.
+    for rel in sorted(files, key=lambda v: v.count("/"), reverse=True):
+        path = root / rel
+        if files[rel] is None:
+            path.rmdir()
+        else:
+            path.unlink()
+    (root / MANIFEST).unlink()
+    root.rmdir()
 
 
 def fingerprint(state):
@@ -235,18 +247,34 @@ class Store:
             )
             self.inspect(key, info["latest"])
             manifest = self.inspect(key, pid)
-            # Unlink only files from the just-verified manifest. No wildcard or recursive delete.
-            root = self.root / pid
-            for rel in sorted(manifest["files"], key=lambda v: v.count("/"), reverse=True):
-                path = root / rel
-                if manifest["files"][rel] is None:
-                    path.rmdir()
-                else:
-                    path.unlink()
-            (root / MANIFEST).unlink()
-            root.rmdir()
+            _remove_verified(self.root / pid, manifest["files"])
             del points[pid]
         self.commit(dict(self.catalog, points=points))
+
+    def _undo_unpublished(self, folder, staged, raw, files, previous):
+        """Under the writer lock, undo only our own failed rename-to-index handoff."""
+        if self.catalog is not previous or not staged.st_ino:
+            return
+        actual = trusted(folder, private=True, directory=True)
+        if not os.path.samestat(actual, staged) or folder.is_mount():
+            return
+        manifest = folder / MANIFEST
+        if trusted(manifest).st_size != len(raw) or manifest.read_bytes() != raw:
+            return
+        if inventory(folder) != files:
+            return
+        # os.replace may have succeeded despite an exception. Prove the old
+        # catalog is still authoritative, including an absent first index.
+        try:
+            trusted(self.index, private=True)
+        except FileNotFoundError:
+            if previous != dict(schema=1, serial=0, points={}, targets={}):
+                return
+        else:
+            if self.index.read_bytes() != encode(previous):
+                return
+        _remove_verified(folder, files)
+        sync(self.root)
 
     def capture(
         self,
@@ -340,10 +368,16 @@ class Store:
             updated = dict(info, latest=pid, verifiedAt=int(time.time()), reused=False)
             targets = {**self.catalog["targets"], key: updated}
             expired = self.plan(self.usage(), targets, key)
-            stage.rename(folder)
-            sync(self.root)
-            points = {**self.catalog["points"], pid: entry}
-            self.commit(dict(self.catalog, targets=targets, points=points))
+            staged, previous = stage.lstat(), self.catalog
+            try:
+                stage.rename(folder)
+                sync(self.root)
+                points = {**previous["points"], pid: entry}
+                self.commit(dict(previous, targets=targets, points=points))
+            except Exception:
+                with suppress(OSError, ValueError, Rejected):
+                    self._undo_unpublished(folder, staged, raw, files, previous)
+                raise
         self.inspect(key, pid)
         if not switching:
             self.expire(expired)

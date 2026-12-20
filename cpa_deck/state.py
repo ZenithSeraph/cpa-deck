@@ -317,7 +317,7 @@ class State:
             ).fetchone()
             if prior:
                 expect(prior[0], digest)
-                return
+                return False
         mid = cmd["memberId"]
         choices = self.directory(pool, keys)
         alias, fullname = label(cmd["alias"]), label(cmd["fullname"])
@@ -338,6 +338,7 @@ class State:
             )
             self.event(db, cmd["request"], actor, pool, "rename", mid, "ok")
             db.execute("INSERT INTO confirmations VALUES(?,?)", (cmd["request"], digest))
+        return True
 
     def backup(self, target):
         check(not target.exists(), "backup already exists")

@@ -12,7 +12,7 @@ from .ledger import read_usage, _aggregate_money
 from .native import exchange, key_id, scope
 from .state import Problem, member_revision
 
-from .plans import PLANS, shared_windows, subscription
+from .plans import PLANS, latest_samples, shared_windows, subscription
 
 
 def aggregate(stats, hours):
@@ -157,20 +157,9 @@ def timestamp(raw):
 def quotas(ids, items, now):
     windows = defaultdict(list)
     plans = Counter()
-    latest = {}
+    latest = latest_samples(items, ids, now)
+    now = int(now)
     times = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        auth = item.get("auth_index") or item.get("authIndex")
-        if not isinstance(auth, str) or auth not in ids:
-            continue
-        stamp = timestamp(item.get("refreshed_at") or item.get("refreshedAt"))
-        # A late duplicate must not override a newer, successful read for the same account.
-        if stamp is None or stamp > now:
-            continue
-        if auth not in latest or latest[auth][0] < stamp:
-            latest[auth] = (stamp, item)
     missing = len(ids) - len(latest)
     if missing:
         plans["unknown"] += missing
@@ -310,7 +299,7 @@ class Keeper:
                 check(isinstance(data.get("items"), list))
                 # A cache refresh can finish after collection starts. Compare
                 # with receipt time while continuing to reject future samples.
-                stamp = int(time.time()) if now is None else now
+                stamp = time.time() if now is None else now
                 return dict(quotas(ids, data["items"], stamp), cacheChecked=True)
             finally:
                 post("auth/logout", {}, session)

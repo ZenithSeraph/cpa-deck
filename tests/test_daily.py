@@ -445,6 +445,32 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(d.run(self.cfg, "cpa"), 0)
         self.assertEqual(len(self.actions), 3)
 
+    def test_midnight_between_components_preserves_the_next_days_claim(self):
+        self.cfg.site = NS(timezone="Asia/Tokyo")
+        self.t.return_value = 1735743599  # 23:59:59 at the site
+        self.enable(self.cpa, "enable_backup")
+        self.enable(self.keeper, "enable_backup")
+
+        def advance(key, action):
+            if key == self.cpa:
+                self.t.return_value += 2
+
+        self.after_action = advance
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertEqual(self.actions, [(*self.cpa, "backup")])
+        rules = d.rules(self.cfg)
+        self.assertEqual(rules[self.cpa]["status"], "backed_up")
+        for key in (self.keeper, self.second):
+            self.assertNotIn("claimedAt", rules[key])
+        self.assertEqual(d.last_skip(self.cfg, "keeper")["reason"], "day_changed")
+        self.assertFalse(d.last_skip(self.cfg, "cpa"))
+        self.after_action = lambda *args: None
+        self.t.return_value += 86400 - 2
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertEqual(d.run(self.cfg), 0)
+        self.assertEqual(len(self.actions), 4)
+        self.assertTrue(all(r["status"] == "backed_up" for r in d.rules(self.cfg).values()))
+
     def test_explicit_schedule_invalidates_stale_confirmation(self):
         self.cfg.site = NS(
             timezone="Etc/UTC", maintenance_times=dict(settings.DEFAULT_MAINTENANCE_TIMES)
@@ -758,6 +784,7 @@ class DailyTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(m.Rejected, "changed"):
             d.run(self.cfg, "cpa")
+        self.assertEqual(d.last_skip(self.cfg, "cpa")["reason"], "day_changed")
         self.assertNotIn("claimedAt", d.rules(self.cfg)[self.cpa])
         self.life.lock.side_effect = None
         self.sleep.reset_mock()

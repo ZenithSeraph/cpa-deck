@@ -104,7 +104,8 @@ def summary(items, schedule, now):
     successes = []
     ended = []
     checks = []
-    total = skipped = failures = running = 0
+    missing = []
+    total = skipped = failures = 0
     for item in items:
         kind = item["component"]
         if kind == "prices":
@@ -139,12 +140,14 @@ def summary(items, schedule, now):
         total += 1
         failures += int(failed)
         skipped += int(status == "skipped")
-        running += int(status == "running")
         if began and status in ("updated", "unchanged", "backed_up", "succeeded", "available"):
             successes.append(finished)
             ended.append(finished)
-        elif began and status == "failed":
-            ended.append(finished)
+        elif failed:
+            if began and status == "failed":
+                ended.append(finished)
+        elif status not in ("running", "skipped"):
+            missing.append(kind)
         if kind in ("cpa", "keeper", "billing") and record.get("updates"):
             checks.extend(
                 row.get("outcome", {}).get("upgrade") == "unchanged"
@@ -166,7 +169,9 @@ def summary(items, schedule, now):
         if ended:
             result["lastFinishedAt"] = max(ended)
         if now >= end:
-            result["unconfirmed"] = total - len(successes) - skipped - failures - running
+            result["unconfirmed"] = len(missing)
+            if missing:
+                result["missing"] = missing
     return result
 
 

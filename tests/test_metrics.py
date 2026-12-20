@@ -116,6 +116,41 @@ class LedgerTests(TestCase):
         self.assertEqual(total["money"]["unpricedRequests"], 1)
         self.assertEqual(total["money"]["amountUsd"], 4)
 
+    def test_model_rollup_ignores_unrelated_source_columns(self):
+        self.add("key", 1, amount=5, model="one")
+        self.add("key", 2, amount=7, model="one")
+        self.add("key", 3, amount=11, model="two")
+        self.db.execute("ALTER TABLE request_events ADD COLUMN model TEXT")
+        self.db.execute(
+            "UPDATE request_events SET model=CASE WHEN total_cost=5 THEN 'a' ELSE 'b' END"
+        )
+        self.db.commit()
+        data = self.read("key")
+        kid = key_id("key")
+        self.assertEqual(data["stats"][kid]["requests_24h"], 3)
+        self.assertEqual(set(data["modelStats"]), {"one", "two"})
+        self.assertEqual(data["modelStats"]["one"][kid]["money_24h"]["amountUsd"], 12)
+        self.assertEqual(data["modelStats"]["two"][kid]["money_24h"]["amountUsd"], 11)
+
+    def test_recognized_price_sources_are_consistent_across_profiles(self):
+        from cpa_deck.managed import billing_usage
+
+        for source in ("reference", "builtin", "custom"):
+            self.add("key", 1, price=source)
+            self.add("key", 1, price=source + ":x2.5")
+        for source in ("builtin:x7", "reference:x2.50", "other"):
+            self.add("key", 1, price=source, amount=3)
+        result = self.read("key")
+        kid = key_id("key")
+        money = result["stats"][kid]["money_24h"]
+        self.assertFalse(money["complete"])
+        self.assertEqual(money["unpricedRequests"], 3)
+        self.assertEqual(money["amountUsd"], 15)
+        with patch("cpa_deck.metrics.read_usage", billing_usage.read_usage):
+            managed = self.read("key")
+        for name in ("stats", "modelStats", "coverage", "historicalKeys"):
+            self.assertEqual(result[name], managed[name])
+
     def test_invalid_schema_or_record_is_not_a_zero(self):
         self.add("key", 1, tokens=-2)
         self.assertFalse(self.read("key")["available"])
@@ -193,6 +228,28 @@ def item(name, plan="pro-10x", stamp=STAMP, used=50):
 
 
 class QuotaTests(TestCase):
+    def test_subsecond_samples_and_conflicting_mirrors_are_order_independent(self):
+        for earlier, later in (
+            (STAMP - 0.9, STAMP - 0.1),
+            ("2026-03-01T11:59:59.100Z", "2026-03-01T11:59:59.900Z"),
+            ("2026-03-01T11:59:59.111222333Z", "2026-03-01T12:59:59.111222334+01:00"),
+        ):
+            old = item("x", stamp=earlier, used=5)
+            new = item("x", stamp=later, used=90)
+            for rows in ([old, new, new], [new, new, old]):
+                q = quotas({"x"}, rows, STAMP)
+                self.assertEqual(q["windows"][0]["remainingPct"], 10)
+                self.assertEqual(q["freshness"]["updatedAt"], STAMP - 1)
+        conflict = item("x", stamp=STAMP, used=100)
+        valid = item("y")
+        for rows in ([item("x"), conflict], [conflict, item("x")]):
+            q = quotas({"x", "y"}, [*rows, old, valid, *rows], STAMP)
+            self.assertEqual(q["cachedAccounts"], 1)
+            self.assertFalse(q["freshness"]["ok"])
+            self.assertEqual(q["windows"][0]["remainingPct"], 50)
+            fresh = item("x", stamp=STAMP + 1)
+            self.assertTrue(quotas({"x"}, [*rows, fresh], STAMP + 1)["freshness"]["ok"])
+
     def test_plan_allowlist_missing_stale_and_invalid_samples(self):
         for code in ["pro-5x", "pro-10x", "pro-20x", "pro-50x", "pro-100", "pro-200", "pro-500"]:
             q = quotas({"x"}, [item("x", code)], STAMP)

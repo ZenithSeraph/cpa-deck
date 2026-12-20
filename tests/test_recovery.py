@@ -157,6 +157,95 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.store.index.read_bytes(), before)
         self.store.inspect(self.key, pid)
 
+    def test_failed_publish_does_not_consume_the_retry_budget(self):
+        with patch.object(r.os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            self.capture()
+        self.assertFalse(self.store.index.exists())
+        self.assertEqual(self.store.usage(), 0)
+        old = self.capture()
+        limit = self.store.usage()
+        self.store.limit = limit
+        sync = r.sync
+        rename = Path.rename
+
+        def lost_rename_result(stage, folder):
+            rename(stage, folder)
+            raise OSError("rename result unavailable")
+
+        def before_index(path):
+            if path == self.root:
+                raise OSError("sync before index")
+            sync(path)
+
+        for failure in (
+            patch.object(Path, "rename", lost_rename_result),
+            patch.object(r.os, "replace", side_effect=OSError),
+            patch.object(r, "sync", side_effect=before_index),
+        ):
+            with failure, self.assertRaises(OSError):
+                self.capture(b"other")
+            self.store = r.Store(self.root, limit_bytes=limit, free_bytes=0)
+            self.store.inspect(self.key, old)
+            self.assertEqual(self.store.usage(), limit)
+        new = self.capture(b"other")
+        self.assertNotEqual(old, new)
+        self.store.inspect(self.key, new)
+        self.assertEqual(self.store.usage(), limit)
+
+    def test_failed_sync_or_lost_replace_receipt_keeps_the_published_point(self):
+        old = self.capture()
+        replace, sync = r.os.replace, r.sync
+
+        def lost_receipt(src, dst):
+            replace(src, dst)
+            raise OSError("no receipt")
+
+        def after_index(path):
+            if path == self.root and self.store.catalog["targets"][self.key]["latest"] != old:
+                raise OSError("sync after index")
+            sync(path)
+
+        for value, failure in (
+            (b"next", patch.object(r.os, "replace", side_effect=lost_receipt)),
+            (b"last", patch.object(r, "sync", side_effect=after_index)),
+        ):
+            with failure, self.assertRaises(OSError):
+                self.capture(value)
+            self.store = r.Store(self.root, free_bytes=0)
+            new = self.store.catalog["targets"][self.key]["latest"]
+            self.assertNotEqual(old, new)
+            self.store.inspect(self.key, old)
+            self.store.inspect(self.key, new)
+            self.assertEqual(self.capture(value), new)
+            old = new
+
+    def test_failed_publish_never_cleans_an_unproven_folder(self):
+        original = self.capture()
+        for change in ("contents", "manifest", "index", "identity"):
+
+            def interrupt(src, dst):
+                nonlocal folder
+                data = json.loads(Path(src).read_bytes())
+                folder = self.root / data["targets"][self.key]["latest"]
+                if change == "contents":
+                    (folder / "unexpected").write_bytes(b"other")
+                elif change == "manifest":
+                    (folder / r.MANIFEST).write_bytes(b"other")
+                elif change == "index":
+                    Path(dst).write_bytes(b"{}")
+                else:
+                    folder.rename(self.root / "moved")
+                    r.shutil.copytree(self.root / "moved", folder)
+                raise OSError("write failed")
+
+            folder = None
+            before = self.store.index.read_bytes()
+            with patch.object(r.os, "replace", side_effect=interrupt), self.assertRaises(OSError):
+                self.capture(b"other")
+            self.assertTrue((folder / "objects/ledger").is_file())
+            self.store.index.write_bytes(before)
+            self.store.inspect(self.key, original)
+
     def test_rollback_source_and_current_backup_are_both_pinned(self):
         old = self.capture(switching=True)
         with self.store.writer():

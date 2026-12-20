@@ -214,12 +214,104 @@ class OwnerScheduleTests(unittest.TestCase):
             {"prices": 1},
             {"ownerMemberId": "someone"},
             {"mode": "upgrade"},
+            {"deck": {"at": "02:30"}},
+            {"deck": {"mode": "upgrade"}},
             {"action": "refresh"},
             {"ticket": "unrequested"},
         ):
             with self.subTest(extra=extra), self.assertRaises(m.Rejected):
                 self.manage({**self.data, **extra})
         self.assert_untouched()
+
+    def deck_request(self, **fields):
+        return dict(schema=1, ownerMemberId=self.owner, deck=fields)
+
+    def test_deck_retime_and_authorization_each_require_their_own_ticket(self):
+        self.apply()
+        before = dict(self.clock.effective["times"])
+        price = self.price.read_bytes()
+        file = self.agent_dir / "state.json"
+        file.write_bytes(m.encode(dict(day=123, claimedAt=456)))
+        with self.assertRaisesRegex(m.Rejected, "clock_window"):
+            self.manage(self.deck_request(mode="upgrade"))
+        at = self.confirm(self.deck_request(at="01:20"))
+        self.assertEqual(self.clock.effective["times"], before)
+        with self.assertRaises(m.Rejected):
+            self.manage(dict(at, deck=dict(mode="upgrade")), "apply")
+        result = self.manage(at, "apply")
+        self.assertFalse(result["deckActive"])
+        self.assertFalse(self.clock.deck_active)
+        self.assertEqual(self.clock.effective["times"], dict(before, deck="01:20:00"))
+        request = self.confirm(self.deck_request(mode="upgrade"))
+        with self.assertRaisesRegex(m.Rejected, "changed"):
+            self.manage(dict(request, deck=dict(mode="check")), "apply")
+        self.assertFalse(self.clock.deck_active)
+        result = self.manage(request, "apply")
+        self.assertTrue(result["deckActive"])
+        self.assertTrue(self.clock.deck_active)
+        state = update_agent.read(file)
+        self.assertEqual(
+            (state["mode"], state["grant"], state["grantSource"]),
+            ("upgrade", self.owner, "local-root"),
+        )
+        self.assertEqual(state["job"]["source"], "local-root")
+        self.assertEqual(state["job"]["status"], "succeeded")
+        with self.assertRaisesRegex(m.Rejected, "changed"):
+            self.manage(request, "apply")
+        self.assertFalse(self.manage(self.deck_request(mode="upgrade"))["changed"])
+        self.assertTrue(self.apply(self.deck_request(mode="check"))["deckActive"])
+        self.assertEqual(update_agent.read(file)["mode"], "check")
+        self.assertFalse(self.apply(self.deck_request(mode="manual"))["deckActive"])
+        state = update_agent.read(file)
+        self.assertFalse(state["grant"])
+        self.assertEqual((state["day"], state["claimedAt"]), (123, 456))
+        self.assertEqual(self.price.read_bytes(), price)
+        self.assertEqual(self.clock.effective["times"], dict(before, deck="01:20:00"))
+        self.assertEqual(self.clock.executed, [])
+        self.assertEqual(daily.rules(self.cfg), self.rules)
+        self.native.assert_not_called()
+
+    def test_deck_invalid_options_dont_dispatch_or_modify_anything(self):
+        for change in (
+            {},
+            dict(at="02:04"),
+            dict(at="03:20:00"),
+            dict(mode="auto"),
+            dict(mode=True),
+            dict(mode="upgrade", at="01:15"),
+            dict(at="01:10", url="ignored"),
+        ):
+            with self.subTest(change=change), self.assertRaises(m.Rejected):
+                self.manage(self.deck_request(**change))
+        self.assert_untouched()
+
+    def test_custom_deck_updater_requires_a_bound_guard_and_verifies_it_at_apply(self):
+        self.apply()
+        self.apply(self.deck_request(at="01:20"))
+        hook = self.clock.root / "hook"
+        hook.write_bytes(b"fixture")
+        module = update_agent.install
+        self.enterContext(patch.object(module, "trusted", return_value=NS(st_mode=0o700)))
+        self.binding.update(hook=str(hook))
+        self.link.write_bytes(m.encode(self.binding))
+        with self.assertRaisesRegex(m.Rejected, "window_unsupported"):
+            self.manage(self.deck_request(mode="upgrade"))
+        self.assertTrue(self.manage(self.deck_request(mode="check"))["changed"])
+        self.binding["hookWindow"] = dict(schema=2, sha256=module.digest(hook))
+        self.link.write_bytes(m.encode(self.binding))
+        confirm = self.confirm(self.deck_request(mode="upgrade"))
+        hook.write_bytes(b"replacement")
+        with self.assertRaisesRegex(m.Rejected, "window_unsupported"):
+            self.manage(confirm, "apply")
+        self.assertFalse(self.clock.deck_active)
+        hook.write_bytes(b"fixture")
+        self.apply(self.deck_request(mode="upgrade"))
+        with self.assertRaisesRegex(m.Rejected, "window_unsupported"):
+            self.manage(dict(self.data, timing=dict(self.data["timing"], window="")))
+        hook.write_bytes(b"changed")
+        self.apply(self.deck_request(mode="manual"))
+        self.assertFalse(self.clock.deck_active)
+        self.assertEqual(self.clock.executed, [])
 
     def test_ticket_bound_to_role_pools_calendar_and_config(self):
         body = self.confirm()

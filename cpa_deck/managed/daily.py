@@ -258,7 +258,16 @@ def last_skip(cfg, component):
         and record.get("reason") in ("busy", "changed"),
         "review",
     )
-    return record
+    # Keep the on-disk reason readable by older releases.
+    reason = "day_changed" if record.get("crossedDay") is True else record["reason"]
+    return dict(updated=record["updated"], reason=reason)
+
+
+def missed(cfg, component, reason, stamp, *, crossed_day=False):
+    record = dict(reason=reason, updated=stamp)
+    if crossed_day:
+        record["crossedDay"] = True
+    schedules.atomic(m.journal(cfg).parent / f"{component}-skip.json", encode(record))
 
 
 def view(cfg, pools):
@@ -499,7 +508,7 @@ def perform(
     return result
 
 
-def process_component(cfg, component, due, day):
+def process_component(cfg, component, due, day, zone):
     """Claim the whole wave, collect fresh offers, then change at most one pool at a time."""
     from . import batches, pool_registry
 
@@ -512,6 +521,11 @@ def process_component(cfg, component, due, day):
     # Persist claims together. Never replay an interrupted change as if it had failed to start.
     with database(cfg, write=True) as db:
         claimed = int(time.time())
+        # An earlier component in a combined run may have taken us past
+        # midnight. It owns its claim, but this group must not take tomorrow's.
+        if site_day(claimed, zone) != day:
+            missed(cfg, component, "changed", claimed, crossed_day=True)
+            return True
         for key, rule in due.items():
             rule.update(
                 day=day,
@@ -687,28 +701,33 @@ def site_day(now, zone):
     return (datetime.fromtimestamp(now, ZoneInfo(zone)).date() - date(1970, 1, 1)).days
 
 
+class DayChanged(Rejected):
+    """The original unclaimed timer elapsed on an earlier local date."""
+
+
 @contextmanager
 def dispatch(cfg, component):
     """An old dispatch cannot cross local midnight or adopt a changed clock."""
 
-    def plan():
+    def plan(now):
         zone, clocks = schedules.managed_clock(cfg)
-        return (site_day(time.time(), zone), zone, clocks, window.policy(cfg))
+        return (site_day(now, zone), zone, clocks, window.policy(cfg))
 
-    before = plan()
+    before = plan(time.time())
     extended = bool(before[-1]) and component != "prices"
     with ExitStack() as stack:
         try:
             stack.enter_context(acquire(lambda: exclusive(cfg), True, extended=extended))
-            ensure(plan() == before, "changed")
+            current = plan(time.time())
+            ensure(current[1:] == before[1:], "changed")
+            if current[0] != before[0]:
+                raise DayChanged("changed")
         except Rejected as exc:
             if component != "prices" and str(exc) in ("busy", "changed"):
                 # Separate from the ledger, which may still belong to another process.
+                stamp = int(time.time())
                 for name in COMPONENTS if component is None else [component]:
-                    schedules.atomic(
-                        m.journal(cfg).parent / f"{name}-skip.json",
-                        encode(dict(reason=str(exc), updated=int(time.time()))),
-                    )
+                    missed(cfg, name, str(exc), stamp, crossed_day=isinstance(exc, DayChanged))
             raise
         yield before[0]
 
@@ -733,5 +752,5 @@ def run(cfg, component=None):
             else:
                 pending.setdefault(key[0], {})[key] = rule
         for name, group in pending.items():
-            outcomes.append(process_component(cfg, name, group, day))
+            outcomes.append(process_component(cfg, name, group, day, timezone))
         return 0 if all(outcomes) else 1

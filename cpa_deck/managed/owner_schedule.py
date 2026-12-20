@@ -9,7 +9,7 @@ import re
 import secrets
 import time
 
-from .. import __version__, maintenance_window as window, schedules, update_agent
+from .. import __version__, maintenance_window as window, schedules, update_agent, update_setup
 from . import daily, maintenance as m, owner_policy, price_jobs, settings
 from .maintenance import Rejected, encode, ensure
 
@@ -20,7 +20,7 @@ def request(phase, data):
     if phase == "apply":
         required.add("ticket")
     ensure(
-        required < set(data) <= required | {"timing", "prices"}
+        required < set(data) <= required | {"timing", "prices", "deck"}
         and type(data["schema"]) is int
         and data["schema"] == 1
         and isinstance(data["ownerMemberId"], str)
@@ -28,6 +28,16 @@ def request(phase, data):
         and ("prices" not in data or type(data["prices"]) is bool),
         "invalid",
     )
+    if "deck" in data:
+        option = data["deck"]
+        ensure(set(data) == required | {"deck"} and type(option) is dict, "invalid")
+        if set(option) == {"at"}:
+            update_setup.validate_time(option["at"])
+        else:
+            ensure(
+                set(option) == {"mode"} and option["mode"] in ("manual", "check", "upgrade"),
+                "invalid",
+            )
     if "timing" in data:
         timing = data["timing"]
         ensure(
@@ -69,7 +79,7 @@ def propose(agent, data, state, rows, prices):
     if "prices" in data:
         ensure(price_jobs.configured(cfg), "unavailable")
     # The owner can withdraw a price grant even when a timer is unavailable.
-    if "timing" not in data and not enable:
+    if "timing" not in data and "deck" not in data and not enable:
         return {}, {}, before != enable
     current = agent.effective()
     tz, clocks = schedules.managed_clock(cfg)
@@ -83,6 +93,8 @@ def propose(agent, data, state, rows, prices):
         ),
     )
     draft = data.get("timing", dict(timezone=current["timezone"], times={}))
+    if "deck" in data:
+        draft = dict(timezone=current["timezone"], times={"deck": data["deck"]["at"]})
     ensure(
         schedules.canonical_zone(draft["timezone"]) == current["timezone"]
         and draft["times"].keys() <= current["times"].keys(),
@@ -104,7 +116,7 @@ def propose(agent, data, state, rows, prices):
     )
     window.verify_change(cfg, {}, desired)
     ensure(
-        not (desired["window"] and agent.binding.get("hook") and state.get("mode") == "upgrade"),
+        state.get("mode") != "upgrade" or agent.hook_allowed(state, desired["window"]),
         "window_unsupported",
     )
     return current, desired, before != enable
@@ -123,6 +135,62 @@ def ticket(agent, actor, digest, value=None):
     expected = agent.ticket(actor, ["owner-schedule", digest], stamp + "." + nonce)
     ensure(0 <= now - int(stamp) <= 120 and hmac.compare_digest(mac, expected), "changed")
     return nonce
+
+
+def deck_policy(agent, state, phase, payload, data, context):
+    """One policy decision. Retiming, installing and checking are separate operations."""
+    actor = data["ownerMemberId"]
+    target = data["deck"]["mode"]
+    action = {"manual": "disable_daily", "check": "enable_check", "upgrade": "enable_daily"}[target]
+    agent.authorize(actor)
+    view = agent.view(state, locked=True)
+    row, clock = view["item"], view["schedule"]
+    previous = state.get("mode") or "manual"
+    changed = target != previous or bool(clock and clock["deckActive"] != (target != "manual"))
+    ensure(not state.get("clockOnly"), "disabled")
+    if target != "manual":
+        ensure(clock, "unavailable")
+        check_clock(agent, clock, clock)
+        ensure(not schedules.conflicts(clock), "clock_conflict")
+        ensure(
+            window.fits(clock["window"], clock["times"]["deck"], clock["reserve"]["deck"]),
+            "clock_window",
+        )
+        if target == "upgrade":
+            ensure(agent.hook_allowed(state, clock["window"]), "window_unsupported")
+    ensure(not changed or action in row["actions"], "changed")
+    digest = sha256(encode([data, context, row["expected"], clock])).hexdigest()
+    reply = dict(
+        ok=True,
+        schema=1,
+        changed=changed,
+        previous=dict(mode=previous),
+        proposed=dict(mode=target),
+        at=row["daily"]["at"],
+        timezone=row["daily"]["timezone"],
+        window=(clock or {}).get("window", ""),
+        deckActive=bool(clock and clock["deckActive"]),
+    )
+    if phase == "preview":
+        proof, expires = ticket(agent, actor, digest)
+        return dict(reply, ticket=proof, expires=expires)
+    ensure(payload["ticket"] is not None, "invalid")
+    nonce = ticket(agent, actor, digest, payload["ticket"])
+    if not changed:
+        return reply
+    ensure(
+        owner_policy.verify_owner(agent.cfg, actor) == context["roster"] and agent.state() == state,
+        "changed",
+    )
+    agent.authorize(actor)
+    agent.operation(state, actor, action, nonce, source="local-root", proof=digest)
+    try:
+        agent.set_mode(state, actor, action, clock, source="local-root")
+        agent.finish(state)
+    except Exception as exc:
+        agent.finish(state, update_agent.reason(exc))
+        raise
+    return dict(reply, deckActive=target != "manual")
 
 
 def manage(cfg, phase, payload, binding):
@@ -147,12 +215,21 @@ def manage(cfg, phase, payload, binding):
         path = price_jobs.state_file(cfg)
         prices = price_jobs.read(path)
         ensure(prices.get("last", {}).get("status") != "running", "review")
-        current, desired, change_price = propose(agent, data, state, rows, prices)
-        prior = {k: current[k] for k in desired}
-        change_time = prior != desired
         rules = sorted(daily.rules(cfg).items())
         ensure(all(r.get("status") != "running" for _, r in rules), "review")
         previous = m.last(cfg)
+        if "mode" in data.get("deck", {}):
+            context = dict(
+                roster=roster_version,
+                rows=rows,
+                prices=prices,
+                rules=rules,
+                previous=previous and previous["id"],
+            )
+            return deck_policy(agent, state, phase, payload, data, context)
+        current, desired, change_price = propose(agent, data, state, rows, prices)
+        prior = {k: current[k] for k in desired}
+        change_time = prior != desired
         digest = sha256(
             encode(
                 [

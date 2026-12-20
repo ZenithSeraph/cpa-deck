@@ -1,5 +1,7 @@
 """Installation and authorization with synthetic files, a fake manager, and local sockets."""
 
+from contextlib import nullcontext
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -78,6 +80,46 @@ class AgentBindingTests(unittest.TestCase):
         self.assertEqual(agent.read(self.binding)["owner"], self.actor)
         with self.assertRaises(settings.ValidationError):
             self.bind()
+
+    def test_external_protocol_registration_is_reversible_only_while_manual(self):
+        self.bind(managed=True, timers={})
+        self.enterContext(patch.object(setup.os, "getuid", return_value=0, create=True))
+        self.enterContext(patch.object(setup.install, "trusted", return_value=NS(st_mode=0o700)))
+        if os.name != "posix":
+            self.enterContext(patch.object(agent, "exclusive", side_effect=lambda _: nullcontext()))
+        original = agent.read(self.binding)
+        digest = sha256(self.executable.read_bytes()).hexdigest()
+        previous = self.manager.call_count
+
+        def bind():
+            setup.bind_hook_window(self.binding, digest)
+
+        self.view["deckActive"] = True
+        with self.assertRaisesRegex(Rejected, "changed"):
+            bind()
+        self.view["deckActive"] = False
+        for status in (
+            dict(review=True),
+            dict(job=dict(status="running")),
+            dict(mode="upgrade"),
+            dict(grant="owner"),
+        ):
+            (self.state / "state.json").write_text(json.dumps(status))
+            with self.assertRaisesRegex(Rejected, "review"):
+                bind()
+        (self.state / "state.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(Rejected, "window_unsupported"):
+            setup.bind_hook_window(self.binding, "1" * 64)
+        self.assertEqual(agent.read(self.binding), original)
+        bind()
+        expected = dict(original, hookWindow=dict(schema=2, sha256=digest))
+        self.assertEqual(agent.read(self.binding), expected)
+        bind()
+        self.executable.write_bytes(b"changed")
+        self.assertFalse(setup.install.window_capable(expected))
+        setup.bind_hook_window(self.binding, None)
+        self.assertEqual(agent.read(self.binding), original)
+        self.assertEqual(self.manager.call_count, previous)
 
     def test_explicit_utc_matches_systemd_normalized_zone(self):
         self.bind(zone="UTC")

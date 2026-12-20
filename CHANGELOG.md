@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.6.5
+
+- 「更新与维护」直接显示 Deck 和各组件的自动更新开关，时间与操作对齐。仅检查、每日备份和自动安装分别确认。已有计划和授权保持不变。
+- 号池概览可直接复制 Base URL。「账号自动启停」随额度显示，只恢复因额度用尽而自动暂停的账号。
+- [维护窗口](docs/SCHEDULES.md)按任务编号核实旧版刷价回执。修复跨午夜重复占用次日计划、临时锁冲突和恢复点索引写入失败后的重试。定制托管站点可[登记支持窗口的安装器](docs/UPDATES.md)。
+- 独立模式下，数据库短暂繁忙后公开页恢复自动刷新。成员改名后按池更新，重复确认不会清掉新快照。两种模式共用账本读取和额度样本选择，保留未知价格标记。
+- The maintenance page puts update switches next to each component. [Window-aware installers](docs/UPDATES_EN.md) support scheduled Deck updates on custom hosts. Existing policies stay unchanged. Fixes cover overnight runs, older price receipts, recovery point retries, quota selection and public usage refresh.
+
 ## 0.6.4
 
 - 已有 CPA 可连接部署在子路径的 Usage Keeper。空池只检查数据库，有可查询的 Codex 账号后再验证额度缓存。首次安装时，关闭可选任务后，隐藏的时间设置不再阻止提交。

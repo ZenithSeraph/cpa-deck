@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 
 from . import __version__, release_feed as feed
@@ -177,7 +178,28 @@ def fetch(release, folder, managed):
     return source, wheel, house
 
 
-def external(hook, folder, release, job_id):
+def window_capable(binding):
+    """Built-in activation checks the deadline itself. External support must be pinned."""
+    hook = binding.get("hook")
+    if not hook:
+        return True
+    proof = binding.get("hookWindow")
+    if not (
+        isinstance(proof, dict)
+        and set(proof) == {"schema", "sha256"}
+        and type(proof["schema"]) is int
+        and proof["schema"] == 2
+        and isinstance(proof["sha256"], str)
+        and re.fullmatch(r"[a-f0-9]{64}", proof["sha256"])
+    ):
+        return False
+    try:
+        return bool(trusted(hook).st_mode & stat.S_IXUSR) and digest(Path(hook)) == proof["sha256"]
+    except (OSError, ValueError):
+        return False
+
+
+def external(hook, folder, release, job_id, *, switch_by=None, proof=None):
     """A trusted host binding owns its own locks, backup, activation and rollback."""
     ensure(trusted(hook).st_mode & stat.S_IXUSR, "protected")
     data = dict(
@@ -190,9 +212,39 @@ def external(hook, folder, release, job_id):
         directory=str(folder),
         hashes={name: r["sha256"] for name, r in release["files"].items()},
     )
+    if switch_by is not None:
+        ensure(type(switch_by) is int and switch_by > 0, "invalid")
+        ensure(window_capable(dict(hook=hook, hookWindow=proof)), "window_unsupported")
+        if time.time() >= switch_by:
+            return "window"
+        data.update(schema=2, switchBy=switch_by)
     output = run(hook, data=encode(data), timeout=780)
     ensure(len(output) <= 4096, "review")
     result = json.loads(output, object_pairs_hook=unique)
+    if switch_by is not None:
+        ensure(
+            type(result) is dict
+            and type(result.get("schema")) is int
+            and result["schema"] == 2
+            and type(result.get("switchBy")) is int
+            and result["switchBy"] == switch_by
+            and result.get("id") == job_id
+            and result.get("version") == release["version"],
+            "review",
+        )
+        if result.get("ok") is False:
+            ensure(
+                set(result) == {"schema", "id", "version", "switchBy", "ok", "activated", "reason"}
+                and result["activated"] is False
+                and result["reason"] in ("window", "busy"),
+                "review",
+            )
+            return result["reason"]
+        ensure(
+            set(result)
+            == {"schema", "id", "version", "switchBy", "ok", "healthy", "backupVerified"},
+            "review",
+        )
     ensure(
         type(result) is dict
         and result.get("id") == job_id

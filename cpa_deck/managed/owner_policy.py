@@ -205,7 +205,8 @@ def command(cfg, phase, binding=None):
     except Exception as exc:
         reason = (
             str(exc)
-            if isinstance(exc, Rejected) and str(exc) in (*m.REASONS, "invalid")
+            if isinstance(exc, Rejected)
+            and str(exc) in (*m.REASONS, "invalid", "clock_conflict", "clock_window", "disabled")
             else "failed"
         )
         result = dict(ok=False, schema=1, reason=reason)

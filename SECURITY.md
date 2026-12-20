@@ -31,7 +31,7 @@
 - 原生面板使用同一来源，页面脚本具有该来源的浏览器权限。仅部署经核验、固定版本的文件。授予原生写入或服务控制权限前，先在隔离池验证其影响。
 - 禁止两个进程共享同一套运行状态。部署预检拒绝未决操作，意外重启会标记中断任务，遇到待核对的 Key 或限额时保留本池写入保护。不要通过删除记录或手工清空标记恢复写入。
 
-首池安装仅在明确启动的临时向导中开放，使用同一套 Access 验签与本地总管理员名单。安装窗口不接受用户指定地址或命令。只在隔离新主机使用。组件维护适配器是有权限的本机程序，限制其操作对象、锁和快照范围。池管理员可在自己的池关闭额度保护及确认恢复，可能产生额外用量。账号重置按次确认，结果不明时不得重试。备份需涵盖防重记录和维护任务库。
+首池安装仅在明确启动的临时向导中开放，使用同一套 Access 验签与本地总管理员名单。安装窗口不接受用户指定地址或命令。只在隔离新主机使用。组件维护适配器是有权限的本机程序，限制其操作对象、锁和快照范围。池管理员可在自己的池关闭账号自动启停并确认立即恢复，可能产生额外用量。账号重置按次确认，结果不明时不得重试。备份需涵盖防重记录和维护任务库。
 
 ## 发布
 
@@ -39,7 +39,7 @@
 
 ## Security
 
-Use the temporary installer only on an isolated, clean host. It requires a verified Access global administrator. Keep maintenance adapters limited to CPA components. Pool admins can disable protection and confirm recovery in assigned pools, potentially increasing costs. A banked reset spends a finite entitlement. Preserve the deduplication table and maintenance journal and do not retry an uncertain redemption.
+Use the temporary installer only on an isolated, clean host. It requires a verified Access global administrator. Keep maintenance adapters limited to CPA components. Pool admins can disable automatic pausing and confirm immediate recovery in assigned pools, potentially increasing costs. A banked reset spends a finite entitlement. Preserve the deduplication table and maintenance journal and do not retry an uncertain redemption.
 
 Use the latest reviewed release on the 0.3.x line. If something looks wrong, restrict ingress and writes and preserve the minimum necessary private audit evidence.
 

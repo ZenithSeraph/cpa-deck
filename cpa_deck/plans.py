@@ -1,5 +1,8 @@
 """Shared subscription identities and primary quota window rules."""
 
+from datetime import datetime
+from decimal import Decimal
+import json
 import re
 
 PLANS = {
@@ -58,6 +61,54 @@ def subscription(quota, rows):
 def weekly_only(plan):
     code = plan_code(plan)
     return code in ("pro", "business-premium") or code.startswith("pro-")
+
+
+def _cache_time(raw):
+    """Preserve Keeper's subsecond ordering, including RFC 3339 nanoseconds."""
+    if type(raw) in (int, float) and 0 <= raw <= 253402300799:
+        return Decimal(str(raw))
+    if isinstance(raw, str):
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo:
+                epoch = int(dt.replace(microsecond=0).timestamp())
+                fraction = re.search(r"[Tt ]\d{2}:\d{2}:\d{2}[.,](\d{1,9})", raw)
+                return epoch + (
+                    Decimal("0." + fraction[1]) if fraction else Decimal(dt.microsecond).scaleb(-6)
+                )
+        except (OSError, OverflowError, ValueError):
+            pass
+    return None
+
+
+def latest_samples(items, identities, now, *, legacy_time=None):
+    """Return one unambiguous observation per identity, with epoch seconds for display."""
+    latest = {}
+    cutoff = Decimal(str(now))
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        index = item.get("auth_index") or item.get("authIndex")
+        if not isinstance(index, str) or index not in identities:
+            continue
+        raw = item.get("refreshed_at") or item.get("refreshedAt")
+        stamp = _cache_time(raw)
+        if stamp is None and legacy_time:
+            stamp = legacy_time(raw) or 0
+        if stamp is None or stamp > cutoff:
+            continue
+        previous = latest.get(index)
+        if previous is None or stamp > previous[0]:
+            latest[index] = (stamp, item)
+        elif stamp == previous[0] and previous[1] is not None:
+            # Distinguish booleans from numbers. Ignore envelope metadata
+            # but never fall back to an older observation after a conflict.
+            def payload(row):
+                return json.dumps((row.get("status"), row.get("quota")), sort_keys=True)
+
+            if payload(item) != payload(previous[1]):
+                latest[index] = (stamp, None)
+    return {k: (int(stamp), row) for k, (stamp, row) in latest.items() if row is not None}
 
 
 def shared_windows(rows, plan):

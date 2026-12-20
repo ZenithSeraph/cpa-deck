@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.6.4.tar.gz
-cd cpa-deck-0.6.4
+tar -xzf cpa-deck-0.6.5.tar.gz
+cd cpa-deck-0.6.5
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.6.4-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.6.4-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.6.4
+  --wheel ../cpa_deck-0.6.5-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.6.5-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.6.5
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.6.4`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.6.5`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -134,8 +134,8 @@ Recheck and restart Deck after changes under `[features]`. Review the gateway an
 | `native`, `native_write` | Protected same-origin CPAMC, Billing and Keeper routes. Writes also require `native`, `keys` and `billing`. Only supported routes are proxied. Check the exact panel versions. |
 | `host`, `actions` | Host metrics and predefined global-admin operations. Actions require host metrics. Check Docker, unit names and systemd first. |
 | `diagnostics` | Allow authorized operators to run live model checks using `site.diagnostic_model`. **These may incur charges.** |
-| `quota_refresh`, `quota_guard` | Scheduled and manual refresh plus pausing and resuming accounts on confirmed general windows. Guard requires refresh. Existing policies remain in place. Unconfigured pools default to protection when the feature is enabled. Global admins and admins of this pool can toggle protection and confirm immediate recovery. Manual CPA changes take precedence. |
-| `banked_reset` | Allow one Codex reset on an authorized account via CPA, independently of quota protection. |
+| `quota_refresh`, `quota_guard` | Scheduled and manual Codex quota refresh. Auto-pause and resume requires automatic refresh. Enabling this feature keeps existing settings and turns it on for pools without a policy. Manual CPA changes take precedence. |
+| `banked_reset` | Allow one Codex reset on an authorized account via CPA, independently of auto-pause and resume. |
 | `maintenance` | Global admins only. Configure `paths.maintenance_adapter` as described in the [adapter guide](MAINTENANCE_EN.md). |
 | `maintenance_checks` | Limited local health endpoints, described below. |
 | `prices` | Requires a trusted HTTPS `site.price_source`. Use `deck_managed prices` when unbound. [Dedicated refresh](SCHEDULES_EN.md) uses `price-daily` and rejects the old command. |
@@ -149,7 +149,7 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 New pools get independent random CPA and Keeper management secrets. For native panels opened through Deck the server checks Access, pool grants and permitted operations before authenticating upstream on that pool. Keep management ports private. Standalone links require authentication on the target site.
 
-- **Pool overview → Pool settings** offers the current Base URL and permitted protection and resume controls. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
+- In **Pool overview**, copy the base URL next to the pool name. Global admins and admins of that pool can toggle **Auto-pause & resume** beside the quota heading. When turning it off, they can resume automatically paused accounts immediately. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
 - **Add Codex account** requires `native`, `native_write` and their dependencies. Check the pool, authenticate with OpenAI, then paste the browser's local callback URL into the original dialog. The five-minute flow is bound to the initiating administrator and pool. Check CPA before starting over if you closed the dialog after approval. Keep sign-in links, callback URLs and credential files private.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
 
@@ -177,7 +177,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.6.4",
+  "venv": "/opt/cpa-deck/managed-releases/0.6.5",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

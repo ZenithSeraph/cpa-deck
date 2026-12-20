@@ -23,11 +23,11 @@ Use a uniquely identifiable file-backed Codex OAuth account in CPA v8. Deck read
 
 Before submitting, Deck records a unique digest, operator identifier and outcome in `deck_resets` in the operations database. For timeouts, uncertain outcomes or local recovery failures, check Codex usage history first. Never retry automatically or delete the deduplication record. This switch controls the Deck action and its API. Native tools have separate policies.
 
-## Pool quota protection
+## Auto-pause & resume
 
-With managed `quota_refresh` and `quota_guard` enabled, every administrator of a pool can change its protection. Deck pauses accounts when shared quota runs out and resumes them after recovery. When disabling protection, wait for recovery or confirm immediate restoration of automatically paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set changed.
+With managed `quota_refresh` and `quota_guard` enabled, global admins and pool admins can toggle **Auto-pause & resume** in Pool overview. Deck pauses each Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning it off, wait for recovery or confirm immediate restoration of automatically paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set changed.
 
-Manual CPA status changes take precedence. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Keeping protection on can pause an account again if a subsequent check confirms exhaustion. Protection never consumes banked resets.
+Manual CPA status changes take precedence. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
 
 ## Global administrator maintenance
 

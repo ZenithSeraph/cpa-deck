@@ -24,8 +24,8 @@ Place the source tarball, wheel and `SHA256SUMS` from one release together. Veri
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.4.tar.gz &&
-cd cpa-deck-0.6.4 &&
+tar -xzf cpa-deck-0.6.5.tar.gz &&
+cd cpa-deck-0.6.5 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -71,7 +71,7 @@ Both paths offer **Deck updates**, off by default. Select **Manual only** for fu
 
 - Select **Start on a new host**. Enter a pool ID and separate API hostname. Review the timezone, versions and ports. The installer sets up the complete stack and generates independent random CPA and Keeper management secrets for each pool. Use the native links in Deck with Access and pool permissions.
 - **Access**. To add your first Codex account and issue keys in Deck, enable member and key writes plus native management writes. Writes also allow budgets and Billing sync. Administrator assignments and host status are separate global-only options.
-- **Quotas**. Automatic refresh gets quota data from Keeper. Quota protection requires refresh and pauses exhausted accounts until recovery is confirmed. Banked Reset lets pool administrators confirm spending a reset credit for one account. Setup consumes no resets and sends no paid model requests.
+- **Quotas**. Automatic refresh gets quota data from Keeper. **Auto-pause & resume** relies on automatic refresh. Deck pauses Codex accounts with exhausted quota and resumes them once recovery is confirmed. Banked Reset lets pool administrators confirm spending a reset credit for one account. Setup consumes no resets and sends no paid model requests.
 - **Maintenance**. Global administrators can choose backups, automatic upgrades and local times per component. Upgrades alone create no new recovery point without a candidate. Daily Billing reference prices are optional and independent. See [Schedules and maintenance windows](SCHEDULES_EN.md).
 - Review your selections on the confirmation screen or go back to edit them. Every optional control starts off. Only confirmed policies are enrolled before timers are started.
 - The installer checks the bridge and destination, stages managed Deck, initializes the owner and proxy proofs, verifies pinned upstream programs and image, creates services, checks CPA, Keeper and the ledger, then installs the portal. A dedicated loopback Nginx instance leaves existing gateways alone. Public API access remains private until configured.

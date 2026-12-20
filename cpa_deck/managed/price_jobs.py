@@ -5,8 +5,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
+import sqlite3
 import sys
 import time
 
@@ -220,10 +222,42 @@ def public_pool(slug, row, *, since=None):
     )
 
 
+def legacy_scheduled(cfg, receipt):
+    """Pre-source receipts need proof from the exact same local job, never a time guess."""
+    uid = receipt.get("id")
+    start, end = receipt.get("startedAt"), receipt.get("updated")
+    if not (
+        isinstance(uid, str)
+        and re.fullmatch(r"[a-f0-9]{32}", uid)
+        and receipt.get("status") in ("succeeded", "failed", "skipped")
+        and type(start) is int
+        and type(end) is int
+        and 0 < start <= end
+    ):
+        return False
+    try:
+        job = m.journal_entry(cfg, uid)
+    except (OSError, ValueError, TypeError, sqlite3.Error, Rejected):
+        return False
+    return (
+        isinstance(job, dict)
+        and job.get("scheduled") is True
+        and job.get("component") == "prices"
+        and job.get("scope") == "all"
+        and job.get("action") == "refresh"
+        and all(job.get(k) == receipt.get(k) for k in ("id", "status", "reason"))
+        and type(job.get("created")) is int
+        and type(job.get("updated")) is int
+        and 0 < job["created"] <= start <= end <= job["updated"]
+    )
+
+
 def last_receipt(cfg, state, zone):
     latest = state.get("last", {})
     if latest and state.get("claimedAt"):
         latest = dict(latest, startedAt=state["claimedAt"])
+        if "scheduled" not in latest and legacy_scheduled(cfg, latest):
+            latest["scheduled"] = True
     if latest.get("status") == "running" and time.time() - latest["updated"] > 270:
         latest = dict(latest, status="interrupted", reason="review")
     missed = read(state_file(cfg, "prices-skip.json"))
@@ -244,7 +278,26 @@ def scheduled_timing(receipt):
         return None
     if receipt.get("status") not in ("succeeded", "failed", "interrupted", "skipped"):
         return None
-    return dict(scheduled=True, startedAt=start, updated=end, status=receipt["status"])
+    timing = dict(scheduled=True, startedAt=start, updated=end, status=receipt["status"])
+    if receipt.get("reason") in ("manual", "day_changed"):
+        timing["reason"] = receipt["reason"]
+    return timing
+
+
+def note_manual_claim(cfg, state, day, zone):
+    """Only a real timer entering the lock can confirm a same-day manual skip."""
+    last = state.get("last", {})
+    if last.get("scheduled") is not False or daily.site_day(state.get("claimedAt", 0), zone) != day:
+        return
+    previous = scheduled_timing(state.get("lastScheduled"))
+    if previous and daily.site_day(previous["startedAt"] or previous["updated"], zone) >= day:
+        return
+    now = int(time.time())
+    if daily.site_day(now, zone) == day:
+        state["lastScheduled"] = dict(
+            scheduled=True, startedAt=0, updated=now, status="skipped", reason="manual"
+        )
+        persist(cfg, state)
 
 
 def view(cfg, pools, legacy=None):
@@ -404,13 +457,18 @@ def refresh(cfg, state, rows, job):
         state["last"]["completed"] = len(completed)
         persist(cfg, state)
 
-    now = int(time.time())
     zone, _ = schedules.managed_clock(cfg)
+    now = int(time.time())
+    day = daily.site_day(now, zone)
     if scheduled:
+        if day != daily.site_day(job["created"], zone):
+            # Service verification and journal I/O can straddle midnight.
+            # Neither the next day's claim nor the last good catalog is ours.
+            raise daily.DayChanged("changed")
         state.pop("lastScheduled", None)
     elif previous := scheduled_timing(last_receipt(cfg, state, zone)):
         state["lastScheduled"] = previous
-    state.update(day=daily.site_day(now, zone), claimedAt=now, last=receipt(job, "running"))
+    state.update(day=day, claimedAt=now, last=receipt(job, "running"))
     persist(cfg, state)
     try:
         authorize()
@@ -447,6 +505,7 @@ def scheduled(cfg):
     """A single existing timer dispatches this entry. Never reenter a locking script."""
     from . import lifecycle as life
 
+    started = int(time.time())
     ensure(configured(cfg), "unavailable")
     if not enabled(cfg):
         return 0
@@ -456,7 +515,7 @@ def scheduled(cfg):
         scheduled=True,
         action="refresh",
         id=secrets.token_hex(16),
-        created=int(time.time()),
+        created=started,
         proof="",
     )
     try:
@@ -466,7 +525,10 @@ def scheduled(cfg):
             if not grant:
                 return 0
             zone, times = schedules.managed_clock(cfg)
+            if daily.site_day(started, zone) != today:
+                raise daily.DayChanged("changed")
             if schedules.claimed_today(state, today, zone):
+                note_manual_claim(cfg, state, today, zone)
                 return 0
             life.idle()
             verify_service(cfg)
@@ -481,12 +543,20 @@ def scheduled(cfg):
             m.record(cfg, job, "running")
             try:
                 refresh(cfg, state, targets(), job)
+            except daily.DayChanged:
+                m.record(cfg, job, "skipped", "day_changed")
+                raise
             except Exception as exc:
                 issue = daily.failure(exc)
                 m.record(cfg, job, "skipped" if issue == "window" else "failed", issue)
                 return 0 if issue == "window" else 1
             m.record(cfg, job, "succeeded")
             return 0
+    except daily.DayChanged:
+        schedules.atomic(
+            state_file(cfg, "prices-skip.json"), encode(receipt(job, "skipped", "day_changed"))
+        )
+        return 0
     except Exception as exc:
         issue = daily.failure(exc)
         # This receipt is separate. A busy dispatch must never rewrite the active worker.

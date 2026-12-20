@@ -1384,91 +1384,70 @@ function renderQuotaAccounts(stack, quota) {
   </details>`;
 }
 
+function showQuotaGuard(stack) {
+  const slug = poolSlugById[stack?.id];
+  return deckOptions.managed && deckFeature('quota_guard') && slug && (!scopedAdmin || slug === scopedPoolSlug);
+}
+
 function canSetQuotaGuard(stack) {
-  return deckFeature('quota_guard') && httpsAccess && (!scopedAdmin || (deckOptions.managed && poolSlugById[stack?.id] === scopedPoolSlug)) && Boolean(stack?.quotaGuard?.version) && stack.quotaSummary?.refresh?.enabled !== false;
+  return showQuotaGuard(stack) && httpsAccess && typeof stack.quotaGuard?.enabled === 'boolean' &&
+    Boolean(stack.quotaGuard.version) && stack.quotaSummary?.refresh?.enabled !== false;
 }
 
 function renderQuotaGuard(stack) {
-  if (!deckFeature('quota_guard')) return '';
-  const quota = stack.quotaSummary || {};
+  if (!showQuotaGuard(stack)) return '';
   const guard = stack.quotaGuard;
-  const paused = guard?.paused ?? quota.pausedAccounts ?? 0;
-  const known = typeof guard?.enabled === 'boolean';
-  const stopped = quota.refresh?.enabled === false;
-  const state = stopped ? deckT("已暂停") : !known ? deckT("未确认") : guard.enabled ? deckT("已开启") : deckT("已关闭");
-  const note = stopped ? deckT("自动刷新已关闭，请核对账号状态。")
-    : !known ? deckT("暂时无法读取保护设置。")
-    : guard.enabled ? deckT("通用额度耗尽时暂停，确认额度恢复后自动启用。")
-    : deckT("额度用尽后仍可请求，可能消耗账号 credit。");
-  const count = paused ? deckT("已自动暂停 {0} 个账号。{1}", fmtNumber(paused), stopped || !known ? '' : deckT("确认额度恢复后自动启用。")) : '';
-  const editable = canSetQuotaGuard(stack);
-  const id = escapeHtml(stack.id);
-  const control = editable
-    ? `<button type="button" class="guard-switch" role="switch" aria-checked="${guard.enabled}" aria-label="${deckT("{0} 额度保护", escapeHtml(stack.name))}" data-quota-guard="${id}">${state}<i aria-hidden="true"></i></button>`
-    : `<span class="guard-state">${state}</span>`;
-  return `<section class="quota-guard"><strong>${deckT("额度保护")}</strong>${control}
-    <p>${count && guard?.enabled && !stopped ? count : note}</p>
-    ${editable && !guard.enabled && paused ? `<button class="btn btn-ghost btn-sm" type="button" data-guard-resume data-quota-guard="${id}">${deckT("立即恢复已暂停账号")}</button>` : ''}
-  </section>`;
+  const stopped = stack.quotaSummary?.refresh?.enabled === false;
+  const label = deckT("账号自动启停");
+  if (!canSetQuotaGuard(stack)) {
+    const state = stopped ? deckT("已暂停") : typeof guard?.enabled !== 'boolean' ? deckT("未确认")
+      : guard.enabled ? deckT("已开启") : deckT("已关闭");
+    return `<span class="guard-state">${label} · ${state}</span>`;
+  }
+  const hint = guard.enabled ? deckT("Codex 账号通用额度用尽时暂停，确认恢复后自动启用。")
+    : deckT("关闭时，Codex 账号额度用尽后仍可请求，可能消耗 credit。");
+  return `<button type="button" class="guard-switch" role="switch" aria-checked="${guard.enabled}"
+    aria-label="${escapeHtml(deckT("{0} 账号自动启停", stack.name))}" title="${escapeHtml(hint)}"
+    data-quota-guard="${escapeHtml(stack.id)}">${label}<i aria-hidden="true"></i></button>`;
 }
 
 function guardNotice(stack) {
-  if (deckOptions.standalone || !deckFeature('quota_guard')) return '';
+  if (!showQuotaGuard(stack)) return '';
   const guard = stack.quotaGuard;
   const paused = guard?.paused ?? stack.quotaSummary?.pausedAccounts ?? 0;
   const stopped = stack.quotaSummary?.refresh?.enabled === false;
   const text = stopped ? deckT("自动刷新已关闭，请核对账号状态。")
-    : typeof guard?.enabled !== 'boolean' ? deckT("暂时无法读取保护设置。")
-    : paused ? deckT("已自动暂停 {0} 个账号。{1}",fmtNumber(paused),deckT("确认额度恢复后自动启用。"))
+    : typeof guard?.enabled !== 'boolean' ? deckT("暂时无法读取自动启停设置。")
+    : paused ? deckT("已暂停 {0} 个账号，额度恢复后自动启用。", fmtNumber(paused))
     : '';
-  return text ? `<button type="button" class="guard-notice" data-pool-settings="${escapeHtml(stack.id)}">${text}${controlIcon('chevron-right')}</button>` : '';
+  const resume = canSetQuotaGuard(stack) && !guard.enabled && guard.paused > 0;
+  return text ? `<div class="guard-notice">${text}${resume ? `<button class="btn btn-ghost btn-sm" type="button"
+    data-guard-resume data-quota-guard="${escapeHtml(stack.id)}">${deckT("立即恢复已暂停账号")}</button>` : ''}</div>` : '';
 }
 
-function poolSettingsButton(stack) {
-  if (!httpsAccess || !deckOptions.managed) return '';
-  return `<button type="button" class="btn btn-ghost btn-sm pool-settings-btn" data-pool-settings="${escapeHtml(stack.id)}">${controlContent('sliders-horizontal',deckT("号池设置"))}</button>`;
-}
-
-function openPoolSettings(id) {
-  const stack = poolById(id);
-  const slug = poolSlugById[id];
-  if (!slug || !stack || id !== workspacePool || modalMutationPending || managementAccessBlocked ||
-      !httpsAccess || !deckOptions.managed || (scopedAdmin && slug !== scopedPoolSlug)) return;
-  const url = httpsApiBaseUrl(slug,stack.apiExternalUrl);
-  const route = (target, title) => `<button type="button" data-setting-link="${target}">${title}${controlIcon('chevron-right')}</button>`;
-  const code = poolDefinitions[slug].code || slug;
-  openModal(deckT("号池设置"),stack.name,`<div class="pool-settings" data-settings-for="${escapeHtml(id)}">
-    <section><strong>${deckT("号池代号")}</strong><code>${escapeHtml(code)}</code>
-      ${url ? `<div class="pool-endpoint"><code dir="ltr">${escapeHtml(url)}</code>
-        <button type="button" class="btn btn-ghost btn-sm" data-copy="${escapeHtml(url)}">${deckT("复制 Base URL")}</button></div>` : ''}
-    </section>
-    ${renderQuotaGuard(stack)}
-    <div class="settings-links">
-      ${deckFeature('billing') ? route("members",deckT("Key 预算与并发")) : ''}
-      ${!scopedAdmin && canManagePools ? route("registry",deckT("号池管理")) : ''}
-      ${!scopedAdmin && canMaintain ? route("maintenance",deckT("更新与维护")) : ''}
-    </div>
-  </div>`);
-  for (const link of els.modalBody.querySelectorAll('[data-setting-link]')) {
-    link.onclick = () => {
-      if (id !== workspacePool || managementAccessBlocked) return;
-      closeModal();
-      window.workspaceNavigate(link.dataset.settingLink,id);
-    };
-  }
+function poolEndpoint(stack) {
+  const slug = poolSlugById[stack.id];
+  if (!httpsAccess || !slug || (scopedAdmin && slug !== scopedPoolSlug)) return '';
+  const url = httpsApiBaseUrl(slug, stack.apiExternalUrl);
+  if (!url) return '';
+  const address = escapeHtml(url);
+  const label = deckT("复制 Base URL");
+  return `<div class="pool-endpoint"><code dir="ltr" title="${address}">${address}</code>
+    <button type="button" class="copy-chip" data-copy="${address}" title="${label}" aria-label="${label}">${controlIcon('copy')}</button></div>`;
 }
 
 function openQuotaGuard(button) {
   const pool = button.dataset.quotaGuard;
   const stack = poolById(pool);
-  if (pool !== workspacePool || !canSetQuotaGuard(stack) || modalMutationPending || managementAccessBlocked) return;
+  if (workspaceView !== 'pools' || pool !== workspacePool || !canSetQuotaGuard(stack) || modalMutationPending || managementAccessBlocked) return;
   const { enabled, paused, version } = stack.quotaGuard;
   const resumeOnly = button.hasAttribute('data-guard-resume');
+  if (resumeOnly && (enabled || !(paused > 0))) return;
   const enable = !enabled && !resumeOnly;
-  const title = resumeOnly ? deckT("立即恢复已暂停账号") : enable ? deckT("开启额度保护") : deckT("关闭额度保护");
-  const note = enable ? deckT("检查确认通用额度耗尽后，账号会暂停。确认额度恢复后自动启用。检查有延迟，在途请求仍可能消耗 credit。")
-    : resumeOnly ? deckT("将立即恢复本池由额度保护暂停的 {0} 个账号。额度用尽后继续请求可能消耗账号 credit。", fmtNumber(paused))
-    : deckT("关闭后，通用额度用尽的账号仍可继续请求，可能消耗账号 credit。");
+  const title = resumeOnly ? deckT("立即恢复已暂停账号") : enable ? deckT("开启账号自动启停") : deckT("关闭账号自动启停");
+  const note = enable ? deckT("本池 Codex 账号通用额度用尽时自动暂停，确认额度恢复后再启用。检查有延迟，在途请求仍可能消耗 credit。")
+    : resumeOnly ? deckT("将立即恢复本池自动暂停的 {0} 个账号。额度用尽后继续请求可能消耗 credit。", fmtNumber(paused))
+    : deckT("关闭后，Codex 账号通用额度用尽时仍可继续请求，可能消耗 credit。");
   const choice = enabled && paused ? `<label><input type="checkbox" name="resume"><span>${deckT("立即恢复本池自动暂停的 {0} 个账号", fmtNumber(paused))}<small>${deckT("不勾选时，等待额度恢复后自动启用。")}</small></span></label>` : '';
   openModal(title, stack.name, `<form id="quotaGuardForm">
     <p>${note}</p>${choice}
@@ -1480,7 +1459,14 @@ function openQuotaGuard(button) {
   form.querySelector('[type="button"]').onclick = closeModal;
   form.onsubmit = async event => {
     event.preventDefault();
-    if (modalMutationPending) return;
+    if (modalMutationPending || !form.isConnected || managementAccessBlocked) return;
+    const current = poolById(pool);
+    if (workspaceView !== 'pools' || workspacePool !== pool || !canSetQuotaGuard(current) ||
+        current.publicSlug !== stack.publicSlug || current.name !== stack.name ||
+        current.quotaGuard.version !== version || current.quotaGuard.enabled !== enabled || current.quotaGuard.paused !== paused) {
+      openModal(deckT("请核对自动启停设置"), stack.name, `<p class="modal-note guard-result" role="alert">${deckT("自动启停设置或账号状态已变化，请刷新后重新确认。")}</p>`);
+      return;
+    }
     const action = enable ? 'enable' : (resumeOnly || form.elements.resume?.checked) ? 'disable-resume' : 'disable-wait';
     modalMutationPending = els.modalClose.disabled = true;
     for (const item of form.elements) item.disabled = true;
@@ -1492,7 +1478,7 @@ function openQuotaGuard(button) {
         body: JSON.stringify({ pool, action, expectedVersion: version }),
       }, 30000);
       if (!res.ok || !res.data?.ok) message = res.data?.error || deckT("未确认设置结果，请刷新后核对。");
-      else if (res.data.unconfirmed) message = deckT("保护已关闭。已恢复 {0} 个账号，另有 {1} 个未确认，请核对账号状态。", fmtNumber(res.data.resumed), fmtNumber(res.data.unconfirmed));
+      else if (res.data.unconfirmed) message = deckT("自动启停已关闭。已恢复 {0} 个账号，另有 {1} 个未确认，请核对账号状态。", fmtNumber(res.data.resumed), fmtNumber(res.data.unconfirmed));
     } catch {
       message = deckT("未收到保存结果，请刷新后核对。系统不会重复提交。");
     } finally {
@@ -1500,7 +1486,7 @@ function openQuotaGuard(button) {
     }
     if (!form.isConnected || managementAccessBlocked) return;
     if (message) {
-      openModal(deckT("请核对额度保护"), stack.name, `<p class="modal-note guard-result" role="alert">${escapeHtml(message)}</p>`);
+      openModal(deckT("请核对自动启停设置"), stack.name, `<p class="modal-note guard-result" role="alert">${escapeHtml(message)}</p>`);
     } else {
       closeModal();
     }
@@ -1574,7 +1560,8 @@ function renderQuotaSummary(stack) {
     const guide = add ? deckT("授权完成后可发放 Key、分配限额和查看用量。")
       : deckOptions.managed ? deckT("添加账号需由总管理员启用原生管理写入。") : deckT("加入上游后显示额度与可用容量。");
     return `<div class="quota-summary empty-quota"><div class="quota-summary-head"><div class="quota-title-block">
-      <strong>${deckT("暂无上游账号")}</strong><span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div>
+      <div class="quota-heading"><strong>${deckT("暂无上游账号")}</strong>${renderQuotaGuard(stack)}</div>
+      <span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div>
       ${add}</div><p>${guide}</p>${guardNotice(stack)}</div>`;
   }
   const quota = stack.quotaSummary || {};
@@ -1586,7 +1573,7 @@ function renderQuotaSummary(stack) {
   const freshnessLabel = freshness.label || (refresh.refreshing ? deckT("刷新中") : deckT("状态未知"));
   const updated = freshness.updatedAt ? `${fmtShortTs(freshness.updatedAt)} (${fmtAge(freshness.ageSec)})` : deckT("未读取");
   const nextRefresh = refresh.nextRefreshAt ? fmtShortTs(refresh.nextRefreshAt) : deckT("未提供");
-  const lastResult = refresh.lastError === 'quota-guard-failed' ? deckT("额度保护操作未完成，请核对账号状态。")
+  const lastResult = refresh.lastError === 'quota-guard-failed' ? deckT("自动暂停或恢复未完成，请核对账号状态。")
     : refresh.lastError && !freshness.ok ? deckT("刷新失败：{0}", refresh.lastError) : '';
   const facts = [
     [deckT("套餐"), plans || deckT("未提供")],
@@ -1623,7 +1610,7 @@ function renderQuotaSummary(stack) {
   } else if (refreshing) summary += ` ${deckT("· 刷新中")}`;
   const header = `<div class="quota-summary-head">
     <div class="quota-title-block">
-      <strong>${title}</strong>
+      <div class="quota-heading"><strong>${title}</strong>${renderQuotaGuard(stack)}</div>
     </div>
     <div class="quota-tools">${codexButton(stack)}<button ${deckOptions.standalone || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button></div>
   </div><details class="deck-notes quota-source" data-detail-id="source-${escapeHtml(stack.id)}">
@@ -2210,11 +2197,12 @@ async function runBudgetOperation(operation) {
 }
 
 function httpsApiBaseUrl(pool, value) {
-  if (!poolDefinitions[pool]) return '';
+  if (!poolDefinitions[pool] || typeof value !== 'string') return '';
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password &&
-      !url.search && !url.hash && url.pathname === `/api/${poolDefinitions[pool].code || pool}/v1` ? url.href : '';
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return '';
+    if (deckOptions.standalone) return url.href === value && /^(?:\/[a-zA-Z0-9_~-]+)*\/v1$/.test(url.pathname) ? url.href : '';
+    return url.pathname === `/api/${poolDefinitions[pool].code || pool}/v1` ? url.href : '';
   } catch { return ''; }
 }
 
@@ -2749,8 +2737,9 @@ function renderStacks(stacks) {
     return `<article class="stack-row ${stack.ok ? '' : 'is-bad'}" id="pool-${encodeURIComponent(stack.id)}">
       <div class="stack-main">
         <div class="stack-heading"><div class="stack-title"><span class="status-dot ${stack.ok ? 'ok' : 'bad'}"></span>
-          <div><h3>${escapeHtml(stack.name)}</h3><p>${escapeHtml(stack.publicSlug || poolSlugById[String(stack.id)] || '')}</p></div></div>
-          <div class="pool-heading-tools"><div class="stack-status ${stack.ok ? 'ok' : 'bad'}">${escapeHtml(stack.quotaWaiting ? deckT("额度耗尽，等待恢复") : stack.ok ? (stack.emptyPool ? deckT("服务在线 · 暂无上游") : deckT("服务在线")) : stack.statusText || deckT("异常"))}</div>${poolSettingsButton(stack)}</div></div>
+          <h3>${escapeHtml(stack.name)}</h3></div>
+          ${poolEndpoint(stack)}
+          <div class="stack-status ${stack.ok ? 'ok' : 'bad'}">${escapeHtml(stack.quotaWaiting ? deckT("额度耗尽，等待恢复") : stack.ok ? (stack.emptyPool ? deckT("服务在线 · 暂无上游") : deckT("服务在线")) : stack.statusText || deckT("异常"))}</div></div>
         <div data-pool-content="pools">
           ${renderQuotaSummary(stack)}
           ${renderHealth(stack)}
@@ -3082,8 +3071,9 @@ async function copyText(value, button) {
       if (!copied) throw new Error(deckT("浏览器未允许复制，请手动选择文本复制。"));
       button?.focus();
     }
-    if (button) {
+    if (button && !button.classList.contains('copied')) {
       const old = button.innerHTML;
+      const oldLabel = button.getAttribute('aria-label');
       const oldMinWidth = button.style.minWidth;
       const iconOnly = button.classList.contains('copy-chip');
       button.style.minWidth = `${button.getBoundingClientRect().width}px`;
@@ -3093,7 +3083,7 @@ async function copyText(value, button) {
       setTimeout(() => {
         button.innerHTML = old;
         button.style.minWidth = oldMinWidth;
-        if (iconOnly) button.setAttribute('aria-label', deckT("复制此值"));
+        if (oldLabel !== null) button.setAttribute('aria-label', oldLabel);
         else button.removeAttribute('aria-label');
         button.classList.remove('copied');
       }, 1400);
@@ -3141,8 +3131,6 @@ document.addEventListener('click', event => {
     revealView(scope.querySelector('[data-window]:not([hidden])'));
     return;
   }
-  const settings = event.target.closest('[data-pool-settings]');
-  if (settings) { openPoolSettings(settings.dataset.poolSettings); return; }
   const guardButton = event.target.closest('[data-quota-guard]');
   if (guardButton) { openQuotaGuard(guardButton); return; }
   const quotaRefreshBtn = event.target.closest('[data-quota-refresh]');

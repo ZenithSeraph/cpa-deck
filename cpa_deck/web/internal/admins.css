@@ -62,26 +62,38 @@
   #registry-list .admin-actions { grid-column: auto; margin: 0; }
 }
 
+#maintenance-status { margin:0 0 12px; font-size:14px; line-height:1.5; }
 #maintenance-list { display:grid; grid-template-columns:minmax(0,1fr); container-type:inline-size; min-width:0; }
 #maintenance-list, #maintenance-dialog { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .maintenance-bar, .maintenance-row {
-  padding:20px clamp(14px,2.1vw,26px); color:var(--muted); background:var(--panel);
+  padding:16px clamp(14px,2vw,24px); color:var(--muted); background:var(--panel);
   border:1px solid var(--line); font-size:14px; line-height:1.55;
 }
-.maintenance-bar { display:flex; justify-content:space-between; flex-wrap:wrap; align-items:center; gap:12px; border-radius:12px; margin-bottom:18px; }
+.maintenance-bar { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:12px; border-radius:12px; margin-bottom:14px; }
 .maintenance-row { min-width:0; border-block-end-width:0; }
 .maintenance-bar + .maintenance-row { border-radius:12px 12px 0 0; }
 .maintenance-row:last-child { border-bottom-width:1px; border-end-start-radius:12px; border-end-end-radius:12px; }
-.maintenance-main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) minmax(100px,.85fr) auto; align-items:center; gap:12px; }
-.maintenance-main > :where(.maintenance-plan,.maintenance-name,.maintenance-time),.maintenance-summary { display:grid; gap:3px; min-width:0; }
+.maintenance-main { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(138px,1fr) minmax(0,.9fr) minmax(0,1fr) var(--action-width,216px); align-items:center; gap:12px; }
+:lang(en) #maintenance-list:has([data-maintenance="upgrade"]) { --action-width:284px; }
+.maintenance-plan { display:contents; }
+.maintenance-when,.maintenance-name,.maintenance-time,.maintenance-summary { display:grid; gap:2px; min-width:0; }
+.maintenance-mode { min-width:0; }
+.maintenance-switch i { flex:none; }
+.maintenance-switch:disabled { cursor:default; color:var(--muted); opacity:1; }
+.maintenance-switch:disabled i { opacity:.48; }
+.maintenance-clock { color:var(--text); font-weight:550; font-size:15px; }
+.maintenance-adjust { background:none; border:0; color:var(--text); text-decoration:underline; text-underline-offset:3px; cursor:pointer; text-align:start; width:fit-content; padding:1px 0; }
 .maintenance-summary h2, .maintenance-name h2 { margin:0; font-size:17px; font-weight:600; line-height:1.45; color:var(--text); }
 .maintenance-summary h2 { font-size:18px; }
 .maintenance-progress { margin-top:4px; color:var(--text); font-variant-numeric:tabular-nums; text-wrap:pretty; }
 .maintenance-update { color:var(--accent); font-weight:600; }
 .maintenance-version, .maintenance-time > span:last-child { font-variant-numeric:tabular-nums; }
-.maintenance-plan span:first-child { color:var(--text); }
 #maintenance-list .btn { min-height:40px; min-width:0; padding-inline:12px; font-size:14px; white-space:normal; }
 #maintenance-list .maintenance-main > .admin-actions { justify-content:flex-end; }
+:lang(en) #maintenance-list .maintenance-main .btn { padding-inline:7px; }
+#maintenance-list .maintenance-main :is([data-maintenance="check"],[data-maintenance="refresh"]) { min-width:4.2em; }
+:lang(en) #maintenance-list .maintenance-main :is([data-maintenance="check"],[data-maintenance="refresh"]) { min-width:5.6em; }
+:lang(en) #maintenance-list .maintenance-toggle { min-width:7.1em; }
 .maintenance-toggle::after { content:""; width:7px; height:7px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg); margin-left:4px; }
 .maintenance-toggle[aria-expanded="true"]::after { transform:translateY(2px) rotate(225deg); }
 .maintenance-row p { margin:0; }
@@ -117,33 +129,33 @@
 #maintenance-editor .clock-limit input { margin:0; width:18px; height:18px; accent-color:var(--text); }
 #maintenance-editor .clock-period { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; margin-top:10px; }
 #maintenance-dialog .clock-change { display:block; margin-top:6px; }
-@container (min-width:890px) {
-  .maintenance-main { grid-template-columns:minmax(0,1fr) minmax(0,1.24fr) minmax(0,.8fr) 260px; }
-}
-@container (max-width:889px) {
-  .maintenance-main { grid-template-columns:minmax(180px,1fr) minmax(160px,1fr) auto; }
-  .maintenance-main > .admin-actions { max-width:205px; }
+@container (max-width:969px) {
+  .maintenance-main { grid-template-columns:minmax(0,1.15fr) minmax(138px,1fr) minmax(0,.9fr) var(--action-width,210px); }
   .maintenance-main .maintenance-time { display:none; }
+  #maintenance-list .maintenance-main .btn { padding-inline:8px; }
 }
-@container (max-width:668px) {
+@container (max-width:690px) {
   .maintenance-bar { display:grid; grid-template-columns:1fr auto; gap:6px 10px; }
   .maintenance-summary { display:contents; }
   .maintenance-summary > :last-child { grid-row:2; grid-column:1/-1; text-wrap:pretty; }
   .maintenance-bar .btn { grid-column:2; grid-row:1; }
-  .maintenance-main { grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:start; }
-  .maintenance-main > .admin-actions { grid-column:1/-1; max-width:none; }
-  #maintenance-list .maintenance-main > .admin-actions { justify-content:flex-start; }
-  .maintenance-bar, .maintenance-row { padding-block:16px; }
+  .maintenance-main { grid-template-columns:minmax(0,1fr) auto; gap:10px 8px; }
+  .maintenance-mode { justify-self:end; }
+  .maintenance-switch { flex-direction:row-reverse; }
+  .maintenance-main > .admin-actions { max-width:280px; }
+  .maintenance-bar, .maintenance-row { padding-block:14px; }
   .maintenance-schedule strong { width:100%; }
   .maintenance-members li { grid-template-columns:minmax(0,1fr) auto; }
   .maintenance-members li span:nth-child(3) { grid-column:1/-1; }
 }
-@container (max-width:395px) {
-  .maintenance-main { display:flex; flex-direction:column; gap:8px; align-items:stretch; }
-  .maintenance-main :is(.maintenance-name,.maintenance-plan) { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; }
-  #maintenance-list .maintenance-main .btn { padding-inline:9px; }
-  #maintenance-list .admin-actions .btn { flex:auto; }
-  #maintenance-list .maintenance-toggle { margin-left:auto; }
+@container (max-width:435px) {
+  .maintenance-main { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+  .maintenance-name h2 { font-size:15px; }
+  .maintenance-switch { gap:6px; font-size:13px; }
+  .maintenance-when { grid-column:1/-1; display:flex; align-items:center; flex-wrap:wrap; gap:2px 10px; }
+  .maintenance-main > .admin-actions { grid-column:1/-1; max-width:none; }
+  #maintenance-list .maintenance-main .btn { padding-inline:7px; flex:auto; }
+  #maintenance-list .maintenance-main > .admin-actions:has([data-maintenance="upgrade"]) .btn { min-width:0; }
   .maintenance-bar { margin-bottom:12px; }
 }
 @media(prefers-reduced-motion:no-preference) {

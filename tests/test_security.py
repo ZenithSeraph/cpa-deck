@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 import sqlite3
 from threading import Event
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from cpa_deck.auth import Access, parse
 from cpa_deck.demo import demo
 from cpa_deck.service import Service
-from cpa_deck.state import State
+from cpa_deck.state import Problem, State
 from tests.support import site, OWNER, MEMBER, PUBLIC, BILLING_LINK, Issuer, local_server, rid
 import httpx
 
@@ -216,6 +217,104 @@ class IdentityTests(unittest.TestCase):
                 self.assertIn(s.request(path).status_code, (400, 403, 404))
             self.assertEqual(s.request("/ops-api/keys", body={}, method="PUT").status_code, 405)
             self.assertFalse(s.cpa.trace)
+
+
+class PublicRefreshTests(unittest.TestCase):
+    def setUp(self):
+        s = self.enterContext(site())
+        self.a = replace(s.a, public_slug="one", public_name="One")
+        self.b = replace(s.b, public_slug="two", public_name="Two")
+        self.service = Service(replace(s.cfg, pools={p.id: p for p in (self.a, self.b)}))
+        self.addCleanup(self.service.shutdown)
+
+    def test_one_locked_read_skips_only_that_pool_then_recovers(self):
+        service = self.service
+        enabled = service.state.enabled
+        failed = False
+        skipped, recovered, other = Event(), Event(), Event()
+
+        def once(pool):
+            nonlocal failed
+            if pool == self.a and not failed:
+                failed = True
+                skipped.set()
+                raise sqlite3.OperationalError("database is locked")
+            return enabled(pool)
+
+        def collect(state, native, keeper):
+            (recovered if native.pool == self.a else other).set()
+            return {"ok": True}, {"pool": native.pool.public_name}
+
+        rounds = 0
+
+        def tick(seconds):
+            nonlocal rounds
+            rounds += 1
+            self.assertEqual(seconds, 25)
+            if rounds == 1:
+                self.assertTrue(skipped.wait(3))
+                self.assertTrue(other.wait(3))
+                self.assertFalse(recovered.is_set())
+                with self.assertRaisesRegex(Problem, "not-ready"):
+                    service.public("one")
+            else:
+                self.assertTrue(recovered.wait(3))
+                service.stop.set()
+
+        with (
+            patch.object(service.state, "enabled", side_effect=once),
+            patch("cpa_deck.service.collect", side_effect=collect),
+            patch.object(service.stop, "wait", side_effect=tick),
+        ):
+            service.scheduler()
+            service.shutdown()
+        self.assertEqual(rounds, 2)
+        self.assertEqual(service.public("one"), {"pool": "One"})
+        self.assertEqual(service.public("two"), {"pool": "Two"})
+
+    def test_rename_keeps_anonymous_snapshot_and_replay_keeps_fresh_admin_data(self):
+        service = self.service
+        before = service.snapshot(self.a)
+        other = service.snapshot(self.b)
+        public = service.public("one")
+        member = service.directory(self.a)["members"][0]
+        body = dict(
+            memberId=member["memberId"],
+            expectedVersion=member["version"],
+            alias="ChangedAlias",
+            fullname="Changed Name",
+            requestId=rid(),
+            pool=self.a.number,
+        )
+        service.write(OWNER, None, "members/update", body)
+        self.assertEqual(service.public("one"), public)
+        fresh = service.snapshot(self.a)
+        self.assertNotEqual(fresh["memberRevision"], before["memberRevision"])
+        service.write(OWNER, None, "members/update", body)
+        self.assertIs(service.snapshot(self.a), fresh)
+        self.assertIs(service.snapshot(self.b), other)
+        self.assertNotIn("Changed", json.dumps(service.public("one")))
+
+    def test_background_work_is_bounded_and_checks_activation_on_execution(self):
+        service = self.service
+        jobs = []
+        with (
+            patch.object(service.workers, "submit", side_effect=lambda *args: jobs.append(args)),
+            patch("cpa_deck.service.collect") as collect,
+        ):
+            for _ in range(12):
+                service.queue_public(self.a)
+            self.assertEqual(len(jobs), 1)
+            with patch.object(service.state, "enabled", return_value=False):
+                func, pool = jobs.pop()
+                func(pool)
+            service.queue_public(self.a)
+            service.shutdown()
+            func, pool = jobs.pop()
+            func(pool)
+            service.queue_public(self.a)
+            self.assertEqual(jobs, [])
+            collect.assert_not_called()
 
 
 class ScopeTests(unittest.TestCase):
