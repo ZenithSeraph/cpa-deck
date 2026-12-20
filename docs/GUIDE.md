@@ -24,8 +24,8 @@
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.6.tar.gz &&
-cd cpa-deck-0.6.6 &&
+tar -xzf cpa-deck-0.6.7.tar.gz &&
+cd cpa-deck-0.6.7 &&
 python3 -I -B tools/first_run.py
 ```
 

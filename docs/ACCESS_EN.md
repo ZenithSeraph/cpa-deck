@@ -66,7 +66,7 @@ Open `https://deck.example.com/ops/?lang=en#guide`. Confirm **Global admin**, th
 
 ![An assigned operator sees only the current pool and its handoff](images/pool-guide-en.png)
 
-**Issue a key.** Confirm the pool in **Members & keys**. Choose **New CPA key**, select or create a member, and save the key privately. It appears only once. Set the budget and concurrency if available. Verify that Billing reports the intended limits before delivery. A report for the last 24 hours does not measure the current budget period. If the pool is read-only, ask the owner to authorize the required [standalone](CONFIGURATION_EN.md) or [managed](MANAGED_EN.md) features.
+**Issue a key.** In **Members & keys**, check the pool filter. If it reads **All pools**, choose the target pool after clicking **New CPA key**. With a single pool the filter is hidden. Select or create a member and save the key privately. It appears only once. Set the budget and concurrency if available. Verify that Billing reports the intended limits before delivery. A report for the last 24 hours does not measure the current budget period. If the pool is read-only, ask the owner to authorize the required [standalone](CONFIGURATION_EN.md) or [managed](MANAGED_EN.md) features.
 
 **Remove access.** Revoke the Deck assignment, remove the corresponding Access policy grant and end the Access session if appropriate. Check the next request from the old browser. Revoke a client key separately if it should also stop working. Never use a shared management secret as a client key.
 

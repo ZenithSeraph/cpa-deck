@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.7
+
+- Align the console header, pool selector and public usage page on phones and desktops.
+- Show the active member filter in the mobile header, including **All pools**. Hide the filter when only one pool is available. Shortcuts still open the selected workspace pool.
+- Keep long pool names inside overview cards and line up request counts when status text wraps.
+- Keep focus in the field you select while a dialog opens, so fast typing goes to the intended field.
+- Keep the existing roles, API routes, settings and maintenance schedules. See the [upgrade guide](docs/UPGRADE_EN.md).
+
 ## 0.6.6
 
 - Enforce one owner per site. Other administrators receive explicit pool assignments. [Review existing grants before upgrading](docs/UPGRADE_EN.md).

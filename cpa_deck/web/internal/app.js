@@ -98,6 +98,7 @@ function updateControl(button, name, label, busy = false) {
 
 const poolDefinitions = Object.create(null);
 const poolSlugById = Object.create(null);
+const poolNameTails = new Map();
 let canManagePools = false;
 let canMaintain = false;
 let deckOptions = {};
@@ -407,6 +408,35 @@ function freshAccessScope(data) {
   };
 }
 
+// Compute the shortest distinguishing suffix once per verified pool list.
+function indexPoolNames(pools) {
+  poolNameTails.clear();
+  const groups = new Map();
+  for (const {name} of pools) {
+    if (name.length < 8) continue;
+    const prefix = name.slice(0, 5);
+    if (!groups.has(prefix)) groups.set(prefix, []);
+    groups.get(prefix).push(name);
+  }
+  for (const names of groups.values()) {
+    if (names.length < 2) continue;
+    // Even if the endings match, show the full target when issuing a key.
+    for (const name of names) poolNameTails.set(name, '');
+    for (const length of [1, 2, 3]) {
+      const ends = names.map(name => [...name].slice(-length).join(''));
+      if (new Set(ends).size !== names.length || ends.some(end => /^\p{M}/u.test(end))) continue;
+      names.forEach((name, i) => poolNameTails.set(name, ends[i]));
+      break;
+    }
+  }
+}
+
+function compactPoolName(name) {
+  const tail = poolNameTails.get(name);
+  if (!tail) return escapeHtml(name);
+  return `<bdi class="pool-abbrev"><bdi>${escapeHtml(name.slice(0,-tail.length))}</bdi>${escapeHtml(tail)}</bdi>`;
+}
+
 function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   const alreadyVerified = httpsAccess;
   httpsAccess = publicHttps;
@@ -431,11 +461,17 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   for (const id of Object.keys(poolSlugById)) delete poolSlugById[id];
   Object.assign(poolDefinitions, entries);
   for (const [slug, pool] of Object.entries(entries)) poolSlugById[pool.id] = slug;
+  indexPoolNames(Object.values(entries));
   const filter = document.getElementById('peerPoolFilter');
   const selected = filter.value;
-  filter.replaceChildren(new Option(deckT("全部号池"), ''),
-    ...Object.entries(entries).map(([slug, pool]) => new Option(pool.name, slug)));
-  filter.value = entries[selected] ? selected : '';
+  const choices = Object.entries(entries).filter(([slug]) => !scopedAdmin || slug === scopedPoolSlug);
+  filter.closest('label').hidden = choices.length < 2;
+  filter.replaceChildren(...choices.map(([slug, pool]) => new Option(pool.name, slug)));
+  if (choices.length > 1) {
+    filter.prepend(new Option(deckT("全部号池"), ''));
+    filter.value = entries[selected] ? selected : '';
+  }
+  if (alreadyVerified) refreshPoolLabel();
   if (!scopedAdmin) {
     if (!alreadyVerified && canMaintain && location.hash === '#maintenance') window.workspaceNavigate('maintenance');
     if (!alreadyVerified && canManagePools && location.hash === '#registry') window.workspaceNavigate('registry');
@@ -510,8 +546,10 @@ function clearManagementView(message) {
     deckOptions = {};
     for (const slug of Object.keys(poolDefinitions)) delete poolDefinitions[slug];
     for (const id of Object.keys(poolSlugById)) delete poolSlugById[id];
+    poolNameTails.clear();
     for (const id of ['workspacePool','peerPoolFilter','navPool']) {
       const node = document.getElementById(id);
+      lastMarkup.delete(node);
       node?.replaceChildren();
       if (node) {
         delete node.dataset.signature;
@@ -1699,7 +1737,8 @@ function openModal(title, subtitle, html) {
   document.querySelector('.shell').inert = true;
   document.body.classList.add('modal-open');
   requestAnimationFrame(() => {
-    if (!els.modalBackdrop.classList.contains('open')) return;
+    // Do not move the cursor back after the user has chosen a field.
+    if (!els.modalBackdrop.classList.contains('open') || els.modalBody.contains(document.activeElement)) return;
     const field = [...els.modalBody.querySelectorAll('input,select,textarea,button,[tabindex="0"]')]
       .find(node => !node.matches(':disabled') && node.getClientRects().length);
     (field || (els.modalClose.disabled ? els.modalBackdrop.querySelector('[role="dialog"]') : els.modalClose)).focus();
@@ -1802,7 +1841,8 @@ function renderKeyManager(stack, members = [], selection = {}, configVersion) {
         <label><span>${deckT("姓名（仅管理端）")}</span><input name="fullname" autocomplete="off" maxlength="${deckOptions.standalone ? 48 : 160}" required /></label>
         <button class="btn btn-primary" type="submit">${controlContent('plus',deckT("生成 CPA Key"))}</button>
       </form>`;
-  openModal(deckT("新建 CPA Key"), selector ? '' : stack.name,
+  const subtitle = stack && (!selector || poolNameTails.has(stack.name)) ? stack.name : '';
+  openModal(deckT("新建 CPA Key"), subtitle,
     `<div class="key-manager">${selector}${fields}</div>`);
   const form = document.getElementById('keyCreateForm');
   if (form) {
@@ -2647,7 +2687,7 @@ function renderOverview(data) {
     const keys = deckT("{0} 把 Key", fmtNumber(stack.apiKeyCount));
     const traffic = Number.isFinite(calls) ? [fmtNumber(calls), deckT("近 24h 请求")] : [fmtNumber(stack.apiKeyCount), deckT("API 密钥")];
     return `<button type="button" class="pool-tile" data-condition="${condition}" data-workspace-pool="${escapeHtml(stack.id)}">
-      <span class="tile-label"><span class="tile-name" title="${escapeHtml(stack.name)}">${escapeHtml(stack.name)}</span><small><i class="status-dot ${condition}"></i><span>${escapeHtml(label)}</span></small></span>
+      <span class="tile-label"><span class="tile-name" title="${escapeHtml(stack.name)}">${compactPoolName(stack.name)}</span><small><i class="status-dot ${condition}"></i><span>${escapeHtml(label)}</span></small></span>
       <span class="tile-value">${traffic[0]}<small>${traffic[1]}</small></span>
       <span class="pool-count">${escapeHtml([accounts, Number.isFinite(calls) && keys].filter(Boolean).join(' · '))}</span>
     </button>`;

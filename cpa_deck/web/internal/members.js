@@ -528,6 +528,8 @@ document.getElementById('peerPoolFilter')?.addEventListener('change', () => {
   if (!scopedAdmin && slug && available && poolDefinitions[slug]?.id !== workspacePool) {
     workspaceSelectPool(slug);
     window.workspaceUpdate?.();
+  } else if (workspaceView === 'members') {
+    refreshPoolLabel();
   }
   renderPendingKeyOperations();
   renderMembers(false);

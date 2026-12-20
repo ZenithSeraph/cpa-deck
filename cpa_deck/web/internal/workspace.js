@@ -63,12 +63,19 @@ function workspaceSelectPool(pool) {
   if (scopedAdmin || !stacks.length) return;
   if (previous !== workspacePool) savePreference('opsPool', workspacePool);
 }
+function refreshPoolLabel() {
+  // The member list can span pools while shortcuts still target the workspace pool.
+  let name = '';
+  if (!managementAccessBlocked && !window.isAdminView() && workspaceView !== 'host') {
+    name = workspaceView === 'members' && !scopedAdmin
+      ? document.getElementById('peerPoolFilter').selectedOptions[0]?.label || ''
+      : poolDefinitions[scopedPoolSlug || poolSlugById[workspacePool]]?.name || '';
+  }
+  setMarkup(document.getElementById('navPool'), compactPoolName(name));
+}
 function refreshPoolLinks() {
   const slug = poolSlugById[workspacePool];
   const currentPool = !managementAccessBlocked && slug && poolDefinitions[slug];
-  const name = currentPool && !window.isAdminView() && workspaceView !== 'host' ? currentPool.name : '';
-  const currentLabel = document.getElementById('navPool');
-  if (currentLabel.textContent !== name) currentLabel.textContent = name;
   if (currentPool) {
     poolSelect.value = slug;
     const filter = document.getElementById('peerPoolFilter');
@@ -81,6 +88,7 @@ function refreshPoolLinks() {
       }
     }
   }
+  refreshPoolLabel();
   const valid = Boolean(currentPool && httpsAccess);
   const tools = document.getElementById('officialTools');
   if (!valid) {

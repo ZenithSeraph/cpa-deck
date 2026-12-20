@@ -60,6 +60,22 @@ def check_controls(page):
     }"""), page.viewport_size
 
 
+def check_heading(page):
+    """Compare text starts, not the edge of the logo or the padded heading box."""
+    assert page.evaluate("""() => {
+      const brand = document.querySelector('.pool-choice-brand, .page-heading .eyebrow');
+      const left = node => {
+        const r = document.createRange();
+        r.selectNodeContents(node);
+        return r.getBoundingClientRect().left;
+      };
+      const title = left(document.querySelector('h1'));
+      const sync = document.querySelector('#publicSyncState');
+      return Math.abs(left(brand.lastChild) - title) <= 1 &&
+        (!sync || Math.abs(left(sync) - title) <= 1);
+    }"""), page.viewport_size
+
+
 def watch(page, errors):
     page.set_default_timeout(6000)
     page.on("pageerror", lambda exc: errors.append(str(exc)[:120]))
@@ -344,6 +360,7 @@ def inspect_demo(browser, save):
             expect(page.locator("#usageContent")).to_contain_text("10,821")
             fits(page)
             check_controls(page)
+            check_heading(page)
             screenshot(page, "usage", save)
             page.locator('[data-usage-period="usage24h"]').press("ArrowRight")
             expect(page.locator("#usageContent")).to_contain_text("30,318")
@@ -488,6 +505,7 @@ def inspect_language(browser, save):
             page.goto(address + "/ops/pools/?lang=en")
             pool = page.locator("#authorizedPools a").first
             expect(pool).to_have_attribute("href", "/ops/pools/demo/?lang=en")
+            check_heading(page)
             english_ui(page)
             pool.click()
             expect(health).to_be_visible()
@@ -512,6 +530,7 @@ def inspect_language(browser, save):
             expect(content).to_contain_text("10,821")
             english_ui(page)
             check_controls(page)
+            check_heading(page)
             if width == 390:
                 screenshot(page, "usage-en", save)
             period.click()
@@ -618,12 +637,112 @@ def inspect_quick_start(page, address, save, scoped):
             step.locator("summary").click()
             step.locator("a").click()
             expect(page.locator("#peerPoolFilter")).to_have_value("ocean")
+            expect(page.locator("#navPool")).to_have_text("Ocean")
             page.select_option("#workspacePool", "demo")
         else:
             page.evaluate("clearManagementView('Session closed')")
+            expect(page.locator("#navPool")).to_be_empty()
             expect(guide.locator("[data-copy]")).to_have_count(0)
             expect(page.locator("#officialTools a[href]")).to_have_count(0)
             expect(guide).to_be_empty()
+
+
+def inspect_pool_headings(page, address, names):
+    original = names.copy()
+    page.set_viewport_size(dict(width=390, height=844))
+    page.goto(address + "/ops/?lang=en#members")
+    label = page.locator("#navPool")
+    choice = page.locator("#peerPoolFilter")
+    expect(label).to_have_text("All pools")
+    choice.select_option("ocean")
+    page.locator("#peerSearch").fill("no-such-member")
+    expect(page.locator(".member-person:visible")).to_have_count(0)
+    choice.select_option("")
+    expect(label).to_have_text("All pools")
+    expect(page.locator("#workspacePool")).to_have_value("ocean")
+    expect(page.locator("#nativeConsole")).to_have_attribute(
+        "href", "/pool-native/ocean/management.html"
+    )
+    choice.select_option("ocean")
+    expect(label).to_have_text("Ocean")
+    page.locator("#peerSearch").clear()
+    # A refreshed pool list can remove the selected pool, then add new choices.
+    names.pop("ocean")
+    names.pop("ridge")
+    refresh = "async () => { await verifyManagementAccess(); await load(true); }"
+    page.evaluate(refresh)
+    expect(page.locator(".member-pool")).to_be_hidden()
+    expect(choice).to_have_value("demo")
+    expect(label).to_have_text("Spruce")
+    expect(page.locator(".member-person").first).to_be_visible()
+    names.update(original)
+    page.evaluate(refresh)
+    expect(choice).to_be_visible()
+    expect(choice).to_have_value("demo")
+    choice.select_option("")
+    expect(label).to_have_text("All pools")
+    page.locator("#createCpaKey").click()
+    expect(page.locator("#keyCreatePool")).to_have_value("")
+    page.keyboard.press("Escape")
+
+    # Probe the text baseline on both sides of the mobile navigation breakpoint.
+    page.evaluate("workspaceNavigate('pools', 'demo')")
+    for width in (390, 860, 861, 1440):
+        page.set_viewport_size(dict(width=width, height=720 if width < 1440 else 900))
+        assert page.evaluate("""() => {
+          function baseline(selector) {
+            const marker = document.createElement('i');
+            marker.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
+            document.querySelector(selector).append(marker);
+            const result = marker.getBoundingClientRect().bottom;
+            marker.remove();
+            return result;
+          }
+          const mobile = innerWidth <= 860;
+          const other = baseline(mobile ? '#navPool' : '#overviewTitle');
+          return Math.abs(baseline('.brand strong') - other) <= (mobile ? 1 : 3);
+        }"""), width
+    prefix = "NorthwestComputationalResearchDivision"
+    names.update(demo=prefix + "A", ocean=prefix + "B", ridge="Aster Long Name Research Group")
+    page.evaluate(refresh)
+    for width in (320, 541, 861, 1024):
+        page.set_viewport_size(dict(width=width, height=720))
+        fits(page)
+        assert page.evaluate("""() => {
+          const cards = [...document.querySelectorAll('.pool-tile')];
+          const row = cards[0].querySelector('.tile-value').getBoundingClientRect().top;
+          return cards.length === 3 && cards.every(card => {
+            const box = card.getBoundingClientRect();
+            const name = card.querySelector('.tile-name').getBoundingClientRect();
+            const y = card.querySelector('.tile-value').getBoundingClientRect().top;
+            return name.left >= box.left && name.right <= box.right && Math.abs(y - row) <= 1;
+          });
+        }"""), width
+    page.set_viewport_size(dict(width=320, height=720))
+    for index, suffix in enumerate(("A", "B")):
+        card = page.locator(".pool-tile").nth(index)
+        card.click()
+        expect(label).to_have_text(prefix + suffix)
+        for el in (label, card.locator(".tile-name")):
+            assert el.evaluate("""element => {
+              const end = element.querySelector('.pool-abbrev')?.lastChild;
+              if (!end || end.nodeType !== Node.TEXT_NODE) return false;
+              const r = document.createRange();
+              r.selectNodeContents(end);
+              const box = r.getBoundingClientRect();
+              return box.width > 0 && box.right <= element.getBoundingClientRect().right + 1;
+            }""")
+    page.evaluate("workspaceNavigate('members')")
+    choice.select_option("")
+    page.locator("#createCpaKey").click()
+    expect(page.locator("#keyCreatePool")).to_have_value("")
+    for suffix in ("B", "A"):
+        page.select_option("#keyCreatePool", label=prefix + suffix)
+        expect(page.locator("#modalSubtitle")).to_have_text(prefix + suffix)
+        expect(page.locator("#keyCreateForm")).to_be_visible()
+        fits(page)
+    page.keyboard.press("Escape")
+    names.update(original)
 
 
 def inspect_managed_language(browser, save=False):
@@ -982,6 +1101,7 @@ def inspect_managed_language(browser, save=False):
                 reply = route.fetch()
                 data = reply.json()
                 if path == "/ops-access":
+                    data["pools"] = [pool for pool in data["pools"] if pool["slug"] in names]
                     data["capabilities"] = dict(
                         managed=True,
                         publicPools=["demo"],
@@ -1032,6 +1152,9 @@ def inspect_managed_language(browser, save=False):
                     )
                     data["keys"].append(dict(keyId="f" * 18, state="unavailable", version=None))
                 if path.endswith("/status"):
+                    data["cliproxyStacks"] = [
+                        pool for pool in data["cliproxyStacks"] if pool["publicSlug"] in names
+                    ]
                     for stack in data["cliproxyStacks"]:
                         stack["name"] = names[stack["publicSlug"]]
                         stack["apiExternalUrl"] = (
@@ -1546,6 +1669,8 @@ def inspect_managed_language(browser, save=False):
         inspect_quick_start(page, address, save, False)
         mode = "scoped"
         inspect_quick_start(page, address, save, True)
+        mode = "global"
+        inspect_pool_headings(page, address, names)
         page.close()
         assert not errors, errors
         print("Managed export, profile, pool tools and account auto-pause/resume OK", flush=True)
@@ -1640,6 +1765,7 @@ def inspect_member_directory(browser):
         retry = page.locator("[data-member-directory-refresh]")
         expect(status).to_have_text("2 members · 2 keys")
         expect(selected).to_have_value("")
+        expect(page.locator("#navPool")).to_have_text("All pools")
         selected.select_option("ocean")
         expect(workspace).to_have_value("ocean")
         expect(page.locator("#nativeKeeper")).to_have_attribute(
@@ -1657,6 +1783,7 @@ def inspect_member_directory(browser):
         expect(retry).to_have_count(0)
         selected.select_option("")
         expect(workspace).to_have_value("spruce")
+        expect(page.locator("#navPool")).to_have_text("All pools")
         expect(status).to_have_text("1 member · 1 key")
         expect(retry).to_be_visible()
         selected.select_option("ocean")
@@ -2239,12 +2366,28 @@ def inspect_existing(browser):
         page = authenticated(browser, server, MEMBER, 320, errors)
         page.goto(url + "#members")
         expect(page.locator(".member-empty")).to_contain_text("first key")
+        # Move to the second field as soon as the form appears, before the
+        # dialog's deferred initial focus runs. It must not steal input back.
+        page.evaluate("""() => {
+          const body = document.getElementById('modalBody');
+          const observer = new MutationObserver(() => {
+            const field = body.querySelector('#keyCreateForm [name=fullname]');
+            if (!field) return;
+            observer.disconnect();
+            field.focus();
+          });
+          observer.observe(body, {childList: true});
+        }""")
         page.click("#createCpaKey")
         form = page.locator("#keyCreateForm")
         expect(form).to_be_visible()
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
+        expect(form.locator("[name=fullname]")).to_be_focused()
         expect(form.locator("[name=memberChoice]")).to_be_hidden()
         form.locator("[name=alias]").fill("Garden")
         form.locator("[name=fullname]").fill("Sample User")
+        expect(form.locator("[name=alias]")).to_have_value("Garden")
+        expect(form.locator("[name=fullname]")).to_have_value("Sample User")
         english_ui(page)
         form.locator("[type=submit]").click()
         expect(page.locator(".credential-result")).to_be_visible()
