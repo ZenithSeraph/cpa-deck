@@ -1,21 +1,21 @@
 # First run
 
-[中文](GUIDE.md) · [Upgrade an existing Deck](UPGRADE_EN.md)
+[中文](GUIDE.md) · [Domains and permissions](ACCESS_EN.md) · [Upgrade an existing Deck](UPGRADE_EN.md)
 
-Use this flow on a Linux host **without Deck**. The browser handles the two installation paths, review, progress and results. A server terminal establishes the initial Access identity and holds any existing management key. For a local preview see the [offline demo](../README.en.md#try-it-on-linux).
+Use this flow on a Linux host **without Deck**. The browser handles the two installation paths, review, progress and results. A server terminal establishes the initial Access identity and holds any existing management key. For a local preview see the [offline demo](../README.md#try-it-on-linux).
 
-<img src="images/setup-mobile.png" width="280" alt="First-run choices on a phone">
+![Choose a new host or an existing CPA](images/setup-en.png)
 
 | Choice | What gets installed | What stays under your control |
 | --- | --- | --- |
-| Existing CPA | Unprivileged Deck, one pool with read-only defaults and an owner | Keeps local CPA v8, keys, accounts, services and gateway. Add-ons are optional. |
+| Existing CPA | Unprivileged Deck, one pool with read-only defaults and a single owner | Keeps local CPA v8, keys, accounts, services and gateway. Add-ons are optional. |
 | New host | Managed Deck, CPA, CPAMC, Billing, Keeper, a local relay and a dedicated portal | Opt in to management writes and the daily trigger. Provide your own domains, TLS and upstream accounts |
 
 ## 1. Establish a trusted entry
 
 1. Prepare a trusted Linux host with Python 3.11–3.14, venv, CA certificates, timezone data, systemd, bash, flock, runuser and user management utilities. Initial installation requires root. With an existing CPA, verify its port and management key before proceeding. Already running Deck? Use the [upgrade guide](UPGRADE_EN.md).
 2. **New host** also requires Linux x86-64, Docker Engine, Compose 2.30+, socat, Nginx with auth_request, gzip_static, sub and `-e` support, and the www-data user. The defaults target a Debian-style layout. Use a private IPv4 Docker bridge and isolate untrusted containers. Allow access to PyPI, GitHub, GHCR and the Access public keys as needed. See [first-pool details](SETUP_EN.md) for ports.
-3. Configure an [Access application](INSTALL_EN.md) protecting the entire admin hostname. Allow only your verified identity. Temporarily route the Tunnel to `http://127.0.0.1:18742` with the original Host, forwarded HTTPS and Access JWT. Keep the port private and disable bypass rules. The loopback wizard checks signature, audience, issuer, time claims and administrator identity.
+3. Configure an [Access application](ACCESS_EN.md#2-protect-the-entire-admin-hostname) protecting the entire admin hostname. Allow only your verified identity. Temporarily route the Tunnel to `http://127.0.0.1:18742` with the original Host, forwarded HTTPS and Access JWT. Keep the port private and disable bypass rules. The loopback wizard checks signature, audience, issuer, time claims and administrator identity.
 4. From a new, private directory owned by root, verify the repository, version and provenance. Choose one of the following paths for your download. Both open the same wizard for a new stack or an existing CPA. Keep your demo directory separate.
 
 **Release files (recommended)**
@@ -24,8 +24,8 @@ Place the source tarball, wheel and `SHA256SUMS` from one release together. Veri
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.5.tar.gz &&
-cd cpa-deck-0.6.5 &&
+tar -xzf cpa-deck-0.6.6.tar.gz &&
+cd cpa-deck-0.6.6 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -44,14 +44,14 @@ Source mode needs neither Git nor separate release assets. A temporary environme
 
 **Open the wizard**
 
-The launcher downloads pinned dependencies and verifies the wheel in a temporary environment. Enter the admin hostname, Access team slug, application audience and first administrator email. Within 15 minutes visit `/ops/setup/?lang=en` on that hostname with the same identity. Each confirmation expires after two minutes. Reload if needed. Keep the terminal open. There is no local password or default account.
+Enter the admin hostname, Access team slug, application audience and sole owner email in the terminal. Sign in as that same person at `/ops/setup/?lang=en` on the admin host. Keep the terminal open. The session lasts 15 minutes. Each step has a two-minute confirmation. If a form expires, reopen the guide and check your inputs. Review the plan again before confirming. Changing language or refreshing cannot extend the session or authorize installation. No default login is created.
 
 ## 2A. Existing CPA
 
 Both paths offer **Deck updates**, off by default. Select **Manual only** for future updates from the console, **Check daily and ask before installing** for notifications in the console, or **Check and install daily** for automatic switching. Choose a local time in five-minute steps. See [updater setup](UPDATES_EN.md).
 
 1. Choose **Connect an existing CPA** and give this local instance an ID such as `spruce`. CPA is required. Both **Key Billing** and **Usage Keeper** start selected. Uncheck either or both if absent. This path never installs add-ons into an existing service.
-2. Optionally allow adding Codex accounts. Off by default, this grants global and assigned administrators native sign-in for this pool. It does not grant key writes, resets or host access.
+2. Optionally allow adding Codex accounts. Off by default, this grants the owner and assigned pool admins native sign-in for this pool. It does not grant key writes, resets or host access.
 3. Confirm and return to the original terminal for the local CPA port and the verified management secret. Enter the secret twice at the hidden prompts. Never use a client key, hash or Access token. Deck reads the CPA v8 key list once and stops on authentication failure.
 4. Selecting Billing checks that its plugin is active. For Keeper, enter the local port (e.g. `8080`) in the terminal. If Keeper uses `APP_BASE_PATH=/usage`, enter `8080/usage`. Confirm the existing password in the terminal. Enter `SKIP` at the add-on or port prompt to skip a connection. Deck never changes the password or probes other login paths.
 5. After staging, enter absolute paths to the requested SQLite files. Deck verifies read access and schema as its service user. Correct the path or permissions without exposing whole data directories. Enter `SKIP` for the ledger to keep Billing limits only. Skipping Keeper's database omits Keeper.
@@ -72,14 +72,14 @@ Both paths offer **Deck updates**, off by default. Select **Manual only** for fu
 - Select **Start on a new host**. Enter a pool ID and separate API hostname. Review the timezone, versions and ports. The installer sets up the complete stack and generates independent random CPA and Keeper management secrets for each pool. Use the native links in Deck with Access and pool permissions.
 - **Access**. To add your first Codex account and issue keys in Deck, enable member and key writes plus native management writes. Writes also allow budgets and Billing sync. Administrator assignments and host status are separate global-only options.
 - **Quotas**. Automatic refresh gets quota data from Keeper. **Auto-pause & resume** relies on automatic refresh. Deck pauses Codex accounts with exhausted quota and resumes them once recovery is confirmed. Banked Reset lets pool administrators confirm spending a reset credit for one account. Setup consumes no resets and sends no paid model requests.
-- **Maintenance**. Global administrators can choose backups, automatic upgrades and local times per component. Upgrades alone create no new recovery point without a candidate. Daily Billing reference prices are optional and independent. See [Schedules and maintenance windows](SCHEDULES_EN.md).
+- **Maintenance**. The owner can choose backups, automatic upgrades and local times per component. Upgrades alone create no new recovery point without a candidate. Daily Billing reference prices are optional and independent. See [Schedules and maintenance windows](SCHEDULES_EN.md).
 - Review your selections on the confirmation screen or go back to edit them. Every optional control starts off. Only confirmed policies are enrolled before timers are started.
 - The installer checks the bridge and destination, stages managed Deck, initializes the owner and proxy proofs, verifies pinned upstream programs and image, creates services, checks CPA, Keeper and the ledger, then installs the portal. A dedicated loopback Nginx instance leaves existing gateways alone. Public API access remains private until configured.
 - On completion switch the Tunnel to `http://127.0.0.1:18743`. Keep the backend port 18741 private and preserve Access protection and Host. For public API, usage pages, pricing, additional pools and custom gateways consult [managed deployment](MANAGED_EN.md). Do not duplicate the private listener on another Nginx instance.
 
 ## 3. Verify and use Deck
 
-1. Open `/ops/` to verify your login, pool and grants. Confirm an anonymous visitor is intercepted by Access.
+1. Open `/ops/?lang=en#guide` to verify the owner identity, pool and permissions. Check that Access challenges an anonymous visitor. Follow the [step-by-step guide](ACCESS_EN.md#4-assign-and-check-a-pool) to delegate a pool, issue a key and verify the public view.
 2. A new pool needs an upstream account. Choose **Pool overview → Add first Codex account**, check the pool, sign in with OpenAI and consent. Paste the entire local callback URL from your address bar into the original dialog, even if the local page cannot connect. Never share the URL. Wait for CPA to confirm readiness. You can also add upstream accounts in the native CPA panel. Existing accounts need no new sign-in.
 3. Issue a key in **Members & keys**. Set a budget and concurrency limit as needed. Configure the API hostname, TLS and routing before securely handing the pool Base URL and key to a user. After the first requests, review **Usage** for pools with a ledger.
 4. Check selected policies and times using [Daily maintenance](DAILY_EN.md). See [Managed mode](MANAGED_EN.md) before adding pools or changing public codes.

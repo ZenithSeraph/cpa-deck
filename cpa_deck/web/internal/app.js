@@ -109,6 +109,7 @@ const aliasLabel = () => deckOptions.standalone || (deckOptions.managed && !deck
 const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
   deckOptions = data.capabilities || {};
+  document.getElementById('workspaceScope').textContent = scopedAdmin ? deckT("池管理员") : deckT("总管理员");
   canMaintain = !scopedAdmin && data.role === 'full-admin' && data.accessMode === 'https'
     && (!!deckOptions.version || deckOptions.deckUpdates === true || (deckOptions.managed === true && deckOptions.features?.maintenance === true));
   document.getElementById('maintenance-link').hidden = !canMaintain;
@@ -243,7 +244,7 @@ const pendingDiagnostics = new Set();
 const diagnosticRequestIds = new Map();
 let managementAccessEpoch = 0;
 let managementAccessBlocked = false;
-let managementAccessPromise = null;
+let accessCheck = null;
 const managementRequests = new Set();
 const renewalAttemptKey = 'cpa-ops-access-redirect';
 let sessionActor = null;
@@ -418,6 +419,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   document.getElementById('opsLoginHelp').hidden = !httpsAccess || !!deckOptions.standalone;
   if (alreadyVerified) {
     lastPayload = operationsPayload = null;
+    setMarkup(document.getElementById('guideView'), '');
     clearKeyDirectory();
     keyLimitsRequests.clear();
     keyLimitsByPool.clear();
@@ -449,7 +451,6 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   document.querySelector('.brand span').textContent = scopedPoolName;
   document.querySelector('.overview-heading .eyebrow').textContent = deckT("{0} 管理", scopedPoolName);
   document.getElementById('overviewTitle').textContent = scopedPoolName;
-  document.getElementById('workspaceScope').textContent = scopedPoolName;
 }
 
 function clearManagementView(message) {
@@ -493,7 +494,7 @@ function clearManagementView(message) {
     document.querySelector('.shell').inert = false;
     for (const id of ['overviewGrid', 'stackList', 'alertList',
       'operationJobs', 'operationHistoryJobs', 'operationEvents', 'pendingKeyList',
-      'peerMembers', 'workspacePoolSummary', 'modalBody']) {
+      'peerMembers', 'workspacePoolSummary', 'guideView', 'modalBody']) {
       const node = document.getElementById(id);
       lastMarkup.delete(node);
       node?.replaceChildren();
@@ -552,6 +553,7 @@ function clearManagementView(message) {
 
 function finishSessionRenewal() {
   renewalPending = false;
+  renewalNotice?.close();
   renewalNotice?.remove();
   renewalNotice = null;
   try { sessionStorage.removeItem(renewalAttemptKey); } catch { /* Storage is optional. */ }
@@ -559,7 +561,8 @@ function finishSessionRenewal() {
 
 function renewAccessSession() {
   renewalPending = true;
-  const editor = document.querySelector('dialog[open], #modalBackdrop.open [role="dialog"]');
+  document.body.classList.add('access-pending');
+  const editor = document.querySelector('dialog[open]:not(#opsSessionRenewal), #modalBackdrop.open [role="dialog"]');
   if (!editor && !modalMutationPending) {
     try {
       // Stop automatic navigation if the renewed document still gets redirected.
@@ -571,30 +574,34 @@ function renewAccessSession() {
     } catch { /* A manual link is safe even when storage is unavailable. */ }
   }
   if (!renewalNotice) {
-    renewalNotice = document.createElement('div');
+    renewalNotice = document.createElement('dialog');
     renewalNotice.id = 'opsSessionRenewal';
-    renewalNotice.className = 'recent-health bad';
-    renewalNotice.setAttribute('role', 'status');
+    renewalNotice.setAttribute('aria-labelledby', 'renewalMessage');
+    renewalNotice.addEventListener('cancel', event => event.preventDefault());
     const message = document.createElement('p');
     const login = document.createElement('a');
     login.className = 'btn btn-ghost';
     login.target = '_blank';
     login.rel = 'noopener noreferrer';
     login.textContent = deckT("在新标签页续签");
+    message.id = 'renewalMessage';
     renewalNotice.append(message, login);
   }
   renewalNotice.firstElementChild.textContent = editor
     ? deckT("登录需要续签。请在新标签页完成后返回，当前表单会保留。")
     : deckT("登录需要续签。请完成登录后返回此页。");
   renewalNotice.lastElementChild.href = window.location.href;
-  if (editor) editor.prepend(renewalNotice);
-  else document.querySelector('.topbar').after(renewalNotice);
+  if (!renewalNotice.open) {
+    document.body.append(renewalNotice);
+    renewalNotice.showModal();
+  }
 }
 
 function verifyManagementAccess() {
-  if (managementAccessPromise) return managementAccessPromise;
-  managementAccessPromise = (async () => {
-    const controller = new AbortController();
+  if (accessCheck) return accessCheck.promise;
+  const controller = new AbortController();
+  const check = accessCheck = {controller};
+  check.promise = (async () => {
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const request = window.opsInitialAccess;
@@ -602,12 +609,14 @@ function verifyManagementAccess() {
       const response = await (request || fetch('/ops-access', {
         cache: 'no-store', redirect: 'manual', signal: controller.signal,
       }));
+      if (accessCheck !== check) return false;
       if (!response) throw new Error('Access unavailable');
       if (response.type === 'opaqueredirect') {
         renewAccessSession();
         return false;
       }
       const data = deckLocale.payload(await response.json().catch(() => null));
+      if (accessCheck !== check) return false;
       const scope = response.ok ? freshAccessScope(data) : null;
       if (!scope) {
         const denied = [401, 403, 404].includes(response.status);
@@ -634,11 +643,15 @@ function verifyManagementAccess() {
       applyPortalAccess(scope, data.canManagePools);
       return true;
     } catch {
-      if (!renewalPending) clearManagementView(deckT("暂时无法确认最新管理权限，请稍后重试。"));
+      if (accessCheck === check && !renewalPending) clearManagementView(deckT("暂时无法确认最新管理权限，请稍后重试。"));
       return false;
     } finally { clearTimeout(timer); }
-  })().finally(() => { managementAccessPromise = null; });
-  return managementAccessPromise;
+  })().finally(() => {
+    if (accessCheck !== check) return;
+    accessCheck = null;
+    document.body.classList.toggle('access-pending', document.hidden || renewalPending);
+  });
+  return check.promise;
 }
 
 function saveKeyOperations() {
@@ -680,6 +693,7 @@ function revealView(node) {
 
 // Native buttons remain the input mechanism for touch and keyboard navigation.
 document.addEventListener('keydown', event => {
+  if (renewalPending) return;
   if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
   const current = event.target.closest('[data-usage-period], [data-workspace-pool]');
   if (!current || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
@@ -2196,14 +2210,39 @@ async function runBudgetOperation(operation) {
   }
 }
 
-function httpsApiBaseUrl(pool, value) {
-  if (!poolDefinitions[pool] || typeof value !== 'string') return '';
+function poolApiEndpoint(pool, value) {
+  if (!poolDefinitions[pool] || typeof value !== 'string') return null;
   try {
     const url = new URL(value);
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return '';
-    if (deckOptions.standalone) return url.href === value && /^(?:\/[a-zA-Z0-9_~-]+)*\/v1$/.test(url.pathname) ? url.href : '';
-    return url.pathname === `/api/${poolDefinitions[pool].code || pool}/v1` ? url.href : '';
+    if (url.protocol !== 'https:' || url.href !== value || url.href !== url.origin + url.pathname) return null;
+    const valid = deckOptions.standalone
+      ? /^(?:\/[a-zA-Z0-9_~-]+)*\/v1$/.test(url.pathname)
+      : url.pathname === `/api/${poolDefinitions[pool].code || pool}/v1`;
+    return valid ? url : null;
+  } catch { return null; }
+}
+
+function httpsApiBaseUrl(pool, value) {
+  const url = poolApiEndpoint(pool, value);
+  if (!url) return '';
+  try {
+    const host = url.hostname;
+    if (!host.includes('.') || !/[a-z]/.test(host.split('.').pop()) ||
+        /\.(?:localhost|local|internal|lan|home|invalid)$/i.test(host) || host === location.hostname) return '';
+    const reserved = [document.querySelector('meta[name="deck-public"]')?.content,
+      ...Object.values(poolDefinitions[pool].links || {})];
+    return reserved.some(link => link && new URL(link, location.origin).hostname === host) ? '' : url.href;
   } catch { return ''; }
+}
+
+function issuedKeyAddress(stack, value) {
+  // An internal gateway can match the receipt without being safe to share.
+  const pool = stack?.publicSlug;
+  const matched = value === stack?.apiExternalUrl && poolApiEndpoint(pool, value);
+  if (httpsAccess && !deckOptions.standalone && !matched) {
+    throw new Error(deckT("服务器未返回已确认的 HTTPS Base URL，请沿用原编号核对结果。"));
+  }
+  return matched ? httpsApiBaseUrl(pool, value) : '';
 }
 
 function renderSetupResult(result) {
@@ -2328,16 +2367,7 @@ async function runKeyOperation(operation) {
     }
     if (creating) {
       if (!data.apiKey) throw new Error(deckT("服务器返回成功但未提供 Key，请沿用原编号核对结果。"));
-      if (deckOptions.standalone) {
-        if (data.baseUrl !== poolById(operation.payload.pool)?.apiExternalUrl) data.baseUrl = '';
-      } else if (httpsAccess) {
-        const pool = poolById(operation.payload.pool);
-        const baseUrl = httpsApiBaseUrl(pool?.publicSlug, data.baseUrl);
-        if (!baseUrl || baseUrl !== httpsApiBaseUrl(pool?.publicSlug, pool?.apiExternalUrl)) {
-          throw new Error(deckT("服务器未返回已确认的 HTTPS Base URL，请沿用原编号核对结果。"));
-        }
-        data.baseUrl = baseUrl;
-      }
+      data.baseUrl = issuedKeyAddress(poolById(operation.payload.pool), data.baseUrl);
       successfulKeyRequest = operation.requestId;
       renderSetupResult(data);
     } else {
@@ -2973,6 +3003,7 @@ async function readStatus(force = false) {
     }
     els.syncStatus.textContent = lastPayload ? deckT("同步失败 · 当前为 {0} 的数据", fmtShortTs(lastPayload.generatedAt)) : deckT("连接失败 · 请点击右上角刷新");
     els.syncStatus.className = 'sync-status bad';
+    if (workspaceView === 'guide') window.workspaceUpdate?.();
     if (!lastPayload) {
       els.overviewGrid.innerHTML = `<div class="empty">${escapeHtml(scopedAdmin ? deckT("暂时无法获取 {0} 状态，请稍后同步。", scopedPoolName) : deckT("暂时无法获取服务状态，不能据此判断服务器是否异常。"))}</div>`;
       els.stackList.innerHTML = `<div class="empty">${deckT("号池数据尚未读取，请点击右上角刷新。")}</div>`;
@@ -3204,6 +3235,7 @@ els.modalBackdrop.addEventListener('click', event => {
 });
 
 document.addEventListener('keydown', event => {
+  if (renewalPending) return;
   if (els.modalBackdrop.classList.contains('open')) {
     if (event.key === 'Escape') closeModal();
     if (event.key === 'Tab') {
@@ -3223,14 +3255,38 @@ document.addEventListener('keydown', event => {
   }
 });
 
-function refreshVisibleView() {
+let workspaceStarted = false;
+async function refreshVisibleView(event) {
+  const returning = event?.type === 'visibilitychange';
+  if (returning) {
+    // An earlier response cannot confirm the operator returning to this tab.
+    document.body.classList.add('access-pending');
+    accessCheck?.controller.abort();
+    accessCheck = null;
+  }
   if (document.hidden) {
     clearTimeout(operationsTimer);
     stopViewAnimation();
+    return;
   }
-  else if (window.isAdminView()) void verifyManagementAccess();
-  else void load();
+  if (!workspaceStarted || window.isAdminView() || returning) {
+    if (!await verifyManagementAccess() || document.hidden) return;
+    if (!workspaceStarted) {
+      workspaceStarted = true;
+      restorePendingManagementOperations();
+      setInterval(refreshVisibleView, 15000);
+    }
+    if (window.isAdminView()) return;
+  }
+  void load();
 }
+// A history restore must start a fresh session before showing a prior operator's data.
+window.addEventListener('pagehide', event => {
+  if (event.persisted) document.body.hidden = true;
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted) location.reload();
+});
 document.addEventListener('click', event => {
   if (managementAccessBlocked && !event.target.closest('#opsAccessState, #opsSessionRenewal')) {
     event.preventDefault();
@@ -3238,11 +3294,7 @@ document.addEventListener('click', event => {
   }
 }, true);
 
-document.addEventListener('DOMContentLoaded', async () => {
-  const granted = await verifyManagementAccess();
-  document.addEventListener('visibilitychange', refreshVisibleView);
-  if (!granted) return;
-  restorePendingManagementOperations();
-  if (!window.isAdminView()) void load();
-  setInterval(refreshVisibleView, 15000);
+document.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('visibilitychange', refreshVisibleView, true);
+  void refreshVisibleView();
 });

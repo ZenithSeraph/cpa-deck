@@ -26,6 +26,7 @@ STYLE = (
 main{max-width:670px}h1{margin-top:26px}form{margin:0}header{font-size:15px}
 .muted{font-size:15px;color:#9ea9ab}.route,.back{background:transparent;color:#e8eeeb}
 .route{display:block;padding:20px;text-align:left;border:1px solid #41494c;margin:16px 0}
+.route,.back{line-height:1.4}.route small{line-height:1.55}
 .route:hover,.back:hover{background:#1c2425}.route strong,.route small{display:block}
 .route strong{font-size:20px}.route small{font-weight:400;color:#bdc7c8;font-size:15px;margin-top:7px}
 .field{display:block;margin:22px 0}.field input{box-sizing:border-box;display:block;width:100%;
@@ -45,13 +46,33 @@ input[type=checkbox]{width:18px;height:18px;margin:4px 0 0}label span{color:inhe
 .addons .addon{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 12px;
 border-top:1px solid #303436;margin-top:12px;padding-top:12px}
 .addon label{margin:0;align-items:center;font-weight:640;cursor:pointer;min-height:36px}
-.addon input[type=checkbox]{margin:0}.addon a,.upstream a{font-size:14px;text-underline-offset:3px}
-.addon small{grid-column:1/-1;margin:0 0 0 28px}.upstream{display:flex;gap:8px 16px;flex-wrap:wrap}
+.addon input[type=checkbox]{margin:0}.addon a,.upstream a{display:inline-flex;align-items:center;min-height:36px;font-size:14px;text-underline-offset:3px}
+.addon small{grid-column:1/-1;margin:0 0 0 28px}.upstream{display:flex;gap:0 16px;flex-wrap:wrap}
 .addons:has(:checked)>.needs-reads{display:block}.needs-reads{display:none;padding-top:12px}
 .clock-row{display:grid;grid-template-columns:minmax(108px,1fr) auto auto minmax(118px,auto);align-items:center;gap:8px 16px;padding:14px 0}
 .clock-row label,.clock-row .field{margin:0;padding:0;font-size:15px;gap:7px}
 .clock-row .field{color:#c1c5c5;font-size:14px}
 .clock-row input[type=time]{min-width:0;max-width:100%;color-scheme:dark;font-size:16px;padding:6px}
+.field select,.field input{color-scheme:dark;min-width:0}
+.field small{margin-top:6px}.deck-plan .field{margin:12px 0}
+.prep{border-block:1px solid #323c3c;margin-top:24px}
+.prep summary{min-height:44px;padding:10px 0;font-weight:600}
+.prep p,.prep a{font-size:15px;overflow-wrap:anywhere}
+.prep a,.open-guide{display:inline-block;min-height:44px;padding-block:10px;text-underline-offset:4px}
+.destination{margin:20px 0;padding:16px;background:#161e20;border:1px solid #34403f;border-radius:12px}
+.destination strong{display:block;color:#fff;user-select:all;font-size:17px}
+.destination p{margin:0 0 6px}.destination a{overflow-wrap:anywhere}
+.next{padding-left:1.35em;margin:12px 0}
+.next li{display:list-item;padding:10px 0;min-height:0;line-height:1.55}
+.next li::marker{color:#97d9c8;font-weight:650}
+[role=alert]:not(:empty){display:block;margin:16px 0;color:#ffcf91}
+@media(max-width:480px){
+  main{margin:22px auto;padding:0 16px}h1{margin-top:18px}
+  .route,.addons{padding:15px}.route strong{font-size:18px}
+  .route small,.field small,.prep p{font-size:14px}
+  .field{margin:16px 0}fieldset{margin:22px 0}
+}
+
 .field select{display:block;width:100%;margin-top:6px;padding:10px 12px;color:#fff;background:#151a1d;border:1px solid #495354;border-radius:8px;font:inherit}
 li span{overflow-wrap:anywhere;text-align:right}.back{font-size:15px}input[type=checkbox]{flex-shrink:0}
 @media(max-width:660px){
@@ -87,6 +108,13 @@ UPSTREAM = {
 
 def project(name, label=None):
     return f'<a href="https://github.com/{UPSTREAM[name]}" target="_blank" rel="noopener noreferrer" aria-label="{name} · GitHub">{label or name} ↗</a>'
+
+
+def instructions(english):
+    page = "ACCESS_EN" if english else "ACCESS"
+    title = "Illustrated walkthrough" if english else "打开图文教程"
+    href = f"https://github.com/ZenithSeraph/cpa-deck/blob/v{__version__}/docs/{page}.md"
+    return f'<a href="{href}" target="_blank" rel="noopener noreferrer">{title} ↗</a>'
 
 
 @cache
@@ -139,9 +167,7 @@ class Guide(setup.Setup):
         self.deck_mode = "off"
         self.deck_time = update_setup.DEFAULT_TIME
         self.connections = frozenset()
-
-    def checked(self, name):
-        return "checked" if name in self.inputs else ""
+        self.draft = None
 
     def render(self, english, actor):
         def t(zh, en):
@@ -150,8 +176,8 @@ class Guide(setup.Setup):
         modes = {
             "off": t("关闭", "Off"),
             "manual": t("仅手动", "Manual only"),
-            "check": t("每天检查，有新版再决定", "Check daily and ask before installing"),
-            "upgrade": t("每天检查并自动安装", "Check and install daily"),
+            "check": t("每天只检查", "Daily check only"),
+            "upgrade": t("每天检查并安装", "Daily auto-update"),
         }
         connections = " · ".join(
             label
@@ -183,7 +209,7 @@ class Guide(setup.Setup):
             ),
             "administrators": (
                 t("管理员分配", "Admin access"),
-                t("允许总管理员分配管理权限。", "Allow global admins to assign roles."),
+                t("仅总管理员可指派池管理员。", "Let the owner assign pool admins."),
             ),
             "quota_refresh": (
                 t("自动刷新额度", "Automatic quota refresh"),
@@ -210,7 +236,7 @@ class Guide(setup.Setup):
                 t("主机状态", "Host status"),
                 t(
                     "仅总管理员可查看资源指标和告警。",
-                    "Only global admins can see host metrics and alerts.",
+                    "Only the owner can see host metrics and alerts.",
                 ),
             ),
         }
@@ -225,20 +251,31 @@ class Guide(setup.Setup):
         step = {"choose": 1, "existing": 2, "new": 2, "confirm": 3}.get(state, 4)
         if state == "choose":
             title = t("你已经在使用 CPA 吗？", "Do you already use CPA?")
-            body = f"""<p>{t("选择这台主机的情况。已有 Deck 请使用升级流程。", "Choose what is on this host. If Deck is installed, use the upgrade guide.")}</p>
+            body = f"""<p>{t("终端指定的邮箱是唯一总管理员。已有 Deck 请走升级流程。", "The email entered in the terminal is the only global admin. Already have Deck? Use the upgrade guide.")}</p>
             {form}<button class="route" name="go" value="existing"><strong>{t("已有 CPA，只接入 Deck", "Connect an existing CPA")}</strong>
             <small>{t("保留配置、账号和服务。本机 CPA v8 默认只读，插件可选。", "Keep your services, accounts and settings. Local CPA v8 is read-only by default. Plugins optional.")}</small></button>
             <button class="route" name="go" value="new"><strong>{t("新主机，从零安装", "Start on a new host")}</strong>
-            <small>{t("安装 Deck、CPA、Billing、Keeper 和官方管理页面。", "Install Deck, CPA, Billing, Keeper and the native management UI.")}</small></button></form>"""
+            <small>{t("安装 Deck、CPA、Billing、Keeper 和官方管理页面。", "Install Deck, CPA, Billing, Keeper and the native management UI.")}</small></button></form>
+            <details class="prep"><summary>{t("域名与 Cloudflare Access 怎么接？", "Domains and Cloudflare Access")}</summary>
+            <p>{t("管理域只给管理员。Access 应用覆盖整站，先只允许总管理员的登录邮箱。团队短名与应用 AUD 在终端填写。", "Protect the entire admin hostname with Access. Allow only your own sign-in email first. Enter the team name and application AUD in the terminal.")}</p>
+            <p>{t("向导临时使用本机 18742 端口。安装后按完成页切换 Tunnel。模型 API 用独立域名，公开用量页可选且默认关闭。", "This wizard uses local port 18742. Change the Tunnel destination after installation. Use a separate API hostname. The optional public usage page starts off.")}</p>
+            {instructions(english)}</details>"""
         elif state in ("new", "existing"):
             fresh = state == "new"
+            draft = self.draft or {}
+            inputs = self.inputs if self.draft is None else draft
+            zone_name = draft.get("timezone", self.timezone)
+
+            def checked(name):
+                return "checked" if name in inputs else ""
+
             title = (
                 t("创建第一个池", "Create the first pool")
                 if fresh
                 else t("连接本机 CPA", "Connect local CPA")
             )
             zones = "".join(
-                f"<option {'selected' if zone == self.timezone else ''}>"
+                f"<option {'selected' if zone == zone_name else ''}>"
                 f"{'UTC' if zone == 'Etc/UTC' else escape(zone)}</option>"
                 for zone in timezones()
             )
@@ -249,27 +286,27 @@ class Guide(setup.Setup):
                     "Requires Linux x86-64, systemd, Docker Compose, socat and Nginx. Local endpoints only. No DNS or certificate changes.",
                 )
                 choices = "".join(
-                    f'<label><input type="checkbox" name="{name}" value="yes" {self.checked(name)}><span>{title}<small>{description}</small></span></label>'
+                    f'<label><input type="checkbox" name="{name}" value="yes" {checked(name)}><span>{title}<small>{description}</small></span></label>'
                     for name, (title, description) in permissions.items()
                 )
                 clocks = ""
                 for key, name in COMPONENTS.items():
                     clocks += f"""<div class="clock-row"><strong>{name}</strong>
-                    <label><input type="checkbox" name="{key}_backups" value="yes" {self.checked(key + "_backups")}>{t("每日备份", "Daily backup")}</label>
-                    <label><input type="checkbox" name="{key}_updates" value="yes" {self.checked(key + "_updates")}>{t("自动升级", "Auto-update")}</label>
-                    <label class="field">{t("时间", "Time")}<input type="time" step="300" name="{key}" value="{self.times[key][:5]}" required></label></div>"""
+                    <label><input type="checkbox" name="{key}_backups" value="yes" {checked(key + "_backups")}>{t("每日备份", "Daily backup")}</label>
+                    <label><input type="checkbox" name="{key}_updates" value="yes" {checked(key + "_updates")}>{t("自动升级", "Auto-update")}</label>
+                    <label class="field">{t("时间", "Time")}<input type="time" step="300" name="{key}" value="{draft.get(key, self.times[key][:5])}" required></label></div>"""
                 sources = "".join(project(name) for name in UPSTREAM)
-                extra = f"""<div class="upstream">{sources}</div><small>{t("登录使用 Cloudflare Access。每个池自动生成独立的 CPA 和 Keeper 强凭据，无需另设密码。", "Sign in with Cloudflare Access. Each pool gets separate, randomly generated CPA and Keeper credentials. No extra password to set.")}</small><label class="field">{t("预留的 API 域名", "Planned API hostname")}<input name="api" required maxlength="253" placeholder="api.example.com" autocapitalize="none" spellcheck="false" value="{escape(self.inputs.get("api", ""))}"></label>
+                extra = f"""<div class="upstream">{sources}</div><small>{t("登录使用 Cloudflare Access。每个池自动生成独立的 CPA 和 Keeper 强凭据，无需另设密码。", "Sign in with Cloudflare Access. Each pool gets separate, randomly generated CPA and Keeper credentials. No extra password to set.")}</small><label class="field">{t("模型 API 域名", "Model API hostname")}<input name="api" required maxlength="253" placeholder="api.example.com" autocapitalize="none" spellcheck="false" value="{escape(inputs.get("api", ""))}"><small>{t("只填域名，须与管理域分开。模型请求经网关进入对应号池。", "Enter a hostname only. Use a different domain from the admin portal. Your gateway routes model traffic to the pool.")}</small></label>
                 {zone_field}
                 <fieldset><legend>{t("可选权限", "Optional permissions")}</legend>
                 <small>{t("默认仅查看。要在 Deck 添加 Codex 账号并发放 Key，请同时选择下方前两项。", "View only by default. To add Codex accounts and issue keys in Deck, select both of the first two permissions.")}</small>
                 <div class="permissions">{choices}</div></fieldset>
                 <fieldset><legend>{t("组件维护", "Component maintenance")}</legend>
-                <label class="maintenance-opt"><input type="checkbox" name="maintenance" value="yes" {self.checked("maintenance")}><span>{t("允许总管理员维护组件", "Allow global admins to maintain components")}<small>{t("允许手动维护和调整排程。各项自动任务需分别勾选。", "Allow manual maintenance and schedule editing. Choose automated tasks separately.")}</small></span></label>
+                <label class="maintenance-opt"><input type="checkbox" name="maintenance" value="yes" {checked("maintenance")}><span>{t("允许总管理员维护组件", "Allow the owner to maintain components")}<small>{t("允许手动维护和调整排程。各项自动任务需分别勾选。", "Allow manual maintenance and schedule editing. Choose automated tasks separately.")}</small></span></label>
                 <div class="schedules"><small>{t("按当地时间选择 5 分钟整点。升级会从项目官方渠道检查稳定版，验证恢复点后逐项切换。服务可能短暂中断。", "Use five-minute intervals in local time. Updates check official stable releases and verify recovery points before switching. Service may briefly pause.")}</small>
                 {clocks}
-                <div class="clock-row"><label><input type="checkbox" name="prices" value="yes" {self.checked("prices")}><span>{t("每日刷新 Billing 参考价", "Refresh Billing reference prices daily")}<small>{t("不改自定义价格或历史账本。", "Leaves custom prices and past charges unchanged.")}</small></span></label>
-                <label class="field">{t("时间", "Time")}<input type="time" step="300" name="price_time" value="{escape(self.inputs.get("price_time", "04:50"))}"></label></div>
+                <div class="clock-row"><label><input type="checkbox" name="prices" value="yes" {checked("prices")}><span>{t("每日刷新 Billing 参考价", "Refresh Billing reference prices daily")}<small>{t("不改自定义价格或历史账本。", "Leaves custom prices and past charges unchanged.")}</small></span></label>
+                <label class="field">{t("时间", "Time")}<input type="time" step="300" name="price_time" value="{escape(inputs.get("price_time", "04:50"))}"></label></div>
                 <small>{t("每项操作覆盖全部启用池。新增号池后需要重新确认自动任务。", "Each action covers all active pools. Reconfirm schedules after adding a pool.")}</small></div></fieldset>"""
             else:
                 note = t(
@@ -277,7 +314,7 @@ class Guide(setup.Setup):
                     "Keep your existing CPA. After review, enter its local port and management key in the terminal for read-only access by default.",
                 )
                 addons = "".join(
-                    f'<div class="addon"><label><input type="checkbox" name="{key}" value="yes" {self.checked(key)}>{name}</label>{project(name, "GitHub")}<small>{description}</small></div>'
+                    f'<div class="addon"><label><input type="checkbox" name="{key}" value="yes" {checked(key)}>{name}</label>{project(name, "GitHub")}<small>{description}</small></div>'
                     for key, name, description in (
                         (
                             "billing",
@@ -303,16 +340,16 @@ class Guide(setup.Setup):
                 <p>{t("取消未安装的项目。两个都不选也能查看 CPA 的 Key，不会安装或更改插件。", "Uncheck anything you don't have. CPA keys work without add-ons. Nothing here installs or changes them.")}</p>
                 {addons}
                 <small class="needs-reads">{t("所选组件需数据库只读权限。路径、端口和密码只在终端输入，允许跳过。", "Selected add-ons need database read access. Enter paths, ports and passwords in the terminal, or skip them.")}</small>
-                </aside><label><input type="checkbox" name="codex_login" value="yes" {self.checked("codex_login")}><span>{t("允许添加 Codex 账号", "Allow adding Codex accounts")}<small>{t("本池管理员可通过 CPA 登录并保存账号。不开放其他写入。", "Administrators of this pool may link Codex accounts through CPA. Other writes stay off.")}</small></span></label>"""
+                </aside><label><input type="checkbox" name="codex_login" value="yes" {checked("codex_login")}><span>{t("允许添加 Codex 账号", "Allow adding Codex accounts")}<small>{t("本池管理员可通过 CPA 登录并保存账号。不开放其他写入。", "Administrators of this pool may link Codex accounts through CPA. Other writes stay off.")}</small></span></label>"""
             options = "".join(
-                f'<option value="{key}" {"selected" if key == self.deck_mode else ""}>{label}</option>'
+                f'<option value="{key}" {"selected" if key == draft.get("deck_mode", self.deck_mode) else ""}>{label}</option>'
                 for key, label in modes.items()
             )
             extra += f"""<fieldset class="deck-plan"><legend>{t("Deck 自身更新", "Deck updates")}</legend>
             <label class="field">{t("更新方式", "Update mode")}<select name="deck_mode">{options}</select></label>
-            <small>{t("仅总管理员。启用后，独立的系统服务可从官方 GitHub 获取稳定版。安装会短暂重启 Deck。", "Global admins only. A separate system service can fetch stable releases from the official GitHub project. Installing briefly restarts Deck.")}</small>
+            <small>{t("仅总管理员可用。只检查时由你决定何时安装。自动更新从 GitHub 获取稳定版，安装会短暂重启 Deck。", "Owner only. Daily checks leave installation to you. Auto-update installs stable releases from GitHub and briefly restarts Deck.")}</small>
             <div class="optional-clock">{"" if fresh else zone_field}
-            <label class="field">{t("每日时间 · 5 分钟一档", "Daily time · 5-minute steps")}<input type="time" step="300" name="deck_time" value="{escape(self.deck_time)}" required></label></div></fieldset>"""
+            <label class="field">{t("每日时间 · 5 分钟一档", "Daily time · 5-minute steps")}<input type="time" step="300" name="deck_time" value="{escape(draft.get("deck_time", self.deck_time))}" required></label></div></fieldset>"""
             error = ""
             if self.invalid == "slug":
                 error = t(
@@ -336,12 +373,18 @@ class Guide(setup.Setup):
                     "请按 5 分钟一档，分别选择不同的有效时间。",
                     "Choose distinct times in five-minute steps.",
                 )
+            if self.draft is not None:
+                error = t(
+                    "上次填写超过两分钟。已恢复可识别的选项，请重新核对后继续。",
+                    "The previous form expired. Review the restored fields before continuing.",
+                )
             # A CSS-hidden time input still participates in browser validation.
             # Review validates only active settings on the server. The separate
             # installation form still requires explicit browser confirmation.
             body = f"""<p>{note}</p><strong role="alert">{error}</strong>{form}
-            <label class="field">{t("池代号 · 2–20 位小写字母和数字，以字母开头", "Pool ID · 2–20 lowercase letters and digits, starting with a letter")}<input name="slug" required pattern="[a-z][a-z0-9]{{1,19}}" maxlength="20" autocomplete="off" placeholder="spruce" autocapitalize="none" value="{escape(self.inputs.get("slug", ""))}"></label>
-            {extra}<button name="go" value="review" formnovalidate>{t("查看安装内容", "Review installation")}</button></form>{back}"""
+            <label class="field">{t("池代号 · 2–20 位小写字母和数字，以字母开头", "Pool ID · 2–20 lowercase letters and digits, starting with a letter")}<input name="slug" required pattern="[a-z][a-z0-9]{{1,19}}" maxlength="20" autocomplete="off" placeholder="spruce" autocapitalize="none" value="{escape(inputs.get("slug", ""))}"></label>
+            {extra}<small>{t("表单两分钟内有效。下一步只核对，不会安装。", "The form is valid for two minutes. You can review everything before installation.")}</small>
+            <button name="go" value="review" formnovalidate>{t("查看安装内容", "Review installation")}</button></form>{back}"""
         elif state == "confirm":
             mode, slug, api, writes = self.plan
             fresh = mode == "new"
@@ -382,7 +425,7 @@ class Guide(setup.Setup):
                     rows.append(
                         (
                             t("组件维护", "Component maintenance"),
-                            t("仅总管理员", "Global admins only"),
+                            t("仅总管理员", "Owner only"),
                         )
                     )
                     for key, component_label in COMPONENTS.items():
@@ -436,7 +479,7 @@ class Guide(setup.Setup):
                     "Install only Deck and enable it at boot. Leave CPA unchanged.",
                 )
             )
-            body = f"""<ul>{details}</ul>{form}<label><input type="checkbox" name="confirm" value="yes" required>{confirm}</label>
+            body = f"""<ul>{details}</ul><small>{t("请在两分钟内确认。超时后需重新打开本页并核对。", "Confirm within two minutes. If the page expires, reopen it and review your choices.")}</small>{form}<label><input type="checkbox" name="confirm" value="yes" required>{confirm}</label>
             <button name="go" value="install">{t("确认并安装", "Confirm installation")}</button></form>{back}"""
         else:
             title = t(*STATES[state])
@@ -455,8 +498,8 @@ class Guide(setup.Setup):
                     )
                     if fresh
                     else t(
-                        "已只读接入现有 CPA。按需在池配置中连接 Billing 及其账本查看用量与费用，连接 Keeper 查看账号额度。",
-                        "Your existing CPA is connected in read-only mode. To see usage and costs, connect Billing and its ledger in the pool settings. For account quotas, connect Keeper.",
+                        "客户端仍用原地址。连接 Billing 账本可查看用量，连接 Keeper 可查看账号额度。发放 Key 需另开写入权限。",
+                        "Clients keep their existing URL. Connect a Billing ledger for usage and Keeper for account quotas. Issuing keys requires separate write access.",
                     )
                 )
                 if not fresh and connections:
@@ -469,8 +512,12 @@ class Guide(setup.Setup):
                         "进入「号池概览」点击「添加 Codex 账号」，按提示完成授权。其余功能仍为只读。",
                         "Choose Add Codex account in Pool overview to authorize an account. Everything else remains read-only.",
                     )
-                body = f"""<p>{t("将管理域的 Tunnel 源站切换到", "Point the admin Tunnel at")} <strong>{dest}</strong></p>
-                <p>{t("保留 Access 保护，打开", "Keep Access enabled and open")} <strong>/ops/</strong></p><p>{next_step}</p>"""
+                path = "/ops/?lang=" + ("en" if english else "zh") + "#guide"
+                body = f"""<div class="destination">
+                <p>{t("将管理域的 Tunnel 源站切换到", "Point the admin Tunnel at")}</p><strong>{dest}</strong>
+                <small>{t("保留整个管理域的 Access 保护与原 Host。隐私窗口应先要求登录。", "Keep Access on the entire admin hostname and preserve the Host header. A private window should require sign-in.")}</small>
+                <a class="open-guide" href="{path}" target="_blank" rel="noopener noreferrer">{t("切换后打开使用指南", "Open the guide after switching")} ↗</a>
+                </div><p>{next_step}</p>"""
                 if fresh:
                     if "native_write" in self.options:
                         account = t(
@@ -497,9 +544,13 @@ class Guide(setup.Setup):
                         "有请求后，到「用量统计」查看记录。",
                         "After the first request, check Usage for activity.",
                     )
-                    body += f"<ol><li>{account}</li><li>{keys}</li><li>{usage}</li></ol>"
+                    body += (
+                        f'<ol class="next"><li>{account}</li><li>{keys}</li><li>{usage}</li></ol>'
+                    )
                 if not fresh and connections:
                     body += f"<p><strong>{connections}</strong></p>"
+                body += f'<details class="prep"><summary>{t("接下来怎么用？", "What comes next?")}</summary>'
+                body += f"<p>{t('在管理内页分配号池和核对权限。把已验证的 API 地址、可用模型名和单独发放的 Key 交给使用者。公开页只用于展示选定汇总。', 'Assign pools and review permissions in the private console. Give each user a verified API address, an available model ID and their own key. The optional public page shows selected totals.')}</p>{instructions(english)}</details>"
             elif state == "failed":
                 body = f"""<p>{t("停止阶段", "Stopped during")} · {t(*STATES[self.failed_at])}</p>
                 <p>{t("请检查终端提示、权限、端口、服务和已创建的文件。保留当前数据，不要反复认证或重新安装。", "Check the terminal, permissions, ports, services and files created so far. Preserve data and avoid repeated sign-in or installation attempts.")}</p>"""
@@ -537,9 +588,9 @@ class Guide(setup.Setup):
     def conflict(self, english):
         title = "This form is out of date" if english else "此表单已失效"
         hint = (
-            "Review the current step before continuing."
+            "Return to review the current step. This request did not start an installation."
             if english
-            else "请重新核对当前步骤后继续。"
+            else "请返回当前步骤重新核对。这次请求未启动安装。"
         )
         link = "Return to setup" if english else "返回引导"
         path = setup.ROUTE + ("?lang=en" if english else "")
@@ -547,6 +598,44 @@ class Guide(setup.Setup):
         <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         <title>{title}</title><style>{STYLE}</style></head>
         <body><main><h1>{title}</h1><p>{hint}</p><a href="{path}">{link}</a></main></body></html>""".encode()
+
+    def remember_form(self, fields):
+        """Retain display inputs only. A draft cannot create a plan or grant permissions."""
+        daily = {f"{key}_{suffix}" for key in COMPONENTS for suffix in ("backups", "updates")}
+        new = self.state == "new"
+        checks = (
+            first_install.OPTIONS | daily | {"writes", "prices"}
+            if new
+            else {"billing", "keeper", "codex_login"}
+        )
+        clocks = {"deck_time"}
+        if new:
+            clocks.update(COMPONENTS)
+            clocks.add("price_time")
+        allowed = clocks | checks | {"slug", "timezone", "deck_mode"}
+        if new:
+            allowed.add("api")
+        if not fields.keys() <= allowed or "slug" not in fields or new and "api" not in fields:
+            return
+        if any(fields[k] != "yes" for k in fields.keys() & checks):
+            return
+        draft = {key: "yes" for key in fields.keys() & checks}
+        if re.fullmatch("[a-z][a-z0-9]{1,19}", fields["slug"]):
+            draft["slug"] = fields["slug"]
+        host = fields.get("api", "").strip().lower()
+        if new and len(host) <= 253 and re.fullmatch(HOST, host):
+            draft["api"] = host
+        zone = schedules.canonical_zone(fields.get("timezone", self.timezone))
+        if zone in timezones():
+            draft["timezone"] = zone
+        if fields.get("deck_mode") in ("off", "manual", "check", "upgrade"):
+            draft["deck_mode"] = fields["deck_mode"]
+        for key in fields.keys() & clocks:
+            if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", fields[key]):
+                draft[key] = fields[key]
+        # A second tab must not overwrite these choices, even in the same second.
+        self.key = secrets.token_bytes(32)
+        self.draft = draft
 
     def start(self, actor, token, body):
         if self.worker or time.monotonic() >= self.deadline:
@@ -559,13 +648,18 @@ class Guide(setup.Setup):
             stamp = fields["ticket"].split(".")[0]
             if len(pairs) != len(fields) or not re.fullmatch("[0-9]{10}", stamp):
                 return False
+            age = time.time() - int(stamp)
             if (
-                not 0 <= time.time() - int(stamp) <= 120
+                not 0 <= age <= 900
                 or not hmac.compare_digest(fields.pop("ticket"), self.ticket(actor, int(stamp)))
                 or self.actor(token) != actor
             ):
                 return False
             go = fields.pop("go")
+            if age > 120:
+                if go == "review" and self.state in ("new", "existing"):
+                    self.remember_form(fields)
+                return False
         except (KeyError, TypeError, ValueError):
             return False
         self.invalid = False
@@ -707,6 +801,7 @@ class Guide(setup.Setup):
             self.worker.start()
         else:
             return False
+        self.draft = None
         self.key = secrets.token_bytes(32)
         return True
 
@@ -736,10 +831,21 @@ def main():
     settings.trusted(Path.cwd(), directory=True, private=True)
     settings.trusted(wheel)
     require(wheel.name == f"cpa_deck-{__version__}-py3-none-any.whl", "wrong release")
+    print(
+        "One owner per site · 每个站点仅一位总管理员\n"
+        "1. Protect the entire admin hostname with Cloudflare Access. Allow your login email only.\n"
+        "   用 Cloudflare Access 保护整个管理域，先只允许自己的登录邮箱。\n"
+        "2. Route the admin Tunnel to http://127.0.0.1:18742 for setup. Preserve the Host header.\n"
+        "   向导使用这个临时回环地址。保留管理域 Host，安装后再按提示切换。\n"
+        "3. Use the team prefix before .cloudflareaccess.com and the application's 64-digit hex AUD.\n"
+        "   只填团队短名和应用 AUD。不要粘贴令牌或密码。\n"
+        "Walkthrough · 图文教程   docs/ACCESS_EN.md  ·  docs/ACCESS.md",
+        flush=True,
+    )
     host = input("Access-protected admin hostname / 管理域名: ").strip().lower()
     team = input("Cloudflare Access team / 团队短名: ").strip().lower()
     aud = input("Application Audience / 应用 AUD: ").strip()
-    owner = email(input("First administrator email / 总管理员邮箱: "))
+    owner = email(input("Owner email / 总管理员邮箱: "))
     require(
         re.fullmatch(HOST, host)
         and len(host) <= 253
@@ -749,19 +855,21 @@ def main():
         "invalid Access settings",
     )
     roster = Path.cwd() / "owner.json"
+    owner_id = "member-" + secrets.token_hex(16)
     first_install.put(
         roster,
         json.dumps(
             dict(
+                ownerMemberId=owner_id,
                 accounts={
                     owner: dict(
-                        memberId="member-" + secrets.token_hex(16),
+                        memberId=owner_id,
                         globalAdmin=True,
                         enabled=True,
                         identity="owner",
                         poolRoles={},
                     )
-                }
+                },
             )
         ),
     )

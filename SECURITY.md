@@ -12,7 +12,7 @@
 
 - 管理请求必须通过 Cloudflare Access。后端从配置的团队域名经 HTTPS 获取签名公钥，不跟随重定向。验证 RS256 签名、密钥标识、颁发方、应用受众、签发时间、有效时间、过期时间、应用令牌类型、用户标识和邮箱。公钥缓存最多 5 分钟，短时间内限制重复刷新。没有有效公钥就拒绝访问。详见 [Cloudflare 的签名验证说明](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)。
 - 不信任邮箱头、转发用户头、本地密码或仅有的 Cookie。所有管理页面、资源和 API 均受控。服务不向公网直接监听。入口需固定 Host、禁用共享缓存，并禁止绕开 Access 的其他入口。
-- 管理授权绑定登录邮箱。独立模式只能在空状态库初始化一次总管理员。托管模式的所有者受保护，开启管理员维护后其他全局管理员也能授予全局权限，请谨慎分配。每个请求核对当前池权限，变更在进程内串行处理。撤销访问时先撤销 Deck 授权，再处理 Access、原生面板和已签发的客户端 Key。已开始的请求与已打开的页面可能仍持有旧信息。
+- 管理权限绑定已核实邮箱。只在空站初始化时指定一位总管理员。托管模式和独立模式都只允许总管理员分配具体号池，无法在网页新增或替换总管理员。池权限在请求时核对。撤权先撤销 Deck 授权，再处理 Access、原生面板和已签发的客户端 Key。已开始的请求与已打开的页面可能仍持有旧信息。参见[角色与入口验收](docs/ACCESS.md)和[旧站升级](docs/UPGRADE.md)。
 - 写入要求同源 HTTPS、JSON 和指定请求头。限制请求体大小、检查路径和参数。UI 显隐不承担权限验证。不要把审批、管理员权限或额外服务仅放在前端判断。
 - 公共域名只提供显式开启的页面与允许字段，禁止变更。公开总量、套餐、模型和匿名排行仍可能被关联推断。请按需要最小化展示，关闭后检查所有中间缓存。
 
@@ -49,7 +49,7 @@ Use the latest reviewed release on the 0.3.x line. If something looks wrong, res
 
 Deck verifies the Cloudflare Access assertion using the configured team's signing keys over HTTPS. It checks the signature and key ID, issuer, audience, time bounds, token type and user identity. Forwarded email headers, a cookie alone and local passwords cannot grant access. Protect every admin route and asset, fix the origin Host header and disable shared caching. Close any direct path around Access.
 
-Grant the smallest necessary pool scope. In standalone, initialize one owner on an empty database. In managed mode the owner is protected, but other global admins can grant global access when administrator management is enabled. Revoke Deck grants first, then review Access, native panels and client keys. Open pages or in-flight requests may retain previously authorized data. Keep public statistics minimal. Even anonymous totals can reveal activity.
+Both profiles have one designated owner. Bootstrap on empty state only. The owner may delegate individual pools. The web UI cannot grant ownership or replace the owner. Revoke Deck grants first, then review Access, native panels and client keys. Open pages or in-flight requests may retain previously authorized data. Keep public statistics minimal. Even anonymous totals can reveal activity. Review the [access checks](docs/ACCESS_EN.md) and [legacy upgrade requirements](docs/UPGRADE_EN.md).
 
 ### Data handling
 

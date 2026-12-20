@@ -2,7 +2,7 @@
 
 [中文](SCHEDULES.md) · [Updates & maintenance](UPDATES_EN.md) · [Backups and upgrades](DAILY_EN.md)
 
-A **global admin** can open **Updates & maintenance → Automatic tasks → Adjust times** to select the site timezone, times and optional window. Preview your changes and verify the next dates after saving. Editing a clock never grants automatic installation. The preset for a disabled Deck timer can overlap a running timer. Choose a distinct time before enabling it.
+The **owner** can open **Updates & maintenance → Automatic tasks → Adjust times** to select the site timezone, times and optional window. Preview your changes and verify the next dates after saving. Editing a clock never grants automatic installation. The preset for a disabled Deck timer can overlap a running timer. Choose a distinct time before enabling it.
 
 ## When a task can start
 
@@ -61,7 +61,7 @@ Coverage counts **currently advertised models**. A paused upstream can shrink th
 
 ## Local handover on an already bound host
 
-The `maintenance-schedule` command lets root on a managed Linux host act for the single active registered owner with an existing split timer binding. Other global admins use the web interface. The command creates no login session and cannot install a release immediately, change the timezone or grant component upgrades.
+The `maintenance-schedule` command lets root on a managed Linux host act for the single active registered owner with an existing split timer binding. The owner can also use the web interface. The command creates no login session and cannot install a release immediately, change the timezone or grant component upgrades.
 
 Starting in 0.6.5, each of Deck's two settings has its own preview and confirmation. Use the same `schema` and `ownerMemberId` but replace `timing` and `prices` with one `deck` field. First use `"deck":{"at":"02:20"}` to change the preset alone, choosing a suitable local five-minute slot. Then use a fresh ticket for `"deck":{"mode":"upgrade"}`. The other modes are `check` for checks only and `manual` to stop scheduling. A clock edit never grants installation. A disabled updater must first be enabled in the console. The updater rechecks authorization on scheduled runs. Old price receipts without a source count only when the same local job ID confirms the source, status and times.
 

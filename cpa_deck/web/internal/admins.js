@@ -54,6 +54,10 @@ function button(text, callback) {
 }
 
 function drawRoster() {
+  const editable = deckFeature('administrators') && !deckOptions.demo;
+  if (!editable && !deckOptions.demo) {
+    document.getElementById('admin-intro').textContent = deckT("管理员名单只读。请在托管配置中开启管理员分配。");
+  }
   const poolNames = new Map(state.pools.map(pool => [pool.id, pool.name]));
   list.replaceChildren(...state.accounts.map(account => {
     const row = label('', 'article', 'admin-row');
@@ -61,18 +65,17 @@ function drawRoster() {
     const name = deckOptions.standalone && account.owner && !deckOptions.demo
       ? deckT("总管理员") : account.fullname;
     person.append(label(name, 'strong'), label(account.email, 'small'));
-    const access = account.owner ? deckT("所有者 · 全局") : account.global
-      ? deckT("全局管理员") : [
+    const access = account.owner ? deckT("总管理员 · 所有者") : [
         ...account.pools.map(pool => poolNames.get(pool) || pool),
         ...(account.suspendedPools || []).map(slug => slug.toUpperCase() + deckT("（已停用）"))
       ].join(deckT("、"));
     const scope = label(account.enabled ? access : deckT("已撤销"), 'div', 'admin-access');
     const actions = label('', 'div', 'admin-actions');
-    if (deckFeature('administrators') && !deckOptions.demo && (!account.owner || state.canEditOwner)) {
-      actions.append(button(account.owner ? deckT("编辑资料") : account.enabled ? deckT("编辑管理员") : deckT("重新授权"),
+    if (editable && (!account.owner || state.canEditOwner)) {
+      actions.append(button(account.owner ? deckT("编辑资料") : account.enabled ? deckT("编辑池管理员") : deckT("重新授权"),
         () => openEditor(account)));
     }
-    if (!deckOptions.demo && account.enabled && !account.owner) actions.append(button(deckT("撤销权限"), () => revoke(account)));
+    if (editable && account.enabled && !account.owner) actions.append(button(deckT("撤销权限"), () => revoke(account)));
     row.append(person, scope, actions);
     return row;
   }));
@@ -86,7 +89,6 @@ async function load() {
     drawRoster();
     add.hidden = !deckFeature('administrators') || !!deckOptions.demo;
     add.disabled = add.hidden;
-    if (deckOptions.standalone) field.role.querySelector('option[value="global"]').disabled = true;
     message(pageMessage, state.accounts.length ? '' : deckT("暂无管理员记录。"));
     return true;
   } catch (error) {
@@ -95,23 +97,19 @@ async function load() {
   }
 }
 
-function syncFields() {
-  document.querySelector('#pool-options').hidden = field.role.value === 'global';
-}
-
 function openEditor(account = null) {
   if (saving || !state) return;
   current = account;
   editorVersion = state.version;
   form.reset();
-  document.querySelector('#editor-title').textContent = account ? deckT("编辑管理员") : deckT("新增管理员");
+  document.querySelector('#editor-title').textContent = account?.owner
+    ? deckT("编辑资料") : account ? deckT("编辑池管理员") : deckT("新增池管理员");
   if (deckOptions.standalone) field.fullname.maxLength = 48;
   field.alias.value = account?.alias || '';
   field.fullname.value = account?.fullname || '';
   field.email.readOnly = Boolean(account);
   field.email.value = account?.email || '';
-  field.role.value = account?.global ? 'global' : 'pool';
-  field.role.disabled = Boolean(account?.owner);
+  document.querySelector('#pool-options').hidden = Boolean(account?.owner);
   document.querySelector('#pool-list').replaceChildren(...state.pools.map(pool => {
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
@@ -126,7 +124,6 @@ function openEditor(account = null) {
     const paused = account.suspendedPools.map(slug => slug.toUpperCase()).join(deckT("、"));
     document.getElementById('pool-list').append(label(paused + ` ${deckT("已停用。恢复时将继续保留此人的权限。")}`, 'small'));
   }
-  syncFields();
   message(formMessage);
   editor.showModal();
   (account ? field.fullname : field.email).focus();
@@ -166,7 +163,6 @@ function revoke(account) {
 add.addEventListener('click', () => openEditor());
 closeEditor.addEventListener('click', () => editor.close());
 editor.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
-field.role.addEventListener('change', syncFields);
 form.addEventListener('submit', event => {
   event.preventDefault();
   if (saving || !editor.open || !state) return;
@@ -176,13 +172,12 @@ form.addEventListener('submit', event => {
     field.email.focus();
     return;
   }
-  const global = field.role.value === 'global';
+  const global = current?.owner === true;
   const pools = global ? [] : Array.from(form.querySelectorAll('input[name="pool"]:checked'), option => option.value);
   if (!global && !pools.length && !(current?.enabled && current.suspendedPools?.length)) {
     message(formMessage, deckT("请选择至少一个号池。"), true);
     return;
   }
-  if (global && !current?.global && !window.confirm(deckT("授予此邮箱全部号池和全局维护权限？"))) return;
   const data = { action: current ? 'Set' : 'Add', email, global, pools };
   for (const name of ['alias', 'fullname']) {
     const value = field[name].value.trim();

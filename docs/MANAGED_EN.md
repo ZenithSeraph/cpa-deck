@@ -4,7 +4,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 [Optional maintenance and account resets](MAINTENANCE_EN.md)
 
-[简体中文](MANAGED.md) · [Overview](../README.en.md) · [Standalone install](INSTALL_EN.md) · [Shared UI](COMPATIBILITY_EN.md)
+[简体中文](MANAGED.md) · [Overview](../README.md) · [Standalone install](INSTALL_EN.md) · [Shared UI](COMPATIBILITY_EN.md)
 
 **On a clean host, start with the [first-pool installer](SETUP_EN.md)** and leave the registry absent. Use this profile for an existing multi-pool CPA, Billing and Keeper host that needs system-level integration. **The managed service runs as root.** Prefer the standalone profile for basic key management and usage. Both profiles use the same wheel and UI. They have separate settings and state. Keep one writer per pool. Additional capabilities start disabled.
 
@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.6.5.tar.gz
-cd cpa-deck-0.6.5
+tar -xzf cpa-deck-0.6.6.tar.gz
+cd cpa-deck-0.6.6
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.6.5-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.6.5-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.6.5
+  --wheel ../cpa_deck-0.6.6-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.6.6-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.6.6
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.6.5`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.6.6`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -120,7 +120,7 @@ curl -fsS http://127.0.0.1:18741/healthz
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 ```
 
-Wait for the loopback service to become ready. Expect `ok=true` from health and HTTP 403 from the anonymous admin check. From outside, a signed-out browser must hit Access. Test a global administrator and a single-pool administrator. Check both languages, roles, directory, panel links, denied cross-pool access and the next request after revocation. Inspect the public fields as an anonymous visitor. Test writes only in an isolated pool first.
+Wait for the loopback service to become ready. Expect `ok=true` from health and HTTP 403 from the anonymous admin check. From outside, a signed-out browser must hit Access. Test the owner and a single-pool administrator. Check both languages, roles, directory, panel links, denied cross-pool access and the next request after revocation. Inspect the public fields as an anonymous visitor. Test writes only in an isolated pool first.
 
 ## 5. Enable only the features you need
 
@@ -128,7 +128,7 @@ Recheck and restart Deck after changes under `[features]`. Review the gateway an
 
 | Feature | Effect |
 | --- | --- |
-| `members`, `administrators` | Edit member profiles or administer grants. Only global admins can manage other admins. Keep exactly one active owner. Other admins cannot replace or disable the owner. |
+| `members`, `administrators` | Edit member profiles or assign pool admins. Only the single owner may delegate specific pools. The web UI cannot add, replace or disable the owner. [Check legacy grants before upgrading](UPGRADE_EN.md). |
 | `monitor`, `billing_sync` | Periodic collection and Billing membership synchronization. Sync writes to Billing and needs monitoring. Verify historical memberships and plans first. |
 | `keys`, `billing` | Issue and revoke native keys, manage budgets and concurrency. Keys require synchronization. Preserve existing plan IDs, windows and anchors. Manage complex shared plans in their original system. |
 | `native`, `native_write` | Protected same-origin CPAMC, Billing and Keeper routes. Writes also require `native`, `keys` and `billing`. Only supported routes are proxied. Check the exact panel versions. |
@@ -136,7 +136,7 @@ Recheck and restart Deck after changes under `[features]`. Review the gateway an
 | `diagnostics` | Allow authorized operators to run live model checks using `site.diagnostic_model`. **These may incur charges.** |
 | `quota_refresh`, `quota_guard` | Scheduled and manual Codex quota refresh. Auto-pause and resume requires automatic refresh. Enabling this feature keeps existing settings and turns it on for pools without a policy. Manual CPA changes take precedence. |
 | `banked_reset` | Allow one Codex reset on an authorized account via CPA, independently of auto-pause and resume. |
-| `maintenance` | Global admins only. Configure `paths.maintenance_adapter` as described in the [adapter guide](MAINTENANCE_EN.md). |
+| `maintenance` | Owner only. Configure `paths.maintenance_adapter` as described in the [adapter guide](MAINTENANCE_EN.md). |
 | `maintenance_checks` | Limited local health endpoints, described below. |
 | `prices` | Requires a trusted HTTPS `site.price_source`. Use `deck_managed prices` when unbound. [Dedicated refresh](SCHEDULES_EN.md) uses `price-daily` and rejects the old command. |
 | `lifecycle` | Create, edit, enable or disable pools. Requires `host`, `prices` and a private Docker bridge in `site.bridge`. Verify gateways, services and recovery files first. |
@@ -149,13 +149,13 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 New pools get independent random CPA and Keeper management secrets. For native panels opened through Deck the server checks Access, pool grants and permitted operations before authenticating upstream on that pool. Keep management ports private. Standalone links require authentication on the target site.
 
-- In **Pool overview**, copy the base URL next to the pool name. Global admins and admins of that pool can toggle **Auto-pause & resume** beside the quota heading. When turning it off, they can resume automatically paused accounts immediately. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
+- In **Pool overview**, copy the base URL next to the pool name. The owner and admins of that pool can toggle **Auto-pause & resume** beside the quota heading. When turning it off, they can resume automatically paused accounts immediately. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
 - **Add Codex account** requires `native`, `native_write` and their dependencies. Check the pool, authenticate with OpenAI, then paste the browser's local callback URL into the original dialog. The five-minute flow is bound to the initiating administrator and pool. Check CPA before starting over if you closed the dialog after approval. Keep sign-in links, callback URLs and credential files private.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
 
 ### Edit a pool
 
-With lifecycle enabled, a global admin can edit the display name, description and public code under **Pool management → Edit**. The gateway uses the approved host. Ports, internal `slug`, services, grants, keys, stored data and recovery identities stay the same.
+With lifecycle enabled, the owner can edit the display name, description and public code under **Pool management → Edit**. The gateway uses the approved host. Ports, internal `slug`, services, grants, keys, stored data and recovery identities stay the same.
 
 Tell clients before changing a code. Once confirmed, the previous `/api/<old-code>/v1` and public usage paths stop accepting new requests **without a redirect period**. Distribute the new Base URL and check the model list, native access and any authorized public page. Only the original pool may reclaim a retired code. Adapt custom gateway checks, deployment and recovery tools for `code`, `displayName` and `retiredCodes` before the first edit. Management routes and grants continue to use `slug`. Review [downgrade requirements](UPGRADE_EN.md) first.
 
@@ -177,7 +177,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.6.5",
+  "venv": "/opt/cpa-deck/managed-releases/0.6.6",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

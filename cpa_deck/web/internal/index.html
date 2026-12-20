@@ -13,6 +13,8 @@
     if (AbortSignal.timeout) window.opsInitialAccess = fetch('/ops-access', {
       cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(8000)
     }).catch(() => null);
+    // Discard a preload if the tab changes visibility before the scripts start.
+    document.addEventListener('visibilitychange', () => { delete window.opsInitialAccess; }, {once:true});
   </script>
   <link rel="stylesheet" href="./styles.css?v=0.3.0" />
   <link rel="stylesheet" href="./workspace.css?v=0.3.0" />
@@ -36,6 +38,7 @@
           <a href="#pools" data-workspace-view="pools"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V19a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2Z"/></svg>号池概览</a>
           <a href="#usage" data-workspace-view="usage"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 4v14a2 2 0 0 0 2 2h16M7 14l4-5 4 3 6-8"/></svg>用量统计</a>
           <a href="#members" data-workspace-view="members"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><circle cx="8.5" cy="7" r="3.8"/><path d="M2 20v-1.5A4.5 4.5 0 0 1 6.5 14H10"/><circle cx="18.5" cy="12" r="3.3"/><path d="m16.2 14.4-6.4 6.4m2.2-2.2 2 2m.5-4.5 1.5 1.5"/></svg>成员与密钥</a>
+          <a href="#guide" data-workspace-view="guide"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/></svg>使用指南</a>
           <div class="workspace-tools" id="officialTools" hidden>
             <small>当前号池</small>
             <a id="nativeConsole" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm2 5 3 3-3 3m6 0h4"/></svg>CPA 官方管理 <span>↗</span></a>
@@ -50,7 +53,7 @@
           <a href="#admins" data-global-view data-workspace-view="admins" id="opsAdministratorsLink" hidden><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M12 3 4 6v6q0 6 8 10 8-4 8-10V6z M9 12l2 2 4-4"/></svg>管理员权限</a>
         </nav>
         <div class="workspace-account">
-          <p class="workspace-scope" id="workspaceScope">总管理员</p>
+          <p class="workspace-scope" id="workspaceScope"></p>
           <a class="portal-login-help" id="opsLoginHelp" hidden href="/ops-api/account-security" target="_blank" rel="noopener noreferrer"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="5"/><path d="m12 11 9-9m-5 5 3 3m-1-6 3 3"/></svg>管理个人认证<span aria-hidden="true">↗</span></a>
           <a class="portal-logout" href="/cdn-cgi/access/logout"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M9 12h12m-5-5 5 5-5 5"/></svg>退出登录</a>
         </div>
@@ -78,6 +81,8 @@
       </div>
     </section>
 
+
+    <section data-workspace-section="guide" id="guideView" class="workspace-view" aria-labelledby="overviewTitle" hidden></section>
 
     <section data-workspace-section="maintenance" id="maintenance-view" class="workspace-view admin-page" hidden>
       <p id="maintenance-status" class="admin-message" role="status">正在读取组件状态…</p>
@@ -127,10 +132,10 @@
 
     <section data-workspace-section="admins" id="adminView" class="workspace-view admin-page" aria-label="管理员权限" hidden>
     <header class="admin-header">
-      <div><p>新增或撤销管理员后，请同步更新 Cloudflare 登录名单。只调整号池权限时，在此页保存即可。</p></div>
+      <div><p id="admin-intro">总管理员仅一位。池管理员只能管理分配的号池。</p></div>
       <div class="admin-actions">
         <a class="btn" href="https://one.dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare 控制台 ↗</a>
-        <button type="button" class="btn btn-primary" id="add-admin" disabled>新增管理员</button>
+        <button type="button" class="btn btn-primary" id="add-admin" hidden disabled>新增池管理员</button>
       </div>
     </header>
     <details class="admin-help">
@@ -143,13 +148,12 @@
     <section id="admin-list" class="admin-list" aria-label="管理员名单"></section>
   <dialog id="admin-dialog" aria-labelledby="editor-title">
     <form id="admin-form">
-      <h2 id="editor-title">新增管理员</h2>
+      <h2 id="editor-title">新增池管理员</h2>
       <label>登录邮箱<input type="email" name="email" maxlength="254" placeholder="name@example.com" autocomplete="off" required></label>
       <div class="admin-grid" id="identity-fields">
         <label>简称<input name="alias" maxlength="48" autocomplete="off" required></label>
         <label>姓名<input name="fullname" maxlength="128" autocomplete="off" required></label>
       </div>
-      <label>角色<select name="role"><option value="pool">池管理员</option><option value="global">全局管理员</option></select></label>
       <fieldset id="pool-options"><legend>可管理的池</legend><div id="pool-list"></div></fieldset>
       <p class="admin-message" id="form-message" role="status" aria-live="polite"></p>
       <div class="admin-actions">

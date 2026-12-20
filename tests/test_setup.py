@@ -65,7 +65,10 @@ class PortalTests(unittest.TestCase):
             )
             for addr, owner, key in [(OWNER, True, "a"), (MEMBER, False, "b")]
         }
-        self.app.auth._read_roster = lambda: self.roster
+        self.app.auth._read_document = lambda: {
+            "ownerMemberId": "member-" + "a" * 32,
+            "accounts": self.roster,
+        }
         self.app.auth._key_for = lambda kid: self.issuer.key.public_key()
         self.server = setup.LocalServer(("127.0.0.1", 0), setup.Handler)
         self.server.app = self.app
@@ -419,6 +422,104 @@ class PortalTests(unittest.TestCase):
         self.assertFalse(self.app.worker)
         self.step("go=review&slug=spruce")
         self.assertFalse(self.app.connections)
+
+    def test_first_owner_domain_checklist_and_distinct_portals(self):
+        for mode, port in (("new", "18743"), ("existing", "8740")):
+            self.use_guide()
+            for lang, owner, page in (
+                ("zh", "唯一总管理员", "ACCESS.md"),
+                ("en", "only global admin", "ACCESS_EN.md"),
+            ):
+                start = self.http(setup.ROUTE + "?lang=" + lang)[1]
+                for text in (owner, "Cloudflare Access", page, "18742", "AUD"):
+                    self.assertIn(text, start)
+                self.assertNotIn(OWNER, start)
+            self.step("go=" + mode)
+            self.step("go=review&slug=spruce" + ("&api=api.example.com" if mode == "new" else ""))
+            with patch.object(first_install, "install"):
+                self.step("go=install&confirm=yes")
+                self.app.worker.join(2)
+            for lang in ("zh", "en"):
+                done = self.http(setup.ROUTE + "?lang=" + lang)[1]
+                self.assertIn('href="/ops/?lang=' + lang + '#guide"', done)
+                self.assertIn("http://127.0.0.1:" + port, done)
+                self.assertNotRegex(done, "18741|18742|name=.ticket")
+                self.assertNotIn(OWNER, done)
+
+    def test_expired_selections_require_fresh_review_and_separate_confirmation(self):
+        self.use_guide()
+        self.step("go=new")
+        actor = self.roster[OWNER]["memberId"]
+        deadline = self.app.deadline
+        stale = self.app.ticket(actor, int(time.time()) - 121)
+        body = (
+            f"ticket={stale}&go=review&slug=spruce&api=api.example.com&timezone=Europe%2FParis"
+            "&writes=yes&native_write=yes&administrators=yes&quota_refresh=yes&quota_guard=yes"
+            "&banked_reset=yes&host=yes&maintenance=yes&cpa_backups=yes&cpa_updates=yes"
+            "&keeper_backups=yes&keeper_updates=yes&billing_backups=yes&billing_updates=yes"
+            "&cpa=02:25&keeper=02:55&billing=03:25&prices=yes&price_time=03:55"
+            "&deck_mode=upgrade&deck_time=04:25"
+        )
+        self.assertEqual(len(body.split("&")), 26)
+        code, conflict = self.http(body=body)
+        self.assertEqual(code, 409)
+        self.assertNotIn("spruce", conflict)
+        self.assertNotIn("api.example.com", conflict)
+        self.assertEqual(self.app.state, "new")
+        self.assertEqual(self.app.deadline, deadline)
+        self.assertIsNone(self.app.plan)
+        self.assertFalse(self.app.options or self.app.schedule or self.app.worker)
+        self.assertEqual(self.app.deck_mode, "off")
+        self.assertEqual(self.http(body=body.replace("spruce", "other"))[0], 409)
+        for lang in ("en", "zh"):
+            page = self.http(setup.ROUTE + "?lang=" + lang)[1]
+            self.assertIn('value="spruce"', page)
+            self.assertIn('value="api.example.com"', page)
+            self.assertEqual(page.count('value="yes" checked'), 15)
+            self.assertIn("selected>Europe/Paris", page)
+            for v in ("02:25", "02:55", "03:25", "03:55", "04:25"):
+                self.assertIn(f'value="{v}"', page)
+            self.assertNotIn(stale, page)
+        self.step("go=install&confirm=yes", 409)
+        self.step("go=review&slug=brook&api=api.example.com")
+        self.assertEqual(self.app.plan, ("new", "brook", "api.example.com", False))
+        self.assertFalse(
+            self.app.draft or self.app.options or self.app.schedule or self.app.price_time
+        )
+        old = self.app.ticket(actor, int(time.time()) - 121)
+        self.assertEqual(self.http(body=f"ticket={old}&go=install&confirm=yes")[0], 409)
+        self.assertIsNone(self.app.worker)
+        self.assertNotIn('name="confirm" value="yes" checked', self.http()[1])
+
+    def test_expired_forms_do_not_restore_other_actors_routes_or_unknown_inputs(self):
+        self.use_guide()
+        self.step("go=existing")
+        actor = self.roster[OWNER]["memberId"]
+        stamp = int(time.time()) - 130
+        stale = self.app.ticket(actor, stamp)
+        body = f"ticket={stale}&go=review&slug=spruce&codex_login=yes&keeper=yes"
+        for bad in (
+            body.replace(stale, self.app.ticket("other", stamp)),
+            body.replace(stale, self.app.ticket(actor, stamp - 1000)),
+            body + "&confirm=yes",
+            body + "&api=api.example.com",
+            body + "&extra=ignored",
+            body + "&slug=spruce",
+            body.replace("keeper=yes", "keeper=no"),
+        ):
+            self.assertEqual(self.http(body=bad)[0], 409)
+            self.assertIsNone(self.app.draft)
+        self.assertEqual(self.http(who=MEMBER, body=body)[0], 403)
+        self.assertIsNone(self.app.draft)
+        self.assertEqual(self.http(body=body)[0], 409)
+        restored = self.step("go=back")
+        self.assertIn('name="codex_login" value="yes" checked', restored)
+        self.assertNotIn('name="billing" value="yes" checked', restored)
+        self.assertNotIn("ticket=", restored)
+        self.assertIsNone(self.app.draft)
+        self.step("go=new")
+        self.assertEqual(self.http(body=body)[0], 409)
+        self.assertNotIn('value="spruce"', self.http()[1])
 
     def test_guide_all_progress_and_failure_messages(self):
         self.use_guide()

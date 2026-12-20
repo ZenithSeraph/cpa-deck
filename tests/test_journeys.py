@@ -104,8 +104,10 @@ def connected(*addons, skip=(), codex=False, empty=False, prefix=""):
         token = issuer.assertion(OWNER)
         app = guide.Guide(cfg, OWNER, (root, root / "deck.whl", root / "wheels"))
         app.auth._key_for = lambda kid: issuer.key.public_key()
-        app.auth._read_roster = lambda: {
-            OWNER: dict(globalAdmin=True, memberId="member-" + "a" * 32, identity="sample")
+        owner_id = "member-" + "a" * 32
+        app.auth._read_document = lambda: {
+            "ownerMemberId": owner_id,
+            "accounts": {OWNER: dict(globalAdmin=True, memberId=owner_id, identity="sample")},
         }
         actor = app.actor(token)
         assert actor

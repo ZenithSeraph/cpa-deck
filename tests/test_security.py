@@ -488,6 +488,41 @@ class ScopeTests(unittest.TestCase):
             s.data(endpoint, body=body)
             self.assertEqual(s.state.role(MEMBER), (False, {s.b.id}))
 
+    def test_owner_must_remain_unique_after_startup(self):
+        with site() as s:
+            s.grant()
+            for actor in (OWNER, MEMBER):
+                self.assertEqual(s.request("/ops-access", actor).status_code, 200)
+            with s.state.db() as db:
+                db.execute("INSERT INTO owner VALUES(?)", (MEMBER,))
+            for actor in (OWNER, MEMBER):
+                self.assertEqual(s.request("/ops-access", actor).status_code, 403)
+            with self.assertRaises(Problem):
+                s.state.roster()
+            with s.state.db() as db:
+                db.execute("DELETE FROM owner")
+            self.assertEqual(s.request("/ops-access", MEMBER).status_code, 403)
+
+    def test_owner_must_be_the_same_canonical_identity_on_every_read(self):
+        from cpa_deck import config, update_agent, updates
+
+        with site() as s, patch.object(config, "load", return_value=s.cfg):
+            s.grant()
+            self.assertEqual(update_agent.owner(None), updates.identity(OWNER))
+            for address in (OWNER.upper(), " ", None, "not-an-email"):
+                with s.state.db() as db:
+                    db.execute("UPDATE owner SET email=?", (address,))
+                with self.assertRaises(config.ConfigError):
+                    s.state.validate()
+                with self.assertRaises(config.ConfigError):
+                    update_agent.owner(None)
+                for actor in (OWNER, MEMBER):
+                    self.assertEqual(s.request("/ops-access", actor).status_code, 403)
+            with s.state.db() as db:
+                db.execute("UPDATE owner SET email=?", (OWNER,))
+            s.state.validate()
+            self.assertEqual(s.state.role(MEMBER), (False, {"spruce"}))
+
     def test_owner_and_registry(self):
         with site() as s:
             s.grant()

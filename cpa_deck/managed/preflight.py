@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from .settings import current, require, trusted
+from .settings import ValidationError, current, require, trusted
 
 
 def validate_gateway(data, target=None):
@@ -65,28 +65,14 @@ def validate_roster(registry):
 
     trusted(roster.ROSTER, private=True)
     data, accounts = roster.read_roster()
-    roster.owner_member_id(json.loads(data))
+    try:
+        owner = roster.owner_member_id(json.loads(data))
+    except portal_auth.RosterError as exc:
+        raise ValidationError(str(exc)) from exc
     known = {p["slug"] for p in registry["pools"]}
-    identifiers = set()
-    for address, row in accounts.items():
-        require(
-            portal_auth.canonical_email(address) == address and isinstance(row, dict),
-            "invalid administrator",
-        )
-        identifier = row.get("memberId")
-        require(
-            isinstance(identifier, str)
-            and re.fullmatch(r"member-[a-f0-9]{32}", identifier)
-            and identifier not in identifiers,
-            "duplicate or invalid administrator",
-        )
-        identifiers.add(identifier)
+    for row in accounts.values():
         if "sub" in row:
             portal_auth._subject(row["sub"])
-        require(
-            type(row.get("enabled", True)) is bool and type(row.get("globalAdmin", False)) is bool,
-            "invalid administrator state",
-        )
         roles = row.get("poolRoles", {})
         require(
             isinstance(roles, dict) and all(v in ("user", "admin") for v in roles.values()),
@@ -96,6 +82,29 @@ def validate_roster(registry):
             require(not (set(roles) - known), "orphaned active assignment")
             for key in ("identity", "alias", "fullname"):
                 portal_auth._display_name(row.get(key, row.get("identity")))
+    return owner
+
+
+def validate_task_owners(config, owner):
+    """Never transfer another admin's scheduled work to the owner on upgrade."""
+
+    def check(grant):
+        if grant is not None:
+            require(
+                isinstance(grant, dict) and grant.get("actor") == owner,
+                "Reauthorize scheduled tasks as the sole owner before upgrading",
+            )
+
+    if config.features.scheduled_updates:
+        from . import daily
+
+        for rule in daily.rules(config).values():
+            check(rule.get("backups"))
+            check(rule.get("updates"))
+    if config.site.price_time:
+        from . import price_jobs
+
+        check(price_jobs.read(price_jobs.state_file(config)).get("grant"))
 
 
 def proxy_tokens(p):
@@ -150,7 +159,9 @@ def check(*, startup=False):
         "unknown public pool",
     )
     print("Registry OK")
-    validate_roster(registry)
+    owner = validate_roster(registry)
+    if not startup:
+        validate_task_owners(config, owner)
     print("Administrators OK")
     proxy_tokens(p)
     print("Proxy proofs OK")

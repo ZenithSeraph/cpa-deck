@@ -7124,7 +7124,6 @@ class Handler(RequestBoundary, LegacyHandler):
         actor_id = actor["memberId"]
         try:
             if self.command == "GET":
-                # A successful POST can itself revoke the actor's global role.
                 self._response_scope = "global"
                 state = portal_admin_roster.execute({"phase": "Read"}, actor_id)
                 owner_id = state["ownerMemberId"]
@@ -7138,7 +7137,7 @@ class Handler(RequestBoundary, LegacyHandler):
                             "memberId": account["memberId"],
                             "enabled": account.get("enabled", True),
                             "owner": account["memberId"] == owner_id,
-                            "global": account["globalAdmin"],
+                            "global": account["memberId"] == owner_id,
                             "suspendedPools": portal_admin_roster.suspended_pools(account),
                             "pools": sorted(
                                 slug

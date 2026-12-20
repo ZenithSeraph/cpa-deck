@@ -1,5 +1,5 @@
 /* Navigation follows the pool list returned by the verified Access session. */
-const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("更新与维护")};
+const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),guide:deckT("使用指南"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("更新与维护")};
 const legacyViews = {overview:'pools',history:'pools',operations:'pools'};
 let workspaceView = 'pools';
 let workspacePool = scopedPoolId || readPreference('opsPool', '');
@@ -66,7 +66,7 @@ function workspaceSelectPool(pool) {
 function refreshPoolLinks() {
   const slug = poolSlugById[workspacePool];
   const currentPool = !managementAccessBlocked && slug && poolDefinitions[slug];
-  const name = currentPool ? currentPool.name : '';
+  const name = currentPool && !window.isAdminView() && workspaceView !== 'host' ? currentPool.name : '';
   const currentLabel = document.getElementById('navPool');
   if (currentLabel.textContent !== name) currentLabel.textContent = name;
   if (currentPool) {
@@ -130,6 +130,99 @@ function refreshPoolLinks() {
   }
   document.querySelector('#officialTools small').textContent = poolDefinitions[slug].name + ` ${deckT("· 快捷入口")}`;
 }
+
+// Only offer a handoff for this session's current, explicitly configured client URL.
+// A configured URL does not prove that DNS, TLS or the gateway is ready.
+function clientAddress(pool, stack) {
+  if (!pool || !stack || stack.id !== pool.id || deckOptions.demo ||
+      stack.unavailable || els.syncStatus.classList.contains('bad')) return '';
+  return httpsApiBaseUrl(poolSlugById[pool.id], stack.apiExternalUrl);
+}
+
+function renderGuide() {
+  const view = document.getElementById('guideView');
+  const pool = deckPool(workspacePool);
+  if (managementAccessBlocked || !httpsAccess || !pool) {
+    setMarkup(view, '');
+    return;
+  }
+  const stack = poolById(pool.id);
+  const solo = deckOptions.standalone, demo = deckOptions.demo;
+  const issue = !demo && (solo ? pool.writable : deckFeature('keys'));
+  const limits = solo ? pool.limits : deckFeature('billing');
+  const ledger = !solo || pool.ledger;
+  const external = !document.getElementById('publicConsole').hidden &&
+    document.getElementById('publicConsole').hasAttribute('href');
+  const steps = [];
+  const jump = key => `<a href="#${key}">${escapeHtml(workspaceNames[key])} <span aria-hidden="true">→</span></a>`;
+  const revision = /^\d+\.\d+\.\d+$/.test(deckOptions.version) ? 'v' + deckOptions.version : 'main';
+  const manual = `<a href="https://github.com/ZenithSeraph/cpa-deck/blob/${revision}/docs/ACCESS${deckLocale.english ? '_EN' : ''}.md" target="_blank" rel="noopener noreferrer">${deckT("打开域名与 Access 图文教程")} ↗</a>`;
+  const step = (title, paragraphs, link = '') => {
+    const index = steps.length + 1;
+    steps.push(`<details${index === 1 ? ' open' : ''}>
+      <summary><span aria-hidden="true">${String(index).padStart(2, '0')}</span>${title}</summary>
+      <div>${paragraphs.map(text => `<p>${text}</p>`).join('')}${link}</div></details>`);
+  };
+  if (demo) {
+    step(deckT("查看演示"), [deckT("这里使用虚构数据，无法创建账号、发放 Key 或变更权限。正式部署请从图文教程开始。")], manual);
+  } else if (scopedAdmin) {
+    step(deckT("核对当前池"), [deckT("用获授权的邮箱打开 /ops/pools/，在列表中选择号池。找不到目标池时，先请总管理员核对邮箱、池权限和启用状态。")], jump('pools'));
+  } else {
+    step(deckT("设置管理入口"), [
+      deckT("安装时指定的邮箱是唯一总管理员，入口为 /ops/。Access 验证身份，Deck 决定权限。"),
+      deckT("在隐私窗口确认管理域要求登录。为模型 API 单独配置网关和证书，公开用量页使用第三个域名。")
+    ], manual);
+  }
+  if (!demo) {
+    step(deckT("接入上游账号"), [mayAddCodex(pool)
+      ? deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。")
+      : deckT("已有可用上游可跳过。本池未开放在 Deck 添加账号，请由管理员在 CPA 中配置。")
+    ], jump('pools'));
+    if (!scopedAdmin) {
+      const assign = deckFeature('administrators');
+      step(deckT("邀请池管理员"), assign ? [
+        deckT("在「管理员权限」新增池管理员，只勾选需要的池。再把同一邮箱加入 Access 允许名单。"),
+        deckT("请对方访问 /ops/pools/，验证只能进入授权池。撤权时移除 Deck 权限，再撤回 Access 授权和会话。")
+      ] : [deckT("本机未开启管理员分配。需要邀请时，请先在托管配置开启此功能。")], assign ? jump('admins') : '');
+    }
+    step(issue ? deckT("发放个人 Key") : deckT("成员与密钥"), [
+      issue ? deckT("确认池名后新建 CPA Key，为每位使用者选择或创建成员。新 Key 只显示一次，立即保存并单独发送。")
+        : deckT("本池暂未开放在 Deck 发放 Key。已有 Key 可继续使用。"),
+      limits ? deckT("在 Key 的使用限制里设置预算和并发。若 Billing 尚未同步，请先核对再交付。")
+        : deckT("要在 Deck 设预算和并发，需接入 Key Billing 并启用限额写入。")
+    ], jump('members'));
+  }
+  step(deckT("核对用量与公开范围"), [
+    ledger ? deckT("首笔请求后，在内页按成员、Key 或模型核对用量和费用。仅查看模型列表不会产生推理用量。")
+      : deckT("本池未连接 Billing 账本，无法在 Deck 查看请求量和费用。"),
+    external ? deckT("公开页链接可在快捷入口找到。请用隐私窗口核对展示范围，留意小样本和公开别名。")
+      : deckT("当前池没有公开页入口。需要时由总管理员单独配置，使用者无需登录 Deck。")
+  ], ledger ? jump('usage') : '');
+  if (!scopedAdmin && !demo && canMaintain) {
+    step(deckT("安排维护"), [deckOptions.deckUpdates
+      ? deckT("先核对站点时区和执行时间。每日检查不会安装，自动安装会短暂重启 Deck。")
+      : deckT("在「更新与维护」查看当前版本。要从网页更新 Deck，请先在主机上配置更新器。")
+    ], jump('maintenance'));
+  }
+
+  const address = clientAddress(pool, stack);
+  const instructions = address && [
+    deckT("兼容 OpenAI 的客户端"), `Base URL  ${address}`,
+    deckT("模型请使用本池可用的模型 ID。API Key 会单独发送，无需登录 Deck。")
+  ].join('\n');
+  const handoff = instructions ? `<p>${deckT("选择兼容 OpenAI 的客户端，填入下方地址。模型填本池提供的确切名称，API Key 单独发送。")}</p>
+    <div class="guide-address"><span>Base URL</span><code dir="ltr">${escapeHtml(address)}</code></div>
+    <div class="guide-copy"><button class="btn btn-sm" type="button" data-copy="${escapeHtml(instructions)}">${controlContent('copy', deckT("复制接入说明"))}</button>
+    <small>${deckT("不含 Key")}</small></div>` :
+    `<p>${deckT("当前没有可供交付的地址。确认本池的外部 HTTPS 地址后再发给使用者。")}</p>
+    ${solo && !scopedAdmin ? `<p>${deckT("已有 CPA 沿用原地址。若要在这里显示，请在池配置中填写 api_url。")}</p>` : ''}`;
+  const role = demo ? deckT("离线演示 · 只读") : scopedAdmin ? deckT("池管理员") : deckT("总管理员");
+  setMarkup(view, `<div class="guide-intro"><h2>${escapeHtml(pool.name)}</h2><span>${role}</span></div>
+    <div class="guide-layout"><div class="guide-steps">${steps.join('')}</div>
+    ${demo ? '' : `<aside class="guide-handoff"><h2>${deckT("交给使用者")}</h2>${handoff}
+    <p class="guide-privacy">${deckT("先验证外部地址。只给客户端 Key，不发送管理密钥、登录信息或回调地址。")}</p></aside>`}</div>`);
+}
+
 const refreshing = new Set();
 function setRefreshBusy(source, busy) {
   if (busy) refreshing.add(source);
@@ -167,7 +260,8 @@ function workspaceApplyView() {
   for (const node of document.querySelectorAll('[data-workspace-section]')) {
     node.hidden = node === poolsView ? !business : node.dataset.workspaceSection !== workspaceView;
   }
-  els.syncStatus.hidden = window.isAdminView() || workspaceView === 'members';
+  els.syncStatus.hidden = window.isAdminView() || workspaceView === 'members' ||
+    (workspaceView === 'guide' && !els.syncStatus.classList.contains('bad') && lastPayload !== null);
   document.getElementById('peerStatus').hidden = workspaceView !== 'members';
   const label = deckT("刷新{0}", workspaceNames[workspaceView]);
   els.refreshBtn.title = label;
@@ -191,6 +285,7 @@ function workspaceApplyView() {
   for (const node of document.querySelectorAll('[data-operations-pool]')) node.hidden = node.dataset.operationsPool !== workspacePool;
   for (const node of document.querySelectorAll('[data-workspace-pool]')) node.setAttribute('aria-pressed', String(node.dataset.workspacePool === workspacePool));
   refreshPoolLinks();
+  if (workspaceView === 'guide') renderGuide();
   if (pendingSection && workspaceView === 'pools' && lastPayload) {
     const target = pendingSection === 'history' ? els.operationsPanel : operationsView;
     pendingSection = null;
@@ -200,7 +295,7 @@ function workspaceApplyView() {
 function setMenu(open) {
   rail.classList.toggle('is-open', open);
   menuToggle.setAttribute('aria-expanded', String(open));
-  if (open) rail.querySelector('[aria-current="page"]')?.focus({preventScroll:true});
+  if (open) rail.querySelector('[aria-current="page"]')?.focus();
   menuToggle.textContent = open ? deckT("收起") : deckT("菜单");
 }
 window.isAdminView = (view = workspaceView) => view === 'admins' || view === 'registry' || view === 'maintenance';
@@ -284,6 +379,9 @@ document.addEventListener('click', event => {
     const hash = link.hash.slice(1);
     if (!Object.hasOwn(workspaceNames,hash) && !Object.hasOwn(legacyViews,hash) && !hash.startsWith('pool-')) return;
     event.preventDefault();
+    if (hash === 'members' && link.closest('#guideView') && !scopedAdmin) {
+      document.getElementById('peerPoolFilter').value = poolSlugById[workspacePool] || '';
+    }
     if (hash.startsWith('pool-')) window.workspaceNavigate('pools',hash.slice(5));
     else window.workspaceNavigate(hash);
   }

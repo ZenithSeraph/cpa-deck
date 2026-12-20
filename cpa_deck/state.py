@@ -9,13 +9,22 @@ import secrets
 import sqlite3
 import time
 
-from .config import check, email, label, strict
+from .config import ConfigError, check, email, label, strict
 
 
 class Problem(Exception):
     def __init__(self, code, status=409):
         self.code, self.status = code, status
         super().__init__(code)
+
+
+def owner_address(db):
+    """Use the same ownership check at startup, on requests and for the updater."""
+    rows = db.execute("SELECT email FROM owner LIMIT 2").fetchall()
+    check(len(rows) == 1, "expected exactly one owner in the state database")
+    address = rows[0][0]
+    check(email(address) == address, "invalid owner address in the state database")
+    return address
 
 
 def version(obj):
@@ -115,7 +124,7 @@ class State:
                 "state needs migration or a newer release",
             )
             check(db.execute("PRAGMA quick_check").fetchone()[0] == "ok", "state integrity error")
-            check(db.execute("SELECT count(*) FROM owner").fetchone()[0] == 1, "run init first")
+            owner_address(db)
             existing = {r[0] for r in db.execute("SELECT DISTINCT pool FROM grants")}
             check(any(self._pool_states(db).values()), "all pools disabled")
             check(existing <= self.cfg.pools.keys(), "revoke pool grants before removing a pool")
@@ -146,12 +155,19 @@ class State:
         overrides = dict(db.execute("SELECT id,enabled FROM pools"))
         return {p.id: bool(overrides.get(p.id, p.enabled)) for p in self.cfg.pools.values()}
 
+    @staticmethod
+    def _owner(db):
+        try:
+            return owner_address(db)
+        except ConfigError:
+            raise Problem("forbidden", 403) from None
+
     def role(self, actor):
         """Read the role, grants and enabled pools in one short snapshot."""
         with self.db() as db:
             db.execute("BEGIN")
             active = {pid for pid, enabled in self._pool_states(db).items() if enabled}
-            if db.execute("SELECT 1 FROM owner WHERE email=?", (actor,)).fetchone():
+            if self._owner(db) == actor:
                 return True, active
             allowed = {
                 row[0] for row in db.execute("SELECT pool FROM grants WHERE email=?", (actor,))
@@ -167,7 +183,7 @@ class State:
             return self._roster(db)
 
     def _roster(self, db):
-        owner = db.execute("SELECT email FROM owner").fetchone()[0]
+        owner = self._owner(db)
         admins = {}
         for row in db.execute("SELECT * FROM grants ORDER BY email,pool"):
             admins.setdefault(row["email"], []).append(row["pool"])

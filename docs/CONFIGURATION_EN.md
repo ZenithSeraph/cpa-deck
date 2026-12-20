@@ -28,7 +28,7 @@ Add one `[[pools]]` table per pool. Configure 1–32 pools with at least one ena
 | `enabled` | Initial state at registration, default true. Subsequent state changes in Deck take precedence. |
 | `api_url` | Optional HTTPS API base shown with a newly issued key. The path must end in `/v1`. Omit user information, query and fragment. |
 | `keys_write` | Default false. Grants eligible admins permission to issue and revoke native keys. Editing a Deck member profile works independently. |
-| `codex_login` | Default false. Allow assigned pool admins and global admins to add Codex accounts in Pool overview with CPA OAuth. No add-ons needed. Never share or log the callback URL containing a one-time code. |
+| `codex_login` | Default false. Allow the owner and assigned pool admins to add Codex accounts in Pool overview with CPA OAuth. No add-ons needed. Never share or log the callback URL containing a one-time code. |
 | `banked_reset` | Default false. Allow authorized admins to check and redeem a Codex reset for one account via CPA v8. Independent of Billing, Keeper and `keys_write`. See [account resets](MAINTENANCE_EN.md). |
 | `billing` | Default false. Read plans and concurrency from the pool's CPA Key Billing plugin. |
 | `billing_write` | Default false, requires `billing`. Set a per-key budget of USD 0.01–1,000,000 with up to two decimals or an integer concurrency limit from 0 to 10,000. Key changes synchronize the confirmed nonempty key set and check retained policies. |

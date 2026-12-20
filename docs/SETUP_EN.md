@@ -4,7 +4,7 @@ For a first installation, use the [setup guide](GUIDE_EN.md) to connect to exist
 
 [简体中文](SETUP.md) · [Managed guide](MANAGED_EN.md) · [Existing CPA](INSTALL_EN.md)
 
-For hosts with CPA, a registry, members, jobs or existing data, use the connection or [upgrade guide](UPGRADE_EN.md). On a new managed host a global administrator can confirm the following fixed releases in a temporary Deck page. The installer retrieves and verifies them, creates the pool and checks its services.
+For hosts with CPA, a registry, members, jobs or existing data, use the connection or [upgrade guide](UPGRADE_EN.md). On a new managed host the owner can confirm the following fixed releases in a temporary Deck page. The installer retrieves and verifies them, creates the pool and checks its services.
 
 [CLIProxyAPI 8.1.31](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.31) · [Key Billing 1.5.6](https://github.com/haowang02/cpa-plugin-key-billing/releases/tag/v1.5.6) · [CPAMC 1.29.8](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/releases/tag/v1.29.8) · [Usage Keeper 2.2.3](https://github.com/Willxup/cpa-usage-keeper/pkgs/container/cpa-usage-keeper)
 

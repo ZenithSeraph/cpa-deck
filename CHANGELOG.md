@@ -1,4 +1,11 @@
-# 更新记录
+# Changelog
+
+## 0.6.6
+
+- Enforce one owner per site. Other administrators receive explicit pool assignments. [Review existing grants before upgrading](docs/UPGRADE_EN.md).
+- Add a [role-based quick start](docs/ACCESS_EN.md) with separate routes for administrators, clients and optional public usage. Copy the current pool's connection instructions without including a key.
+- Preserve eligible setup fields when a form expires. Require a fresh review and reject stale confirmations from older tabs.
+- Improve navigation on narrow screens, clear private views on lost access and keep the native request path unchanged.
 
 ## 0.6.5
 

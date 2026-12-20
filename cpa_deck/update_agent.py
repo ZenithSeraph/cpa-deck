@@ -51,14 +51,13 @@ def owner(config):
     # The web user's database is always opened as that user, never as root.
     import sqlite3
     from contextlib import closing
-    from .config import load, email
+    from .config import load
+    from .state import owner_address
 
     path = load(config).state / "deck.sqlite3"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
-        rows = db.execute("SELECT email FROM owner LIMIT 2").fetchall()
-        ensure(len(rows) == 1, "forbidden")
-        return updates.identity(email(rows[0][0]))
+        return updates.identity(owner_address(db))
 
 
 def current_owner(config, python=None):

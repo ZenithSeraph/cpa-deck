@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 import secrets
 import stat
 import tempfile
@@ -11,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import portal_auth
+from .portal_auth import owner_member_id
 from .settings import current
 
 ROSTER = Path(current().paths.roster)
@@ -35,22 +35,6 @@ def read_roster():
     if not isinstance(accounts, dict):
         raise ValueError("The roster must contain administrator accounts")
     return data, accounts
-
-
-def owner_member_id(document):
-    owner = document.get("ownerMemberId")
-    if not isinstance(owner, str) or not re.fullmatch(r"member-[a-f0-9]{32}", owner):
-        raise ValueError("The administrator owner must be explicitly configured")
-    accounts = document.get("accounts", {})
-    if not any(
-        isinstance(account, dict)
-        and account.get("memberId") == owner
-        and account.get("globalAdmin") is True
-        and account.get("enabled", True) is True
-        for account in accounts.values()
-    ):
-        raise ValueError("The administrator owner must be an enabled global administrator")
-    return owner
 
 
 def pools():
@@ -79,13 +63,17 @@ def propose(request, email, accounts, pool_names, owner_id):
     current = accounts.get(email)
     if request["action"] == "Add" and current is not None:
         raise RosterConflict("该邮箱已在管理员名单中，请从名单编辑权限。")
+    if request["action"] == "Set" and current is None:
+        raise RosterConflict("管理员名单已有更新，请刷新后重试")
     if request["action"] == "Remove":
         if current and current["memberId"] == owner_id:
             raise ValueError("不能撤销所有者的管理员权限")
         return {**current, "enabled": False} if current else None
 
     assigned = sorted(set(request["pools"]))
-    is_global = request["global"]
+    is_global = current is not None and current["memberId"] == owner_id
+    if request["global"] is not is_global:
+        raise ValueError("只有所有者可以担任总管理员，其他管理员只能分配号池。")
     # Retain suspended assignments while editing profile data. A revoked user
     # returning to the roster must be explicitly granted new permissions.
     suspended = [] if is_global else suspended_pools(current)
@@ -94,10 +82,8 @@ def propose(request, email, accounts, pool_names, owner_id):
         or (not is_global and not assigned and not suspended)
         or set(assigned) - set(pool_names)
     ):
-        raise ValueError("Select global access or one or more active pools")
+        raise ValueError("请核对可管理的号池。")
     if current:
-        if not is_global and current["memberId"] == owner_id:
-            raise ValueError("不能降低所有者的管理员权限")
         account = dict(current)
         if "alias" in request:
             account["alias"] = member_identity.alias(request["alias"])
@@ -152,13 +138,8 @@ def write_roster(previous, accounts):
 def execute(request, actor_member_id=None):
     data, accounts = read_roster()
     owner_id = owner_member_id(json.loads(data))
-    if actor_member_id is not None and not any(
-        account["memberId"] == actor_member_id
-        and account.get("globalAdmin")
-        and account.get("enabled", True) is True
-        for account in accounts.values()
-    ):
-        raise PermissionError("需要有效的全局管理员权限")
+    if actor_member_id is not None and actor_member_id != owner_id:
+        raise PermissionError("需要总管理员权限")
     digest = hashlib.sha256(data).hexdigest()
     pool_names = pools()
     if request["phase"] == "Read":
@@ -174,8 +155,6 @@ def execute(request, actor_member_id=None):
 
     email = canonical_email(request.get("email"))
     before = accounts.get(email)
-    if before and before["memberId"] == owner_id and actor_member_id not in (None, owner_id):
-        raise PermissionError("Only the owner can edit their administrator profile")
     after = propose(request, email, accounts, pool_names, owner_id)
     if request["phase"] == "Apply" and after != before:
         accounts[email] = after

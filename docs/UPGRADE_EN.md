@@ -6,21 +6,30 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ## Choose the right procedure
 
-**Standalone 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.6.2, 0.6.3 and 0.6.4 can upgrade directly to 0.6.5.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.6.2, 0.6.3, 0.6.4 and 0.6.5 can upgrade directly to 0.6.6.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
-### Upgrading to 0.6.5
+### Upgrading to 0.6.6
+
+**Check ownership before scheduling a switch.** Each site must have exactly one active owner. Keep the original identifier and verified email. A pool admin with access to all current pools remains a pool admin.
+
+1. Back up the roster, state, current grants and update binding privately. Verify access as the designated owner on the running release.
+2. On older managed sites, use **Administrators** on the old release to restrict every other active global admin to specific pools or revoke them. A previously revoked row can retain its historical global flag. It provides no access. In this version, reactivation requires selected pools and cannot restore that flag.
+3. Review scheduled backups, component upgrades, price refresh and Deck updates. Withdraw grants from former admins and have the owner explicitly approve any that should continue. Do not transfer grants by editing identifiers.
+4. Run the staged managed `check` against the intended configuration **before activation**. It rejects a conflicting roster and checks the owners of configured component and price grants. Check the separate Deck updater's authorization as well. Retest [role boundaries](ACCESS_EN.md#6-decide-whether-to-share-usage) after switching. Review them again before reverting to a version that allows additional global admins.
+
+If the owner is missing, disabled or ambiguous, leave the working release in place. Use a verified local backup of the roster or state and reconcile subsequent revocations before restoring access. Recheck ownership, user sessions and task grants. Never reset the database, rerun `init` or let a web visitor claim the site.
 
 If you set `keeper_base_path` in standalone mode, use the original configuration for rollback to 0.6.3 or earlier. Older versions recognize only a root deployment and reject this field. Keep the latest state database and operation history.
 
-Upgrading from 0.6.2, 0.6.3 or 0.6.4 preserves existing grants, schedules and daily claims. It leaves external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
+Upgrading from 0.6.2, 0.6.3, 0.6.4 or 0.6.5 preserves existing grants, schedules and daily claims. It leaves external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
 
 **Before using new features**, back up your registry, gateway configuration, authorizations and schedules. Standalone `codex_login` defaults to false. Pool edits require the [managed lifecycle](MANAGED_EN.md). Old releases cannot parse custom display names, public codes or retired codes. Reconcile the registry, gateway configuration and client endpoints before a downgrade. Preserve subsequent permission changes and live databases.
 
 [Maintenance windows and reference refresh](SCHEDULES_EN.md) are opt-in. Verify adapters, unique triggers and task state first. Before downgrade, pause new policies and restore the matching configuration, clocks, timers and commands together. Install the new version before editing schedules. The retiming guard is absent from 0.6.0 and 0.6.1.
 
-If **0.6.0, 0.6.1, 0.6.2, 0.6.3 or 0.6.4** already has a bound updater, a global admin can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.6.5 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
+If **0.6.0, 0.6.1, 0.6.2, 0.6.3, 0.6.4 or 0.6.5** already has a bound updater, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.6.6 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
 
 The database format, dependency locks and 17 asset names are unchanged. Back up configuration and state and record update modes and next runs. After upgrading, verify the service version, UI and permissions, then check that each task has a single trigger. For rollback restore the old program and matching UI together, preserving later data and task records.
 
@@ -117,7 +126,7 @@ In standalone mode, reopen **Members & keys** after an upgrade, rollback or memb
 
 If the connection drops while issuing or revoking a key or changing a limit, sign in as the original administrator and select **Verify again** in **Members & keys**. If the prompt is gone after a restart or browser change, open **Pool overview → Activity → Alerts & other activity**. Use **Check operation** on your own request among the last 30 events for the pool. This lookup never repeats a write or returns the full key.
 
-New standalone requests store only the pool, action, request ID, time and any applicable short key identifier in the tab for recovery. Names and limit settings stay out of the receipt. If you see “This request was not applied”, wait for a global admin to verify the earlier operation, then refresh. Managed installations retain the original submission to verify it under the same ID.
+New standalone requests store only the pool, action, request ID, time and any applicable short key identifier in the tab for recovery. Names and limit settings stay out of the receipt. If you see “This request was not applied”, wait for the owner to verify the earlier operation, then refresh. Managed installations retain the original submission to verify it under the same ID.
 
 If there is no match, check the live list and history. Dismissing a browser reminder does not cancel an operation or lift a write hold. If Deck cannot verify a write, it pauses further key and limit changes in that pool. Check the request ID, time and short key identifier.
 

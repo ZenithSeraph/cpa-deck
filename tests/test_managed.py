@@ -1,3 +1,4 @@
+from hashlib import sha256
 import http.client
 import json
 from pathlib import Path
@@ -426,6 +427,10 @@ class AccessTests(unittest.TestCase):
                 "poolRoles": dict.fromkeys(pools, "admin"),
             }
 
+        self.document = dict(
+            ownerMemberId=self.accounts["owner@example.com"]["memberId"], accounts=self.accounts
+        )
+
         def proof(addr, headers, *, header_name="X-Ops-Proxy-Proof", **kw):
             return addr == "127.0.0.1" and headers.get_all(header_name, []) == [
                 self.proofs[header_name]
@@ -433,7 +438,7 @@ class AccessTests(unittest.TestCase):
 
         for mocker in [
             patch.object(server, "trusted_ops_proxy", side_effect=proof),
-            patch.object(server.PORTAL_AUTH, "_read_roster", return_value=self.accounts),
+            patch.object(server.PORTAL_AUTH, "_read_document", return_value=self.document),
             patch.object(server.PORTAL_AUTH, "_key_for", return_value=self.key.public_key()),
         ]:
             mocker.start()
@@ -549,6 +554,153 @@ class AccessTests(unittest.TestCase):
             command["email"] = "another@example.com"
             response = self.request("/ops-api/admins", self.headers("owner"), "POST", command)
             self.assertEqual(response[0], 200)
+
+    def test_one_owner_for_sessions_tasks_and_legacy_rosters(self):
+        from cpa_deck.managed import maintenance, portal_admin_roster, preflight
+
+        owner = self.document["ownerMemberId"]
+        peer = self.accounts["multi@example.com"]
+        token = self.headers("owner")
+
+        def read():
+            return json.dumps(self.document).encode(), self.accounts
+
+        def valid():
+            self.assertEqual(self.request("/ops-access", token)[1]["role"], "full-admin")
+            self.assertTrue(maintenance.allowed(owner))
+            self.assertFalse(maintenance.allowed(peer["memberId"]))
+
+        def denied():
+            self.assertEqual(self.request("/ops-access", token)[0], 403)
+            self.assertEqual(self.request("/ops-access", self.headers("multi"))[0], 403)
+            self.assertFalse(maintenance.allowed(owner))
+            self.assertFalse(maintenance.allowed(peer["memberId"]))
+            with self.assertRaises(settings.ValidationError) as exc:
+                preflight.validate_roster({"pools": []})
+            self.assertNotIn("@", str(exc.exception))
+            self.assertNotIn(owner, str(exc.exception))
+
+        with (
+            patch.object(portal_admin_roster, "read_roster", side_effect=read),
+            patch.object(preflight, "trusted"),
+        ):
+            valid()
+            for extra in (
+                dict(globalAdmin=True),
+                dict(memberId=owner),
+                dict(globalAdmin=1),
+                dict(memberId=owner, enabled=False),
+                dict(enabled="false"),
+            ):
+                with self.subTest(fields=extra), patch.dict(peer, extra):
+                    denied()
+            with patch.dict(self.document, ownerMemberId=peer["memberId"]):
+                denied()
+            with patch.dict(self.accounts["owner@example.com"], enabled=False):
+                denied()
+            with patch.dict(self.accounts, {"OWNER@example.com": dict(peer)}):
+                denied()
+            with patch.dict(peer, enabled=False, globalAdmin=True):
+                valid()
+                self.assertEqual(self.request("/ops-access", self.headers("multi"))[0], 403)
+            valid()
+
+    def test_only_pool_grants_and_owner_profile_edits_are_possible(self):
+        from cpa_deck.managed import portal_admin_roster as roster
+
+        def read():
+            return json.dumps(self.document).encode(), self.accounts
+
+        digest = sha256(read()[0]).hexdigest()
+        other = "single@example.com"
+        owner = "owner@example.com"
+        data = dict(
+            action="Set",
+            email=other,
+            alias="spruce",
+            fullname="Sample Admin",
+            pools=[],
+            version=digest,
+        )
+        data["global"] = True
+
+        def apply(command, actor):
+            roster.execute(command, actor)
+
+        with (
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=apply),
+            patch.object(roster, "write_roster") as write,
+        ):
+            for command in (
+                data,
+                dict(data, action="Add", email="new@example.com"),
+                dict(data, email=owner, pools=["spruce"]),
+                {**data, "global": False, "email": owner, "pools": ["spruce"]},
+                dict(action="Remove", email=owner, version=digest),
+                {**data, "global": False},
+                {**data, "global": False, "pools": ["*"]},
+            ):
+                with self.subTest(command=command):
+                    self.assertEqual(
+                        self.request("/ops-api/admins", self.headers("owner"), "POST", command)[0],
+                        400,
+                    )
+            with patch.dict(self.accounts[other], enabled=False, globalAdmin=True):
+                self.assertEqual(
+                    self.request(
+                        "/ops-api/admins",
+                        self.headers("owner"),
+                        "POST",
+                        dict(data, version=sha256(read()[0]).hexdigest()),
+                    )[0],
+                    400,
+                )
+            self.assertEqual(
+                self.request("/ops-api/admins", self.headers("multi"), "POST", data)[0], 403
+            )
+            write.assert_not_called()
+            proposal = dict(data, phase="Preview", email=owner)
+            with self.assertRaises(PermissionError):
+                roster.execute(proposal, self.accounts[other]["memberId"])
+            actor = self.document["ownerMemberId"]
+            changed = roster.execute(proposal, actor)["after"]
+            self.assertEqual(changed["memberId"], actor)
+            self.assertEqual(changed["fullname"], "Sample Admin")
+            self.assertTrue(changed["globalAdmin"])
+            access = {**proposal, "global": False, "email": other, "pools": roster.pools()}
+            changed = roster.execute(access, actor)["after"]
+            self.assertFalse(changed["globalAdmin"])
+            self.assertEqual(set(changed["poolRoles"]), set(roster.pools()))
+            self.assertNotIn("future", changed["poolRoles"])
+
+    def test_preflight_does_not_adopt_another_operators_grants(self):
+        from dataclasses import replace
+        from cpa_deck.managed import daily, preflight, price_jobs
+
+        config = replace(
+            cfg,
+            features=replace(cfg.features, scheduled_updates=True),
+            site=replace(cfg.site, price_time="02:00:00"),
+        )
+        owner = self.document["ownerMemberId"]
+        old = self.accounts["multi@example.com"]["memberId"]
+        enabled = dict(actor=owner)
+        rule = dict(backups=enabled, updates=enabled, changedBy=old)
+        state = dict(grant=enabled)
+        with (
+            patch.object(daily, "rules", return_value={"target": rule}),
+            patch.object(price_jobs, "read", return_value=state),
+        ):
+            preflight.validate_task_owners(config, owner)
+            for item, key in ((rule, "updates"), (rule, "backups"), (state, "grant")):
+                with (
+                    patch.dict(item, {key: dict(actor=old)}),
+                    self.assertRaisesRegex(settings.ValidationError, "sole owner"),
+                ):
+                    preflight.validate_task_owners(config, owner)
+                with patch.dict(item, {key: None}):
+                    preflight.validate_task_owners(config, owner)
 
     def test_invalid_jwt_host_proof_and_origin(self):
         for changes in (

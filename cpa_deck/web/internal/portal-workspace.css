@@ -276,6 +276,11 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
 .deck-usage b { font-size:clamp(20px,2vw,28px); font-weight:550; letter-spacing:-.03em; }
 .deck-usage span,.deck-usage small { color:var(--muted); font-size:12px; }
 .workspace-tools [hidden], .portal-console [hidden] { display:none !important; }
+body.access-pending > :not(#opsSessionRenewal),
+body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !important; }
+#opsSessionRenewal { width: min(380px, 92vw); padding: 24px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--text); }
+#opsSessionRenewal::backdrop { background: var(--bg); }
+#opsSessionRenewal p { margin: 0 0 16px; font-size: 14px; line-height: 1.55; }
 /* Put the decision first. Source, sampling and pricing details open independently. */
 .portal-console .pool-health, .portal-console .deck-usage {
   border-top:1px solid var(--line);
@@ -632,3 +637,59 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
 .reset-confirm label { display:grid; gap:8px; }
 .reset-confirm select { font:inherit; min-width:0; width:100%; color:inherit; background:var(--bg,#111); border:1px solid var(--line); border-radius:8px; padding:10px; }
 .reset-confirm > div { display:flex; flex-wrap:wrap; gap:10px; justify-content:flex-end; }
+
+/* Keep the action legible beside a long model name. */
+#operationsView .compatibility-head .btn { flex:none; max-width:100%; }
+@media (min-width:861px) and (max-height:880px) {
+  .portal-console .workspace-rail { padding-block:16px 10px; gap:14px; }
+  .portal-console .workspace-nav { gap:2px; }
+  .portal-console .workspace-nav .pool-switch { padding-bottom:8px; }
+  .portal-console .workspace-nav .workspace-tools { margin-top:6px; }
+  .portal-console .workspace-nav .nav-section { margin-block:6px 2px; padding-top:8px; }
+  .portal-console .workspace-account { padding-top:8px; }
+}
+@media (min-width:861px) and (max-height:800px) and (pointer:fine) {
+  .portal-console .workspace-nav a,.portal-console .workspace-nav .workspace-tools a,
+  .workspace-account a { min-height:36px; padding-block:6px; }
+}
+
+.guide-intro,.guide-copy { display:flex; gap:8px 14px; align-items:center; flex-wrap:wrap; }
+.guide-intro { margin-bottom:16px; }
+.guide-intro h2,.guide-handoff h2 { margin:0; font-size:18px; line-height:1.45; overflow-wrap:anywhere; }
+.guide-intro span,.guide-copy small,.guide-address span { font-size:14px; color:var(--muted); }
+.guide-layout { display:grid; grid-template-columns:minmax(0,1fr); align-items:start; gap:16px; }
+.guide-steps,.guide-handoff {
+  background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
+  font-size:15px; line-height:1.6; min-width:0; overflow-wrap:anywhere;
+}
+.guide-steps { --gutter:clamp(14px,2vw,24px); padding-inline:var(--gutter); }
+.guide-steps details + details { border-top:1px solid var(--line); }
+.guide-steps summary {
+  display:grid; grid-template-columns:2ch minmax(0,1fr) 12px; align-items:center;
+  min-height:60px; gap:14px; padding-block:14px; font-size:16px; font-weight:600; cursor:pointer;
+}
+.guide-steps summary span { color:var(--faint); font:14px/1.5 var(--font-mono); }
+.guide-steps summary::after {
+  content:""; width:7px; height:7px; border:solid currentColor; border-width:0 1.5px 1.5px 0;
+  transform:rotate(45deg); justify-self:center; color:var(--muted);
+}
+.guide-steps details[open] summary::after { transform:rotate(225deg); }
+.guide-steps details > div { padding:0 0 16px calc(2ch + 14px); max-width:72ch; }
+.guide-layout p { margin:0; color:var(--muted); }
+.guide-layout p + p,.guide-handoff h2 + p { margin-top:10px; }
+.guide-steps a { display:inline-block; color:var(--text); text-underline-offset:4px; padding:10px 0 6px; }
+.guide-steps :is(a,summary):focus-visible { outline:2px solid currentColor; outline-offset:2px; border-radius:5px; }
+.guide-handoff { padding:clamp(16px,2vw,24px); }
+.guide-address { display:grid; gap:4px; margin:16px 0; }
+.guide-address code { font:14px/1.55 var(--font-mono); user-select:all; }
+.guide-handoff .guide-privacy { border-top:1px solid var(--line); padding-top:14px; margin-top:18px; font-size:14px; }
+.guide-copy .btn { min-height:40px; }
+@media (min-width:1100px) {
+  .guide-layout:has(.guide-handoff) { grid-template-columns:minmax(0,1.65fr) minmax(300px,1fr); gap:20px; }
+}
+@media (max-width:540px) {
+  .guide-steps details > div { padding-left:0; }
+  .guide-steps summary { min-height:54px; gap:10px; }
+  .guide-steps,.guide-handoff { font-size:14px; }
+  .guide-copy .btn { min-height:44px; }
+}

@@ -79,7 +79,8 @@ def screenshot(page, name, save):
         path = ROOT / "docs" / "images" / (name + ("-mobile" if width == 390 else "") + ".png")
         path.parent.mkdir(parents=True, exist_ok=True)
         page.evaluate("window.scrollTo({top:0, behavior:'instant'})")
-        page.screenshot(path=str(path), animations="disabled")
+        # Capture the final controls and complete rows, even on a phone.
+        page.screenshot(path=str(path), animations="disabled", full_page=True)
 
 
 def inspect_navigation(page, width):
@@ -544,7 +545,88 @@ def inspect_language(browser, save):
             print("Bilingual dashboards, permissions and rankings OK", width, flush=True)
 
 
-def inspect_managed_language(browser):
+def inspect_quick_start(page, address, save, scoped):
+    """Use the same exported files for the owner and a single delegated pool."""
+    for language in ("zh", "en"):
+        path = "/ops/pools/demo/" if scoped else "/ops/"
+        page.set_viewport_size(dict(width=1440, height=900))
+        page.goto(f"{address}{path}?lang={language}#guide")
+        guide = page.locator("#guideView")
+        expect(guide.locator(".guide-address code")).to_have_text(
+            "https://api.example.com/api/demo/v1"
+        )
+        expect(guide.locator('a[href="#admins"]')).to_have_count(0 if scoped else 1)
+        expect(guide.locator('a[href="#maintenance"]')).to_have_count(0 if scoped else 1)
+        if scoped:
+            expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
+            expect(page.locator("#maintenance-link")).to_be_hidden()
+        else:
+            name = "ACCESS_EN.md" if language == "en" else "ACCESS.md"
+            expect(guide.locator("a[target=_blank]")).to_have_attribute(
+                "href", re.compile(r"/docs/" + re.escape(name) + "$")
+            )
+        if language == "en":
+            english_ui(page)
+        screenshot(
+            page,
+            ("pool-guide" if scoped else "quick-start") + ("-en" if language == "en" else ""),
+            save,
+        )
+        # Copy to an in-memory test sink, never the operating system clipboard.
+        page.evaluate(
+            "Object.defineProperty(navigator, 'clipboard', {value: {writeText: t => window.handoff = t}})"
+        )
+        button = guide.locator("[data-copy]")
+        button.click()
+        expect(button).to_have_class(re.compile("copied"))
+        lines = page.evaluate("window.handoff").splitlines()
+        assert len(lines) == 3 and lines[1] == "Base URL  https://api.example.com/api/demo/v1"
+        assert not any(
+            s in "".join(lines) for s in ("@", "127.0.", "usage.", "/ops/", "token=", "sk-")
+        )
+        # An unchanged status refresh must preserve the expanded step and keyboard focus.
+        step = guide.locator("details").filter(has=page.locator('a[href="#members"]'))
+        step.locator("summary").press("Enter")
+        page.evaluate("window.workspaceUpdate()")
+        expect(step.locator("summary")).to_be_focused()
+        expect(step.locator("a")).to_be_visible()
+        for width in (320, 390, 860, 861, 1100):
+            page.set_viewport_size(dict(width=width, height=520))
+            fits(page)
+        if not scoped:
+            page.select_option("#workspacePool", "ridge")
+            expect(button).to_have_count(0)
+            expect(guide).not_to_contain_text("example.com/api/")
+            page.select_option("#workspacePool", "ocean")
+            expect(button).to_have_attribute("data-copy", re.compile("/api/ocean/v1"))
+            expect(guide).not_to_contain_text("/api/demo/v1")
+            assert page.evaluate("""() => {
+              const stack = poolById(workspacePool);
+              const address = stack.apiExternalUrl;
+              if (issuedKeyAddress(stack, address) !== address) return false;
+              let refused = false;
+              try { issuedKeyAddress(stack, address.replace('/ocean/', '/demo/')); }
+              catch { refused = true; }
+              return refused && ['https://usage.example.com', location.origin, 'https://localhost',
+                'https://192.0.2.1', 'https://example.internal'].every(host => {
+                  const url = host + '/api/ocean/v1';
+                  const local = {...stack, apiExternalUrl:url};
+                  return !clientAddress(deckPool(workspacePool), local) &&
+                    (!host.endsWith('.internal') || !issuedKeyAddress(local, url));
+                });
+            }""")
+            step.locator("summary").click()
+            step.locator("a").click()
+            expect(page.locator("#peerPoolFilter")).to_have_value("ocean")
+            page.select_option("#workspacePool", "demo")
+        else:
+            page.evaluate("clearManagementView('Session closed')")
+            expect(guide.locator("[data-copy]")).to_have_count(0)
+            expect(page.locator("#officialTools a[href]")).to_have_count(0)
+            expect(guide).to_be_empty()
+
+
+def inspect_managed_language(browser, save=False):
     """Exercise the actual static export with a synthetic managed profile."""
     errors = []
     with local_server(demo, factory=True) as address, TemporaryDirectory() as target:
@@ -1460,6 +1542,10 @@ def inspect_managed_language(browser):
         expect(page.locator("#reset-choice")).to_be_visible()
         english_ui(page)
         page.locator("#reset-cancel").click()
+        mode = "global"
+        inspect_quick_start(page, address, save, False)
+        mode = "scoped"
+        inspect_quick_start(page, address, save, True)
         page.close()
         assert not errors, errors
         print("Managed export, profile, pool tools and account auto-pause/resume OK", flush=True)
@@ -2231,7 +2317,28 @@ def inspect_existing(browser):
     print("Existing CPA, read-only access, optional add-ons and offline sources OK", flush=True)
 
 
-def exercise(browser, english=False):
+def inspect_renewal(page, protected):
+    # Expired Access must not leave a profile or a one-time key visible.
+    page.route(
+        "**/ops-access",
+        lambda r: r.fulfill(status=302, headers={"Location": "/sign-in"}),
+    )
+    assert not page.evaluate("verifyManagementAccess()")
+    login = page.locator("#opsSessionRenewal")
+    expect(login).to_be_visible()
+    expect(login.locator("a")).to_be_focused()
+    expect(protected).to_be_hidden()
+    page.keyboard.press("Escape")
+    expect(login).to_be_visible()
+    expect(protected).to_be_hidden()
+    fits(page)
+    page.unroute("**/ops-access")
+    assert page.evaluate("verifyManagementAccess()")
+    expect(login).to_have_count(0)
+    expect(protected).to_be_visible()
+
+
+def exercise(browser, english=False, save=False):
     suffix = "?lang=en" if english else ""
     saved = "saved and verified" if english else "已保存并核对"
 
@@ -2268,10 +2375,18 @@ def exercise(browser, english=False):
             assert server.state.enabled(server.b) == (action == enable)
         page.goto(ORIGIN + "/ops/#admins")
         page.click("#add-admin")
+        expect(page.locator("#admin-form [name=role]")).to_have_count(0)
         for name, value in (("alias", "team"), ("fullname", "Example User"), ("email", MEMBER)):
             page.fill(f'#admin-form [name="{name}"]', value)
         page.check(f'#pool-list [value="{server.a.number}"]')
+        inspect_renewal(page, page.locator("#admin-dialog"))
+        expect(page.locator("#admin-form [name=email]")).to_have_value(MEMBER)
         check_form(page)
+        if save:
+            name = "pool-admin-en.png" if english else "pool-admin.png"
+            page.locator("#admin-dialog").screenshot(
+                path=ROOT / "docs/images" / name, animations="disabled"
+            )
         page.click("#save-admin")
         expect(page.locator("#admin-list")).to_contain_text(MEMBER)
         page.click("#add-admin")
@@ -2308,6 +2423,7 @@ def exercise(browser, english=False):
         check_form(page)
         page.click("#keyCreateForm [type=submit]")
         page.locator(".credential-result").wait_for()
+        inspect_renewal(page, page.locator(".credential-result"))
         if english:
             page.evaluate("document.querySelector('[data-deck-language]').click()")
             expect(page.locator(".credential-result")).to_be_visible()
@@ -2391,9 +2507,54 @@ def exercise(browser, english=False):
         assert key not in confirmations[0]
         expect(page.locator("#modalTitle")).to_contain_text("deleted" if english else "已删除")
         assert key not in server.cpa.keys and len(server.other.keys) == 1
+
+        # Revoke in a separate owner session while the assigned operator has the pool open.
+        owner = authenticated(browser, server, OWNER, 1100, errors)
+        owner.goto(ORIGIN + "/ops/?lang=en#admins")
+        assert not errors, errors
+        row = owner.locator("#admin-list article").filter(has_text=MEMBER)
+        # Buffer an authorized read before revocation. Exercise both late headers
+        # and a late JSON body. Neither may substitute for a read on tab return.
+        page.evaluate(
+            """async delayBody => {
+              await verifyManagementAccess();
+              const original = window.fetch;
+              let ready, release;
+              const buffered = new Promise(resolve => { ready = resolve; });
+              const held = new Promise(resolve => { release = resolve; });
+              const pause = () => { ready(); return held; };
+              window.fetch = async (...args) => {
+                if (args[0] !== '/ops-access') return original(...args);
+                window.fetch = original;
+                const response = await original(...args);
+                const data = await response.json();
+                response.json = async () => { if (delayBody) await pause(); return data; };
+                if (!delayBody) await pause();
+                return response;
+              };
+              const previous = verifyManagementAccess();
+              window.returnToTab = () => {
+                document.dispatchEvent(new Event('visibilitychange'));
+                release();
+                return previous;
+              };
+              await buffered;
+            }""",
+            english,
+        )
+        row.locator("button").last.click()
+        expect(row).to_have_count(0)
+        owner.close()
+        assert page.evaluate("returnToTab()") is False
+        expect(page.locator("#opsAccessState")).to_be_visible()
+        expect(page.locator("#modalBody")).to_be_empty()
+        expect(page.locator("#peerMembers")).to_be_empty()
+        expect(page.locator("#officialTools a[href]")).to_have_count(0)
+        expect(page.locator("#guideView")).to_be_empty()
+        expect(page.locator("#workspaceNav")).to_be_hidden()
         page.close()
         print("Scoped concurrency, budget and revocation OK", flush=True)
-        assert not errors, errors
+        assert errors in ([(403, "/ops-access")], [(403, "/ops-access"), "error"]), errors
 
 
 def inspect_first_run(browser, screenshots=False):
@@ -2437,12 +2598,9 @@ def inspect_first_run(browser, screenshots=False):
             page.route("**/*", render)
             page.goto("https://deck.example.com/ops/setup/?lang=" + lang)
             fits(page)
-            if screenshots and (width, lang) in ((1280, "zh"), (360, "en")):
-                page.screenshot(
-                    path=ROOT
-                    / "docs/images"
-                    / ("setup.png" if width == 1280 else "setup-mobile.png")
-                )
+            if screenshots and (width == 1280 and mode == "new" or (width, lang) == (360, "en")):
+                name = "setup-mobile" if width == 360 else "setup-en" if lang == "en" else "setup"
+                page.screenshot(path=ROOT / "docs/images" / (name + ".png"))
             page.locator('button[value="' + mode + '"]').click()
             if width == 320 and lang == "en":
                 # A discarded invalid time must not invisibly block review.
@@ -2564,7 +2722,7 @@ def main():
             if args.only in (None, "demo"):
                 inspect_demo(browser, args.screenshots)
             if args.only in (None, "writes"):
-                exercise(browser)
+                exercise(browser, save=args.screenshots)
             if args.only in (None, "existing"):
                 inspect_member_directory(browser)
                 inspect_edit_conflicts(browser)
@@ -2575,9 +2733,9 @@ def main():
                 inspect_existing(browser)
             if args.only in (None, "language"):
                 inspect_language(browser, args.screenshots)
-                inspect_managed_language(browser)
+                inspect_managed_language(browser, args.screenshots)
                 inspect_first_run(browser, args.screenshots)
-                exercise(browser, english=True)
+                exercise(browser, english=True, save=args.screenshots)
         finally:
             browser.close()
 

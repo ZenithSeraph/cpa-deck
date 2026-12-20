@@ -3,9 +3,8 @@
 .admin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .admin-actions a { text-decoration: none; }
 .admin-help, .admin-list { border: 1px solid var(--line); background: var(--panel); border-radius: 12px; }
-.admin-help { padding: 13px 16px; }
-.admin-help summary { cursor: pointer; font-weight: 600; }
-.admin-help p { margin: 10px 0 5px; overflow-wrap: anywhere; }
+.admin-help summary { cursor: pointer; font-weight: 600; padding: 13px 16px; min-height: 44px; }
+.admin-help p { margin: 0 16px 12px; overflow-wrap: anywhere; }
 .admin-message { margin: 16px 0; overflow-wrap: anywhere; color: var(--muted); }
 .admin-message[data-error="true"] { color: var(--error); }
 .admin-list { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) max-content; column-gap: 14px; }
@@ -25,9 +24,14 @@
 .admin-grid { margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 #pool-options { min-width: 0; margin: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
 #pool-list { display: flex; flex-wrap: wrap; gap: 9px 14px; }
-#pool-list label { display: flex; align-items: center; }
+#pool-list label { display: flex; align-items: center; min-height: 36px; cursor: pointer; overflow-wrap: anywhere; }
+#pool-list input { width: 17px; height: 17px; flex: none; margin: 0; }
 :is(#admin-form,#registry-form) .admin-actions { justify-content: flex-end; }
 @media (max-width: 640px) {
+  #pool-list label { min-height: 44px; }
+  #pool-list { gap: 2px 16px; }
+  #admin-form input:not([type=checkbox]) { font-size: 16px; min-height: 44px; }
+  #admin-form .admin-grid { grid-template-columns: minmax(0,1fr); }
   .admin-list { grid-template-columns: minmax(0,1.65fr) minmax(0,1fr); column-gap: 12px; }
   .admin-row { gap: 10px 12px; padding: 16px 12px; align-items: start; }
   .admin-access { font-size: 13px; text-align: right; }

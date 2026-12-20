@@ -1,0 +1,113 @@
+# From a domain to the first client
+
+[English home](../README.md) · [简体中文](ACCESS.md) · [First install](GUIDE_EN.md) · [Existing Deck](UPGRADE_EN.md)
+
+**Installing Deck?** Start at step 1. **Invited to a pool?** Start at [step 4](#4-assign-and-check-a-pool). **Received a client key?** Go to [step 5](#5-test-the-client). All names, addresses and screenshots in this walkthrough are examples.
+
+## 1. Plan three separate routes
+
+```mermaid
+flowchart LR
+  A["Owner or pool admin"] --> B["deck.example.com · Access"]
+  B --> C["Deck · check local role and pool"]
+  C -->|management| P["CPA pool"]
+  U["Client with personal API key"] --> G["api.example.com · gateway"]
+  G -->|model traffic| P
+  V["Visitor"] --> H["usage.example.com · optional"]
+  H --> S["Published pool summary"]
+```
+
+| Hostname | Who uses it | What to verify |
+| --- | --- | --- |
+| `deck.example.com` | Owner at `/ops/` and pool admins at `/ops/pools/` | Sign-in covers **every path**, including management APIs, assets and native panels. Deck checks each grant. |
+| `api.example.com` | Model clients | A client key works on the intended pool. The gateway never serves management routes. Keep an existing working API URL. |
+| `usage.example.com` | Visitors, if you opt in | Only the selected public view and its data are available. No admin session is necessary. |
+
+Use a domain you control. For a new Cloudflare zone, [activate DNS](https://developers.cloudflare.com/dns/zone-setups/full-setup/setup/) and verify existing records before changing delegation. Preserve existing clients. Start with the private console. The wizard does not change DNS or provision a public model gateway.
+
+## 2. Protect the entire admin hostname
+
+1. Choose one operator with a verified, individual email. In **Zero Trust → Access controls → Applications**, create a [self-hosted application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/). Select **Self-hosted and private** and add the public hostname `deck.example.com` with the **path empty**. Check for overlapping rules on subpaths.
+2. Add an **Allow** policy for that exact email. Use an identity provider with MFA. Avoid Everyone, Bypass and shared mailboxes. Save before exposing the route.
+3. Find your Zero Trust team domain and this application's [audience tag (AUD)](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). For `my-team.cloudflareaccess.com`, the wizard needs `my-team`. The AUD identifies this Access application. Keep the connector token and signing material out of forms and screenshots.
+4. In **Networking → Tunnels**, [connect a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) on the Linux host. Use **Routes → Add route → Published application** for the admin host. During guided setup only, point it to `http://127.0.0.1:18742`. Check the [origin Host header](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/) matches `deck.example.com`. Keep the original HTTPS indication and the Access JWT. Keep origin ports private.
+5. From a signed-out browser, open `https://deck.example.com/ops/setup/?lang=en`. Access should challenge you before anything reaches Deck. Until the launcher starts, an authenticated request may reach an unavailable origin. If an anonymous request reaches setup, remove the route and fix Access first.
+
+Deck verifies the signed assertion, issuer, audience and time limits. A forwarded email header alone is insufficient. The installer binds the **one owner** you name in the terminal. A visitor cannot claim ownership by signing in first.
+
+## 3. Install and finish the handover
+
+Follow the [launcher steps](GUIDE_EN.md#1-establish-a-trusted-entry) on the server. Use the admin hostname, team slug, AUD and owner email from step 2. Sign in as that same person. Leave the terminal open for private prompts.
+
+![The setup choice between an existing CPA and a new host](images/setup-en.png)
+
+| Wizard path | Choose in the wizard | Replace the temporary admin origin with |
+| --- | --- | --- |
+| Existing local CPA v8 | Uncheck absent plugins. Keep read-only defaults until you verify the connection. Use `SKIP` at supported optional prompts. | `http://127.0.0.1:8740` |
+| New Linux x86-64 host | For the full key workflow, opt into member and key writes and native management writes. Enable administrator assignments if delegating. Automation is separate. | `http://127.0.0.1:18743` |
+
+**Edit the existing admin route** after setup succeeds. Preserve Access and the Host header. Leave backend port `18741` private. For a manually built portal use its configured port in the [managed guide](MANAGED_EN.md). Never run two portals on the same listener.
+
+Open `https://deck.example.com/ops/?lang=en#guide`. Confirm **Global admin**, the intended pool and the expected shortcuts. Repeat in a signed-out window to check the sign-in challenge. The old setup URL must no longer offer an installer.
+
+![Owner quick start on an example managed site](images/quick-start-en.png)
+
+**Prepare the pool.** Keep existing working upstreams. For an empty pool with Codex sign-in enabled, open **Pool overview → Add your first Codex account**. Check the pool name, follow the provider sign-in and paste the full local callback URL into the original Deck dialog. Never share that URL. Wait for CPA to confirm. Use the native CPA panel for other providers.
+
+**Prepare the model address.** With an existing gateway, verify its external HTTPS URL and set [`api_url`](CONFIGURATION_EN.md) for that pool. On a new managed site, arrange DNS and TLS for the API hostname. [Render and review the gateway](MANAGED_EN.md#3-export-pages-and-review-the-gateway) before enabling it. Route only approved model paths to CPA. Keep native management ports private. The display name **Spruce** in these screenshots has code `demo`, so the managed example ends in `/api/demo/v1`. A displayed URL is not a connectivity test.
+
+## 4. Assign and check a pool
+
+**Owner** — Under **Administrators → Add pool admin**, enter the operator's sign-in email and profile. Select only **Spruce** for this exercise, save and check the result. Add that same email to the Access application policy. In managed mode, the `administrators` feature must be enabled for this form.
+
+<img src="images/pool-admin-en.png" width="460" alt="Assign Spruce and leave Ocean unchecked">
+
+**Pool admin** — Start a separate browser session at `https://deck.example.com/ops/pools/?lang=en`. Choose Spruce. Look for **Quick start** and check that Ocean and the site-wide controls are absent. Permission to manage every current pool still excludes new pools, role administration and host maintenance. Pool actions also depend on enabled features.
+
+![An assigned operator sees only the current pool and its handoff](images/pool-guide-en.png)
+
+**Issue a key.** Confirm the pool in **Members & keys**. Choose **New CPA key**, select or create a member, and save the key privately. It appears only once. Set the budget and concurrency if available. Verify that Billing reports the intended limits before delivery. A report for the last 24 hours does not measure the current budget period. If the pool is read-only, ask the owner to authorize the required [standalone](CONFIGURATION_EN.md) or [managed](MANAGED_EN.md) features.
+
+**Remove access.** Revoke the Deck assignment, remove the corresponding Access policy grant and end the Access session if appropriate. Check the next request from the old browser. Revoke a client key separately if it should also stop working. Never use a shared management secret as a client key.
+
+## 5. Test the client
+
+In **Quick start → Client setup**, copy the instructions for the selected pool. Supply an available model ID and send the personal key separately through a secure channel. Omit login credentials, native panel links and OAuth callbacks. With no verified external address, stop and ask the owner for the gateway URL.
+
+| Client setting | Example |
+| --- | --- |
+| Provider | OpenAI-compatible |
+| Base URL | `https://api.example.com/api/demo/v1` |
+| API key | The personal key supplied privately |
+| Model | An exact ID returned by that pool |
+
+A member can first request the model list without generating a completion. In Bash, replace the URL with the one provided. The hidden prompt keeps the key out of shell history.
+
+```bash
+base='https://api.example.com/api/demo/v1'
+read -r -s -p 'Personal API key: ' client_key
+printf '\n'
+printf 'Authorization: Bearer %s\n' "$client_key" | curl --fail --silent --show-error --header @- "$base/models"
+unset client_key
+```
+
+Expect a JSON model list. A sign-in page usually means the client was given the management hostname or the wrong gateway route. For an empty list, check upstream readiness. For a rejection, check the pool, key, budget and pricing rules. Never disable protection to complete a test. A real generation may incur charges. After an authorized request, check its recorded usage in Billing if connected.
+
+## 6. Decide whether to share usage
+
+Keep this step off for private groups. To publish, use the **separate** usage hostname and explicit pools. A public view can reveal activity even when it contains only totals.
+
+- **Standalone** — Set `site.public_host` and configure `public_slug` and `public_name` only for the chosen pools. Review the [model allowlist, quota and ranking options](CONFIGURATION_EN.md) and [optional Tunnel rule](../deploy/tunnel.example.yml).
+- **Managed** — Set `site.public_host` and list internal pool IDs in `[public].pools`. Avoid `all_pools` if future pools must stay private. Leave models, weekly samples, rankings and aliases off unless approved. Review the [publication thresholds](MANAGED_EN.md#publication), export the pages with the intended public origin and install only the reviewed gateway routes.
+
+<img src="images/usage-en-mobile.png" width="300" alt="Fictional public summary with optional quotas and numbered rankings enabled">
+
+| Check in a clean session | Expected result |
+| --- | --- |
+| Anonymous admin URL or API | Sign-in or denial, no management data |
+| Access identity with no Deck role | No console data or writes |
+| Pool admin opening an unassigned pool, including by direct URL | No data or changes for that pool |
+| Visitor at `https://usage.example.com/demo/` | Only opted-in fields for this pool, identical whether or not an admin is signed in |
+| Management URL on the public hostname or an unpublished pool | No private view or pool data |
+
+For access problems, compare hostname, route, approved email, AUD and pool assignment privately. Preserve the original owner and state when [upgrading or restoring](UPGRADE_EN.md).

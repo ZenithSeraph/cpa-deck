@@ -62,6 +62,43 @@ def canonical_email(value):
     return normalized
 
 
+class RosterError(ValueError):
+    """Operator-facing messages must not identify an administrator."""
+
+
+def owner_member_id(document):
+    """Validate one explicit owner before resolving any session or scheduled grant."""
+    owner = document.get("ownerMemberId") if isinstance(document, dict) else None
+    if not isinstance(owner, str) or not _MEMBER.fullmatch(owner):
+        raise RosterError("An explicit administrator owner is required")
+    accounts = document.get("accounts")
+    if not isinstance(accounts, dict):
+        raise RosterError("Invalid administrator roster")
+    seen = set()
+    for address, row in accounts.items():
+        if not isinstance(row, dict) or canonical_email(address) != address:
+            raise RosterError("Check the administrator email addresses")
+        member = row.get("memberId")
+        if not isinstance(member, str) or not _MEMBER.fullmatch(member) or member in seen:
+            raise RosterError("Each administrator needs a unique member identifier")
+        seen.add(member)
+        enabled, has_global = row.get("enabled", True), row.get("globalAdmin", False)
+        if type(enabled) is not bool or type(has_global) is not bool:
+            raise RosterError("Invalid administrator state")
+        # Older releases kept the previous role on a revoked row. It grants no
+        # access and can only be re-enabled with explicit pool assignments.
+        if member != owner and enabled and has_global:
+            raise RosterError(
+                "Only the owner may be a global admin. Reassign or revoke other global admins "
+                "on the previous release before upgrading."
+            )
+        if member == owner and not (enabled and has_global):
+            raise RosterError("The designated owner must be an active global admin")
+    if owner not in seen:
+        raise RosterError("The designated owner is missing from the administrator roster")
+    return owner
+
+
 def _display_name(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 128 or not value.isprintable():
         raise ValueError("Invalid display name")
@@ -142,7 +179,7 @@ class PortalAuth:
         query.update(redirect_url=["/"], passkey_management=["true"])
         return self._issuer + location.path + "?" + urlencode(query, doseq=True)
 
-    def _read_roster(self):
+    def _read_document(self):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(self._roster_path, flags)
         with os.fdopen(fd, "rb") as file:
@@ -154,10 +191,12 @@ class PortalAuth:
             raw = file.read(_MAX_JSON_BYTES + 1)
         if len(raw) > _MAX_JSON_BYTES:
             raise ValueError("Oversized roster")
-        accounts = _decode_object(raw).get("accounts")
-        if not isinstance(accounts, dict):
-            raise ValueError("Invalid roster accounts")
-        return accounts
+        return _decode_object(raw)
+
+    def _read_roster(self):
+        document = self._read_document()
+        owner_member_id(document)
+        return document["accounts"]
 
     def _account_principal(self, account, subject):
         if not isinstance(account, dict) or account.get("enabled", True) is not True:

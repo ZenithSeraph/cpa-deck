@@ -476,15 +476,14 @@ def submit(cfg, job, previous, authorize):
 
 
 def allowed(actor):
-    from .portal_admin_roster import read_roster
+    from .portal_auth import owner_member_id
+    from . import portal_admin_roster
 
-    accounts = read_roster()[1].values()
-    matches = [a for a in accounts if a["memberId"] == actor]
-    return (
-        len(matches) == 1
-        and matches[0].get("globalAdmin") is True
-        and matches[0].get("enabled", True) is True
-    )
+    try:
+        data, _ = portal_admin_roster.read_roster()
+        return actor == owner_member_id(json.loads(data, object_pairs_hook=unique))
+    except ValueError:
+        return False
 
 
 def execute(cfg, job, recheck=None):

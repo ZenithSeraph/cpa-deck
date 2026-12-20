@@ -2,7 +2,7 @@
 
 [简体中文](UPDATES.md) · [First run](GUIDE_EN.md) · [Daily jobs and recovery points](DAILY_EN.md) · [Manual upgrades and rollback](UPGRADE_EN.md)
 
-Sign in as a global administrator and open **Global access → Updates & maintenance**. Pool administrators still manage accounts, quotas and keys within their grants. Public usage pages have no maintenance controls.
+Sign in as the owner and open **Global access → Updates & maintenance**. Pool administrators still manage accounts, quotas and keys within their grants. Public usage pages have no maintenance controls.
 
 **How do I update Deck?** With the updater enabled, select **Check** in the **CPA Deck** row. When an update is available, choose **Upgrade** and confirm. Deck uses the project's GitHub Releases. A manual update needs no active timer. Standard installations include the switcher.
 

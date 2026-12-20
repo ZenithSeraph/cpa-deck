@@ -211,11 +211,14 @@ progress::-moz-progress-bar { background: #f4f4f4; }
 .public-controls #refreshBtn:disabled { cursor:progress; }
 .public-controls { display: flex; flex: none; align-items: center; gap: 6px; }
 :lang(en) .weekly-heading { flex-wrap: wrap; row-gap: 4px; }
-:lang(en) .page-heading { overflow-wrap: anywhere; }
+.page-heading { overflow-wrap: anywhere; }
 
 @media (max-width: 600px) {
-  html:lang(en) .update-status { flex-direction: column; }
-  html:lang(en) #updatedAt::before { display: none; }
-  html:lang(en) .topbar { align-items: flex-start; }
-  html:lang(en) .public-controls { margin-top: 20px; }
+  .topbar { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 10px; }
+  .page-heading { display:contents; }
+  .page-heading h1 { margin:0; }
+  .public-controls { grid-area:1/2/3/3; }
+  .update-status { grid-column:1/-1; margin-top:2px; }
+  #updatedAt::before { display:none; }
+  #updatedAt { display:block; }
 }
