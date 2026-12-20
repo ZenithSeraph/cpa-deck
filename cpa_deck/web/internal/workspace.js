@@ -69,6 +69,18 @@ function refreshPoolLinks() {
   const name = currentPool ? currentPool.name : '';
   const currentLabel = document.getElementById('navPool');
   if (currentLabel.textContent !== name) currentLabel.textContent = name;
+  if (currentPool) {
+    poolSelect.value = slug;
+    const filter = document.getElementById('peerPoolFilter');
+    if (filter.dataset.lastPool !== slug) {
+      const selected = !scopedAdmin && !filter.dataset.lastPool && !filter.value ? '' : slug;
+      filter.dataset.lastPool = slug;
+      if (filter.value !== selected) {
+        filter.value = selected;
+        if (workspaceView === 'members') filter.dispatchEvent(new Event('change'));
+      }
+    }
+  }
   const valid = Boolean(currentPool && httpsAccess);
   const tools = document.getElementById('officialTools');
   if (!valid) {
@@ -117,14 +129,6 @@ function refreshPoolLinks() {
     tools.hidden = !Object.values(paths).some(Boolean);
   }
   document.querySelector('#officialTools small').textContent = poolDefinitions[slug].name + ` ${deckT("· 快捷入口")}`;
-  poolSelect.value = slug;
-  const filter = document.getElementById('peerPoolFilter');
-  if (filter.dataset.lastPool !== slug) {
-    const first = !filter.dataset.lastPool;
-    filter.dataset.lastPool = slug;
-    filter.value = !scopedAdmin && first ? '' : slug;
-    if (workspaceView === 'members') filter.dispatchEvent(new Event('change'));
-  }
 }
 const refreshing = new Set();
 function setRefreshBusy(source, busy) {

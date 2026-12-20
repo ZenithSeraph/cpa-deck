@@ -8,8 +8,149 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from cpa_deck import schedules as s, update_setup as setup, update_agent
+from cpa_deck import (
+    maintenance_window as window,
+    schedules as s,
+    update_setup as setup,
+    update_agent,
+    updates,
+)
 from cpa_deck.managed.maintenance import Rejected
+
+
+class ScheduleSummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = dict(window="22:00-01:00", timezone="Asia/Kathmandu")
+        self.end = int(datetime(2026, 1, 6, 1, tzinfo=ZoneInfo(self.clock["timezone"])).timestamp())
+        self.start = self.end - 7200
+        self.now = self.end + 300
+        self.rows = [
+            dict(
+                component="cpa",
+                daily=dict(
+                    updates=True,
+                    status="backed_up",
+                    startedAt=self.start,
+                    updated=self.start + 12,
+                    outcome=dict(check="succeeded", upgrade="unchanged", backup="succeeded"),
+                ),
+            ),
+            dict(
+                component="prices",
+                automatic=True,
+                last=dict(
+                    scheduled=True,
+                    status="succeeded",
+                    startedAt=self.end - 93,
+                    updated=self.end - 90,
+                ),
+            ),
+            dict(component="deck", daily=dict(updates=False, checkOnly=False)),
+        ]
+
+    def report(self):
+        return window.summary(self.rows, self.clock, self.now)
+
+    def test_overnight_window_finishes_with_actual_margin(self):
+        result = self.report()
+        self.assertEqual(result["date"], "2026-01-05")
+        self.assertEqual((result["completed"], result["total"]), (2, 2))
+        self.assertEqual(result["remaining"], 90)
+        self.assertTrue(result["unchanged"])
+        self.rows[1]["last"]["updated"] = self.end + 6
+        self.assertEqual(self.report()["remaining"], -6)
+        self.rows[0]["daily"]["outcome"]["upgrade"] = "succeeded"
+        self.assertFalse(self.report()["unchanged"])
+
+    def test_does_not_assume_a_success_from_a_clock_or_manual_or_old_receipt(self):
+        for changes in (
+            {"scheduled": False},
+            {"scheduled": None},
+            {"status": "running"},
+            {"startedAt": 0},
+            {"updated": self.now + 1},
+            {"startedAt": self.start - 86400, "updated": self.start - 86399},
+        ):
+            with self.subTest(changes=changes):
+                with patch.dict(self.rows[1]["last"], changes):
+                    result = self.report()
+                    self.assertEqual(result["completed"], 1)
+                    self.assertEqual(result["lastFinishedAt"], self.start + 12)
+                    self.assertNotIn("remaining", result)
+        self.rows[1]["external"] = True
+        self.assertEqual(self.report()["total"], 1)
+        self.clock["window"] = ""
+        self.assertIsNone(self.report())
+
+    def test_revoked_after_failure_and_skipped_before_claim(self):
+        self.rows[0]["daily"].update(updates=False, status="failed")
+        self.rows[1]["last"].update(status="skipped", startedAt=0)
+        result = self.report()
+        self.assertEqual((result["failed"], result["skipped"], result["total"]), (1, 1, 2))
+        self.assertNotIn("finishedAt", result)
+
+    def test_a_new_grant_is_not_retroactive_in_an_overnight_window(self):
+        self.clock["times"] = {"deck": "00:50:00", "prices": "00:45:00", "cpa": "23:00:00"}
+        deck = self.rows[2]["daily"]
+        deck.update(checkOnly=True, enabledAt=self.end - 599)
+        self.assertEqual(self.report()["total"], 2)
+        deck["enabledAt"] -= 1
+        pending = self.report()
+        self.assertEqual((pending["total"], pending["unconfirmed"]), (3, 1))
+        self.assertEqual(pending["lastFinishedAt"], self.end - 90)
+        self.assertNotIn("remaining", pending)
+        deck["enabledAt"] = self.end + 1
+        self.rows[1].update(last={}, enabledAt=self.end - 60)
+        self.assertEqual(self.report()["total"], 1)
+        self.rows[0]["daily"] = dict(backups=True, enabledAt=self.start + 1)
+        self.assertIsNone(self.report())
+        # A legacy grant has no known start. Never invent a successful receipt for it.
+        del self.rows[0]["daily"]["enabledAt"]
+        self.assertEqual(self.report()["unconfirmed"], 1)
+
+    def test_only_scheduled_work_counts_and_missing_data_stays_unknown(self):
+        price = self.rows[1]
+        price["lastScheduled"] = price.pop("last")
+        price["last"] = dict(
+            scheduled=False, status="succeeded", startedAt=self.now - 3, updated=self.now
+        )
+        self.assertEqual(self.report()["remaining"], 90)
+        price["lastScheduled"]["startedAt"] = None
+        self.assertEqual(self.report()["unconfirmed"], 1)
+        price["lastScheduled"].update(startedAt=self.end - 45, updated=self.end, status="running")
+        self.assertEqual(self.report()["unconfirmed"], 0)
+        del price["lastScheduled"]
+        price.update(automatic=False, reason="unavailable")
+        self.assertIsNone(self.report())
+        self.clock["timezone"] = "missing/zone"
+        self.assertIsNone(self.report())
+
+    def test_dashboard_needs_a_complete_managed_view(self):
+        reply = dict(ok=True, item=self.rows[-1], schedule=self.clock)
+        data = dict(items=self.rows[:2])
+        with (
+            patch.object(updates, "bound", return_value=True),
+            patch.object(updates, "exchange", return_value=(200, reply)),
+            patch("time.time", return_value=self.now),
+        ):
+            result = updates.dashboard("managed", "owner", data)
+            self.assertEqual(result["dailySummary"], self.report())
+            self.assertNotIn("dailySummary", updates.dashboard("standalone", "owner", data))
+            for trouble in [dict(componentError=True), dict(job=dict(status="running"))]:
+                response = updates.dashboard("managed", "owner", dict(data, **trouble))
+                self.assertNotIn("dailySummary", response)
+
+    def test_handles_missing_and_repeated_local_end_like_the_admission_check(self):
+        self.clock.update(timezone="America/New_York", window="00:00-02:30")
+        zone = ZoneInfo(self.clock["timezone"])
+        self.now = int(datetime(2026, 3, 8, 5, tzinfo=zone).timestamp())
+        self.assertIsNone(self.report())
+        self.clock["window"] = "00:00-01:30"
+        self.now = int(datetime(2026, 11, 1, 2, tzinfo=zone).timestamp())
+        first_end = window.latest(zone.key, self.clock["window"], 0, self.now - 6500)
+        for record in (self.rows[0]["daily"], self.rows[1]["last"]):
+            record.update(startedAt=first_end - 10, updated=first_end - 3)
+        self.assertEqual(self.report()["remaining"], 3)
 
 
 class CalendarTests(unittest.TestCase):

@@ -87,6 +87,13 @@ def active(rule):
     return bool(rule.get("updates") or rule.get("backups"))
 
 
+def resolve_orphaned_claim(rule):
+    # Revocation and dispatch share the same lock. Once both grants are gone,
+    # no worker can finish this old claim. Retain the date to prevent replay.
+    if rule.get("status") == "running" and not active(rule):
+        rule.update(status="interrupted", reason="review", backupSucceeded=False)
+
+
 @contextmanager
 def database(cfg, *, write=False):
     path = m.journal(cfg)
@@ -131,23 +138,30 @@ def rules(cfg):
                     and re.fullmatch("[a-z][a-z0-9]{1,19}", scope)
                 )
             )
-            result[component, scope] = json.loads(body, object_pairs_hook=m.unique)
+            rule = json.loads(body, object_pairs_hook=m.unique)
+            resolve_orphaned_claim(rule)
+            result[component, scope] = rule
         return result
 
 
 def write_rule(db, key, rule, *, source=None):
     target = "/".join(key)
-    if not rule.get("backups"):
-        rule.pop("backupsSince", None)
-    elif source:
-        # Infer the start of a legacy grant before a different policy changes its timestamp.
+    resolve_orphaned_claim(rule)
+    if source and active(rule):
         prior = db.execute("SELECT body FROM daily WHERE target=?", (target,)).fetchone()
         before = json.loads(prior[0], object_pairs_hook=m.unique) if prior else {}
-        rule["backupsSince"] = (
-            before.get("backupsSince") or before.get("changed", rule["changed"])
-            if before.get("backups")
-            else rule["changed"]
-        )
+        # Changing another option must not restart an existing grant's clock.
+        rule["enabledAt"] = before.get("enabledAt", 0) if active(before) else rule["changed"]
+        if rule.get("backups"):
+            rule["backupsSince"] = (
+                before.get("backupsSince") or before.get("changed", rule["changed"])
+                if before.get("backups")
+                else rule["changed"]
+            )
+    if not active(rule):
+        rule.pop("enabledAt", None)
+    if not rule.get("backups"):
+        rule.pop("backupsSince", None)
     db.execute("INSERT OR REPLACE INTO daily VALUES (?,?)", (target, encode(rule)))
     if source:
         db.execute("CREATE TABLE IF NOT EXISTS daily_audit (target TEXT, body BLOB NOT NULL)")
@@ -259,6 +273,9 @@ def view(cfg, pools):
             raise
         rows = {}
     for key, rule in policies.items():
+        if key[0] != "cpa" and key[1] not in pools and not active(rule):
+            # Retain history in the journal, not in the active pools' result.
+            continue
         if (active(rule) or rule.get("reason")) and key not in rows:
             # Revocation remains possible after a target disappears or an adapter outage.
             rows[key] = dict(
@@ -286,8 +303,10 @@ def view(cfg, pools):
             timezone=timezone,
             updates=bool(rule.get("updates")),
             backups=bool(rule.get("backups")),
+            enabledAt=rule.get("enabledAt", 0),
             expected=context,
             revoke=token,
+            startedAt=rule.get("claimedAt", 0),
             updated=rule.get("updated", 0),
             status=rule.get("status", ""),
             backupSucceeded=rule.get("backupSucceeded") is True,
@@ -305,7 +324,9 @@ def view(cfg, pools):
             and skip["updated"] > max(rule.get("changed", 0), rule.get("updated", 0))
             and not schedules.claimed_today(rule, site_day(skip["updated"], zone), zone)
         ):
-            row["daily"].update(skip, status="skipped", backupSucceeded=False, outcome={})
+            row["daily"].update(
+                skip, status="skipped", startedAt=0, backupSucceeded=False, outcome={}
+            )
     return list(rows.values())
 
 
@@ -431,7 +452,9 @@ def authorized(cfg, key, grant):
     ensure(cfg.features.scheduled_updates and cfg.features.maintenance, "unavailable")
 
 
-def perform(cfg, key, action, grant, checked=None, revalidate=None, *, switch_by=None):
+def perform(
+    cfg, key, action, grant, checked=None, revalidate=None, *, switch_by=None, on_dispatch=None
+):
     from . import lifecycle as life, pool_registry
 
     def confirm():
@@ -444,7 +467,8 @@ def perform(cfg, key, action, grant, checked=None, revalidate=None, *, switch_by
     confirm()
     life.idle()
     pools = [p["slug"] for p in pool_registry.active_pools()]
-    row = checked or m.targets(cfg, pools).get(key, (None,))[0]
+    rows = m.targets(cfg, pools)
+    row = checked or rows.get(key, (None,))[0]
     ensure(row and action in row["actions"], (row and row["reason"]) or "unavailable")
     job = dict(
         actor=grant["actor"],
@@ -460,9 +484,14 @@ def perform(cfg, key, action, grant, checked=None, revalidate=None, *, switch_by
     )
     if switch_by is not None:
         job["switchBy"] = switch_by
+
+    def before_dispatch():
+        ensure([p["slug"] for p in pool_registry.active_pools()] == pools, "changed")
+        confirm()
+
     m.record(cfg, job, "running")
     try:
-        result = m.execute(cfg, job, confirm)
+        result, _ = m.execute_one(cfg, job, pools, rows, before_dispatch, on_dispatch=on_dispatch)
     except Exception as exc:
         m.record(cfg, job, "skipped" if failure(exc) == "window" else "failed", failure(exc))
         raise
@@ -482,10 +511,11 @@ def process_component(cfg, component, due, day):
     attempted = set()
     # Persist claims together. Never replay an interrupted change as if it had failed to start.
     with database(cfg, write=True) as db:
+        claimed = int(time.time())
         for key, rule in due.items():
             rule.update(
                 day=day,
-                claimedAt=int(time.time()),
+                claimedAt=claimed,
                 status="running",
                 backupSucceeded=False,
                 outcome={
@@ -497,7 +527,7 @@ def process_component(cfg, component, due, day):
                     )
                     if enabled
                 },
-                updated=int(time.time()),
+                updated=claimed,
                 reason="",
             )
             write_rule(db, key, rule)
@@ -564,10 +594,16 @@ def process_component(cfg, component, due, day):
                 for index, key in enumerate(pending):
                     limit = window.guard(cfg, component, len(pending) - index)
                     bounds = {"switch_by": limit} if limit is not None else {}
-                    attempted.add(key)
                     try:
                         perform(
-                            cfg, key, "upgrade", updating[key], checked[key], confirm_all, **bounds
+                            cfg,
+                            key,
+                            "upgrade",
+                            updating[key],
+                            checked[key],
+                            confirm_all,
+                            on_dispatch=attempted.add,
+                            **bounds,
                         )
                     except Rejected as exc:
                         # A window refusal guarantees that the adapter did not switch.

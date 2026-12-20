@@ -10,6 +10,7 @@ const pageMessage = document.querySelector('#page-message');
 const formMessage = document.querySelector('#form-message');
 let state;
 let current;
+let editorVersion;
 let saving = false;
 
 
@@ -99,8 +100,9 @@ function syncFields() {
 }
 
 function openEditor(account = null) {
-  if (saving) return;
+  if (saving || !state) return;
   current = account;
+  editorVersion = state.version;
   form.reset();
   document.querySelector('#editor-title').textContent = account ? deckT("编辑管理员") : deckT("新增管理员");
   if (deckOptions.standalone) field.fullname.maxLength = 48;
@@ -130,13 +132,15 @@ function openEditor(account = null) {
   (account ? field.fullname : field.email).focus();
 }
 
-async function apply(data, status, notice) {
+async function apply(data, status, notice, version = state.version) {
   if (saving) return;
   saving = true;
   save.disabled = true;
   closeEditor.disabled = true;
+  const fields = [...form.querySelectorAll('input:enabled,select:enabled')];
+  fields.forEach(input => { input.disabled = true; });
   try {
-    await request({ ...data, version: state.version });
+    await request({ ...data, version });
     if (editor.open) editor.close();
     if (await load()) message(pageMessage, notice);
   } catch (error) {
@@ -148,6 +152,7 @@ async function apply(data, status, notice) {
     }
   } finally {
     saving = false;
+    fields.forEach(input => { input.disabled = false; });
     save.disabled = false;
     closeEditor.disabled = false;
   }
@@ -164,7 +169,13 @@ editor.addEventListener('cancel', event => { if (saving) event.preventDefault();
 field.role.addEventListener('change', syncFields);
 form.addEventListener('submit', event => {
   event.preventDefault();
-  if (saving) return;
+  if (saving || !editor.open || !state) return;
+  const email = current?.email || field.email.value.trim();
+  if (!current && state.accounts.some(account => account.email.toLowerCase() === email.toLowerCase())) {
+    message(formMessage, deckT("该邮箱已在管理员名单中，请从名单编辑权限。"), true);
+    field.email.focus();
+    return;
+  }
   const global = field.role.value === 'global';
   const pools = global ? [] : Array.from(form.querySelectorAll('input[name="pool"]:checked'), option => option.value);
   if (!global && !pools.length && !(current?.enabled && current.suspendedPools?.length)) {
@@ -172,13 +183,13 @@ form.addEventListener('submit', event => {
     return;
   }
   if (global && !current?.global && !window.confirm(deckT("授予此邮箱全部号池和全局维护权限？"))) return;
-  const data = { action: 'Set', email: field.email.value.trim(), global, pools };
+  const data = { action: current ? 'Set' : 'Add', email, global, pools };
   for (const name of ['alias', 'fullname']) {
     const value = field[name].value.trim();
     if (value !== current?.[name]) data[name] = value;
   }
   const existing = current?.enabled;
-  apply(data, formMessage, existing ? deckT("管理员资料与权限已保存。") : deckT("CPA Deck 权限已保存。请确认 Cloudflare 的「{0}」允许该邮箱登录。", deckLocale.accessRule));
+  apply(data, formMessage, existing ? deckT("管理员资料与权限已保存。") : deckT("CPA Deck 权限已保存。请确认 Cloudflare 的「{0}」允许该邮箱登录。", deckLocale.accessRule), editorVersion);
 });
 
 
@@ -449,7 +460,7 @@ window.clearAdminView = () => {
   editor.close();
   form.reset();
   message(pageMessage, deckT("正在读取管理员名单…"));
-  state = current = null;
+  state = current = editorVersion = null;
   list.replaceChildren();
   document.querySelector('#pool-list').replaceChildren();
   add.disabled = true;
@@ -519,6 +530,40 @@ function nextTime(clock,id) {
     return new Intl.DateTimeFormat(deckLocale.tag, {month:'short',day:'numeric',hour:'2-digit',
       minute:'2-digit',second:clock.nextAt[id]%60 ? '2-digit' : undefined,hourCycle:'h23',timeZone:clock.timezone}).format(clock.nextAt[id]*1000);
   } catch { return ''; }
+}
+function duration(seconds) {
+  return seconds < 60 ? deckT("{0}秒",seconds) : deckT("{0}分{1}秒", Math.floor(seconds/60), seconds%60);
+}
+function runTime(receipt, zone) {
+  const {startedAt:start,updated:end,status} = receipt || {};
+  if (!end) return '';
+  if (!zone) return fmtShortTs(end);
+  try {
+    const fmt = new Intl.DateTimeFormat(deckLocale.tag,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:zone});
+    if (!start || end<start || ['running','interrupted'].includes(status)) return fmt.format(end*1000);
+    const elapsed = end===start ? deckT("不到 1 秒") : duration(end-start);
+    return fmt.formatRange(start*1000,end*1000)+' · '+elapsed;
+  } catch { return fmtShortTs(end); }
+}
+function roundText(summary, clock) {
+  if (!summary || !clock?.timezone) return '';
+  const parts = [summary.date,deckT("已完成 {0}/{1}",summary.completed,summary.total)];
+  if (summary.failed) parts.push(deckT("失败 {0} 项",summary.failed));
+  if (summary.skipped) parts.push(deckT("跳过 {0} 项",summary.skipped));
+  if (summary.unconfirmed) parts.push(deckT("缺少定时记录 {0} 项",summary.unconfirmed));
+  if (summary.finishedAt || summary.lastFinishedAt) {
+    const end = new Intl.DateTimeFormat(deckLocale.tag,{hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:clock.timezone});
+    if (!summary.finishedAt) {
+      parts.push(deckT("最近一项于 {0} 结束",end.format(summary.lastFinishedAt*1000)));
+      return parts.join(' · ');
+    }
+    parts.push(deckT("{0} 完成",end.format(summary.finishedAt*1000)));
+    const gap = summary.remaining;
+    if (gap>0) parts.push(deckT("提前 {0}",duration(gap)));
+    if (gap<0) parts.push(deckT("超出时段 {0}",duration(-gap)));
+    if (summary.unchanged) parts.push(deckT("组件无新版"));
+  }
+  return parts.join(' · ');
 }
 function showSchedule(item, clock) {
   const {daily,component:id} = item;
@@ -600,10 +645,15 @@ function renderPriceRow(item,main,more,name,detail,controls) {
   main.append(name,plan,detail,controls);
   const details=label('','div','maintenance-info');
   const next=item.automatic && nextTime({timezone:item.timezone,nextAt:{prices:item.nextAt}},'prices');
-  const status=[phases[item.last?.status],scheduledReason(problem,item.last?.status),next&&deckT("下次执行 {0}",next+' '+displayZone(item.timezone))].filter(Boolean);
+  const source = item.last?.scheduled===true ? deckT("最近定时任务") : item.last?.scheduled===false ? deckT("手动刷新") : '';
+  const status=[source,phases[item.last?.status],scheduledReason(problem,item.last?.status),runTime(item.last,item.timezone),next&&deckT("下次执行 {0}",next+' '+displayZone(item.timezone))].filter(Boolean);
   if (item.external) status.push(deckT("外部调度，不受 Deck 维护时段约束。"));
   if (item.last?.completed!=null && item.last.completed<pools.length) status.push(deckT("已回读 {0}/{1} 个池",item.last.completed,pools.length));
   if (status.length) details.append(label(status.join(' · '),'p'));
+  if (item.lastScheduled) {
+    const prior = item.lastScheduled;
+    details.append(label([deckT("最近定时任务"),phases[prior.status],runTime(prior,item.timezone)].filter(Boolean).join(' · '),'p'));
+  }
   details.append(label(deckT("当前可用模型的价格覆盖"),'strong'));
   const members=label('','ul','maintenance-members');
   for (const pool of pools) {
@@ -674,10 +724,13 @@ function maintenanceRow(item,opened,clock) {
   main.append(name,plan,detail,controls);
   row.append(main);
   const failed = ['failed','interrupted'].includes(daily?.status);
-  const state = failed && daily.backupSucceeded ? deckT("升级检查失败，独立备份已完成") : phases[daily?.status];
+  const checkFailed = daily?.outcome?.check==='failed' || item.members?.some(p=>p.outcome?.check==='failed');
+  const state = failed && daily.backupSucceeded
+    ? checkFailed ? deckT("升级检查失败，独立备份已完成") : deckT("独立备份已完成")
+    : phases[daily?.status];
   const setupHint = id==='deck' && ['clock_conflict','clock_window'].includes(item.reason);
   const dailyReason = scheduledReason(daily?.reason,daily?.status);
-  const warnings = [daily?.backupStale && deckT("每日备份已逾期"), failed && state, !(failed && daily.backupSucceeded) && dailyReason, !setupHint && reasons[item.reason], !item.healthy && !item.reason && deckT("异常")];
+  const warnings = [daily?.backupStale && deckT("每日备份已逾期"), dailyReason, failed && state, !setupHint && reasons[item.reason], !item.healthy && !item.reason && deckT("异常")];
   const issue = [...new Set(warnings.filter(Boolean))].join(' · ');
   if (issue && item.reason !== 'disabled') {
     const muted = ['unbound','versions','incomplete','schedule_unavailable','window'].includes(item.reason) || (daily?.status==='skipped' && !daily.backupStale && item.healthy && !item.reason);
@@ -699,7 +752,7 @@ function maintenanceRow(item,opened,clock) {
     else if (!item.reason && !item.members?.length) facts.push(item.rollbackReason ? blockedRollback : deckT("暂无回退点"));
   }
   if (facts.length) details.append(label(facts.filter(Boolean).join(' · '),'p'));
-  if (daily?.status) details.append(label([deckT("最近定时任务"), state, dailyReason, fmtShortTs(daily.updated)].filter(Boolean).join(' · '),'p'));
+  if (daily?.status) details.append(label([deckT("最近定时任务"), state, dailyReason, runTime(daily,daily.timezone)].filter(Boolean).join(' · '),'p'));
   const steps = scheduledSteps(daily?.outcome);
   if (steps) details.append(label(steps,'p'));
   const next = nextTime(clock,id);
@@ -709,11 +762,12 @@ function maintenanceRow(item,opened,clock) {
   if (item.members?.length) {
     const members = label('','ul','maintenance-members');
     for (const pool of item.members) {
-      const status = scheduledReason(pool.dailyReason,daily?.status) || reasons[pool.reason] || (!pool.healthy && deckT("异常"));
+      const status = scheduledReason(pool.dailyReason,pool.dailyStatus || daily?.status) || reasons[pool.reason] || (!pool.healthy && deckT("异常"));
       const member = label('','li');
       const backup = pool.backupAt ? deckT("最近备份") + ' ' + fmtShortTs(pool.backupAt) : deckT("暂无备份记录");
       member.append(label(poolName(pool.scope),'strong'),label(versionLabel(pool.current)),
         label(pool.rollbackReason ? backup+' · '+blockedRollback : backup));
+      if (pool.verifiedAt) member.append(label([pool.reused ? deckT("已复核并复用") : deckT("新建并验证"),fmtShortTs(pool.verifiedAt)].join(' · '),'span','maintenance-outcome'));
       const steps = scheduledSteps(pool.outcome);
       if (steps) member.append(label(steps,'span','maintenance-outcome'));
       const problem = [pool.backupStale && deckT("每日备份已逾期"),status].filter(Boolean).join(' · ');
@@ -867,7 +921,7 @@ function editClock(item,clock) {
   zone.focus();
 }
 
-function maintenanceHeader(items,clock,pools) {
+function maintenanceHeader(items,clock,pools,summary) {
   const bar=label('','div','maintenance-bar');
   const deck=items.find(item=>item.component==='deck');
   const info=label('','div','maintenance-summary');
@@ -875,7 +929,11 @@ function maintenanceHeader(items,clock,pools) {
   const scopes=items.some(item=>item.component!=='deck') && deckT("组件更新覆盖全部启用池（{0}）", fmtNumber(pools.length));
   const zone=clock?.timezone || items.find(item=>item.daily?.timezone)?.daily.timezone;
   const description=[scopes,displayZone(zone),clock?.window,!clock && deckT("时间由服务器管理")].filter(Boolean).join(' · ');
-  info.append(label(description));
+  const lines=label('','div');
+  lines.append(label(description));
+  const progress=roundText(summary,clock);
+  if (progress) lines.append(label(progress,'div','maintenance-progress'));
+  info.append(lines);
   bar.append(info);
   if (clock && deck?.actions.includes('schedule')) {
     const edit=button(schedules.schedule,()=>editClock(deck,clock));
@@ -901,7 +959,7 @@ function jobNote(job) {
   return parts.filter(Boolean).join(' · ');
 }
 let watchingJob=null, reconnects=0;
-function drawMaintenance({items,job,deckJob,pools=[],schedule,componentError}) {
+function drawMaintenance({items,job,deckJob,pools=[],schedule,componentError,dailySummary}) {
   const status = maint('status'), list = maint('list');
   const jobs=[job,deckJob].filter(Boolean).sort((a,b)=>b.updated-a.updated);
   const running=jobs.find(jobRunning);
@@ -927,7 +985,7 @@ function drawMaintenance({items,job,deckJob,pools=[],schedule,componentError}) {
     for (const item of items.filter(row=>row.component===id)) rows.push(maintenanceRow(item,opened,schedule));
   }
   const hasPlan = schedule || items.some(item=>item.component!=='deck');
-  list.replaceChildren(...(hasPlan ? [maintenanceHeader(items,schedule,pools)] : []),...rows);
+  list.replaceChildren(...(hasPlan ? [maintenanceHeader(items,schedule,pools,dailySummary)] : []),...rows);
   if (key) {
     const row=rows.find(r=>r.dataset.target===key);
     const next=action && [...(row?.querySelectorAll('button') || [])].find(b=>b.dataset.maintenance===action && !b.disabled);

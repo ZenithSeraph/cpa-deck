@@ -49,6 +49,8 @@ class MockCPA:
         self.forget = False
         self.reject_put = False
         self.reject_sync = False
+        self.billing_available = True
+        self.oauth = None
 
     def sync(self, keys):
         self.active = {
@@ -63,6 +65,8 @@ class MockCPA:
             return 401, {}
         if self.fail:
             return self.fail, {}
+        if self.oauth and path.startswith("/v8/management/oauth/"):
+            return self.oauth(req.command, path.removeprefix("/v8/management/oauth/"), payload)
         if path == KEYS:
             if req.command == "PUT":
                 if req.headers.get("If-Match") != '"' + version(self.keys) + '"' or self.reject_put:
@@ -72,6 +76,8 @@ class MockCPA:
                 return 200, {}
             return 200, self.keys
         if path == PLUGINS:
+            if not self.billing_available:
+                return 200, dict(plugins_enabled=False, plugins=[])
             return 200, dict(
                 plugins_enabled=True,
                 plugins=[
@@ -86,6 +92,7 @@ class MockCPA:
             if req.command == "GET":
                 return 200, dict(plans=list(self.plans.values()))
             win = payload["windows"][0]
+            self.submitted_window = dict(win)
             win.setdefault("id", rid())
             win.setdefault("cycle_anchor_at", "2026-01-01T00:00:00Z")
             self.plans[payload["id"]] = payload
@@ -118,9 +125,11 @@ class MockCPA:
 
         class Handler(BaseHTTPRequestHandler):
             def handle_api(self):
-                status, reply = obj.answer(self)
+                status, reply, *headers = obj.answer(self)
                 raw = json.dumps(reply).encode()
                 self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
                 if not obj.omit_etag:
                     self.send_header("ETag", '"' + version(obj.keys) + '"')
                 if status == 302:
@@ -129,7 +138,7 @@ class MockCPA:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            do_GET = do_POST = do_PUT = do_PATCH = handle_api
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_api
 
             def log_message(self, *args):
                 pass
@@ -174,12 +183,26 @@ class Issuer:
 
 @contextmanager
 def local_server(app, *, factory=False):
+    import errno
     import socket
 
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
         if factory:
+            # Some hosts assign port 6669 (or another browser-blocked port)
+            # for bind(0). Reserve a dynamic high port for browser fixtures.
+            for _ in range(16):
+                try:
+                    sock.bind(("127.0.0.1", 49152 + secrets.randbelow(16384)))
+                    break
+                except OSError as err:
+                    # Windows may also reserve individual dynamic ports.
+                    if err.errno != errno.EADDRINUSE and getattr(err, "winerror", None) != 10013:
+                        raise
+            else:
+                raise RuntimeError("no local browser test port available")
             app = app(sock.getsockname()[1])
+        else:
+            sock.bind(("127.0.0.1", 0))
         server = uvicorn.Server(
             uvicorn.Config(app, access_log=False, log_level="error", proxy_headers=False, ws="none")
         )
@@ -295,12 +318,18 @@ def site(**overrides):
             8740,
             {"spruce": s.a, "ocean": s.b},
         )
-        s.state = State(s.cfg)
-        s.state.initialize(OWNER)
-        s.issuer = Issuer(s.cfg)
-        with (
-            patch("cpa_deck.auth.fetch", return_value=[s.issuer.jwk]) as s.fetch,
-            local_server(application(s.cfg)) as address,
-        ):
-            with httpx.Client(base_url=address, trust_env=False, timeout=8) as s.client:
-                yield s
+        with running(s):
+            yield s
+
+
+@contextmanager
+def running(s):
+    s.state = State(s.cfg)
+    s.state.initialize(OWNER)
+    s.issuer = Issuer(s.cfg)
+    with (
+        patch("cpa_deck.auth.fetch", return_value=[s.issuer.jwk]) as s.fetch,
+        local_server(application(s.cfg)) as address,
+    ):
+        with httpx.Client(base_url=address, trust_env=False, timeout=8) as s.client:
+            yield s

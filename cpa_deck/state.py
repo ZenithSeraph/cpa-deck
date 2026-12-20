@@ -22,9 +22,27 @@ def version(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
 
+def member_revision(pool, tag, directory):
+    # Read-only views still need to notice a lost or recovered strong ETag.
+    # Only a revision backed by a strong tag may act as a write precondition.
+    return version([pool, tag, directory])
+
+
+def imported_member_id(pool, kid):
+    return "member-" + version([pool, kid])[:32]
+
+
 def expect(left, right):
     if left != right:
         raise Problem("changed")
+
+
+KEY_RESULTS = {
+    "ok": "succeeded",
+    "pending": "reconcile_required",
+    "reviewed": "reviewed",
+    "conflict": "conflict",
+}
 
 
 SCHEMA = """
@@ -41,6 +59,7 @@ CREATE TABLE IF NOT EXISTS journal(
     request TEXT PRIMARY KEY, at INTEGER, actor TEXT, pool TEXT, action TEXT, target TEXT, status TEXT
 );
 CREATE INDEX IF NOT EXISTS recent ON journal(pool,at);
+CREATE INDEX IF NOT EXISTS pending_by_pool ON journal(pool) WHERE status='pending';
 PRAGMA user_version=1;
 """
 
@@ -98,7 +117,7 @@ class State:
             check(db.execute("PRAGMA quick_check").fetchone()[0] == "ok", "state integrity error")
             check(db.execute("SELECT count(*) FROM owner").fetchone()[0] == 1, "run init first")
             existing = {r[0] for r in db.execute("SELECT DISTINCT pool FROM grants")}
-            check(any(self.enabled(p) for p in self.cfg.pools.values()), "all pools disabled")
+            check(any(self._pool_states(db).values()), "all pools disabled")
             check(existing <= self.cfg.pools.keys(), "revoke pool grants before removing a pool")
 
     def event(self, db, request, actor, pool, action, target, status):
@@ -114,7 +133,7 @@ class State:
         with self.db() as db:
             updated = db.execute(
                 "UPDATE journal SET status='reviewed' WHERE request=? AND status='pending'",
-                (request,),
+                (request_id(request),),
             )
             check(updated.rowcount == 1, "no pending operation")
 
@@ -123,38 +142,47 @@ class State:
             row = db.execute("SELECT enabled FROM pools WHERE id=?", (pool.id,)).fetchone()
             return bool(row[0]) if row else pool.enabled
 
+    def _pool_states(self, db):
+        overrides = dict(db.execute("SELECT id,enabled FROM pools"))
+        return {p.id: bool(overrides.get(p.id, p.enabled)) for p in self.cfg.pools.values()}
+
     def role(self, actor):
+        """Read the role, grants and enabled pools in one short snapshot."""
         with self.db() as db:
+            db.execute("BEGIN")
+            active = {pid for pid, enabled in self._pool_states(db).items() if enabled}
             if db.execute("SELECT 1 FROM owner WHERE email=?", (actor,)).fetchone():
-                return True, set(self.cfg.pools)
+                return True, active
             allowed = {
                 row[0] for row in db.execute("SELECT pool FROM grants WHERE email=?", (actor,))
             }
-            allowed &= {p.id for p in self.cfg.pools.values() if self.enabled(p)}
+            allowed &= active
             if not allowed:
                 raise Problem("unassigned", 403)
             return False, allowed
 
     def roster(self):
         with self.db() as db:
-            owner = db.execute("SELECT email FROM owner").fetchone()[0]
-            admins = {}
-            for row in db.execute("SELECT * FROM grants ORDER BY email,pool"):
-                admins.setdefault(row["email"], []).append(row["pool"])
-            return {
-                "owner": owner,
-                "admins": admins,
-                "names": {
-                    row[0]: [row[1], row[2]] for row in db.execute("SELECT * FROM admin_names")
-                },
-                "enabled": {p.id: self.enabled(p) for p in self.cfg.pools.values()},
-            }
+            db.execute("BEGIN")
+            return self._roster(db)
+
+    def _roster(self, db):
+        owner = db.execute("SELECT email FROM owner").fetchone()[0]
+        admins = {}
+        for row in db.execute("SELECT * FROM grants ORDER BY email,pool"):
+            admins.setdefault(row["email"], []).append(row["pool"])
+        return {
+            "owner": owner,
+            "admins": admins,
+            "names": {row[0]: [row[1], row[2]] for row in db.execute("SELECT * FROM admin_names")},
+            "enabled": self._pool_states(db),
+        }
 
     def change(self, actor, command):
         # Caller holds the process-wide mutation lock. Recheck role under the write transaction.
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            roster = self.roster()
+            roster = self._roster(db)
             if actor != roster["owner"]:
                 raise Problem("forbidden", 403)
             expect(command["version"], version(roster))
@@ -196,15 +224,16 @@ class State:
             else:
                 raise Problem("invalid", 400)
 
-    def labels(self, pool):
-        with self.db() as db:
-            return dict(db.execute("SELECT kid,label FROM members WHERE pool=?", (pool,)))
-
     def directory(self, pool, keys):
+        return self.directory_snapshot(pool, keys, check_pending=False)[0]
+
+    def directory_snapshot(self, pool, keys, *, check_pending=True):
         from .native import key_id
 
-        links = self.labels(pool)
         with self.db() as db:
+            # Report membership, names and the pool's hold from one snapshot.
+            db.execute("BEGIN")
+            links = dict(db.execute("SELECT kid,label FROM members WHERE pool=?", (pool,)))
             profiles = {
                 r["mid"]: dict(
                     memberId=r["mid"],
@@ -215,10 +244,20 @@ class State:
                 )
                 for r in db.execute("SELECT * FROM profiles WHERE pool=?", (pool,))
             }
+            pending = check_pending and self._pending(db, pool) is not None
+        # An imported key has a deterministic member ID. An extra key or
+        # alias edit can materialize its profile without assigning a real name.
+        # A user-created member with the same literal text keeps that text.
+        for kid, mid in links.items():
+            profile = profiles.get(mid)
+            if profile and profile["fullname"] == "未命名" and mid == imported_member_id(pool, kid):
+                profile["generatedName"] = True
         members = {}
         for key in keys:
             kid = key_id(key)
-            mid = links.get(kid, "member-" + version([pool, kid])[:32])
+            mid = links.get(kid) or imported_member_id(pool, kid)
+            if kid not in links and mid in profiles and profiles[mid]["fullname"] == "未命名":
+                profiles[mid]["generatedName"] = True
             members[kid] = profiles.get(
                 mid,
                 dict(
@@ -230,12 +269,21 @@ class State:
                     canEditMember=True,
                 ),
             )
-        return members
+        return members, pending
 
-    def proposal(self, pool, keys, cmd):
+    @staticmethod
+    def directory_version(pool, tag, directory):
+        if not tag:
+            return None
+        # A rename leaves both the CPA ETag and the member link unchanged.
+        # Bind the action to the same active profiles the operator saw.
+        return member_revision(pool, tag, directory)
+
+    @staticmethod
+    def proposal(choices, cmd):
         alias, fullname = label(cmd["alias"]), label(cmd["fullname"])
-        choices = self.directory(pool, keys)
         mid = cmd["member"]
+        original = None
         if mid is not None:
             if not any(
                 m["memberId"] == mid
@@ -244,11 +292,22 @@ class State:
                 for m in choices.values()
             ):
                 raise Problem("changed")
+            if fullname == "未命名":
+                original = next(
+                    (
+                        kid
+                        for kid, member in choices.items()
+                        if member["memberId"] == mid
+                        and member.get("generatedName")
+                        and imported_member_id(cmd["pool"], kid) == mid
+                    ),
+                    None,
+                )
         else:
             if any(m["alias"].casefold() == alias.casefold() for m in choices.values()):
                 raise Problem("alias-in-use")
             mid = "member-" + secrets.token_hex(16)
-        return mid, alias, fullname
+        return mid, alias, fullname, original
 
     def update_member(self, actor, pool, keys, cmd):
         digest = version([actor, pool, cmd])
@@ -294,40 +353,81 @@ class State:
             finally:
                 backup.close()
 
-    def recent(self, pool, owner):
+    def recent(self, pool, owner, actor=None):
         with self.db() as db:
             fields = "request,at,action,target,status"
             if owner:
                 fields += ",actor"
+            if actor is not None:
+                fields += ",actor=? AS own"
             return [
                 dict(r)
                 for r in db.execute(
                     "SELECT " + fields + " FROM journal WHERE pool=? ORDER BY rowid DESC LIMIT 30",
-                    (pool,),
+                    (actor, pool) if actor is not None else (pool,),
                 )
             ]
 
+    @staticmethod
+    def _pending(db, pool):
+        return db.execute(
+            "SELECT request,actor,action FROM journal WHERE pool=? AND status='pending' LIMIT 1",
+            (pool,),
+        ).fetchone()
+
     def pending(self, pool):
         with self.db() as db:
+            row = self._pending(db, pool)
+            return row["request"] if row else None
+
+    @staticmethod
+    def _check_hold(row, actor, command):
+        if not row:
+            return
+        if (row["actor"], row["request"], row["action"]) == (
+            actor,
+            command["request"],
+            command["action"],
+        ):
+            raise Problem("pending")
+        # No command was registered for this caller. Do not return another
+        # operator's request ID or suggest that this new request was sent.
+        raise Problem("pool-held")
+
+    def check_hold(self, actor, pool, command):
+        with self.db() as db:
+            self._check_hold(self._pending(db, pool), actor, command)
+
+    def key_receipt(self, actor, pool, action, request):
+        """Look up a single native mutation without replaying it or returning a secret."""
+        check(action in ("create", "revoke", "budget", "concurrency"))
+        with self.db() as db:
             row = db.execute(
-                "SELECT request FROM journal WHERE pool=? AND status='pending'", (pool,)
+                "SELECT status, target FROM journal "
+                "WHERE request=? AND actor=? AND pool=? AND action=?",
+                (request, actor, pool, action),
             ).fetchone()
-            return row[0] if row else None
+        if row is None:
+            return dict(operationStatus="unknown")
+        check(row["status"] in KEY_RESULTS and re.fullmatch(r"[a-f0-9]{18}", row["target"]))
+        return dict(operationStatus=KEY_RESULTS[row["status"]], keyId=row["target"])
 
     def prepare(self, actor, pool, command, kid):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if self.pending(pool):
-                raise Problem("pending")
+            self._check_hold(self._pending(db, pool), actor, command)
             self.event(db, command["request"], actor, pool, command["action"], kid, "pending")
 
     def finish(self, request, pool, kid, name=None, status="ok"):
         with self.db() as db:
             if name is not None:
-                mid, alias, fullname = name
+                mid, alias, fullname, original = name
                 db.execute(
                     "INSERT OR IGNORE INTO profiles VALUES(?,?,?,?,1)", (pool, mid, alias, fullname)
                 )
+                if original:
+                    # Preserve the origin even if the first key is later revoked.
+                    db.execute("INSERT OR IGNORE INTO members VALUES(?,?,?)", (pool, original, mid))
                 db.execute("INSERT OR REPLACE INTO members VALUES(?,?,?)", (pool, kid, mid))
             updated = db.execute(
                 "UPDATE journal SET status=? WHERE request=? AND status='pending'",
@@ -336,5 +436,10 @@ class State:
             check(updated.rowcount == 1)
 
 
-def request_id(command):
-    check(re.fullmatch("[a-f0-9]{32}", command["request"]), "invalid request ID")
+def request_id(value):
+    check(
+        isinstance(value, str)
+        and re.fullmatch(r"[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value),
+        "invalid request ID",
+    )
+    return value.replace("-", "")

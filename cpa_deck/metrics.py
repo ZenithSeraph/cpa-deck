@@ -10,7 +10,7 @@ import time
 from .config import check
 from .ledger import read_usage, _aggregate_money
 from .native import exchange, key_id, scope
-from .state import Problem
+from .state import Problem, member_revision
 
 from .plans import PLANS, shared_windows, subscription
 
@@ -262,8 +262,10 @@ class Keeper:
         self.pool = pool
         self.retry = 0
 
-    def get(self, now):
+    def get(self, now=None):
         p = self.pool
+        if self.retry == float("inf"):
+            return {"sourceAvailable": False, "authBlocked": True}
         if not p.keeper_db or time.monotonic() < self.retry:
             return {"sourceAvailable": False}
         try:
@@ -284,12 +286,14 @@ class Keeper:
                 }
             check(len(ids) <= 2000)
             if not ids:
-                return quotas(ids, [], now)
+                # Only the database was read. Do not attempt (or imply) a login.
+                stamp = int(time.time()) if now is None else now
+                return dict(quotas(ids, [], stamp), cacheChecked=False)
 
             def post(route, body, headers):
                 return exchange(
                     p.keeper_port,
-                    "/api/v1/" + route,
+                    p.keeper_base_path + "/api/v1/" + route,
                     {"X-CPA-Usage-Keeper-Request": "fetch", **headers},
                     "POST",
                     body,
@@ -303,11 +307,18 @@ class Keeper:
             session = {"Cookie": "; ".join(f"{k}={v.coded_value}" for k, v in jar.items())}
             try:
                 data, _ = post("quota/cache", {"auth_indexes": sorted(ids)}, session)
-                return quotas(ids, data["items"], now)
+                check(isinstance(data.get("items"), list))
+                # A cache refresh can finish after collection starts. Compare
+                # with receipt time while continuing to reject future samples.
+                stamp = int(time.time()) if now is None else now
+                return dict(quotas(ids, data["items"], stamp), cacheChecked=True)
             finally:
                 post("auth/logout", {}, session)
         except Problem as exc:
-            self.retry = float("inf") if exc.code == "upstream-auth" else time.monotonic() + 60
+            if exc.code == "upstream-auth":
+                self.retry = float("inf")
+                return {"sourceAvailable": False, "authBlocked": True}
+            self.retry = time.monotonic() + 60
             return {"sourceAvailable": False}
         except Exception:
             self.retry = time.monotonic() + 60
@@ -319,21 +330,32 @@ def collect(state, native, keeper):
     now = datetime.now(timezone.utc)
     try:
         keys, tag = native.keys()
-        directory = state.directory(pool.id, keys)
+        directory, pending = state.directory_snapshot(
+            pool.id, keys, check_pending=pool.keys_write or pool.billing_write
+        )
         ok = True
     except Exception:
-        keys, tag, directory, ok = [], None, {}, False
+        keys, tag, directory, pending, ok = [], None, {}, None, False
     data = ledger(pool, keys, now)
-    stamp = int(now.timestamp())
-    quota = keeper.get(stamp)
+    quota = keeper.get()
     usage = management_usage(data, directory)
+    # Rankings are sparse. Only an identified directory and a successful ledger
+    # read can prove a missing key had no activity in either window.
+    usage["keysAvailable"] = ok
+    if ok and data["available"] and not directory.keys() <= data["stats"].keys():
+        usage["idleKey"] = summarize([])
     checks = [dict(label="CPA v8", ok=ok, detail="客户端密钥列表")]
-    if pool.keys_write:
+    if pool.keys_write or pool.billing_write:
         checks.append(dict(label="条件写入", ok=bool(tag), detail="强 ETag"))
     if pool.ledger:
         checks.append(dict(label="Billing", ok=data["available"], detail="账本只读连接"))
     if pool.keeper_db:
-        checks.append(dict(label="Usage Keeper", ok=quota["sourceAvailable"], detail="额度缓存"))
+        detail = "额度缓存"
+        if quota.get("authBlocked"):
+            detail = "Keeper 拒绝认证，已暂停连接。请核对配置后重启 Deck。"
+        elif quota.get("cacheChecked") is False:
+            detail = "暂无可查询账号，未验证缓存连接。"
+        checks.append(dict(label="Usage Keeper", ok=quota["sourceAvailable"], detail=detail))
     stack = dict(
         id=pool.number,
         name=pool.name,
@@ -342,8 +364,13 @@ def collect(state, native, keeper):
         ok=ok,
         statusText="管理接口在线" if ok else "管理接口不可用",
         apiKeyCount=len(keys) if ok else None,
+        apiKeysAvailable=ok,
+        writePending=pending,
+        memberRevision=member_revision(pool.id, tag, directory) if ok else None,
         keyUsage=usage,
         quotaSummary=quota,
         checks=checks,
     )
-    return stack, publication(pool, data, quota, stamp, directory) if pool.public_slug else None
+    return stack, publication(
+        pool, data, quota, int(time.time()), directory
+    ) if pool.public_slug else None

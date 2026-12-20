@@ -44,18 +44,40 @@ def policy(items, hidden, pools):
     context = [[r["scope"], r.get("daily", {}).get("revoke", "")] for r in all_rows]
     token = sha256(m.encode([pools, context])).hexdigest()
     expected = sha256(m.encode([token, [r.get("expected", "") for r in rules]])).hexdigest()
-    problems = [r for r in rules if r.get("status") in ("failed", "interrupted")]
-    skipped = [r for r in rules if r.get("status") == "skipped"]
-    last = max(problems or skipped or rules, key=lambda r: r.get("updated", 0))
+
+    # Include the newest wave even when a failure withdrew its grant. A pool
+    # with no grant and no result in this wave is not a pending participant.
+    def stamp(rule):
+        return rule.get("startedAt") or rule.get("updated", 0)
+
+    newest = max(map(stamp, rules))
+    wave = [r for r in rules if r.get("updates") or r.get("backups") or stamp(r) == newest]
+    problems = [r for r in wave if r.get("status") in ("failed", "interrupted")]
+    skipped = [r for r in wave if r.get("status") == "skipped"]
+    last = max(problems or skipped or wave, key=lambda r: r.get("updated", 0))
+    started = common((r.get("startedAt", 0) for r in wave), 0)
+    updated = max(r.get("updated", 0) for r in wave) if started else last.get("updated", 0)
+    status = last.get("status", "")
+    if started and not (problems or skipped):
+        states = {r.get("status") for r in wave}
+        if "running" in states:
+            status = "running"
+        elif "updated" in states:
+            status = "updated"
     value = dict(
         at=at,
         timezone=timezone,
         expected=expected,
         revoke=token,
-        updated=last.get("updated", 0),
-        status=last.get("status", ""),
+        enabledAt=min(
+            (r.get("enabledAt", 0) for r in rules if r.get("updates") or r.get("backups")),
+            default=0,
+        ),
+        startedAt=started,
+        updated=updated,
+        status=status,
         reason=last.get("reason", ""),
-        backupSucceeded=all(r.get("backupSucceeded") for r in rules),
+        backupSucceeded=all(r.get("backupSucceeded") for r in wave),
         backupStale=any(r.get("backupStale") for r in rules),
     )
     for field in ("updates", "backups"):
@@ -128,6 +150,9 @@ def component(name, rows, pools):
                 reason=r["reason"],
                 rollbackReason=r.get("rollbackReason", ""),
                 backupAt=stamp,
+                verifiedAt=r.get("latest", {}).get("verifiedAt", 0),
+                reused=r.get("latest", {}).get("reused"),
+                dailyStatus=r.get("daily", {}).get("status", ""),
                 dailyReason=r.get("daily", {}).get("reason", ""),
                 outcome=r.get("daily", {}).get("outcome", {}),
                 backupStale=r.get("daily", {}).get("backupStale", False),

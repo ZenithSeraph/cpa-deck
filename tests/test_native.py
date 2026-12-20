@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from unittest import TestCase
 from unittest.mock import patch
+from uuid import uuid4
 from cpa_deck.native import BILLING, KEYS, Native, scope, key_id
 from cpa_deck.state import Problem
 from tests.support import site, rid, MEMBER
@@ -80,8 +81,14 @@ class ClientTests(TestCase):
             before = s.create()
             s.cpa.keys.append(rid())
             self.assertEqual(s.request("/ops-api/keys/create", body=before).status_code, 409)
+            confirmed = s.create()
             s.cpa.omit_etag = True
+            stale = s.request("/ops-api/keys/create", body=confirmed)
+            self.assertEqual((stale.status_code, stale.json()["code"]), (409, "changed"))
             self.assertEqual(s.request("/ops-api/keys/create", body=s.create()).status_code, 400)
+            limits = s.data("/ops-api/keys/limits?pool=" + s.a.number)
+            self.assertIsNone(limits["configVersion"])
+            self.assertIsNone(limits["keys"][0]["version"])
             self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
 
     def test_single_writer_even_when_clients_race(self):
@@ -99,6 +106,74 @@ class ClientTests(TestCase):
             self.assertEqual(len(s.cpa.keys), 2)
             self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
 
+    def test_incomplete_cpa_key_list_is_an_upstream_failure_before_any_write(self):
+        with site() as s:
+            cmd = s.create()
+            original = s.cpa.keys[:]
+            for bad in (original * 2, [""], [None], {"keys": original}):
+                s.cpa.keys = bad
+                reply = s.request("/ops-api/keys/create", body=cmd)
+                self.assertEqual(reply.status_code, 503)
+                self.assertEqual(reply.json()["code"], "keys-unavailable")
+                self.assertNotIn(original[0], reply.text)
+            self.assertIsNone(s.state.pending(s.a.id))
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+            s.cpa.keys = original
+            self.assertEqual(s.request("/ops-api/keys/create", body=cmd).status_code, 200)
+
+    def test_rename_invalidates_a_stale_confirmation_in_this_pool_only(self):
+        with site() as s:
+            s.grant()
+            s.data("/ops-api/keys/create", body=s.create("Cedar"))
+            before = s.directory()
+            other = "/ops-api/keys?pool=" + s.b.number
+            other_version = s.data(other)["configVersion"]
+            key = before["keys"][-1]
+            create = s.create("Lotus")
+            limit = s.policy(key["id"], concurrency=5)
+            budget = s.policy(key["id"], enabled=True, amount="2.50", period="weekly")
+            delete = dict(
+                requestId=rid(),
+                pool=s.a.number,
+                keyId=key["id"],
+                configVersion=before["configVersion"],
+            )
+            s.data(
+                "/ops-pool-api/spruce/members/update",
+                MEMBER,
+                dict(
+                    pool=s.a.number,
+                    requestId=rid(),
+                    memberId=key["memberId"],
+                    expectedVersion=key["version"],
+                    alias="Cedar",
+                    fullname="Updated Member",
+                ),
+            )
+            current = s.directory()["configVersion"]
+            self.assertNotEqual(current, before["configVersion"])
+            self.assertEqual(other_version, s.data(other)["configVersion"])
+            s.cpa.trace.clear()
+            for action, cmd in (
+                ("create", create),
+                ("delete", delete),
+                ("limits", limit),
+                ("limits", budget),
+            ):
+                response = s.request("/ops-api/keys/" + action, body=cmd)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()["code"], "changed")
+            self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
+            self.assertEqual(len(s.cpa.keys), 2)
+            limits = s.data("/ops-api/keys/limits?pool=" + s.a.number)
+            self.assertEqual(limits["configVersion"], current)
+            self.assertFalse(limits["writePending"])
+            s.data("/ops-api/keys/limits", body=s.policy(key["id"], concurrency=5))
+            s.data(
+                "/ops-api/keys/delete", body=dict(delete, configVersion=current, requestId=rid())
+            )
+            self.assertEqual(len(s.cpa.keys), 1)
+
     def test_recovery_after_unconfirmed_write(self):
         for attr in ["forget", "reject_sync"]:
             with self.subTest(attr=attr), site() as s:
@@ -107,11 +182,164 @@ class ClientTests(TestCase):
                 res = s.request("/ops-api/keys/create", body=cmd)
                 self.assertEqual(res.json()["code"], "pending")
                 self.assertEqual(s.state.pending(s.a.id), cmd["requestId"])
+                query = dict(pool=s.a.number, requestId=cmd["requestId"], action="create")
+                before = list(s.cpa.trace)
+                again = s.request("/ops-api/keys/create", body=cmd)
+                self.assertEqual(again.json()["operationStatus"], "reconcile_required")
+                receipt = s.data("/ops-api/operations", body=query)
+                self.assertEqual(receipt["operationStatus"], "reconcile_required")
+                self.assertEqual(s.cpa.trace, before)
                 res = s.request("/ops-api/keys/create", body=s.create())
-                self.assertEqual(res.json()["code"], "pending")
+                self.assertEqual(res.json()["code"], "pool-held")
+                self.assertEqual(res.json()["operationStatus"], "failed")
                 self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
                 s.state.resolve(cmd["requestId"])
                 self.assertIsNone(s.state.pending(s.a.id))
+                receipt = s.data("/ops-api/operations", body=query)
+                self.assertEqual(receipt["operationStatus"], "reviewed")
+
+    def test_another_operators_hold_is_a_rejection_not_a_lost_reply(self):
+        for fault in ("forget", "reject_sync"):
+            with self.subTest(fault=fault), site() as s:
+                s.grant()
+                owner = s.create("First")
+                second = s.create("Second")
+                kid = key_id(s.cpa.keys[0])
+                change = s.policy(kid, concurrency=3)
+                setattr(s.cpa, fault, True)
+                failed = s.request("/ops-api/keys/create", body=owner)
+                self.assertEqual(failed.json()["operationStatus"], "reconcile_required")
+                start = list(s.cpa.trace)
+                base = "/ops-pool-api/spruce/"
+                for endpoint, cmd, action in (
+                    ("keys/create", second, "create"),
+                    ("keys/create", owner, "create"),
+                    ("keys/limits", change, "concurrency"),
+                ):
+                    reply = s.request(base + endpoint, MEMBER, cmd)
+                    self.assertEqual(reply.status_code, 409)
+                    self.assertEqual(reply.json()["code"], "pool-held")
+                    self.assertEqual(reply.json()["operationStatus"], "failed")
+                    self.assertNotIn(owner["requestId"], reply.text)
+                    lookup = dict(pool=s.a.number, requestId=cmd["requestId"], action=action)
+                    result = s.data(base + "operations", MEMBER, lookup)
+                    self.assertEqual(result["operationStatus"], "unknown")
+                # The same check must also hold at the transactional boundary.
+                with self.assertRaisesRegex(Problem, "^pool-held$"):
+                    s.state.prepare(
+                        MEMBER, s.a.id, dict(request=second["requestId"], action="create"), kid
+                    )
+                self.assertEqual(s.cpa.trace, start)
+                status = s.data(base + "status", MEMBER)
+                self.assertTrue(status["cliproxyStacks"][0]["writePending"])
+                self.assertNotIn(owner["requestId"], json.dumps(status))
+                self.assertNotIn(
+                    owner["requestId"], json.dumps(s.data(base + "operations", MEMBER))
+                )
+                self.assertIn(
+                    owner["requestId"], s.data("/ops-api/operations")["events"][0]["detail"]
+                )
+                self.assertEqual(s.state.pending(s.a.id), owner["requestId"])
+                self.assertFalse(s.data("/ops-api/keys?pool=" + s.b.number)["writePending"])
+                s.state.resolve(owner["requestId"])
+                self.assertFalse(s.directory()["writePending"])
+
+    def test_check_lost_replies_never_repeats_a_write_or_returns_a_key(self):
+        with site() as s:
+            create = s.create()
+            original = s.data("/ops-api/keys/create", body=create)
+            kid = original["keyId"]
+            budget = s.policy(kid, enabled=True, amount="9.00", period="daily")
+            s.data("/ops-api/keys/limits", body=budget)
+            concurrent = s.policy(kid, concurrency=2)
+            s.data("/ops-api/keys/limits", body=concurrent)
+            revoke = dict(
+                requestId=rid(),
+                pool=s.a.number,
+                keyId=kid,
+                configVersion=s.directory()["configVersion"],
+            )
+            s.data("/ops-api/keys/delete", body=revoke)
+            trace = list(s.cpa.trace)
+            history = s.state.recent(s.a.id, True)
+            for action, cmd in (
+                ("create", create),
+                ("budget", budget),
+                ("concurrency", concurrent),
+                ("revoke", revoke),
+            ):
+                query = dict(pool=s.a.number, action=action, requestId=cmd["requestId"])
+                for _ in range(2):
+                    result = s.data("/ops-api/operations", body=query)
+                    self.assertEqual(result["operationStatus"], "succeeded")
+                    self.assertEqual(result["keyId"], kid)
+                    self.assertNotIn(original["apiKey"], json.dumps(result))
+                    self.assertNotIn("actor", result)
+            self.assertEqual(s.cpa.trace, trace)
+            self.assertEqual(s.state.recent(s.a.id, True), history)
+
+    def test_receipts_require_current_grant_original_actor_pool_and_action(self):
+        with site() as s:
+            s.grant()
+            base = "/ops-pool-api/spruce/"
+            cmd = s.create()
+            original = s.data(base + "keys/create", MEMBER, cmd)
+            query = dict(pool=s.a.number, requestId=cmd["requestId"], action="create")
+            url = base + "operations"
+            self.assertEqual(s.data(url, MEMBER, query)["keyId"], original["keyId"])
+            own = s.data(url, MEMBER)["events"][0]
+            self.assertEqual(own["receipt"], cmd["requestId"])
+            self.assertNotIn(MEMBER, json.dumps(own))
+            owner_event = s.data(url)["events"][0]
+            self.assertNotIn("receipt", owner_event)
+            self.assertIn(cmd["requestId"], owner_event["detail"])
+            for result in (
+                s.data(url, body=query),
+                s.data("/ops-api/operations", body=dict(query, pool=s.b.number)),
+                s.data(url, MEMBER, dict(query, action="revoke")),
+                s.data(url, MEMBER, dict(query, requestId=rid())),
+            ):
+                self.assertEqual(result["operationStatus"], "unknown")
+                self.assertNotIn("keyId", result)
+            self.assertEqual(s.request(url, MEMBER, dict(query, pool=s.b.number)).status_code, 403)
+            self.assertEqual(s.request("/ops-api/operations", MEMBER, query).status_code, 403)
+            for wrong in (
+                dict(query, action="rename"),
+                dict(query, actor=MEMBER),
+                dict(query, requestId="invalid"),
+            ):
+                self.assertEqual(s.request(url, MEMBER, wrong).status_code, 400)
+            s.grant([s.b.number])
+            self.assertEqual(s.request(url, MEMBER, query).status_code, 403)
+            other = s.data("/ops-pool-api/ocean/operations", MEMBER, dict(query, pool=s.b.number))
+            self.assertEqual(other["operationStatus"], "unknown")
+            self.assertNotIn("keyId", other)
+
+    def test_copy_browser_request_id_for_review_and_reopen_write_access(self):
+        with site() as s:
+            uid = uuid4()
+            cmd = dict(s.create(), requestId=str(uid))
+            s.cpa.reject_sync = True
+            result = s.request("/ops-api/keys/create", body=cmd)
+            self.assertEqual(result.json()["code"], "pending")
+            self.assertTrue(s.directory()["writePending"])
+            self.assertEqual(s.state.pending(s.a.id), uid.hex)
+            query = dict(pool=s.a.number, requestId=uid.hex, action="create")
+            for value in [uid.hex, str(uid)]:
+                row = s.data("/ops-api/operations", body=dict(query, requestId=value))
+                self.assertEqual(row["operationStatus"], "reconcile_required")
+                self.assertEqual(row["requestId"], value)
+            for value in [None, 1, "-" + uid.hex, str(uid).replace("-", "--", 1)]:
+                with self.assertRaises(ValueError):
+                    s.state.resolve(value)
+                r = s.request("/ops-api/operations", body=dict(query, requestId=value))
+                self.assertEqual(r.status_code, 400)
+            self.assertTrue(s.directory()["writePending"])
+            s.state.resolve(str(uid))
+            self.assertFalse(s.directory()["writePending"])
+            self.assertEqual(
+                s.data("/ops-api/operations", body=query)["operationStatus"], "reviewed"
+            )
 
     def test_precondition_failure_not_blindly_retried(self):
         with site() as s:
@@ -119,6 +347,14 @@ class ClientTests(TestCase):
             cmd = s.create()
             result = s.request("/ops-api/keys/create", body=cmd)
             self.assertEqual(result.json()["code"], "changed")
+            receipt = s.data(
+                "/ops-api/operations",
+                body=dict(action="create", pool=s.a.number, requestId=cmd["requestId"]),
+            )
+            self.assertEqual(receipt["operationStatus"], "conflict")
+            history = s.data("/ops-api/operations")["events"]
+            event = next(e for e in history if e.get("receipt") == cmd["requestId"])
+            self.assertEqual(event["status"], receipt["operationStatus"])
             self.assertIsNone(s.state.pending(s.a.id))
             self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
             self.assertEqual(
@@ -132,15 +368,133 @@ class ClientTests(TestCase):
             cmd = s.create(key["alias"])
             cmd.update(memberId=key["memberId"], memberMode="existing", fullname=key["fullname"])
             s.data("/ops-pool-api/spruce/keys/create", MEMBER, body=cmd)
-            self.assertEqual(len(s.directory()["members"]), 1)
-            self.assertEqual(len(s.directory()["keys"]), 2)
+            directory = s.directory()
+            self.assertEqual(len(directory["members"]), 1)
+            self.assertEqual(len(directory["keys"]), 2)
+            self.assertTrue(all(k.get("generatedName") for k in directory["keys"]))
             cmd = s.create()
             cmd.update(memberId="member-" + rid(), memberMode="existing")
             self.assertEqual(s.request("/ops-api/keys/create", body=cmd).status_code, 409)
             self.assertEqual(len(s.cpa.keys), 2)
+            s.data(
+                "/ops-api/keys/delete",
+                body=dict(
+                    pool=s.a.number,
+                    keyId=key["id"],
+                    requestId=rid(),
+                    configVersion=directory["configVersion"],
+                ),
+            )
+            self.assertTrue(s.directory()["members"][0]["generatedName"])
+
+    def test_imported_member_placeholder_is_distinct_from_an_explicit_display_name(self):
+        with site() as s:
+            first = s.directory()["members"][0]
+            for name, generated in ((first["fullname"], True), ("Actual name", False)):
+                s.data(
+                    "/ops-api/members/update",
+                    body=dict(
+                        pool=s.a.number,
+                        requestId=rid(),
+                        memberId=first["memberId"],
+                        expectedVersion=first["version"],
+                        alias="updated",
+                        fullname=name,
+                    ),
+                )
+                first = s.directory()["members"][0]
+                self.assertEqual(first.get("generatedName", False), generated)
+            s.data("/ops-api/keys/create", body=dict(s.create(), fullname="未命名"))
+            explicit = s.directory()["members"][-1]
+            self.assertEqual(explicit["fullname"], "未命名")
+            self.assertFalse(explicit.get("generatedName"))
 
 
 class BillingTests(TestCase):
+    def test_one_bad_limit_does_not_hide_other_keys_or_enable_unsafe_writes(self):
+        with site() as s:
+            s.cpa.keys.append(rid())
+            s.cpa.sync(s.cpa.keys)
+            path = "/ops-api/keys/limits"
+            command = s.policy(key_id(s.cpa.keys[0]), concurrency=2)
+            s.cpa.active[scope(s.cpa.keys[0])]["concurrency_limit"] = "unknown"
+            rows = s.data(path + "?pool=" + s.a.number)["keys"]
+            self.assertEqual([r["state"] for r in rows], ["unavailable", "unlimited"])
+            self.assertIsNone(rows[0]["version"])
+            self.assertTrue(rows[1]["version"])
+            refused = s.request(path, body=command)
+            self.assertEqual(refused.status_code, 503)
+            self.assertEqual(refused.json()["code"], "billing-unavailable")
+            self.assertFalse(s.state.pending(s.a.id))
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+            s.data(path, body=s.policy(rows[1]["keyId"], concurrency=4))
+            self.assertEqual(s.cpa.active[scope(s.cpa.keys[1])]["concurrency_limit"], 4)
+
+    def test_billing_not_ready_is_not_bad_input_or_a_pending_write(self):
+        with site() as s:
+            limits = "/ops-api/keys/limits?pool=" + s.a.number
+            command = s.create()
+            s.cpa.billing_available = False
+            for result in (s.request(limits), s.request("/ops-api/keys/create", body=command)):
+                self.assertEqual(result.status_code, 503)
+                self.assertEqual(result.json()["code"], "billing-unavailable")
+                self.assertEqual(result.json()["operationStatus"], "failed")
+            self.assertFalse(s.directory()["writePending"])
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+            self.assertEqual(len(s.cpa.keys), 1)
+            s.cpa.billing_available = True
+            self.assertTrue(s.data(limits)["pluginHealth"]["available"])
+            self.assertTrue(s.data("/ops-api/keys/create", body=command)["ok"])
+            self.assertEqual(len(s.cpa.keys), 2)
+
+    def test_only_limit_writes_still_require_a_strong_cpa_version(self):
+        with site(keys_write=False, billing_write=True) as s:
+            s.cpa.omit_etag = True
+            row = s.data("/ops-api/status")["cliproxyStacks"][0]
+            writable = [c["ok"] for c in row["checks"] if c["detail"] == "强 ETag"]
+            self.assertEqual(writable, [False])
+            self.assertIsNone(s.data("/ops-api/keys/limits?pool=" + s.a.number)["configVersion"])
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+
+    def test_missing_from_billing_roster_is_pending_and_cannot_be_edited(self):
+        with site() as s:
+            sid = scope(s.cpa.keys[0])
+            original = s.cpa.active.pop(sid)
+            for pending, expected in (
+                (None, "syncing"),
+                ({"in_config": False}, "syncing"),
+                ({"deleted_at": "2026-01-01"}, "unavailable"),
+                ({"in_config": False, "plan_id": "shared"}, "unavailable"),
+            ):
+                if pending is not None:
+                    s.cpa.active[sid] = dict(original, **pending)
+                row = s.data("/ops-api/keys/limits?pool=" + s.a.number)["keys"][0]
+                self.assertEqual(row["state"], expected)
+                self.assertIsNone(row["version"])
+                self.assertIsNone(row["concurrencyLimit"])
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+
+    def test_subcent_balance_is_not_reported_as_zero_or_exhausted(self):
+        with site() as s:
+            sid, kid = scope(s.cpa.keys[0]), key_id(s.cpa.keys[0])
+            cmd = s.policy(kid, enabled=True, amount="1.25", period="daily")
+            s.data("/ops-api/keys/limits", body=cmd)
+            dim = s.cpa.active[sid]["windows"][0]["dimensions"][0]
+            for used, remaining, state in (
+                ("1.24999", "0.00001", "active"),
+                ("1.24999999999999999", "0.00000000000000001", "active"),
+                ("1.25", "0.0000", "exhausted"),
+                ("1.2501", "0.0000", "exhausted"),
+            ):
+                for supplied in (True, False):
+                    dim["used"] = used
+                    if supplied:
+                        dim["remaining"] = remaining
+                    else:
+                        dim.pop("remaining")
+                    row = s.data("/ops-api/keys/limits?pool=" + s.a.number)["keys"][0]
+                    self.assertEqual((row["state"], row["usage"]["remaining"]), (state, remaining))
+
     def test_budget_lifecycle_and_concurrency(self):
         with site() as s:
             kid = s.data("/ops-api/keys/create", body=s.create())["keyId"]
@@ -156,6 +510,7 @@ class BillingTests(TestCase):
             first = s.cpa.plans[plan]["windows"][0]
             save(enabled=True, amount="25.00", period="weekly")
             latest = s.cpa.plans[plan]["windows"][0]
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], first["cycle_anchor_at"])
             self.assertEqual(
                 (first["id"], first["cycle_anchor_at"]), (latest["id"], latest["cycle_anchor_at"])
             )
@@ -171,6 +526,44 @@ class BillingTests(TestCase):
             save(enabled=False, amount=None, period=None)
             self.assertFalse(s.cpa.active[sid].get("plan_id"))
             self.assertIn(plan, s.cpa.plans)
+            # The plan remains, but unbinding ended the subscription. Model
+            # a new rolling window before its first billable request.
+            answer = s.cpa.answer
+
+            def new_cycle(req):
+                result = answer(req)
+                if req.command == "PATCH":
+                    s.cpa.plans[plan]["windows"][0].pop("cycle_anchor_at")
+                    view = s.cpa.active[sid]["windows"][0]
+                    view.pop("start_at")
+                    view.pop("end_at")
+                    view["dimensions"][0]["used"] = 0
+                return result
+
+            s.cpa.answer = new_cycle
+            save(enabled=True, amount="8.00", period="weekly")
+            self.assertNotIn("cycle_anchor_at", s.cpa.submitted_window)
+            self.assertEqual(s.cpa.submitted_window["id"], first["id"])
+            self.assertFalse(s.state.pending(s.a.id))
+            self.assertEqual(s.cpa.active[sid]["concurrency_limit"], 3)
+
+    def test_live_cycle_must_not_lose_usage_when_only_amount_changes(self):
+        with site() as s:
+            kid = key_id(s.cpa.keys[0])
+            path = "/ops-api/keys/limits"
+            s.data(path, body=s.policy(kid, enabled=True, amount="10.00", period="weekly"))
+            cmd = s.policy(kid, enabled=True, amount="12.00", period="weekly")
+            sid = scope(s.cpa.keys[0])
+            # Emulate an already active cycle with more usage than the
+            # nominal response after PATCH, while still inside the period.
+            s.cpa.active[sid]["windows"][0]["dimensions"][0]["used"] = 3
+            with patch("cpa_deck.native.time") as clock:
+                clock.monotonic.return_value = 1
+                clock.time.return_value = 1767312000
+                result = s.request(path, body=cmd)
+            self.assertEqual(result.json()["operationStatus"], "reconcile_required")
+            self.assertEqual(s.state.pending(s.a.id), cmd["requestId"])
+            self.assertEqual(sum(m == "PATCH" for m, _ in s.cpa.trace), 1)
 
     def test_external_policy_allows_only_independent_concurrency(self):
         with site() as s:

@@ -62,6 +62,8 @@
 .operation-event strong { font-size: 12px; font-weight: 500; }
 .operation-event p { font-size: 12px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
 .operation-event div > span, .operation-event time { font-size: 10px; color: var(--muted); }
+.operation-receipt { margin-inline-start: 12px; border: 0; background: none; padding: 2px 0; font: inherit; color: var(--text); cursor: pointer; }
+.operation-receipt:is(:hover,:focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
 .pending-key-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; border: 1px solid var(--line-strong); border-left: 3px solid var(--text); background: var(--panel-soft); border-radius: 7px; padding: 14px; margin-bottom: 12px; }
 .pending-key-row > div { min-width: 0; }
 .pending-key-row strong, .pending-key-row span { display: block; overflow-wrap: anywhere; }
@@ -1842,18 +1844,23 @@ body.disable-glow .icon {
 }
 .key-manager :is(select,input,button[type=submit]) { min-height: 44px; }
 
-.key-form label {
+.key-form label,
+.budget-fields label {
   display: grid;
+  min-width: 0;
   gap: 6px;
 }
 
-.key-form label > span {
+.key-form label > span,
+.budget-fields label > span {
   color: var(--muted);
   font-size: 12px;
   font-weight: 700;
 }
 
-.key-form input {
+.key-form input,
+.budget-fields :is(input, select),
+.concurrency-field input {
   min-width: 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
@@ -1864,8 +1871,11 @@ body.disable-glow .icon {
   outline: none;
 }
 
-.key-form input::placeholder { color: var(--muted); opacity: 1; }
-.key-form input:focus-visible {
+.key-form input::placeholder,
+.budget-form input::placeholder { color: var(--muted); opacity: 1; }
+.key-form input:focus-visible,
+.budget-fields :is(input, select):focus-visible,
+.concurrency-field input:focus-visible {
   border-color: transparent;
   outline: 2px solid var(--focus-ring);
   outline-offset: 0;
@@ -2442,12 +2452,17 @@ button:disabled { cursor: default; opacity: .6; }
 .key-limit-notice > span { flex: 1 1 260px; overflow-wrap: anywhere; }
 .key-table td .budget-state { font-size: 12px; font-weight: 600; }
 .budget-state.warn, .form-feedback.warn { color: var(--text); }
-.modal:has(.budget-editor) { width: min(722px, 100%); }
+.modal:has(.budget-editor) { width: min(600px, 100%); }
 .budget-editor { display: grid; gap: 18px; min-width: 0; }
 .limit-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.limit-toolbar .usage-periods:only-child { width: 100%; }
+.limit-toolbar .usage-periods:only-child button { flex: 1; }
 .limit-panel { display: grid; gap: inherit; min-width: 0; }
-.concurrency-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-block: 1px solid var(--line); padding: 18px 0; }
-.concurrency-field input { width: min(110px, 42%); min-width: 0; min-height: 40px; border: 1px solid var(--line-strong); border-radius: 8px; font-size: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+.concurrency-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.budget-fields :is(input, select), .concurrency-field input {
+  width: 100%; min-height: 46px; font-size: 16px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+.concurrency-field input { flex: 0 0 min(110px, 42%); text-align: center; }
 @media (max-width: 540px) {
   .limit-toolbar .usage-periods { width: 100%; }
   .limit-toolbar .usage-periods button { flex: 1; }
@@ -2455,18 +2470,18 @@ button:disabled { cursor: default; opacity: .6; }
 .budget-status-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; }
 .budget-status-line > span { color: var(--muted); font-size: 12px; }
 .budget-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; padding: 18px 0; border-block: 1px solid var(--line); }
-.budget-summary > div { display: grid; min-width: 0; gap: 7px; }
+.budget-summary > div { display: grid; grid-template-rows: 1fr auto; min-width: 0; gap: 7px; }
 .budget-summary span { color: var(--muted); font-size: 12px; }
 .budget-summary strong { font-family: var(--font-mono); font-size: 24px; font-weight: 600; letter-spacing: -.04em; overflow-wrap: anywhere; }
 .budget-cycle { margin: -7px 0 0; color: var(--muted); font-size: 11px; line-height: 1.8; overflow-wrap: anywhere; }
 .budget-form fieldset { display: grid; gap: 18px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .budget-form fieldset:disabled { opacity: .6; }
-.budget-enable { display: flex; align-items: center; gap: 10px; min-height: 28px; cursor: pointer; }
-.budget-enable input { width: 17px; height: 17px; accent-color: var(--text); }
-.budget-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.budget-enable { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
+.budget-enable input { width: 19px; height: 19px; margin: 0; accent-color: var(--text); cursor: inherit; }
+.budget-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr)); gap: 16px; }
 .budget-fields option { color: var(--text); background: var(--panel); }
 .budget-rule { line-height: 1.8; margin: 0; }
-.budget-form .btn { justify-self: start; }
+.budget-form .btn { min-height: 44px; justify-self: start; }
 .form-feedback { margin: 0; min-height: 0; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
 .form-feedback:empty { display: none; }
 .form-feedback.ok { color: var(--text); }
@@ -2481,13 +2496,14 @@ button:disabled { cursor: default; opacity: .6; }
 .scoped-admin .operations-panel { border-color: var(--line); }
 .scoped-admin .operations-panel .panel-header { padding-bottom: 12px; }
 @media (max-width: 640px) {
-  .budget-editor { gap: 16px; }
+  .budget-editor { gap: 12px; }
   .scoped-admin .top-actions { grid-template-columns: minmax(0, 1fr); }
   .budget-summary { gap: 10px; padding: 15px 0; }
   .budget-summary strong { font-size: 20px; }
   .budget-summary span { font-size: 11px; }
   .budget-status-line > span { font-size: 11px; }
-  .budget-fields { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .budget-fields { gap: 12px; }
+  .budget-form .btn { justify-self: stretch; }
   .key-table td:last-child .key-row-actions { justify-content: flex-end; }
   .key-table td:last-child .key-row-actions .btn { min-width: 64px; }
 }

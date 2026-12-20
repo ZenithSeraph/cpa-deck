@@ -24,8 +24,8 @@
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.3.tar.gz &&
-cd cpa-deck-0.6.3 &&
+tar -xzf cpa-deck-0.6.4.tar.gz &&
+cd cpa-deck-0.6.4 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -53,9 +53,11 @@ python3 -I -B tools/first_run.py --source
 1. 选择**已有 CPA，只接入 Deck**，为本机实例取代号，例如 `spruce`。CPA 必选。已有 **Key Billing** 和 **Usage Keeper** 默认勾选，取消未安装的组件即可。可两个都不选，安装器不会替已有 CPA 安装插件。
 2. 如果需要在 Deck 添加 Codex 账号，单独勾选该权限。默认为关。它仅允许本池管理员和总管理员在本池发起 CPA 原生登录，不会开放 Key 写入、重置或主机操作。
 3. 确认后回到启动向导的终端，填写本机 CPA 端口，隐藏输入已核实的管理密钥并再次确认。不要填客户端 Key、哈希或 Access 令牌。向导读取一次 CPA v8 Key 列表，认证失败就停止，不轮试。
-4. 选了 Billing 时，向导检查 CPA 已启用的插件。未启用可输入 `SKIP` 跳过。选了 Keeper 时，填写其本机端口和登录密码，或在端口提示输入 `SKIP`。密码只在终端输入。请先核对已有凭据，向导不会替换它们。
+4. 选了 Billing 时，向导检查插件是否启用。选了 Keeper 时，在终端输入本机端口（如 `8080`）。如果 Keeper 配有 `APP_BASE_PATH=/usage`，输入 `8080/usage`。核对后输入登录密码。插件未启用或不想接入，可在相应提示处输入 `SKIP`。Deck 不改原密码，也不会尝试其他登录路径。
 5. 程序就绪后，按提示填写本机 SQLite 文件的绝对路径。Deck 按运行用户只读检查数据库结构。路径或权限有误可重填，无需开放整个数据目录。账本选 `SKIP` 仍可读 Billing 限额，跳过 Keeper 数据库则不接入 Keeper。
 6. 看到完成页后，将 Tunnel 切到 `http://127.0.0.1:8740`，核对实际接入清单。管理 Key 或使用单账号 Banked Reset 需另开 `keys_write` 或 `banked_reset`。独立接入不会接管主机升级、备份或账号自动停启。
+
+**第一次打开面板。** 在「号池概览」核对池名和服务状态，再到「成员与密钥」查看已有 Key。空池和只读接入都能正常打开。启用写入后，替换最后一把 Key 时请先创建新 Key，确认客户端已切换后再撤销旧 Key。若显示「待同步至 Billing」，请等插件识别该 Key 再设置限制。
 
 **之后也能补接。** 按[池配置](CONFIGURATION.md)添加连接，保留原服务、管理员权限和客户 Key。
 

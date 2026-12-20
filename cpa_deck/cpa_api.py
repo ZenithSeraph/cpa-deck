@@ -12,6 +12,18 @@ BILLING_CONFIG = "/v8/management/config/plugins/configs/cpa-key-billing"
 BILLING = "/v0/management/plugins/cpa-key-billing"
 
 
+def plan_members(records):
+    """Index a single Billing snapshot, including inactive bindings for safety."""
+    by_plan = {}
+    for scope, record in records.items():
+        plan = record.get("plan_id")
+        if isinstance(plan, str) and plan:
+            by_plan.setdefault(plan, []).append(scope)
+    for scopes in by_plan.values():
+        scopes.sort()
+    return by_plan
+
+
 def active_billing(status):
     """Find one running Billing instance without trusting other plugin metadata."""
     if not isinstance(status, dict) or status.get("plugins_enabled") is not True:

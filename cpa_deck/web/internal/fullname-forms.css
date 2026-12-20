@@ -1,5 +1,8 @@
-.fullname-alias-input { text-transform: uppercase; }
 .key-form > .member-choice, .member-edit-form > .member-choice { grid-column: 1 / -1; }
+@media (min-width: 700px) {
+  .key-form.select-existing { grid-template-columns: minmax(0,1fr) auto; }
+  .key-form.select-existing > .member-choice { grid-column: auto; }
+}
 .key-manager { grid-template-columns: minmax(0, 1fr); min-width: 0; }
 .key-manager > *, .key-form > label, .member-edit-form > label { min-width: 0; }
 .key-form select, .key-form input, .member-edit-form select, .member-edit-form input:not([type="checkbox"]) {
@@ -65,6 +68,12 @@
   color: var(--muted); font-size: 13px; line-height: 20px; font-style: normal;
 }
 #peerMembers .member-key-actions { display: flex; gap: 4px; width: 68px; justify-self: end; }
+#peerMembers .member-read-warning {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin: 0; padding: 12px 0; border-bottom: 1px solid var(--line);
+  color: var(--muted); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere;
+}
+#peerMembers .member-read-warning > .icon-btn,
 #peerMembers .member-key-actions > .icon-btn, #peerMembers .member-key-pool-head > .icon-btn,
 #peerMembers .member-pane-head > .icon-btn, #peerMembers .member-head-actions > .icon-btn {
   display: inline-flex; align-items: center; justify-content: center;

@@ -145,11 +145,14 @@ class PriceJobs(unittest.TestCase):
         self.worker.assert_not_called()
         self.act("enable_prices")
         self.assertEqual(self.view()["nextAt"], 1800000300)
+        self.assertEqual(self.view()["enabledAt"], self.now.return_value)
         self.assertEqual(jobs.scheduled(self.cfg), 0)
         self.assertEqual(jobs.scheduled(self.cfg), 0)
         self.worker.assert_called_once()
         self.assertTrue(self.view()["automatic"])
         self.assertEqual(self.last["status"], "succeeded")
+        self.assertTrue(self.view()["last"]["scheduled"])
+        self.assertEqual(self.view()["last"]["startedAt"], self.now.return_value)
         self.assertEqual([p["covered"] for p in self.view()["pools"]], [2, 2])
         self.now.return_value += 86400
         self.assertEqual(jobs.scheduled(self.cfg), 0)
@@ -200,10 +203,41 @@ class PriceJobs(unittest.TestCase):
             queue.assert_called_once()
             self.worker.assert_called_once()
 
+    def test_manual_refresh_keeps_only_previous_automatic_timing_and_outcome(self):
+        self.act("enable_prices")
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        prior = self.view()["last"]
+        timing = {key: prior[key] for key in ("scheduled", "startedAt", "updated", "status")}
+        for _ in range(2):
+            self.now.return_value += 30
+            self.act("refresh")
+            view = self.view()
+            self.assertFalse(view["last"]["scheduled"])
+            self.assertEqual(view["lastScheduled"], timing)
+        self.now.return_value += 86400
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        self.assertNotIn("lastScheduled", self.view())
+
+    def test_successful_manual_refresh_does_not_turn_a_busy_timer_into_success(self):
+        self.act("enable_prices")
+        with patch.object(jobs.daily, "dispatch", side_effect=m.Rejected("busy")):
+            self.assertEqual(jobs.scheduled(self.cfg), 75)
+        missed = self.view()["last"]
+        self.now.return_value += 60
+        self.act("refresh")
+        view = self.view()
+        self.assertEqual(view["last"]["status"], "succeeded")
+        self.assertEqual(
+            view["lastScheduled"],
+            dict(scheduled=True, startedAt=0, updated=missed["updated"], status="skipped"),
+        )
+        self.worker.assert_called_once()
+
     def test_manual_success_suppresses_same_day_timer_and_stale_token(self):
         self.act("enable_prices")
         old = self.view()["expected"]
         self.act("refresh")
+        self.assertFalse(self.view()["last"]["scheduled"])
         with self.assertRaisesRegex(m.Rejected, "changed"):
             self.act("refresh", expected=old)
         self.assertEqual(jobs.scheduled(self.cfg), 0)

@@ -106,7 +106,6 @@ const deckFeature = name => !deckOptions.managed || deckOptions.features?.[name]
 const deckHost = () => !deckOptions.standalone && deckFeature('host');
 const aliasLabel = () => deckOptions.standalone || (deckOptions.managed && !deckOptions.publicAliases)
   ? deckT("简称（仅管理端）") : deckT("简称（公开）");
-const deckVersions = new Map();
 const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
   deckOptions = data.capabilities || {};
@@ -184,6 +183,7 @@ const els = {
 };
 
 let lastPayload = null;
+let statusRevision = 0;
 let actionMap = new Map();
 let currentKeyPool = null;
 let loadPromise = null;
@@ -215,7 +215,7 @@ deckLocale.beforeReload(() => {
   const scope = [...document.querySelectorAll('[data-usage-scope]')].find(item => item.getClientRects().length);
   const id = scope?.dataset.usageScope;
   if (!id) return null;
-  const selected = usageModels.get(id);
+  const selected = usageModels.get(id)?.value;
   return {deckFilters: {pool: filterHint(id), longPeriod: usagePeriods.get(id) === 'usage72h',
     model: selected ? filterHint(selected) : null}};
 });
@@ -227,9 +227,11 @@ function restoreLanguageFilters(stacks) {
   if (!stack || location.hash !== '#usage') return;
   if (longPeriod) usagePeriods.set(String(stack.id), 'usage72h');
   if (Number.isInteger(model) && stack.keyUsage?.modelsAvailable !== false) {
-    const matches = modelUsageEntries(stack).map(item => JSON.stringify(item.model))
-      .filter(value => value && filterHint(value) === model);
-    if (matches.length === 1) usageModels.set(String(stack.id), matches[0]);
+    const matches = modelUsageEntries(stack).filter(item => filterHint(JSON.stringify(item.model)) === model);
+    if (matches.length === 1) {
+      const item = matches[0];
+      usageModels.set(String(stack.id), {value:JSON.stringify(item.model), label:usageModelLabel(item)});
+    }
   }
 }
 let deferredUsageScopeId = null;
@@ -282,15 +284,38 @@ function restorePendingManagementOperations() {
       policy:validConcurrency(p.policy.concurrency) ? {concurrency:p.policy.concurrency}
         : {enabled:p.policy.enabled,amount:p.policy.amount,period:p.policy.period},expectedVersion:p.expectedVersion,
     }}));
-  keyOperations = keys(`${pendingKeyStorage}:${sessionActor}`);
-  budgetOperations = budgets(`${pendingBudgetStorage}:${sessionActor}`);
+  const restore = (storage, legacy, actions) => {
+    const name = `${storage}:${sessionActor}`;
+    const items = legacy(name);
+    if (!deckOptions.standalone) return items;
+    // A standalone receipt cannot be replayed. Accept earlier, actor-scoped
+    // drafts as well so an update does not strand an interrupted operation.
+    for (const row of readPending(name)) {
+      if (!actions.includes(row?.action) || row.payload || typeof row.pool !== 'string' ||
+          !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(row.requestId) ||
+          (row.action !== 'create' && !/^[a-f0-9]{18}$/.test(row.keyId))) continue;
+      const kind = {create:'create',revoke:'delete'}[row.action] || 'limits';
+      const item = {kind,requestId:row.requestId,startedAt:row.startedAt,action:row.action,
+        payload:{pool:row.pool,keyId:row.keyId}};
+      if (allowed(item)) items.push(item);
+    }
+    return items;
+  };
+  keyOperations = restore(pendingKeyStorage, keys, ['create','revoke']);
+  budgetOperations = restore(pendingBudgetStorage, budgets, ['budget','concurrency']);
   // Older tabs did not record the actor. Do not expose their payloads or offer one-click replay.
   legacyPending = [...keys(pendingKeyStorage), ...budgets(pendingBudgetStorage)];
 }
 
 function savePending(key, items) {
   if (sessionActor) try {
-    sessionStorage.setItem(`${key}:${sessionActor}`, JSON.stringify(items));
+    // The managed protocol needs its original command for idempotent retry.
+    // Standalone uses a read-only lookup, so keep no member or policy fields.
+    const stored = deckOptions.standalone ? items.map(item => ({
+      requestId:item.requestId, startedAt:item.startedAt, action:receiptAction(item),
+      pool:item.payload.pool, keyId:item.kind === 'create' ? undefined : item.payload.keyId,
+    })) : items;
+    sessionStorage.setItem(`${key}:${sessionActor}`, JSON.stringify(stored));
     // Retire an old receipt only after the actor's copy has been stored.
     const moved = legacyPending.find(old => items.some(item => item.requestId === old.requestId));
     if (moved) {
@@ -332,7 +357,8 @@ function scopedOperations(data) {
 }
 
 function newRequestId() {
-  return globalThis.crypto?.randomUUID?.() || `ops-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function managementAccessError() {
@@ -393,6 +419,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   if (alreadyVerified) {
     lastPayload = operationsPayload = null;
     clearKeyDirectory();
+    keyLimitsRequests.clear();
     keyLimitsByPool.clear();
     const members = document.getElementById('peerMembers');
     lastMarkup.delete(members);
@@ -479,7 +506,6 @@ function clearManagementView(message) {
     document.getElementById('peerStatus').textContent = '';
     document.getElementById('peerSearch').value = '';
     stopViewAnimation();
-    deckVersions.clear();
     deckOptions = {};
     for (const slug of Object.keys(poolDefinitions)) delete poolDefinitions[slug];
     for (const id of Object.keys(poolSlugById)) delete poolSlugById[id];
@@ -678,29 +704,41 @@ function applyUsagePeriods(root = document) {
 }
 
 function modelUsageEntries(stack) {
-  return Array.isArray(stack.keyUsage?.modelUsage) ? stack.keyUsage.modelUsage : [];
+  const items = stack.keyUsage?.modelUsage;
+  return Array.isArray(items) ? items.filter(item => item && (item.model === null || typeof item.model === 'string')) : [];
 }
 
-function selectedModelUsage(stack) {
+function usageModelLabel(item) {
+  return item.model === null ? deckT("未记录模型") : item.label || item.model || deckT("未记录模型");
+}
+
+function modelFilterState(stack) {
   const id = String(stack.id);
-  const selected = usageModels.get(id);
-  const model = selected && modelUsageEntries(stack).find(item => JSON.stringify(item.model) === selected);
-  if (selected && !model) usageModels.delete(id);
-  return model || null;
+  const usage = stack.keyUsage;
+  const available = (usage?.available === true || usage?.ok === true) && usage.available !== false && usage.ok !== false;
+  const unavailable = !available || usage.modelsAvailable === false;
+  const entries = unavailable ? [] : modelUsageEntries(stack);
+  const choice = usageModels.get(id);
+  let selected = choice?.value || '';
+  const model = selected ? entries.find(item => JSON.stringify(item.model) === selected) : null;
+  // A failed breakdown cannot tell us whether a model has left the report.
+  if (!unavailable && selected && !model) {
+    usageModels.delete(id);
+    selected = '';
+  }
+  const waiting = unavailable && !!selected;
+  const label = waiting ? choice.label : model ? usageModelLabel(model) : deckT("全部模型");
+  return {available, unavailable, entries, selected, model, waiting, label};
 }
 
-function usageModelFilter(stack) {
-  const entries = modelUsageEntries(stack);
-  const unavailable = stack.keyUsage?.available === false || stack.keyUsage?.ok === false;
-  const modelsUnavailable = unavailable || stack.keyUsage?.modelsAvailable === false;
-  const note = unavailable ? '' : modelsUnavailable
+function usageModelFilter(stack, {available, unavailable, entries, selected, waiting, label}) {
+  const note = !available ? '' : waiting ? deckT("模型明细暂不可用，可切换到「全部模型」。") : unavailable
     ? deckT("暂时无法按模型筛选，仍可查看全部模型用量。") : '';
-  const selected = usageModels.get(String(stack.id)) || '';
-  const label = entries.find(item => JSON.stringify(item.model) === selected)?.label || deckT("全部模型");
   return `<div class="usage-model-toolbar">
-    <label class="usage-model-filter"><span>${deckT("模型")}</span><select data-usage-model aria-label="${deckT("{0} 用量模型", escapeHtml(stack.name || stack.id))}" title="${escapeHtml(label)}"${modelsUnavailable ? ' disabled' : ''}>
+    <label class="usage-model-filter"><span>${deckT("模型")}</span><select data-usage-model aria-label="${deckT("{0} 用量模型", escapeHtml(stack.name || stack.id))}" title="${escapeHtml(label)}"${!available || (!entries.length && !waiting) ? ' disabled' : ''}>
       <option value=""${selected === '' ? ' selected' : ''}>${deckT("全部模型")}</option>
-      ${entries.map(item => `<option value="${escapeHtml(JSON.stringify(item.model))}"${JSON.stringify(item.model) === selected ? ' selected' : ''}>${escapeHtml(item.label || item.model || deckT("未记录模型"))}</option>`).join('')}
+      ${waiting ? `<option selected value="${escapeHtml(selected)}">${escapeHtml(label)}</option>` : ''}
+      ${entries.map(item => `<option value="${escapeHtml(JSON.stringify(item.model))}"${JSON.stringify(item.model) === selected ? ' selected' : ''}>${escapeHtml(usageModelLabel(item))}</option>`).join('')}
     </select></label>
     <p class="usage-model-note"${note ? '' : ' hidden'}>${note}</p>
   </div>`;
@@ -962,7 +1000,7 @@ function renderUsageWindowColumn(items, key, label, totalUsage, trackClass = '',
     return `<div class="usage-column-row${wideValues ? ' is-wide' : ''}" data-usage-user="${escapeHtml(name)}">
       <div class="usage-column-meta">
         <strong title="${escapeHtml(name)}">${escapeHtml(name)}${item.active === false || item.deleted ? `<small class="history-key">${deckT("历史")}</small>` : ''}</strong>
-        <span class="usage-row-values"><span class="usage-requests">${requestsText} <small>${deckT("请求")}</small></span><span class="usage-amount">${usageMoneyMarkup(usage)} <small>USD</small></span><span class="usage-rate">${escapeHtml(usageRateText(usage))} <small>${deckT("成功")}</small></span></span>
+        <span class="usage-row-values"><span class="usage-requests">${requestsText} <small>${usage.requests === 1 ? deckT("次请求") : deckT("请求")}</small></span><span class="usage-amount">${usageMoneyMarkup(usage)} <small>USD</small></span><span class="usage-rate">${escapeHtml(usageRateText(usage))} <small>${deckT("成功")}</small></span></span>
       </div>
       <div class="usage-bar-track ${trackClass}${barState === 'unknown' ? ' usage-money-unknown' : ''}" data-usage-bar="${escapeHtml(name)}" data-share-pct="${width === null ? '' : width}" data-state="${barState}" role="img" aria-label="${escapeHtml(name)}${deckT("：")}${escapeHtml(shareDescription)}">${width === null ? '' : `<i data-usage-fill style="width:${width}%"></i>`}</div>
     </div>`;
@@ -1515,15 +1553,22 @@ function quotaPlanGroups(quota, windows) {
 }
 
 function renderQuotaSummary(stack) {
-  if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable && (mayReset(stack) || mayAddCodex(stack))) {
+  if (deckOptions.standalone && (!stack.quotaSummary?.sourceAvailable || stack.quotaSummary.cacheChecked === false)) {
+    const keeper = deckPool(stack.id)?.keeper === true;
+    const add = codexButton(stack);
+    const reset = mayReset(stack);
+    if (!keeper && !add && !reset) return '';
     const info = stack.quotaSummary || {};
-    const message = info.resetUnavailable ? deckT("暂时无法读取 CPA 账号。") : deckT("暂无可用的 Codex OAuth 账号。");
-    return `<div class="quota-summary"><div class="quota-summary-head"><strong>Codex OAuth</strong>${codexButton(stack)}</div>
-      ${mayReset(stack) ? renderQuotaAccounts(stack, info) || `<p class="quota-status-line">${message}</p>` : ''}</div>`;
+    const unavailable = info.authBlocked ? deckT("Keeper 拒绝认证，已暂停连接。请核对配置后重启 Deck。") : deckT("暂时无法读取 Usage Keeper 额度缓存。");
+    const notice = !keeper ? '' : info.cacheChecked === false
+      ? `<p class="quota-status-line">${deckT("暂无可查询账号，未验证缓存连接。")}</p>`
+      : `<p class="quota-status-line data-unavailable">${unavailable}</p>`;
+    const accounts = reset ? renderQuotaAccounts(stack, info) ||
+      (info.cacheChecked === false ? '' : `<p class="quota-status-line">${deckT("暂无可用的 Codex OAuth 账号。")}</p>`) : '';
+    return `<div class="quota-summary"><div class="quota-summary-head"><strong>${keeper ? deckT("Codex OAuth 额度") : 'Codex OAuth'}</strong>${add}</div>
+      ${notice}${accounts}</div>`;
   }
   if (deckOptions.standalone && deckPool(stack.id)?.keeper === false) return '';
-  if (deckOptions.standalone && !stack.quotaSummary?.sourceAvailable)
-    return `<div class="quota-summary"><strong>${deckT("Codex OAuth 额度")}</strong><p class="quota-status-line data-unavailable">${deckT("暂时无法读取 Usage Keeper 额度缓存。")}</p></div>`;
   if (stack.emptyPool && !stack.quotaSummary?.accounts?.length) {
     const add = codexButton(stack, true);
     const guide = add ? deckT("授权完成后可发放 Key、分配限额和查看用量。")
@@ -1607,13 +1652,18 @@ function renderKeyUsage(stack) {
     return `<div class="usage-not-connected"><strong>${deckT("尚未接入 Billing 账本")}</strong>
       <p>${deckT("接入后可查看近 24 和 72 小时的请求、费用和模型用量。")}</p></div>`;
   }
-  const modelUsage = selectedModelUsage(stack);
+  const filter = modelFilterState(stack);
+  const modelUsage = filter.model;
   const usage = modelUsage || stack.keyUsage || {};
-  const recorded = usageMoney(usage.usage24h).recorded || usageMoney(usage.usage72h).recorded
+  const recorded = (deckOptions.standalone && deckPool(stack.id)?.ledger) ||
+    usageMoney(usage.usage24h).recorded || usageMoney(usage.usage72h).recorded
     || stack.keyUsage?.moneySource === 'billing-recorded-cost';
   const moneySource = stack.keyUsage?.moneySourceLabel
     ? deckT("金额明细：{0}。", stack.keyUsage.moneySourceLabel) : '';
-  const head = `<div class="key-usage-head"><strong>${recorded ? deckT("API Key 记账金额") : deckT("API Key 参考金额")}</strong>${usageTabs(stack.id)}</div>${usageModelFilter(stack)}`;
+  const head = `<div class="key-usage-head"><strong>${recorded ? deckT("API Key 记账金额") : deckT("API Key 参考金额")}</strong>${usageTabs(stack.id)}</div>${usageModelFilter(stack,filter)}`;
+  if (filter.waiting && filter.available) {
+    return `<div class="key-usage empty-usage" id="key-usage-${encodeURIComponent(stack.id)}" data-usage-scope="${escapeHtml(stack.id)}">${head}</div>`;
+  }
   if (usage.available === false || usage.ok === false || (usage.available !== true && usage.ok !== true)) {
     return `<div class="key-usage empty-usage" id="key-usage-${encodeURIComponent(stack.id)}" data-usage-scope="${escapeHtml(stack.id)}">${head}<p class="usage-empty-message data-unavailable">${deckT("{0} · 暂不显示合计", escapeHtml(usage.error || deckT("用量尚未确认，请等待下次同步。")))}</p></div>`;
   }
@@ -1648,7 +1698,10 @@ function openModal(title, subtitle, html) {
   document.querySelector('.shell').inert = true;
   document.body.classList.add('modal-open');
   requestAnimationFrame(() => {
-    if (els.modalBackdrop.classList.contains('open')) (els.modalBody.querySelector('input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex="0"]') || (els.modalClose.disabled ? els.modalBackdrop.querySelector('[role="dialog"]') : els.modalClose)).focus();
+    if (!els.modalBackdrop.classList.contains('open')) return;
+    const field = [...els.modalBody.querySelectorAll('input,select,textarea,button,[tabindex="0"]')]
+      .find(node => !node.matches(':disabled') && node.getClientRects().length);
+    (field || (els.modalClose.disabled ? els.modalBackdrop.querySelector('[role="dialog"]') : els.modalClose)).focus();
   });
 }
 
@@ -1687,26 +1740,52 @@ function memberChoiceOptions(members, selected = '') {
 function bindMemberSelection(form, members) {
   form.memberChoices = members || [];
   const choice = form.elements.memberChoice;
-  choice.addEventListener('change', () => {
-    const member = form.memberChoices.find(item => item.memberId === choice.value);
-    form.elements.alias.readOnly = Boolean(member);
-    form.elements.fullname.readOnly = Boolean(member);
-    form.elements.alias.value = member ? String(member.alias).toLocaleUpperCase() : '';
-    form.elements.fullname.value = memberFullname(member);
-  });
+  const update = () => {
+    const creating = choice.value === 'new';
+    form.classList.toggle('select-existing', !creating);
+    for (const input of [form.elements.alias,form.elements.fullname]) {
+      input.disabled = !creating;
+      input.closest('label').hidden = !creating;
+    }
+    form.querySelector('button[type=submit]').disabled = !choice.value;
+  };
+  choice.addEventListener('change', update);
+  update();
+}
+
+function validMemberFields(form) {
+  for (const field of [form.elements.alias,form.elements.fullname]) {
+    if (field.readOnly) continue;
+    const value = field.value.trim();
+    if (!value && field === form.elements.fullname && form.defaultFullname) continue;
+    let warning = '';
+    if (!value) warning = deckT("请填写有效内容，不能只输入空格。");
+    else if (deckOptions.standalone && /(?! )[\p{C}\p{Z}]/u.test(value))
+      warning = deckT("含有不可见字符，请删除或改用普通空格。");
+    else if (deckOptions.managed && field === form.elements.fullname && /^full\s*name\s*:/i.test(value))
+      warning = deckT("请直接填写姓名，去掉 Full name 前缀。");
+    if (!warning) continue;
+    field.setCustomValidity(warning);
+    field.reportValidity();
+    field.setCustomValidity('');
+    return false;
+  }
+  return true;
 }
 
 function memberFormSelection(form) {
   const choice = form.elements.memberChoice.value;
-  const alias = form.elements.alias.value.trim().toLocaleLowerCase();
-  const selected = form.memberChoices?.find(item => item.memberId === choice);
-  const fullname = selected?.generatedName ? selected.fullname : form.elements.fullname.value.trim();
-  if (!choice || !alias || !fullname) return null;
-  if (choice !== 'new' && !form.memberChoices?.some(item => item.memberId === choice)) return null;
-  return {memberMode:choice === 'new' ? 'new' : 'existing', ...(choice === 'new' ? {} : {memberId:choice}), alias, fullname};
+  if (choice !== 'new') {
+    const selected = form.memberChoices?.find(item => item.memberId === choice);
+    if (!selected) return null;
+    return {memberMode:'existing', memberId:choice, alias:selected.alias, fullname:selected.fullname};
+  }
+  if (!validMemberFields(form)) return null;
+  const alias = form.elements.alias.value.trim();
+  return {memberMode:'new', alias, fullname:form.elements.fullname.value.trim()};
 }
 
-function renderKeyManager(stack, members = [], selection = {}) {
+function renderKeyManager(stack, members = [], selection = {}, configVersion) {
   currentBudgetKey = null;
   const choices = scopedAdmin ? [] : availableKeyPools();
   const selector = !scopedAdmin && (!stack || choices.length > 1) ?
@@ -1716,7 +1795,8 @@ function renderKeyManager(stack, members = [], selection = {}) {
      </select></label>` : '';
   const fields = !stack ? '' : `
       <form class="key-form" id="keyCreateForm">
-        <label class="member-choice"><span>${deckT("成员")}</span><select name="memberChoice" required>${memberChoiceOptions(members,selection.draft ? 'new' : selection.memberId)}</select></label>
+        ${members.length ? `<label class="member-choice"><span>${deckT("成员")}</span><select name="memberChoice" required>${memberChoiceOptions(members,selection.draft ? 'new' : selection.memberId)}</select></label>`
+          : '<input type="hidden" name="memberChoice" value="new">'}
         <label><span>${aliasLabel()}</span><input name="alias" class="fullname-alias-input" autocomplete="off" maxlength="48" required /></label>
         <label><span>${deckT("姓名（仅管理端）")}</span><input name="fullname" autocomplete="off" maxlength="${deckOptions.standalone ? 48 : 160}" required /></label>
         <button class="btn btn-primary" type="submit">${controlContent('plus',deckT("生成 CPA Key"))}</button>
@@ -1725,8 +1805,8 @@ function renderKeyManager(stack, members = [], selection = {}) {
     `<div class="key-manager">${selector}${fields}</div>`);
   const form = document.getElementById('keyCreateForm');
   if (form) {
+    form.configVersion = configVersion;
     bindMemberSelection(form,members);
-    if (selection.memberId) form.elements.memberChoice.dispatchEvent(new Event('change'));
     if (selection.draft) {
       form.elements.alias.value = selection.draft.alias;
       form.elements.fullname.value = selection.draft.fullname;
@@ -1736,21 +1816,57 @@ function renderKeyManager(stack, members = [], selection = {}) {
     const memberId = form?.elements.memberChoice.value;
     const next = memberId === 'new'
       ? {draft:{alias:form.elements.alias.value, fullname:form.elements.fullname.value}}
-      : {memberId};
+      : {};
     void openKeyManager(event.target.value, next);
   });
 }
 
 const budgetPeriodLabels = { daily: deckT("24 小时"), weekly: deckT("7 天"), monthly: deckT("30 天") };
-const budgetStateLabels = { unlimited: deckT("未设预算"), active: deckT("预算生效"), exhausted: deckT("预算已用尽"), unavailable: deckT("暂不可读"), unmanaged: deckT("由其他方式管理") };
+const budgetStateLabels = { unlimited: deckT("未设预算"), active: deckT("预算生效"), exhausted: deckT("预算已用尽"), unavailable: deckT("暂不可读"), unmanaged: deckT("由其他方式管理"), syncing: deckT("待同步至 Billing") };
 
 function usd(value) {
-  if (typeof value !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value))) return '—';
-  return `$${Number(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  if (typeof value !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(value)) return '—';
+  // Test the decimal string before binary conversion can round it to zero or a cent.
+  if (/^0+\.00\d*[1-9]/.test(value)) return '< $0.01';
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) return '—';
+  return `$${(amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function budgetRecord(pool, keyId) {
-  return keyLimitsByPool.get(String(pool))?.data?.keys?.find(item => item.keyId === keyId);
+  return keyLimitsByPool.get(String(pool))?.records?.get(keyId);
+}
+
+// Recheck on intent, not on every status tick. An open editor retains
+// its original policy version until the operator reloads it.
+function limitsExpired(pool) {
+  const cached = keyLimitsByPool.get(String(pool));
+  if (!cached || cached.loading) return true;
+  const age = Date.now() - cached.readAt;
+  return !(age >= 0 && age < 60000);
+}
+
+function keyWritesReady(data) {
+  return data?.writePending !== true && /^[a-f0-9]{64}$/.test(data?.configVersion || '');
+}
+
+function limitDirectoryIssue(pool) {
+  if (!deckOptions.standalone || !deckPool(pool)?.limits) return '';
+  const directory = memberKeyDirectory.get(poolSlugById[pool]);
+  const limits = keyLimitsByPool.get(String(pool))?.data;
+  if (directory?.writePending || limits?.writePending) {
+    return deckT("写入结果待核实，已暂停本池变更，请联系总管理员。");
+  }
+  if (!keyWritesReady(directory)) return deckT("无法核对 Key 列表版本，请刷新后再操作。");
+  if (limits && 'configVersion' in limits && limits.configVersion !== directory.configVersion) {
+    return deckT("成员或 Key 列表已变化，请重新读取并核对。");
+  }
+  return '';
+}
+
+function canWriteLimits(pool) {
+  return deckFeature('billing') && (!deckOptions.standalone ||
+    (deckPool(pool)?.limits === true && !limitDirectoryIssue(pool)));
 }
 
 function validConcurrency(value) {
@@ -1758,15 +1874,17 @@ function validConcurrency(value) {
 }
 
 function canEditLimit(pool, record, concurrency = false) {
-  return deckFeature('billing') && (!deckOptions.standalone || deckPool(pool)?.limits === true)
+  return canWriteLimits(pool)
     && keyLimitsByPool.get(String(pool))?.data?.pluginHealth?.available === true
     && /^[a-f0-9]{64}$/i.test(record?.version || '')
     && (concurrency ? validConcurrency(record.concurrencyLimit)
-      : ['unlimited', 'active', 'exhausted'].includes(record.state));
+      : ['unlimited', 'active', 'exhausted'].includes(record.state) ||
+        (deckOptions.managed && record.state === 'syncing'));
 }
 
 function renderKeyLimitCell(pool, keyId) {
   if (deckOptions.standalone && deckPool(pool)?.billing === false) return `<span>${deckT("未接入 Billing")}</span>`;
+  if (memberKeyDirectory.get(poolSlugById[pool])?.stale) return `<span class="data-unavailable">${deckT("限制尚未确认")}</span>`;
   const record = budgetRecord(pool, keyId);
   if (!record) return `<span class="data-unavailable">${keyLimitsByPool.get(pool)?.loading ? deckT("正在读取…") : deckT("限制尚未确认")}</span>`;
   const limit = record.concurrencyLimit;
@@ -1775,7 +1893,7 @@ function renderKeyLimitCell(pool, keyId) {
     ? `${usd(record.policy.amount)} / ${escapeHtml(budgetPeriodLabels[record.policy.period] || deckT("周期未确认"))}`
     : budgetStateLabels[record.state] || deckT("预算未确认");
   return `<strong class="budget-state ${record.state === 'exhausted' ? 'warn' : ''}">${budget}</strong>${
-    record.policy?.enabled === true ? `<em>${record.state === 'exhausted' ? deckT("预算已用尽") : `${deckT("剩余")} ` + usd(record.usage?.remaining)}</em>` : ''
+    record.policy?.enabled === true ? `<em>${record.state === 'exhausted' ? deckT("预算已用尽") : `${deckT("剩余")} ` + escapeHtml(usd(record.usage?.remaining))}</em>` : ''
   }<span>${concurrency}</span>`;
 }
 
@@ -1789,32 +1907,51 @@ function updateKeyLimitsView(pool) {
 function acceptKeyLimits(pool, data) {
   if (managementAccessBlocked || !poolById(pool) || (scopedAdmin && String(pool) !== scopedPoolId)) return;
   if (String(data?.pool) !== String(pool) || !Array.isArray(data.keys)) throw new Error(deckT("使用限制返回范围未通过核对。"));
-  keyLimitsByPool.set(String(pool),{data,loading:false,error:''});
+  if (data.pluginHealth?.available === false) throw new Error(deckT("Billing 暂不可用，请确认插件已启用并就绪后重试。"));
+  // The managed API marks the whole report incomplete if a single balance
+  // cannot be verified. Only consume individual rows from a healthy plugin.
+  const partial = deckOptions.managed && data.pluginHealth?.available === true &&
+    data.available === false && data.currency === 'USD' && data.keys.some(row => row?.state === 'unavailable');
+  if (data.ok === false && !partial) throw new Error(deckT("使用限制读取失败"));
+  const records = new Map();
+  for (const row of data.keys) {
+    if (!/^[a-f0-9]{18}$/.test(row?.keyId) || records.has(row.keyId)) {
+      throw new Error(deckT("使用限制返回范围未通过核对。"));
+    }
+    records.set(row.keyId, row);
+  }
+  keyLimitsRequests.delete(String(pool));
+  keyLimitsByPool.set(String(pool),{data,records,readAt:Date.now(),loading:false,error:''});
+  if (data.writePending) window.holdKeyDirectory?.(pool);
   updateKeyLimitsView(pool);
 }
 
 function loadKeyLimits(pool) {
   pool = String(pool);
   if (!poolById(pool) || (scopedAdmin && pool !== scopedPoolId)) return Promise.resolve(null);
-  if (keyLimitsRequests.has(pool)) return keyLimitsRequests.get(pool);
-  keyLimitsByPool.set(pool, { ...keyLimitsByPool.get(pool), loading: true, error: '' });
+  if (keyLimitsRequests.has(pool)) return keyLimitsRequests.get(pool).promise;
+  const request = {};
+  keyLimitsRequests.set(pool, request);
+  keyLimitsByPool.set(pool, { data:null, loading:true, error:'' });
   updateKeyLimitsView(pool);
-  const promise = (async () => {
+  request.promise = (async () => {
     try {
       const res = await fetchWithTimeout(`${apiBase}/keys/limits?pool=${encodeURIComponent(pool)}&t=${Date.now()}`, { cache: 'no-store' }, 10000);
-      if (!res.ok) throw new Error(res.data.error || `HTTP ${res.status}`);
+      if (keyLimitsRequests.get(pool) !== request) return null;
+      if (!res.ok) throw new Error(res.data?.error || `HTTP ${res.status}`);
       acceptKeyLimits(pool, res.data);
       return res.data;
     } catch (err) {
-      if (!managementAccessBlocked) keyLimitsByPool.set(pool, { data: null, loading: false, error: err.message || deckT("使用限制读取失败") });
+      if (keyLimitsRequests.get(pool) === request && !managementAccessBlocked) {
+        keyLimitsByPool.set(pool, { data:null, readAt:Date.now(), loading:false, error:err.message || deckT("使用限制读取失败") });
+        updateKeyLimitsView(pool);
+      }
       return null;
     } finally {
-      keyLimitsRequests.delete(pool);
-      if (!keyLimitsByPool.get(pool)?.data) updateKeyLimitsView(pool);
+      if (keyLimitsRequests.get(pool) === request) keyLimitsRequests.delete(pool);
     }
   })();
-  keyLimitsRequests.set(pool, promise);
-  return promise;
+  return request.promise;
 }
 
 function budgetCycleTime(value) {
@@ -1828,6 +1965,23 @@ function budgetFeedback(message, tone = '') {
   node.textContent = message;
 }
 
+function budgetCycleSummary(record, editable) {
+  if (record?.state === 'syncing' && editable) return deckT("首次启用预算时会先同步 Key。");
+  if (typeof record?.policy?.enabled !== 'boolean' || ['unmanaged', 'unavailable'].includes(record.state)) return deckT("预算周期未确认");
+  if (!record.policy.enabled) return deckT("当前未启用预算周期");
+  const {periodStart, periodEnd} = record.usage || {};
+  if (!periodStart && !periodEnd) return deckT("周期尚未开始 · 从首次请求起计时");
+  return deckT("周期起止：{0} → {1}", budgetCycleTime(periodStart), budgetCycleTime(periodEnd));
+}
+
+function budgetNotice(record, editable) {
+  if (!record) return deckT("未能读取这个 Key 的预算，请重新读取。");
+  if (record.state === 'unmanaged') return deckT("此 Key 的预算由其他方式管理，请联系完整管理员核对。");
+  if (editable) return '';
+  if (record.state === 'syncing') return deckT("请等待 Billing 同步后重试。");
+  return deckT("当前预算服务不可用，确认恢复后才能修改。");
+}
+
 function renderBudgetEditor(pool, keyId, message = '', tone = '', concurrency = false) {
   const stack = poolById(pool);
   if (!stack) return;
@@ -1837,42 +1991,52 @@ function renderBudgetEditor(pool, keyId, message = '', tone = '', concurrency = 
   const policy = record?.policy || {};
   const editable = canEditLimit(pool, record);
   const canSetConcurrency = canEditLimit(pool, record, true);
-  const readOnly = !deckFeature('billing') || (deckOptions.standalone && !deckPool(pool)?.limits);
+  const readOnly = !canWriteLimits(pool);
+  const issue = limitDirectoryIssue(pool) || keyLimitsByPool.get(String(pool))?.error;
   const pending = budgetOperations.find(item => item.payload.pool === String(pool) && item.payload.keyId === keyId);
-  if (pending) concurrency = validConcurrency(pending.payload.policy.concurrency);
+  if (pending) concurrency = receiptAction(pending) === 'concurrency';
   const state = budgetStateLabels[record?.state] || deckT("预算尚未确认");
-  const cycle = record?.state === 'unmanaged' || record?.state === 'unavailable' ? deckT("预算周期未确认") : policy.enabled === false ? deckT("当前未启用预算周期")
-    : policy.enabled === true && !record?.usage?.periodStart && !record?.usage?.periodEnd
-      ? deckT("周期尚未开始 · 从首次请求起计时")
-      : deckT("周期起止：{0} → {1}", budgetCycleTime(record?.usage?.periodStart), budgetCycleTime(record?.usage?.periodEnd));
-  const unavailable = keyLimitsByPool.get(String(pool))?.error || (!record ? deckT("未能读取这个 Key 的预算，请重新读取。") : record.state === 'unmanaged' ? deckT("此 Key 的预算由其他方式管理，请联系完整管理员核对。") : !editable ? deckT("当前预算服务不可用，确认恢复后才能修改。") : '');
-  openModal(deckT("{0} · 使用限制", stack.name), `${record?.label || deckT("所选 Key")}${record?.maskedKey ? ` · ${record.maskedKey}` : ''}`,
+  const cycle = budgetCycleSummary(record, editable);
+  const unavailable = issue || (readOnly && record && record.state !== 'unavailable'
+    ? deckT("当前仅可查看，未启用写入。") : budgetNotice(record, editable));
+  const concurrencyNotice = issue || (readOnly
+    ? (validConcurrency(record?.concurrencyLimit) ? deckT("并发限制只读 · {0}", record.concurrencyLimit || deckT("不限")) : deckT("未配置并发管理"))
+    : deckT("暂时读不到这把 Key 的并发限制，请等待 Billing 同步后重新读取。"));
+  const key = memberKeyDirectory.get(poolSlugById[pool])?.keys.find(item => item.id === keyId);
+  const name = (!issue && key && memberDisplayName(key)) || record?.label || deckT("所选 Key");
+  const mask = key?.maskedKey || record?.maskedKey;
+  openModal(deckT("{0} · 使用限制", stack.name), mask ? `${name} · ${mask}` : name,
     `<div class="budget-editor">
       <div class="limit-toolbar">
-        <button class="btn btn-ghost btn-sm" data-budget-back="${escapeHtml(pool)}" type="button">${controlContent('arrow-left', deckT("返回成员与密钥"))}</button>
+        ${workspaceView === 'members' ? '' : `<button class="btn btn-ghost btn-sm" data-budget-back="${escapeHtml(pool)}" type="button">${controlContent('arrow-left', deckT("返回成员与密钥"))}</button>`}
         <div class="usage-periods" role="group" aria-label="${deckT("使用限制类型")}">
           <button type="button" data-limit-view="budget" aria-pressed="${!concurrency}" aria-controls="budgetPanel">${deckT("美元预算")}</button>
           <button type="button" data-limit-view="concurrency" aria-pressed="${concurrency}" aria-controls="concurrencyPanel">${deckT("并发限制")}</button>
         </div>
       </div>
       <div id="budgetPanel" class="limit-panel" ${concurrency ? 'hidden' : ''}>
-      <div class="budget-status-line"><strong class="budget-state ${record?.state === 'exhausted' ? 'warn' : ''}">${escapeHtml(state)}</strong><span>${deckT("USD · 插件本周期记账")}</span></div>
-      <div class="budget-summary" aria-label="${deckT("当前预算")}">
-        <div><span>${deckT("周期预算")}</span><strong>${policy.enabled === false ? deckT("未设限") : usd(policy.amount)}</strong></div>
-        <div><span>${deckT("本周期已用")}</span><strong>${usd(record?.usage?.used)}</strong></div>
-        <div><span>${deckT("本周期剩余")}</span><strong>${usd(record?.usage?.remaining)}</strong></div>
+      <div class="budget-status-line" ${editable && record?.state === 'unlimited' ? 'hidden' : ''}>
+        <strong class="budget-state ${record?.state === 'exhausted' ? 'warn' : ''}">${escapeHtml(state)}</strong>
+        ${policy.enabled ? `<span>${deckT("USD · 插件本周期记账")}</span>` : ''}
       </div>
-      <p class="budget-cycle">${escapeHtml(cycle)}</p>
-      ${unavailable ? `<div class="budget-unavailable"><p class="data-unavailable">${readOnly ? deckT("当前仅可查看，未启用写入。") : escapeHtml(unavailable)}</p><button class="btn btn-ghost btn-sm" data-budget-reload="${escapeHtml(keyId)}" type="button">${controlContent('refresh-cw', deckT("重新读取"))}</button></div>` : ''}
-      <form id="keyBudgetForm" class="budget-form" novalidate>
+      <div class="budget-summary" aria-label="${deckT("当前预算")}" ${policy.enabled ? '' : 'hidden'}>
+        <div><span>${deckT("周期预算")}</span><strong>${usd(policy.amount)}</strong></div>
+        <div><span>${deckT("本周期已用")}</span><strong>${escapeHtml(usd(record?.usage?.used))}</strong></div>
+        <div><span>${deckT("本周期剩余")}</span><strong>${escapeHtml(usd(record?.usage?.remaining))}</strong></div>
+      </div>
+      ${policy.enabled || (editable && record?.state === 'syncing') ? `<p class="budget-cycle">${escapeHtml(cycle)}</p>` : ''}
+      ${unavailable ? `<div class="budget-unavailable"><p class="data-unavailable">${escapeHtml(unavailable)}</p><button class="btn btn-ghost btn-sm" data-budget-reload="${escapeHtml(keyId)}" type="button">${controlContent('refresh-cw', deckT("重新读取"))}</button></div>` : ''}
+      <form id="keyBudgetForm" class="budget-form" novalidate ${editable ? '' : 'hidden'}>
         <fieldset ${!editable || pending ? 'disabled' : ''}>
           <label class="budget-enable"><input name="enabled" type="checkbox" ${policy.enabled === true ? 'checked' : ''} /><span>${deckT("启用美元预算")}</span></label>
           <div class="budget-fields" ${policy.enabled === true ? '' : 'hidden'}>
             <label><span>${deckT("金额（USD）")}</span><input name="amount" type="text" inputmode="decimal" autocomplete="off" maxlength="10" placeholder="${deckT("例如 10.00")}" value="${escapeHtml(policy.amount || '')}" /></label>
             <label><span>${deckT("滚动周期")}</span><select name="period">${Object.entries(budgetPeriodLabels).map(([value, label]) => `<option value="${value}" ${policy.period === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
           </div>
-          <p class="modal-note budget-rule">${deckT("从首次请求起计时。同周期调额会保留已用金额。更换周期或取消后重新启用会重新计时。")}</p>
-          <button class="btn btn-primary" type="submit">${controlContent('save', deckT("保存预算"))}</button>
+          <p class="modal-note budget-rule" ${policy.enabled ? '' : 'hidden'}>${policy.enabled
+            ? deckT("调额保留已用金额，更换周期会重新计时。")
+            : deckT("周期从首次请求开始。")}</p>
+          <button class="btn btn-primary" type="submit" ${policy.enabled ? '' : 'hidden'}>${controlContent('save', deckT("保存预算"))}</button>
         </fieldset>
       </form>
       </div>
@@ -1885,12 +2049,13 @@ function renderBudgetEditor(pool, keyId, message = '', tone = '', concurrency = 
             <p id="concurrencyHelp" class="modal-note budget-rule">${deckT("填 0 表示不限。所有设备共用上限，超出时仅新请求返回 429。")}</p>
             <button class="btn btn-primary" type="submit">${controlContent('save', deckT("保存并发限制"))}</button>
           </fieldset>
-        </form>` : `<div class="budget-unavailable"><p class="data-unavailable">${readOnly ? (validConcurrency(record?.concurrencyLimit) ? deckT("并发限制只读 · {0}", record.concurrencyLimit || deckT("不限")) : deckT("未配置并发管理")) : deckT("暂时读不到这把 Key 的并发限制，请等待 Billing 同步后重新读取。")}</p>
+        </form>` : `<div class="budget-unavailable"><p class="data-unavailable">${escapeHtml(concurrencyNotice)}</p>
           <button class="btn btn-ghost btn-sm" data-budget-reload="${escapeHtml(keyId)}" type="button">${controlContent('refresh-cw', deckT("重新读取"))}</button></div>`}
       </div>
       <p id="budgetFeedback" class="form-feedback ${escapeHtml(tone)}" role="status" aria-live="polite">${escapeHtml(message)}</p>
       ${pending ? `<div class="budget-pending"><p>${deckT("这次变更的结果待确认，请沿用原请求继续核对。")}</p><code>${escapeHtml(pending.requestId)}</code><button class="btn btn-primary" data-budget-resume="${escapeHtml(pending.requestId)}" type="button">${controlContent('list-checks', deckT("继续核对"))}</button></div>` : ''}
     </div>`);
+  for (const form of els.modalBody.querySelectorAll('.budget-form')) form.policyVersion = record?.version;
   const tabs = els.modalBody.querySelectorAll('[data-limit-view]');
   for (const tab of tabs) tab.onclick = () => {
     if (modalMutationPending || tab.getAttribute('aria-pressed') === 'true') return;
@@ -1908,8 +2073,12 @@ async function openBudgetEditor(pool, keyId, refresh = false) {
   currentKeyPool = String(pool);
   currentBudgetKey = keyId;
   const token = ++keyRequestId;
-  if (refresh || !keyLimitsByPool.has(String(pool)) || keyLimitsByPool.get(String(pool))?.loading) {
+  if (refresh || limitsExpired(pool)) {
     openModal(deckT("{0} · 使用限制", poolById(pool).name), deckT("正在读取使用限制。"), `<div class="loading-state">${deckT("加载中…")}</div>`);
+    if (refresh && limitDirectoryIssue(pool)) {
+      await window.refreshLimitDirectory?.(pool);
+      if (token !== keyRequestId || !els.modalBackdrop.classList.contains('open')) return;
+    }
     await loadKeyLimits(pool);
     if (token !== keyRequestId || !els.modalBackdrop.classList.contains('open')) return;
   }
@@ -1929,7 +2098,10 @@ async function submitBudget(form) {
   if (modalMutationPending || !currentKeyPool || !currentBudgetKey) return;
   const record = budgetRecord(currentKeyPool, currentBudgetKey);
   const concurrency = form.id === 'keyConcurrencyForm';
-  if (!canEditLimit(currentKeyPool, record, concurrency)) { budgetFeedback(deckT("使用限制尚未确认，请刷新后再修改。"), 'bad'); return; }
+  if (!canEditLimit(currentKeyPool, record, concurrency) || form.policyVersion !== record.version) {
+    budgetFeedback(deckT("使用限制尚未确认，请刷新后再修改。"), 'bad');
+    return;
+  }
   if (concurrency) {
     const input = form.elements.concurrency;
     const value = input.value.trim();
@@ -1960,13 +2132,14 @@ ${deckT("美元预算和已用金额保持不变。")}`);
   }
   const policy = { enabled, amount, period };
   const previous = record.policy;
-  if (previous?.enabled === enabled && previous?.amount === amount && previous?.period === period) {
+  if ((!enabled && record.state === 'syncing') ||
+      (previous?.enabled === enabled && previous?.amount === amount && previous?.period === period)) {
     budgetFeedback(deckT("预算设置没有变化。"));
     return;
   }
   const warning = !enabled && previous?.enabled === true
     ? deckT("确认取消这个 Key 的预算？\n历史记录会保留。重新启用时会开启新周期，之前的已用金额不会转入新周期。")
-    : enabled && previous?.enabled === false
+    : enabled && (previous?.enabled === false || record.state === 'syncing')
       ? deckT("确认启用 {0} / {1} 的预算？\n新周期从首次请求开始计算，历史用量不转入新周期。", usd(amount), budgetPeriodLabels[period])
       : enabled && previous?.period !== period
         ? deckT("确认改为 {0}？\n这会开启新周期，已用金额重新计算，历史记录会保留。", budgetPeriodLabels[period])
@@ -2004,21 +2177,25 @@ async function runBudgetOperation(operation) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...operation.payload, requestId: operation.requestId }),
     }, 30000);
-    const data = res.data;
+    const data = res.data || {};
     if (res.ok && data.ok === true && data.operationStatus === 'succeeded') {
       forgetBudgetOperation(operation.requestId);
+      keyLimitsRequests.delete(pool);
       if (Array.isArray(data.keys) && String(data.pool) === pool) acceptKeyLimits(pool, data);
       else await loadKeyLimits(pool);
       message = data.replayed ? deckT("已核对上次提交。请以当前{0}为准。", label) : deckT("{0}已保存并核对。", label);
       tone = 'ok';
       if (!concurrency) void load(true);
     } else {
+      if (data.operationStatus === 'reconcile_required' || data.code === 'pool-held') window.holdKeyDirectory?.(pool);
       if (['failed', 'conflict'].includes(data.operationStatus) || [400, 403, 422].includes(res.status)) {
         forgetBudgetOperation(operation.requestId);
-        await loadKeyLimits(pool);
+        keyLimitsRequests.delete(pool);
+        if (data.code !== 'pool-held') await loadKeyLimits(pool);
       }
       const retained = budgetOperations.some(item => item.requestId === operation.requestId);
       message = `${data.error || `HTTP ${res.status}`}${deckT("。")}${retained ? deckT("请求编号已保留，请继续核对这次变更。") : data.operationStatus === 'conflict' ? deckT("已重新读取最新状态，请核对后再保存。") : deckT("这次变更未完成，请核对后再试。")}`;
+      if (data.code === 'pool-held') message = data.error;
       tone = retained ? 'warn' : 'bad';
     }
   } catch (err) {
@@ -2046,7 +2223,7 @@ function renderSetupResult(result) {
     deckT("已生成 {0} 的 Key", String(result.alias || result.identity || deckT("用户")).toLocaleUpperCase()),
     deckT("{0} · 请立即复制保存，关闭后面板只显示脱敏值。", result.poolName || ''),
     `<div class="setup-result credential-result">
-      ${result.fullname ? `<div class="secret-box"><span>fullname</span><strong>${escapeHtml(result.fullname)}</strong></div>` : ''}
+      ${result.fullname ? `<div class="secret-box"><span>${deckT("姓名（仅管理端）")}</span><strong>${escapeHtml(result.fullname)}</strong></div>` : ''}
       <div class="secret-box">
         <span>API Key</span>
         <code>${escapeHtml(result.apiKey)}</code>
@@ -2075,10 +2252,15 @@ async function openKeyManager(poolId, selection = {}) {
         currentKeyPool !== String(stack.id) || !els.modalBackdrop.classList.contains('open')) return;
     if (!response.ok || data?.ok !== true || !Array.isArray(data.keys) || !Array.isArray(data.members) ||
         (data.pool !== undefined && String(data.pool) !== String(stack.id))) throw new Error(deckT("成员数据暂不可读取"));
+    if (deckOptions.standalone && data.writePending) {
+      window.holdKeyDirectory?.(poolId);
+      throw new Error(deckT("写入结果待核实，已暂停本池变更，请联系总管理员。"));
+    }
+    if (deckOptions.standalone && !keyWritesReady(data)) throw new Error(deckT("无法核对 Key 列表版本，请刷新后再操作。"));
     if (selection.memberId && !data.members.some(member => member.memberId === selection.memberId)) {
       throw new Error(deckT("成员授权已变化，请刷新后重试"));
     }
-    renderKeyManager(stack,data.members,selection);
+    renderKeyManager(stack,data.members,selection,data.configVersion);
   } catch (error) {
     if (requestId !== keyRequestId || epoch !== managementAccessEpoch || managementAccessBlocked ||
         currentKeyPool !== String(stack.id) || !els.modalBackdrop.classList.contains('open')) return;
@@ -2087,10 +2269,21 @@ async function openKeyManager(poolId, selection = {}) {
   }
 }
 
-function beginKeyOperation(kind, payload) {
-  if (deckOptions.standalone) payload.configVersion = deckVersions.get(payload.pool);
+function beginKeyOperation(kind, payload, configVersion) {
+  if (deckOptions.standalone) {
+    // Only the version read with the displayed form or row may authorize its mutation.
+    if (!keyWritesReady({configVersion})) {
+      window.alert(deckT("无法核对 Key 列表版本，请刷新后再操作。"));
+      return null;
+    }
+    payload.configVersion = configVersion;
+  }
   const existing = keyOperations.find(item => item.kind === kind && item.payload.pool === payload.pool && (kind === 'create' || item.payload.keyId === payload.keyId));
   if (existing) {
+    if (deckOptions.standalone) {
+      void checkKeyReceipt(existing);
+      return null;
+    }
     if (JSON.stringify(existing.payload) !== JSON.stringify(payload)) {
       window.alert(deckT("此号池仍有生成 Key 的请求待确认，请先在成员与密钥继续核对原请求。"));
       return null;
@@ -2108,16 +2301,16 @@ async function createKey(form) {
   if (!currentKeyPool || modalMutationPending) return;
   const member = memberFormSelection(form);
   if (!member) return;
-  const operation = beginKeyOperation('create', { pool: String(currentKeyPool), ...member });
+  const operation = beginKeyOperation('create', { pool: String(currentKeyPool), ...member }, form.configVersion);
   await runKeyOperation(operation);
 }
 
-async function deleteKey(keyId) {
-  if (!currentKeyPool || !keyId || modalMutationPending) return;
-  const poolId = String(currentKeyPool);
-  const stack = poolById(poolId);
-  if (!window.confirm(deckT("确认删除 {0} 的这个 key？\n\n后续新请求将被拒绝；已建立的长连接不保证立即断开。", stack?.name || poolId))) return;
-  await runKeyOperation(beginKeyOperation('delete', { pool: poolId, keyId }));
+async function deleteKey(key, directory) {
+  const stack = poolById(directory.pool);
+  if (!stack || modalMutationPending || directory.keys.length <= 1) return;
+  const alias = memberDisplayName(key) || deckT("未命名");
+  if (!window.confirm(deckT("确认删除 {0} 中 {1} 的 Key {2}？\n\n后续新请求将被拒绝，已建立的长连接可能继续。", stack.name, alias, key.maskedKey))) return;
+  await runKeyOperation(beginKeyOperation('delete', { pool: directory.pool, keyId:key.id }, directory.configVersion));
 }
 
 async function runKeyOperation(operation) {
@@ -2127,19 +2320,22 @@ async function runKeyOperation(operation) {
   modalMutationPending = true;
   els.modalClose.disabled = true;
   const creating = operation.kind === 'create';
-  openModal(creating ? deckT("正在生成 Key") : deckT("正在删除 Key"), deckT("正在同步并核对运行配置，请稍候…"), `<div class="operation-wait"><strong>${escapeHtml(creating ? String(operation.payload.alias || operation.payload.identity || '').toLocaleUpperCase() : deckT("删除所选 Key"))}</strong><p>${deckT("请求编号")} <code>${escapeHtml(operation.requestId)}</code></p><p>${deckT("如果连接超时，可在操作中心沿用此编号继续核对，避免重复变更。")}</p></div>`);
+  openModal(creating ? deckT("正在生成 Key") : deckT("正在删除 Key"), deckT("正在同步并核对运行配置，请稍候…"), `<div class="operation-wait"><strong>${escapeHtml(creating ? String(operation.payload.alias || operation.payload.identity || '').toLocaleUpperCase() : deckT("删除所选 Key"))}</strong><p>${deckT("请求编号")} <code>${escapeHtml(operation.requestId)}</code></p></div>`);
   saveKeyOperations();
   try {
     const res = await fetchWithTimeout(`${apiBase}/keys/${operation.kind}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...operation.payload, requestId: operation.requestId }),
     }, 30000);
-    const data = res.data;
+    const data = res.data || {};
     if (['running', 'reconcile_required'].includes(data.operationStatus)) {
-      throw new Error(data.operationStatus === 'running' ? deckT("服务器仍在处理，请稍后沿用原编号继续核对。") : deckT("服务器需要核对运行配置，原请求编号已保留。"));
+      if (data.operationStatus === 'reconcile_required') window.holdKeyDirectory?.(operation.payload.pool);
+      throw new Error(data.operationStatus === 'running' ? deckT("服务器仍在处理，请稍后沿用原编号继续核对。") : deckOptions.standalone ? deckT("写入结果待核实，已暂停本池变更，请联系总管理员。") : deckT("服务器需要核对运行配置，原请求编号已保留。"));
     }
     if (!res.ok || !data.ok) {
       if (['failed', 'conflict'].includes(data.operationStatus)) forgetKeyOperation(operation.requestId);
+      if (data.code === 'pool-held') window.holdKeyDirectory?.(operation.payload.pool);
+      if (data.code === 'changed' || data.operationStatus === 'conflict') window.invalidateKeyDirectory?.(currentKeyPool);
       throw new Error(data.error || `HTTP ${res.status}`);
     }
     if (creating) {
@@ -2165,12 +2361,87 @@ async function runKeyOperation(operation) {
     void loadOperations();
   } catch (err) {
     const retained = keyOperations.some(item => item.requestId === operation.requestId);
-    openModal(retained ? deckT("Key 变更结果待确认") : deckT("Key 变更未完成"), retained ? deckT("请求编号已保留，可关闭弹窗后在成员与密钥继续核对。") : deckT("服务器已返回明确失败结果。"), `<div class="operation-wait"><p>${escapeHtml(err.message || deckT("连接中断"))}</p><p>${deckT("请求编号")} <code>${escapeHtml(operation.requestId)}</code></p>${retained ? `<p>${deckT("请继续核对这次操作，避免另行提交同一变更。")}</p>` : ''}</div>`);
+    const check = retained && deckOptions.standalone
+      ? `<button class="btn btn-ghost" type="button" data-key-resume="${escapeHtml(operation.requestId)}">${controlContent('list-checks', deckT("核对操作记录"))}</button>` : '';
+    openModal(retained ? deckT("Key 变更结果待确认") : deckT("Key 变更未完成"), retained && !check ? deckT("请求编号已保留，可关闭弹窗后在成员与密钥继续核对。") : poolById(operation.payload.pool)?.name,
+      `<div class="operation-wait"><p>${escapeHtml(err.message || deckT("连接中断"))}</p><p>${deckT("请求编号")} <code>${escapeHtml(operation.requestId)}</code></p>${check}</div>`);
   } finally {
     modalMutationPending = false;
     els.modalClose.disabled = false;
     renderPendingKeyOperations();
   }
+}
+
+function receiptAction(operation) {
+  if (operation.action) return operation.action;
+  if (operation.kind === 'limits') return validConcurrency(operation.payload.policy?.concurrency) ? 'concurrency' : 'budget';
+  return {create:'create', delete:'revoke'}[operation.kind];
+}
+
+// Only this actor's current tab can retire a local prompt. A fresh browser
+// can still check the journal without importing another session's draft.
+function matchingReceipt(receipt) {
+  const list = ['budget','concurrency'].includes(receipt.action) ? budgetOperations : keyOperations;
+  return list.find(item => item.payload.pool === receipt.pool && receiptAction(item) === receipt.action &&
+    item.requestId.replaceAll('-', '') === receipt.requestId &&
+    (receipt.action === 'create' || item.payload.keyId === receipt.keyId));
+}
+
+// A standalone lookup must never resend the mutation or return the secret.
+async function checkKeyReceipt(operation, history = null) {
+  if (!deckOptions.standalone || (!operation && !history) || modalMutationPending || managementAccessBlocked) return;
+  const {requestId, payload} = operation || {requestId:history.receipt, payload:{pool:history.pool}};
+  const pool = poolById(payload.pool);
+  if (!pool || (scopedAdmin && String(pool.id) !== scopedPoolId)) return;
+  const action = history ? history.kind : receiptAction(operation);
+  if (!['create','revoke','budget','concurrency'].includes(action)) return;
+  const forget = ['budget','concurrency'].includes(action) ? forgetBudgetOperation : forgetKeyOperation;
+  const token = ++keyRequestId;
+  const title = deckT("核对操作记录");
+  openModal(title, pool.name, `<div class="loading-state">${deckT("加载中…")}</div>`);
+  let result = null;
+  try {
+    const {ok, data} = await fetchWithTimeout(`${apiBase}/operations`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({requestId,pool:payload.pool,action}),
+    }, 10000);
+    if (ok && data?.ok === true && data.pool === payload.pool && data.action === action &&
+        data.requestId === requestId && (data.operationStatus === 'unknown' ||
+        (/^[a-f0-9]{18}$/.test(data.keyId) && (history || action === 'create' || data.keyId === payload.keyId)))) result = data;
+  } catch { /* Keep the receipt for a later check. */ }
+  if (token !== keyRequestId || managementAccessBlocked) return;
+  const status = result?.operationStatus;
+  const complete = ['succeeded','reviewed','conflict'].includes(status);
+  let message = deckT("暂时无法核对，请稍后再试。原请求编号已保留。");
+  if (status === 'succeeded') {
+    const short = result.keyId.slice(0,6);
+    const similar = memberKeyDirectory.get(poolSlugById[payload.pool])?.keys.some(
+      key => key.id !== result.keyId && key.id.startsWith(short));
+    message = action === 'create'
+      ? deckT("已生成 Key •••• {0}。完整密钥只显示一次。如未保存，请先创建替代 Key，再核对并撤销原 Key。", similar ? short + ' · ' + result.keyId.slice(-6) : short)
+      : deckT("操作记录显示已完成，请以当前列表为准。");
+  } else if (status === 'reviewed') message = deckT("该操作已人工核实，请以当前列表为准。");
+  else if (status === 'conflict') message = deckT("配置已变化，本次没有写入。请核对最新列表。");
+  else if (status === 'reconcile_required') message = deckT("写入结果待核实，已暂停本池变更，请联系总管理员。");
+  else if (status === 'unknown') message = deckT("未找到匹配的记录。请先核对当前列表和操作记录，避免重复提交。");
+  if (status === 'reconcile_required') window.holdKeyDirectory?.(payload.pool);
+  if (complete) {
+    const local = operation || matchingReceipt(result);
+    if (local) forget(local.requestId);
+    // Never release a hold from history alone. A newer pending request may exist.
+    if (local || memberKeyDirectory.get(poolSlugById[payload.pool])?.writePending) {
+      window.invalidateKeyDirectory?.(payload.pool);
+    }
+    if (local || history?.status !== status) void loadOperations();
+  }
+  openModal(title, pool.name, `<div class="operation-wait"><p>${escapeHtml(message)}</p>
+    <p>${deckT("请求编号")} <code>${escapeHtml(requestId)}</code></p>
+    ${status === 'unknown' && !history ? `<button type="button" class="btn btn-ghost" data-dismiss-receipt>${deckT("已核对，移除本机提示")}</button>` : ''}</div>`);
+  els.modalBody.querySelector('[data-dismiss-receipt]')?.addEventListener('click', () => {
+    if (!window.confirm(deckT("仅移除此浏览器中的提示？服务器上的操作不会被取消或重试。"))) return;
+    forget(requestId);
+    closeModal();
+  });
 }
 
 function renderHost(data) {
@@ -2187,8 +2458,8 @@ function renderHost(data) {
 }
 
 function operationStatus(status) {
-  const labels = { queued: deckT("排队中"), pending: deckT("待执行"), reconcile_required: deckT("待核实"), reviewed: deckT("已核实"), running: deckT("执行中"), succeeded: deckT("已完成"), passed: deckT("通过"), ok: deckT("通过"), failed: deckT("失败"), interrupted: deckT("已中断"), resolved: deckT("已恢复"), active: deckT("告警中"), warning: deckT("需关注"), skipped: deckT("未实测"), unknown: deckT("未确认") };
-  const tone = ['succeeded', 'passed', 'ok', 'resolved'].includes(status) ? 'ok' : ['failed', 'interrupted', 'active'].includes(status) ? 'bad' : ['queued', 'pending', 'running', 'warning', 'reconcile_required'].includes(status) ? 'warn' : 'neutral';
+  const labels = { queued: deckT("排队中"), pending: deckT("待执行"), reconcile_required: deckT("待核实"), reviewed: deckT("已核实"), conflict: deckT("有冲突"), running: deckT("执行中"), succeeded: deckT("已完成"), passed: deckT("通过"), ok: deckT("通过"), failed: deckT("失败"), interrupted: deckT("已中断"), resolved: deckT("已恢复"), active: deckT("告警中"), warning: deckT("需关注"), skipped: deckT("未实测"), unknown: deckT("未确认") };
+  const tone = ['succeeded', 'passed', 'ok', 'resolved'].includes(status) ? 'ok' : ['failed', 'interrupted', 'active'].includes(status) ? 'bad' : ['queued', 'pending', 'running', 'warning', 'reconcile_required', 'conflict'].includes(status) ? 'warn' : 'neutral';
   return { label: labels[status] || deckT("已记录"), tone };
 }
 
@@ -2212,10 +2483,15 @@ function renderPendingKeyOperations() {
     const action = {create:deckT("创建 Key"),delete:deckT("删除 Key"),limits:deckT("修改使用限制")}[item.kind];
     return `<div class="pending-key-row"><div><strong>${deckT("{0} · 旧版{1} · {2}", escapeHtml(poolById(item.payload.pool)?.name || item.payload.pool), action, state)}</strong><span>${escapeHtml(item.requestId)} · ${fmtShortTs(item.startedAt)}</span><p>${deckT("未记录原管理员，请核对结果，避免重复操作。本人按原内容提交可沿用此编号。")}</p></div></div>`;
   }).join('');
-  const localRows = keyOperations.filter(item => matches(item.payload.pool) && item.requestId !== successfulKeyRequest).map(item => `<div class="pending-key-row"><div><strong>${deckT("{0} · {1} · 结果待确认", escapeHtml(poolById(item.payload.pool)?.name || item.payload.pool), item.kind === 'create' ? deckT("生成 {0} 的 Key", escapeHtml(String(item.payload.alias || item.payload.identity || '').toLocaleUpperCase())) : deckT("删除 Key"))}</strong><span>${escapeHtml(item.requestId)} · ${fmtShortTs(item.startedAt)}</span></div><button class="btn btn-ghost btn-sm" type="button" data-key-resume="${escapeHtml(item.requestId)}" ${modalMutationPending ? 'disabled' : ''}>${controlContent('list-checks', deckT("继续核对"))}</button></div>`).join('');
+  const localRows = keyOperations.filter(item => matches(item.payload.pool) && item.requestId !== successfulKeyRequest).map(item => {
+    const alias = item.payload.alias || item.payload.identity;
+    const action = item.kind === 'delete' ? deckT("删除 Key") : alias
+      ? deckT("生成 {0} 的 Key", escapeHtml(String(alias).toLocaleUpperCase())) : deckT("创建 Key");
+    return `<div class="pending-key-row"><div><strong>${deckT("{0} · {1} · 结果待确认", escapeHtml(poolById(item.payload.pool)?.name || item.payload.pool), action)}</strong><span>${escapeHtml(item.requestId)} · ${fmtShortTs(item.startedAt)}</span></div><button class="btn btn-ghost btn-sm" type="button" data-key-resume="${escapeHtml(item.requestId)}" ${modalMutationPending ? 'disabled' : ''}>${controlContent('list-checks', deckT("继续核对"))}</button></div>`;
+  }).join('');
   const remoteRows = remote.filter(item => matches(item.pool) && !['succeeded', 'failed', 'conflict'].includes(item.status)
-    && ![...keyOperations,...budgetOperations,...legacyPending].some(local => local.requestId === item.requestId)).map(item => `<div class="pending-key-row"><div><strong>${deckT("{0} · Key 变更{1}", escapeHtml(poolById(item.pool)?.name || item.pool), item.status === 'running' ? deckT("执行中") : deckT("待核对"))}</strong><span>${escapeHtml(item.requestId)} · ${fmtShortTs(item.startedAt)}</span><p>${escapeHtml(operationsPayload.keyOperationsHelp || deckT("请从提交该操作的浏览器继续核对；保留原请求编号。"))}</p></div></div>`).join('');
-  const budgetRows = budgetOperations.filter(item => matches(item.payload.pool)).map(item => `<div class="pending-key-row"><div><strong>${deckT("{0} · {1}变更 · 结果待确认", escapeHtml(poolById(item.payload.pool)?.name || item.payload.pool), validConcurrency(item.payload.policy.concurrency) ? deckT("并发限制") : deckT("美元预算"))}</strong><span>${escapeHtml(item.requestId)} · ${fmtShortTs(item.startedAt)}</span></div><button class="btn btn-ghost btn-sm" data-budget-resume="${escapeHtml(item.requestId)}" type="button" ${modalMutationPending ? 'disabled' : ''}>${controlContent('list-checks', deckT("继续核对"))}</button></div>`).join('');
+    && ![...keyOperations,...budgetOperations,...legacyPending].some(local => local.requestId === item.requestId)).map(item => `<div class="pending-key-row"><div><strong>${deckT("{0} · Key 变更{1}", escapeHtml(poolById(item.pool)?.name || item.pool), item.status === 'running' ? deckT("执行中") : deckT("待核对"))}</strong><span>${[item.requestId && escapeHtml(item.requestId), fmtShortTs(item.startedAt)].filter(Boolean).join(" · ")}</span><p>${escapeHtml(operationsPayload.keyOperationsHelp || deckT("请从提交该操作的浏览器继续核对；保留原请求编号。"))}</p></div></div>`).join('');
+  const budgetRows = budgetOperations.filter(item => matches(item.payload.pool)).map(item => `<div class="pending-key-row"><div><strong>${deckT("{0} · {1}变更 · 结果待确认", escapeHtml(poolById(item.payload.pool)?.name || item.payload.pool), receiptAction(item) === 'concurrency' ? deckT("并发限制") : deckT("美元预算"))}</strong><span>${escapeHtml(item.requestId)} · ${fmtShortTs(item.startedAt)}</span></div><button class="btn btn-ghost btn-sm" data-budget-resume="${escapeHtml(item.requestId)}" type="button" ${modalMutationPending ? 'disabled' : ''}>${controlContent('list-checks', deckT("继续核对"))}</button></div>`).join('');
   els.pendingKeyList.innerHTML = localRows + budgetRows + oldRows + remoteRows + (operationsPayload?.keyOperationsAvailable === false ? `<p class="data-unavailable operations-empty">${deckT("Key 操作记录暂不可读，无法确认是否有待处理变更。")}</p>` : '');
 }
 
@@ -2264,7 +2540,9 @@ function renderOperations(data) {
   setMarkup(els.operationEvents, events.map(event => {
     const state = operationStatus(event.status);
     const detail = operationDetail(event.detail);
-    return `<article class="operation-event"><span class="status-dot ${state.tone}"></span><div><strong>${escapeHtml(event.title || event.kind || deckT("运行记录"))}</strong>${detail ? `<p>${escapeHtml(detail)}</p>` : ''}<span>${escapeHtml(poolById(event.pool)?.name || event.pool || (scopedAdmin ? scopedPoolName : deckT("服务器")))} · ${state.label}</span></div><time>${fmtShortTs(event.createdAt)}</time></article>`;
+    const receipt = deckOptions.standalone && /^[a-f0-9]{32}$/.test(event.receipt || '')
+      ? `<button type="button" class="operation-receipt" data-check-operation="${event.receipt}">${deckT("核对操作记录")}</button>` : '';
+    return `<article class="operation-event"><span class="status-dot ${state.tone}"></span><div><strong>${escapeHtml(event.title || event.kind || deckT("运行记录"))}</strong>${detail ? `<p>${escapeHtml(detail)}</p>` : ''}<span>${escapeHtml(poolById(event.pool)?.name || event.pool || (scopedAdmin ? scopedPoolName : deckT("服务器")))} · ${state.label}${receipt}</span></div><time>${fmtShortTs(event.createdAt)}</time></article>`;
   }).join('') || `<p class="operations-empty">${deckT("暂无告警或维护记录。")}</p>`);
   renderPendingKeyOperations();
   document.querySelectorAll('[data-diagnostic]').forEach(button => {
@@ -2449,7 +2727,7 @@ function renderDeckUsage(stack) {
   const pool = deckPool(stack.id);
   if (pool?.ledger === false) {
     const keys = Number.isInteger(stack.apiKeyCount) ? deckT("{0} 把 Key", fmtNumber(stack.apiKeyCount)) : deckT("Key 数量未知");
-    const scope = pool.writable ? deckT("可管理") : deckT("只读");
+    const scope = pool.writable ? deckT("可管理 Key") : deckT("Key 只读");
     const sources = ['CPA v8', pool.billing && 'Billing', pool.keeper && 'Usage Keeper'].filter(Boolean);
     return `<div class="deck-connection"><div><strong>${keys}</strong><span>${scope}</span></div>
       <span>${sources.join(' · ')}</span></div>`;
@@ -2458,8 +2736,8 @@ function renderDeckUsage(stack) {
   return '<div class="deck-usage">' + [u.usage24h, u.usage72h].map((v,i) =>
     `<div><span>${deckT("近 {0} 小时 · 记账金额", i ? 72 : 24)}</span><b>` +
     escapeHtml(fmtUsageMoney(v)) + (v.money?.complete === false ? ' *' : '') +
-    '</b><small>' + fmtNumber(v.requests) + ` ${deckT("次请求 ·")} ` +
-    fmtNumber(v.totalTokens) + ' tokens</small></div>').join('') + '</div>' +
+    '</b><small>' + deckT("{0} 次请求 · {1} Token",fmtNumber(v.requests),fmtNumber(v.totalTokens)) +
+    '</small></div>').join('') + '</div>' +
     (u.usage72h?.money?.complete === false ? `<small>${deckT("* 存在缺价或异常记录")}</small>` : '');
 }
 function renderStacks(stacks) {
@@ -2578,7 +2856,7 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
   const epoch = managementAccessEpoch;
   const ctrl = new AbortController();
   if (managed) managementRequests.add(ctrl);
-  const timer = setTimeout(() => ctrl.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
+  const timer = setTimeout(() => ctrl.abort(new Error(deckT("操作超时，请核对结果。"))), timeoutMs);
   try {
     if (deckOptions.standalone && opts.method === 'POST') {
       opts.headers = {...opts.headers, 'X-Deck-Request':'1'};
@@ -2588,15 +2866,13 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
       await verifyManagementAccess();
       throw new Error(deckT("请确认登录状态后重试。"));
     }
-    const data = await response.json().catch(error => {
-      if (response.ok) throw error;
-      return null;
+    const data = await response.json().catch(() => {
+      // Browser parse errors can include a fragment of a private response.
+      if (response.ok) throw new Error(deckT("未能读取完整响应，请核对结果。"));
+      return {ok:false, error:`HTTP ${response.status}`};
     });
     if (managed && [401, 403, 404].includes(response.status)) await verifyManagementAccess();
     if (managed && (epoch !== managementAccessEpoch || managementAccessBlocked)) throw managementAccessError();
-    if (deckOptions.standalone && response.ok && data?.configVersion && data.pool) {
-      deckVersions.set(String(data.pool), data.configVersion);
-    }
     return { ok: response.ok, status: response.status, data: deckLocale.payload(data, deckOptions.demo) };
   } finally {
     clearTimeout(timer);
@@ -2668,6 +2944,7 @@ async function readStatus(force = false) {
     const focusedModel = focused.matches?.('[data-usage-model]');
     const focusedPeriod = focused.dataset?.usagePeriod;
     lastPayload = data;
+    statusRevision++;
     restoreLanguageFilters(data.cliproxyStacks || []);
     workspaceSelectPool(workspacePool);
     actionMap = new Map((scopedAdmin || !deckFeature("actions") ? [] : data.actions || []).map(action => [action.key, action]));
@@ -2827,8 +3104,20 @@ async function copyText(value, button) {
 }
 
 document.addEventListener('click', event => {
+  const check = event.target.closest('[data-check-operation]');
+  if (check && deckOptions.standalone) {
+    const history = operationsPayload?.events?.find(item => item.receipt === check.dataset.checkOperation && workspaceMatchesOperation(item));
+    if (history) void checkKeyReceipt(null, history);
+    return;
+  }
   const budgetResume = event.target.closest('[data-budget-resume]');
-  if (budgetResume) { event.preventDefault(); void runBudgetOperation(budgetOperations.find(item => item.requestId === budgetResume.dataset.budgetResume)); return; }
+  if (budgetResume) {
+    event.preventDefault();
+    const operation = budgetOperations.find(item => item.requestId === budgetResume.dataset.budgetResume);
+    if (deckOptions.standalone) void checkKeyReceipt(operation);
+    else void runBudgetOperation(operation);
+    return;
+  }
   const budgetBack = event.target.closest('[data-budget-back]');
   if (budgetBack) { event.preventDefault(); if (window.returnToMembers) window.returnToMembers(); else void openKeyManager(budgetBack.dataset.budgetBack); return; }
   const budgetReload = event.target.closest('[data-budget-reload]');
@@ -2836,7 +3125,13 @@ document.addEventListener('click', event => {
   const diagnosticButton = event.target.closest('[data-diagnostic]');
   if (diagnosticButton) { event.preventDefault(); void triggerDiagnostic(diagnosticButton.dataset.diagnostic); return; }
   const resumeButton = event.target.closest('[data-key-resume]');
-  if (resumeButton) { event.preventDefault(); void runKeyOperation(keyOperations.find(item => item.requestId === resumeButton.dataset.keyResume)); return; }
+  if (resumeButton) {
+    event.preventDefault();
+    const operation = keyOperations.find(item => item.requestId === resumeButton.dataset.keyResume);
+    if (deckOptions.standalone) void checkKeyReceipt(operation);
+    else void runKeyOperation(operation);
+    return;
+  }
   const periodButton = event.target.closest('[data-usage-period]');
   if (periodButton) {
     if (periodButton.getAttribute('aria-pressed') === 'true') return;
@@ -2869,7 +3164,12 @@ document.addEventListener('click', event => {
 
 document.addEventListener('change', event => {
   if (event.target.matches('#keyBudgetForm [name="enabled"]')) {
-    event.target.form.querySelector('.budget-fields').hidden = !event.target.checked;
+    const box = event.target;
+    box.form.querySelector('.budget-fields').hidden = !box.checked;
+    box.form.querySelector('.budget-rule').hidden = !box.checked;
+    const submit = box.form.querySelector('[type=submit]');
+    submit.hidden = !box.checked && !box.defaultChecked;
+    submit.innerHTML = controlContent('save', box.checked ? deckT("保存预算") : deckT("取消美元预算"));
     budgetFeedback('');
     return;
   }
@@ -2878,7 +3178,9 @@ document.addEventListener('change', event => {
   const scope = select.closest('[data-usage-scope]');
   const stack = (lastPayload?.cliproxyStacks || []).find(item => String(item.id) === scope.dataset.usageScope);
   if (!stack) return;
-  usageModels.set(scope.dataset.usageScope, select.value);
+  if (select.value) usageModels.set(scope.dataset.usageScope,
+    {value:select.value, label:select.selectedOptions[0].textContent});
+  else usageModels.delete(scope.dataset.usageScope);
   replaceUsageScope(scope, stack);
   revealView(scope.querySelector('[data-window]:not([hidden])'));
 });

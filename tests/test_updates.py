@@ -375,6 +375,7 @@ class AgentTests(unittest.TestCase):
         self.toggle.side_effect = lambda _, view, on: self.clock.update(deckActive=on)
         self.perform("enable_check")
         self.assertTrue(self.clock["deckActive"])
+        self.assertGreater(self.view()["item"]["daily"]["enabledAt"], 0)
         self.toggle.side_effect = Rejected("review")
         with self.assertRaisesRegex(Rejected, "review"):
             self.perform("disable_daily")

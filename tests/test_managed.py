@@ -518,6 +518,38 @@ class AccessTests(unittest.TestCase):
         self.accounts["single@example.com"]["enabled"] = False
         self.assertEqual(self.request("/ops-access", h)[0], 403)
 
+    def test_add_admin_never_replaces_or_reactivates_an_existing_account(self):
+        roster = server.portal_admin_roster
+        member = "single@example.com"
+        command = {
+            "action": "Add",
+            "email": member.upper(),
+            "pools": ["ocean"],
+            "global": False,
+            "alias": "other",
+            "fullname": "Example Account",
+            "version": "a" * 64,
+        }
+
+        def apply(data, actor):
+            return roster.propose(
+                data,
+                roster.portal_auth.canonical_email(data["email"]),
+                self.accounts,
+                ["spruce", "ocean"],
+                self.accounts["owner@example.com"]["memberId"],
+            )
+
+        with patch.object(roster, "apply_change", side_effect=apply) as change:
+            for enabled in (True, False):
+                self.accounts[member]["enabled"] = enabled
+                response = self.request("/ops-api/admins", self.headers("owner"), "POST", command)
+                self.assertEqual(response[0], 409)
+            self.assertEqual(change.call_count, 2)
+            command["email"] = "another@example.com"
+            response = self.request("/ops-api/admins", self.headers("owner"), "POST", command)
+            self.assertEqual(response[0], 200)
+
     def test_invalid_jwt_host_proof_and_origin(self):
         for changes in (
             dict(aud=["other"]),
@@ -610,6 +642,44 @@ class AccessTests(unittest.TestCase):
                 self.request("/ops-pool-api/ocean/keys/limits", self.headers(), "POST", {})[0], 403
             )
             op.assert_not_called()
+
+    def test_pool_history_shows_only_the_operators_own_key_request_ids(self):
+        def operation(actor, kind):
+            return dict(
+                actor=self.accounts[actor + "@example.com"]["memberId"] if actor else None,
+                requestId=secrets.token_hex(16),
+                kind=kind,
+                pool="8317",
+                status="reconcile_required",
+            )
+
+        own = operation("single", "create")
+        other = operation("multi", "limits")
+        legacy = operation(None, "delete")
+        meta = {
+            "_operations": {"a": own, "b": legacy},
+            "_limitOperations": {"c": other},
+        }
+        events = [
+            dict(id=i, kind="key_" + row["kind"], pool="8317", operationId=row["requestId"])
+            for i, row in enumerate([own, other, legacy])
+        ]
+        with (
+            patch.object(server, "load_key_meta", return_value=meta),
+            patch.object(server.ops_runtime, "snapshot", return_value=dict(ok=True, events=events)),
+        ):
+            for name, visible, hidden in (("single", own, other), ("multi", other, own)):
+                code, payload = self.request("/ops-pool-api/spruce/operations", self.headers(name))
+                self.assertEqual(code, 200)
+                self.assertEqual(payload["keyOperationsUnresolved"], 3)
+                self.assertEqual(len(payload["events"]), 3)
+                self.assertIn(visible["requestId"], str(payload["keyOperations"]))
+                for value in (hidden["requestId"], legacy["requestId"], visible["actor"]):
+                    self.assertNotIn(value, str(payload))
+            code, payload = self.request("/ops-api/operations", self.headers("owner"))
+            self.assertEqual(code, 200)
+            for row in (own, other, legacy):
+                self.assertIn(row["requestId"], str(payload["keyOperations"]))
 
     def test_update_agent_available_only_to_global_admin_on_portal(self):
         route = "/ops-api/maintenance"
@@ -1437,6 +1507,127 @@ class MixedSubscriptions(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_reactivating_a_budget_starts_a_rolling_window(self):
+        pool = server.limit_cfg("8317")
+        key = secrets.token_hex(22)
+        scope = server.billing_scope(key)
+        plan_id = server.billing_plan_id(pool, scope)
+        anchor = "2026-01-01T00:00:00Z"
+        window = dict(id="week", period_seconds=604800, amount=1)
+
+        def snapshot(amount, enabled, fixed):
+            win = dict(window, amount=amount)
+            if fixed:
+                win["cycle_anchor_at"] = anchor
+            record = dict(scope=scope, in_config=True, concurrency_limit=3)
+            if enabled:
+                balance = dict(
+                    metric="amount", currency="USD", limit=amount, used=0, remaining=amount
+                )
+                record.update(plan_id=plan_id, windows=[dict(id="week", dimensions=[balance])])
+            return dict(
+                records={scope: record}, plans={plan_id: dict(currency="USD", windows=[win])}
+            )
+
+        for active in (False, True):
+            before = snapshot(1, active, True)
+            after = snapshot(2, True, active)
+            row = server.key_limit_row(pool, key, {}, before)
+            with (
+                self.subTest(active=active),
+                patch.object(server, "load_key_meta", return_value={}),
+                patch.object(server, "save_key_meta"),
+                patch.object(server, "cpa_api_keys", return_value=[key]),
+                patch.object(server, "read_api_keys", return_value=[key]),
+                patch.object(server, "billing_snapshot", side_effect=[before, before, after]),
+                patch.object(server, "billing_request") as write,
+                patch.object(server, "emit_event"),
+                patch.object(server, "invalidate_status_cache"),
+            ):
+                result = server.mutate_key_limit(
+                    pool["id"],
+                    row["keyId"],
+                    dict(enabled=True, amount="2.00", period="weekly"),
+                    row["version"],
+                    "demo-week-1234",
+                )
+                self.assertEqual(result["operationStatus"], "succeeded")
+                self.assertEqual(write.call_count, 1)
+                submitted = write.call_args.args[3]["windows"][0]
+                self.assertEqual(submitted["id"], "week")
+                self.assertEqual(submitted.get("cycle_anchor_at"), anchor if active else None)
+
+    def test_indexed_limit_list_matches_individual_reads_including_shared_plans(self):
+        pool = server.limit_cfg("8317")
+        keys = [secrets.token_hex(22) for _ in range(5)]
+        scopes = [server.billing_scope(k) for k in keys]
+        records = {s: dict(scope=s, in_config=True) for s in reversed(scopes)}
+        records[scopes[1]]["plan_id"] = server.billing_plan_id(pool, scopes[1])
+        records[scopes[2]]["plan_id"] = server.billing_plan_id(pool, scopes[2])
+        records[scopes[3]]["plan_id"] = records[scopes[2]]["plan_id"]
+        snapshot = dict(records=records, plans={})
+        expected = [server.key_limit_row(pool, k, {}, snapshot) for k in keys]
+        with (
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(server, "plan_members", wraps=server.plan_members) as index,
+        ):
+            result = server.key_limits_payload(pool, keys, snapshot)
+            self.assertEqual(index.call_count, 1)
+        self.assertEqual(result["keys"], expected)
+        self.assertEqual(
+            [r["state"] for r in expected],
+            ["unlimited", "unavailable", "unmanaged", "unmanaged", "unlimited"],
+        )
+        self.assertNotIn("_bindings", snapshot)
+
+    def test_unsynced_key_is_not_unlimited_and_first_budget_still_works(self):
+        pool = server.limit_cfg("8317")
+        key = secrets.token_hex(22)
+        scope = server.billing_scope(key)
+        empty = dict(records={}, plans={})
+        new = server.key_limit_row(pool, key, {}, empty)
+        self.assertEqual(server.pool_limit_row(new)["state"], "syncing")
+        self.assertIsNone(new["policy"]["enabled"])
+        self.assertIsNone(new["concurrencyLimit"])
+        self.assertTrue(new["version"])
+        record = dict(scope=scope, in_config=False)
+        missing = server.key_limit_row(pool, key, {}, dict(records={scope: record}, plans={}))
+        self.assertEqual(missing["state"], "syncing")
+        self.assertIsNone(missing["version"])
+        record["in_config"] = True
+        ready = dict(records={scope: record}, plans={})
+        row = server.key_limit_row(pool, key, {}, ready)
+        self.assertEqual(row["state"], "unlimited")
+        self.assertEqual(row["version"], new["version"])
+        plan_id = server.billing_plan_id(pool, scope)
+        plan = dict(currency="USD", windows=[dict(id="daily", period_seconds=86400, amount=1.25)])
+        balance = dict(metric="amount", currency="USD", limit=1.25, used=1.24999, remaining=0.00001)
+        record = dict(record, plan_id=plan_id, windows=[dict(id="daily", dimensions=[balance])])
+        after = dict(records={scope: record}, plans={plan_id: plan})
+        with (
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(server, "save_key_meta"),
+            patch.object(server, "cpa_api_keys", return_value=[key]),
+            patch.object(server, "read_api_keys", return_value=[key]),
+            patch.object(server, "billing_snapshot", side_effect=[empty, ready, after]),
+            patch.object(server, "billing_request") as write,
+            patch.object(server, "emit_event"),
+            patch.object(server, "invalidate_status_cache"),
+        ):
+            result = server.mutate_key_limit(
+                pool["id"],
+                new["keyId"],
+                dict(enabled=True, amount="1.25", period="daily"),
+                new["version"],
+                "demo-budget-1234",
+            )
+            self.assertEqual(
+                [call.args[2] for call in write.call_args_list], ["/keys/sync", "/plans"]
+            )
+        row = server.pool_limit_row(result["keys"][0])
+        self.assertEqual(row["state"], "active")
+        self.assertEqual(row["usage"]["remaining"], "0.00001")
+
     def test_strict_preflight_and_recoverable_diagnostics(self):
         from cpa_deck.managed import preflight, ops_runtime
 
@@ -1468,12 +1659,20 @@ class RecoveryTests(unittest.TestCase):
                 patch.object(server, "load_key_meta", return_value=meta),
                 patch.object(server, "cpa_api_keys") as read,
             ):
-                with self.assertRaises(server.KeyOperationError):
+                with self.assertRaises(server.KeyOperationError) as issue:
                     server.mutate_api_key("create", "8317", "Example", request_id="demo-1234")
-                with self.assertRaises(server.KeyOperationError):
+                with self.assertRaises(server.KeyOperationError) as limit:
                     server.mutate_key_limit(
                         "8317", "a" * 18, {"concurrency": 2}, "b" * 64, "demo-1234"
                     )
+                for err in (issue.exception, limit.exception):
+                    self.assertEqual(err.status, "failed")
+                    result = server.pool_response_payload(
+                        err.payload(), 409, server.limit_cfg("8317")
+                    )
+                    self.assertEqual(result["code"], "pool-held")
+                    self.assertEqual(result["operationStatus"], "failed")
+                    self.assertNotIn("sample", str(result))
                 read.assert_not_called()
 
     def test_credential_lock_and_transient_throttle_are_service_and_pool_scoped(self):

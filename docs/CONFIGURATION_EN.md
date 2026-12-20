@@ -36,6 +36,7 @@ Add one `[[pools]]` table per pool. Configure 1–32 pools with at least one ena
 | `ledger` | Optional read-only Billing SQLite path. Usage reads work independently of plugin write permissions. |
 | `history_start`, `retention_days` | Set together with `ledger`. Use an RFC 3339 timestamp with offset and 1–3650 days. These describe coverage without deleting data. Omit both when coverage is unknown. |
 | `keeper_port`, `keeper_file`, `keeper_db` | Set all three to read the local Usage Keeper cache with an existing password file and a read-only SQLite database. Standalone mode does not request upstream refreshes. |
+| `keeper_base_path` | Optional Keeper `APP_BASE_PATH`, e.g. `"/usage"`. Defaults to the root. Omit the host, `/api/v1` suffix and query string. Without an eligible Codex account, Deck reads the database without attempting a Keeper login. |
 
 **Disabling a pool** hides it and blocks access through Deck. Existing CPA clients, panels and plugins continue running. Grants resume when you enable it again. To retire a pool permanently, revoke its grants, reconcile pending changes and then remove its configuration. Do not reuse the ID.
 
@@ -99,4 +100,8 @@ systemd may report active before the socket accepts connections. If needed, conf
 
 A 429 triggers a temporary delay of about 60 seconds. A 401 or 403 stops further attempts by that client for the lifetime of the Deck process. Check credentials, lockout policy and remaining attempts before restarting Deck. Never loop over `probe`.
 
-CPA v8 writes require a strong ETag. Refresh after a version conflict. Avoid concurrent edits through multiple panels because CPA and Billing have separate transactions. If a write needs review, follow the [reconciliation steps](UPGRADE_EN.md#unconfirmed-operations) before retrying.
+Issuing or revoking keys and editing Billing limits require a strong CPA ETag, even if only `billing_write` is enabled. Refresh after a version conflict. Avoid concurrent edits through multiple panels because CPA and Billing have separate transactions. If a write needs review, follow the [reconciliation steps](UPGRADE_EN.md#unconfirmed-operations) before retrying.
+
+If `probe` reports a readable Keeper database but an unverified cache login, there are no eligible accounts yet. Check cache access in the overview after adding the first account.
+
+To raise a budget while retaining usage in the current cycle, edit the amount directly. Disabling and re-enabling a budget starts a new rolling cycle on the first admitted request. Ledger history is preserved.

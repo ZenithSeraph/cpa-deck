@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.6.4
+
+- 已有 CPA 可连接部署在子路径的 Usage Keeper。空池只检查数据库，有可查询的 Codex 账号后再验证额度缓存。首次安装时，关闭可选任务后，隐藏的时间设置不再阻止提交。
+- 「成员与密钥」会更新同数量的名单变更，区分未同步、暂不可读和未设限额。独立模式下，连接中断后可从[操作记录](docs/UPGRADE.md)核对本人请求，避免重复发 Key。多人同时修改时，过期表单会提示重新读取。
+- 同一周期调整预算保留已用量，取消再启用则按新周期处理。余额大于零且不足一美分时，显示为小于 $0.01。
+- 托管站点可在[自动任务](docs/SCHEDULES.md)查看本轮进度、分池结果和完成时间。保留现有排程、授权与每日记录。
+- Existing CPA users can connect a Keeper deployment under a base path. Members and keys refresh after roster changes, and standalone administrators can [check interrupted requests](docs/UPGRADE_EN.md) without repeating a write. The [maintenance summary](docs/SCHEDULES_EN.md) shows progress, outcomes by pool and time remaining at completion.
+
 ## 0.6.3
 
 - 托管站点可通过[本机所有者命令](docs/SCHEDULES.md)预览和确认分时计划、维护时段和 Billing 参考价授权。原定时器可继续用，调整时间不会启动任务或开启 Deck 自更。

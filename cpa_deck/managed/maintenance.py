@@ -495,7 +495,7 @@ def execute(cfg, job, recheck=None):
     return execute_one(cfg, job, pools, targets(cfg, pools), recheck)[0]
 
 
-def execute_one(cfg, job, pools, rows, recheck=None):
+def execute_one(cfg, job, pools, rows, recheck=None, *, on_dispatch=None):
     before, revision, point = plan(cfg, pools, job, rows)
     if recheck:
         ensure(before.get("snapshots" if job["action"] == "backup" else "automatic"), "changed")
@@ -512,6 +512,9 @@ def execute_one(cfg, job, pools, rows, recheck=None):
         )
         ensure(type(job["switchBy"]) is int and time.time() < job["switchBy"], "window")
         bounds["switchBy"] = job["switchBy"]
+    # Only after all local checks does a lost reply imply an uncertain change.
+    if on_dispatch:
+        on_dispatch((job["component"], job["scope"]))
     reply = exchange(
         cfg,
         dict(

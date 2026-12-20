@@ -1,9 +1,10 @@
 """Fixed loopback API clients. A browser never chooses a network destination."""
 
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 import hashlib
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import json
 import re
 import secrets
@@ -12,7 +13,7 @@ from threading import RLock
 
 from .auth import unique
 from .config import check, strict
-from .cpa_api import API_CALL, BILLING, KEYS, PLUGINS, active_billing
+from .cpa_api import API_CALL, BILLING, KEYS, PLUGINS, active_billing, plan_members
 from .state import Problem, expect, version
 
 PERIODS = (86400, 604800, 2592000)
@@ -61,8 +62,8 @@ def index(rows, field):
 def money(value):
     check(type(value) in (str, int, float))
     num = Decimal(str(value))
-    check(num.is_finite() and 0 <= num <= 1_000_000_000)
-    return float(num)
+    check(num.is_finite() and 0 <= num <= 1_000_000_000 and num.as_tuple().exponent >= -324)
+    return num or Decimal(0)
 
 
 def valid_budget_amount(value):
@@ -91,7 +92,12 @@ def cycle_time(value):
     return value
 
 
-def budget(pool, key, records, plans):
+def limit_version(directory_version, policy_version):
+    # The operator confirmed both the member and the current Billing policy.
+    return version([directory_version, policy_version]) if directory_version else None
+
+
+def budget(pool, key, records, plans, *, bindings=None):
     sid = scope(key)
     rid = "ops-key-" + (pool.billing_namespace or pool.id) + "-" + sid
     record = records.get(sid)
@@ -101,7 +107,9 @@ def budget(pool, key, records, plans):
     plan = plans.get(rid)
     concurrency = record.get("concurrency_limit", 0)
     check(type(concurrency) is int and 0 <= concurrency <= 10000)
-    owners = sorted(s for s, r in records.items() if r.get("plan_id") == rid)
+    if bindings is None:
+        bindings = plan_members(records)
+    owners = bindings.get(rid, [])
     output = {
         "concurrency": concurrency,
         "amount": None,
@@ -144,13 +152,36 @@ def budget(pool, key, records, plans):
                 if len(balances) == 1 and money(balances[0]["limit"]) == output["amount"]:
                     balance = balances[0]
                     output["used"] = money(balance["used"])
-                    output["remaining"] = money(
-                        balance.get("remaining", max(0, output["amount"] - output["used"]))
+                    output["remaining"] = (
+                        money(balance["remaining"])
+                        if "remaining" in balance
+                        else max(Decimal(0), output["amount"] - output["used"])
                     )
                     output["start"] = cycle_time(view.get("start_at"))
                     output["end"] = cycle_time(view.get("end_at"))
     output["managed"] = True
     return output
+
+
+@contextmanager
+def reading(code):
+    """A malformed upstream response is not invalid browser input."""
+    try:
+        yield
+    except Problem as exc:
+        if exc.code != "upstream":
+            raise
+        raise Problem(code, 503) from None
+    except (
+        OSError,
+        HTTPException,
+        KeyError,
+        TypeError,
+        ValueError,
+        ArithmeticError,
+        AttributeError,
+    ):
+        raise Problem(code, 503) from None
 
 
 class Native:
@@ -179,19 +210,22 @@ class Native:
                 raise
 
     def keys(self):
-        rows, headers = self.call(KEYS)
-        check(isinstance(rows, list) and all(type(k) is str and k.strip() for k in rows))
-        check(len(set(map(key_id, rows))) == len(rows))
-        tag = headers.get("ETag", "")
-        return rows, tag if re.fullmatch(r'"[a-f0-9]{64}"', tag) else None
+        with reading("keys-unavailable"):
+            rows, headers = self.call(KEYS)
+            check(isinstance(rows, list) and all(type(k) is str and k.strip() for k in rows))
+            check(len(set(map(key_id, rows))) == len(rows))
+            tag = headers.get("ETag", "")
+            return rows, tag if re.fullmatch(r'"[a-f0-9]{64}"', tag) else None
 
     def policies(self):
         check(self.pool.billing)
-        status = self.call(PLUGINS)[0]
-        check(active_billing(status) is not None)
-        records = index(self.call(BILLING + "/keys")[0]["keys"], "scope")
-        check(all(HEX.fullmatch(s) for s in records))
-        return records, index(self.call(BILLING + "/plans")[0]["plans"], "id")
+        with reading("billing-unavailable"):
+            status = self.call(PLUGINS)[0]
+            if active_billing(status) is None:
+                raise Problem("billing-unavailable", 503)
+            records = index(self.call(BILLING + "/keys")[0]["keys"], "scope")
+            check(all(HEX.fullmatch(s) for s in records))
+            return records, index(self.call(BILLING + "/plans")[0]["plans"], "id")
 
     def change(self, state, actor, cmd):
         pid = self.pool.id
@@ -200,19 +234,27 @@ class Native:
         extra = {
             "create": {"alias", "fullname", "member"},
             "revoke": {"kid"},
-            "budget": {"kid", "policy", "period", "amount"},
-            "concurrency": {"kid", "policy", "concurrency"},
+            "budget": {"kid", "period", "amount"},
+            "concurrency": {"kid", "concurrency"},
         }
         strict(cmd, common | extra[action], common | extra[action])
         if action in ("create", "revoke") and not self.pool.keys_write:
             raise Problem("read-only", 403)
         if action in ("budget", "concurrency") and not self.pool.billing_write:
             raise Problem("read-only", 403)
+        check(isinstance(cmd["version"], str) and HEX.fullmatch(cmd["version"]))
         with self.lock:
+            state.check_hold(actor, pid, cmd)
             keys, tag = self.keys()
-            check(tag, "no strong configuration version")
-            expect(cmd["version"], version([pid, tag, state.labels(pid)]))
-            profile = state.proposal(pid, keys, cmd) if action == "create" else None
+            if not tag:
+                # An otherwise valid confirmation became stale while the
+                # form was open. Reload the directory with writes disabled.
+                raise Problem("changed")
+            directory = state.directory(pid, keys)
+            directory_version = state.directory_version(pid, tag, directory)
+            if action in ("create", "revoke"):
+                expect(cmd["version"], directory_version)
+            profile = state.proposal(directory, cmd) if action == "create" else None
             if action == "create":
                 key = "sk-" + secrets.token_urlsafe(32)
                 check(key not in keys)
@@ -238,7 +280,7 @@ class Native:
                     ):
                         preserved[sid] = (row.get("concurrency_limit", 0), plan_binding(row, plans))
             if action in ("budget", "concurrency"):
-                policy = self.policy_edit(key, cmd)
+                policy = self.policy_edit(key, cmd, directory_version)
                 expect(self.keys(), (keys, tag))
             state.prepare(actor, pid, cmd, kid)
             writing_keys = False
@@ -282,12 +324,13 @@ class Native:
             row = records[sid]
             check(previous == (row.get("concurrency_limit", 0), plan_binding(row, plans)))
 
-    def policy_edit(self, key, cmd):
+    def policy_edit(self, key, cmd, directory_version):
         records, plans = self.policies()
-        current = budget(self.pool, key, records, plans)
+        with reading("billing-unavailable"):
+            current = budget(self.pool, key, records, plans)
         if not current or (cmd["action"] == "budget" and not current["managed"]):
             raise Problem("external-plan")
-        expect(current["version"], cmd["policy"])
+        expect(limit_version(directory_version, current["version"]), cmd["version"])
         sid = scope(key)
         rid = "ops-key-" + (self.pool.billing_namespace or self.pool.id) + "-" + sid
         plan = plans.get(rid)
@@ -302,15 +345,25 @@ class Native:
 
         check(current["amount"] is None or current["used"] is not None)
         old = plan["windows"][0] if plan else None
+        # Unbinding stops the cycle, even though Billing keeps the plan.
+        # A new subscription starts on its first request. Only an amount
+        # change to an active window is allowed to carry its schedule over.
+        same_cycle = current["period"] is not None and current["period"] == cmd["period"]
 
         def verify_budget(row, new_plans):
             check(row and row["managed"] and row["amount"] == amount and row["period"] == period)
             check(row["concurrency"] == current["concurrency"])
+            if amount is not None:
+                check(row["used"] is not None)
             if old and amount is not None:
                 saved = new_plans[rid]["windows"][0]
                 check(saved["id"] == old["id"])
-                if old["period_seconds"] == period and old.get("cycle_anchor_at"):
-                    check(saved["cycle_anchor_at"] == old["cycle_anchor_at"])
+                if same_cycle:
+                    check(saved.get("cycle_anchor_at") == old.get("cycle_anchor_at"))
+                    start, end = current.get("start"), current.get("end")
+                    if start and end and datetime.fromisoformat(end).timestamp() > time.time():
+                        check(row.get("start") == start and row.get("end") == end)
+                        check(row["used"] >= current["used"])
 
         if cmd["amount"] is None:
             check(cmd["period"] is None and current["amount"] is not None)
@@ -319,11 +372,11 @@ class Native:
         check(type(cmd["amount"]) is str and valid_budget_amount(cmd["amount"]))
         amount, period = money(cmd["amount"]), cmd["period"]
         check(amount > 0 and type(period) is int and period in PERIODS)
-        window = {"name": "USD", "amount": amount, "period_seconds": period}
+        window = {"name": "USD", "amount": float(amount), "period_seconds": period}
         body = {"id": rid, "currency": "USD", "windows": [window], "scopes": [sid]}
         if old:
             window["id"] = old["id"]
-            if old["period_seconds"] == period and old.get("cycle_anchor_at"):
+            if same_cycle and old.get("cycle_anchor_at"):
                 window["cycle_anchor_at"] = old["cycle_anchor_at"]
         else:
             body["name"] = "Deck " + key_id(key)

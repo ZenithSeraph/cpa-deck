@@ -1,12 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import sqlite3
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
 
 from cpa_deck.auth import Access, parse
 from cpa_deck.demo import demo
+from cpa_deck.service import Service
 from cpa_deck.state import State
 from tests.support import site, OWNER, MEMBER, PUBLIC, BILLING_LINK, Issuer, local_server, rid
 import httpx
@@ -217,6 +219,62 @@ class IdentityTests(unittest.TestCase):
 
 
 class ScopeTests(unittest.TestCase):
+    def test_slow_pool_read_rechecks_scope_before_returning(self):
+        with site() as s, ThreadPoolExecutor(max_workers=1) as worker:
+            for route, method, who in (
+                ("status", "events", MEMBER),
+                ("operations", "events", MEMBER),
+                ("keys?pool=" + s.a.number, "directory", MEMBER),
+                ("keys/limits?pool=" + s.a.number, "directory", MEMBER),
+                ("keys?pool=" + s.a.number, "directory", OWNER),
+            ):
+                s.grant([s.a.number, s.b.number])
+                collected, release = Event(), Event()
+                original = getattr(Service, method)
+
+                def slow(service, *args):
+                    value = original(service, *args)
+                    collected.set()
+                    release.wait(5)
+                    return value
+
+                with (
+                    self.subTest(route=route, owner=who == OWNER),
+                    patch.object(Service, method, slow),
+                ):
+                    future = worker.submit(s.request, "/ops-pool-api/spruce/" + route, who)
+                    try:
+                        self.assertTrue(collected.wait(5))
+                        if who == MEMBER:
+                            s.grant([s.b.number])
+                        else:
+                            s.data(
+                                "/ops-api/pools",
+                                body=dict(
+                                    action="disable",
+                                    slug="spruce",
+                                    phase="apply",
+                                    version=s.data("/ops-api/admins")["version"],
+                                ),
+                            )
+                    finally:
+                        release.set()
+                    reply = future.result()
+                    self.assertEqual(reply.status_code, 403)
+                    self.assertTrue({"keys", "events", "cliproxyStacks"}.isdisjoint(reply.json()))
+                self.assertEqual(s.request("/ops-pool-api/ocean/operations", who).status_code, 200)
+
+    def test_role_and_roster_each_use_one_snapshot(self):
+        with site() as s:
+            s.grant()
+            with patch.object(s.state, "db", wraps=s.state.db) as opened:
+                self.assertEqual(s.state.role(MEMBER), (False, {"spruce"}))
+                self.assertEqual(opened.call_count, 1)
+                self.assertEqual(s.state.role(OWNER), (True, {"spruce", "ocean"}))
+                self.assertEqual(opened.call_count, 2)
+                self.assertEqual(s.state.roster()["enabled"], {"spruce": True, "ocean": True})
+                self.assertEqual(opened.call_count, 3)
+
     def test_only_language_survives_a_console_redirect(self):
         with site() as s:
             s.grant()
@@ -307,6 +365,29 @@ class ScopeTests(unittest.TestCase):
                 ).status_code,
                 403,
             )
+
+    def test_add_admin_cannot_replace_existing_grants(self):
+        with site() as s:
+            endpoint = "/ops-api/admins"
+            body = {
+                "action": "Add",
+                "email": MEMBER,
+                "alias": "Sample",
+                "fullname": "Example User",
+                "pools": [s.a.number],
+                "global": False,
+                "version": s.data(endpoint)["version"],
+            }
+            s.data(endpoint, body=body)
+            saved = s.data(endpoint)
+            body.update(pools=[s.b.number], email=MEMBER.upper())
+            self.assertEqual(s.request(endpoint, body=body).status_code, 409)
+            body["version"] = saved["version"]
+            self.assertEqual(s.request(endpoint, body=body).status_code, 409)
+            self.assertEqual(s.data(endpoint), saved)
+            body["action"] = "Set"
+            s.data(endpoint, body=body)
+            self.assertEqual(s.state.role(MEMBER), (False, {s.b.id}))
 
     def test_owner_and_registry(self):
         with site() as s:

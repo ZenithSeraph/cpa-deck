@@ -90,7 +90,7 @@ def main():
                     if not state.enabled(p):
                         continue
                     stack = svc.snapshot(p)
-                    checks = stack.get("checks", [])
+                    checks = list(stack.get("checks", []))
                     if p.billing and stack["ok"]:
                         try:
                             svc.native[p.id].policies()
@@ -98,7 +98,10 @@ def main():
                         except Exception:
                             ok = False
                         checks.append(dict(label="Billing API", ok=ok))
-                    print(p.id, ", ".join(c["label"] + "=" + str(c["ok"]) for c in checks))
+                    results = [c["label"] + "=" + str(c["ok"]) for c in checks]
+                    if stack.get("quotaSummary", {}).get("cacheChecked") is False:
+                        results.append("Keeper cache login not tested (no eligible accounts)")
+                    print(p.id, ", ".join(results))
                     ready &= bool(checks) and all(c["ok"] is not False for c in checks)
             finally:
                 svc.shutdown()

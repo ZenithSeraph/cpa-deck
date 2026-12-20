@@ -125,7 +125,10 @@ def manage(cfg, phase, payload):
             row = rows.get(key)
             ensure(row and "daily" in row and (key[0] == "cpa" or key[1] in pools), "unavailable")
             rule = dict(policies.get(key, {}))
-            ensure(rule.get("status") != "running", "review")
+            ensure(
+                rule.get("status") != "running" or not (target["updates"] or target["backups"]),
+                "review",
+            )
             current = {k: bool(rule.get(k)) for k in ("updates", "backups")}
             before.append(dict(component=key[0], scope=key[1], **current))
             mapping = daily.mapping(key)

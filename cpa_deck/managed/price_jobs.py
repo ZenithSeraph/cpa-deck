@@ -220,6 +220,33 @@ def public_pool(slug, row, *, since=None):
     )
 
 
+def last_receipt(cfg, state, zone):
+    latest = state.get("last", {})
+    if latest and state.get("claimedAt"):
+        latest = dict(latest, startedAt=state["claimedAt"])
+    if latest.get("status") == "running" and time.time() - latest["updated"] > 270:
+        latest = dict(latest, status="interrupted", reason="review")
+    missed = read(state_file(cfg, "prices-skip.json"))
+    if missed.get("updated", 0) > latest.get("updated", 0) and not (
+        missed.get("reason") == "busy"
+        and schedules.claimed_today(state, daily.site_day(missed["updated"], zone), zone)
+    ):
+        return missed
+    return latest
+
+
+def scheduled_timing(receipt):
+    """Retain one timer outcome across manual refreshes, without copying job or pool data."""
+    if not isinstance(receipt, dict) or receipt.get("scheduled") is not True:
+        return None
+    start, end = receipt.get("startedAt", 0), receipt.get("updated")
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+        return None
+    if receipt.get("status") not in ("succeeded", "failed", "interrupted", "skipped"):
+        return None
+    return dict(scheduled=True, startedAt=start, updated=end, status=receipt["status"])
+
+
 def view(cfg, pools, legacy=None):
     result = dict(
         component="prices", scope="all", actions=[], automatic=False, reason="", bound=False
@@ -257,17 +284,10 @@ def view(cfg, pools, legacy=None):
     except Exception:
         problem = "unavailable"
         active = False
-    latest = state.get("last", {})
-    if latest.get("status") == "running" and time.time() - latest["updated"] > 270:
-        latest = dict(latest, status="interrupted", reason="review")
-    missed = read(state_file(cfg, "prices-skip.json"))
-    if missed.get("updated", 0) > latest.get("updated", 0) and not (
-        missed.get("reason") == "busy"
-        and schedules.claimed_today(state, daily.site_day(missed["updated"], zone), zone)
-    ):
-        latest = missed
+    latest = last_receipt(cfg, state, zone)
     result.update(
         automatic=active,
+        enabledAt=state.get("enabledAt") or 0,
         reason=problem,
         actions=actions,
         last=latest,
@@ -283,6 +303,9 @@ def view(cfg, pools, legacy=None):
             encode([identity, state, clock, zone, window.policy(cfg), actions])
         ).hexdigest(),
     )
+    previous = scheduled_timing(state.get("lastScheduled"))
+    if latest.get("scheduled") is False and previous:
+        result["lastScheduled"] = previous
     return result
 
 
@@ -326,7 +349,13 @@ def set_policy(cfg, state, rows, job):
 
 
 def receipt(job, status, reason=""):
-    return dict(id=job["id"], updated=int(time.time()), status=status, reason=reason)
+    return dict(
+        id=job["id"],
+        updated=int(time.time()),
+        status=status,
+        reason=reason,
+        scheduled=job.get("scheduled") is True,
+    )
 
 
 class Expired(BaseException):
@@ -377,6 +406,10 @@ def refresh(cfg, state, rows, job):
 
     now = int(time.time())
     zone, _ = schedules.managed_clock(cfg)
+    if scheduled:
+        state.pop("lastScheduled", None)
+    elif previous := scheduled_timing(last_receipt(cfg, state, zone)):
+        state["lastScheduled"] = previous
     state.update(day=daily.site_day(now, zone), claimedAt=now, last=receipt(job, "running"))
     persist(cfg, state)
     try:

@@ -6,19 +6,21 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ## Choose the right procedure
 
-**Standalone 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.4.0, 0.5.0, 0.6.0, 0.6.1 and 0.6.2 can upgrade directly to 0.6.3.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.6.2 and 0.6.3 can upgrade directly to 0.6.4.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
-### Upgrading to 0.6.3
+### Upgrading to 0.6.4
 
-An upgrade from 0.6.2 preserves existing grants, schedules and daily claims. It leaves external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw any new local price grant before reverting to the older release. Keep task records and live ledgers intact.
+If you set `keeper_base_path` in standalone mode, use the original configuration for rollback to 0.6.3 or earlier. Older versions recognize only a root deployment and reject this field. Keep the latest state database and operation history.
+
+Upgrading from 0.6.2 or 0.6.3 preserves existing grants, schedules and daily claims. It leaves external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
 
 **Before using new features**, back up your registry, gateway configuration, authorizations and schedules. Standalone `codex_login` defaults to false. Pool edits require the [managed lifecycle](MANAGED_EN.md). Old releases cannot parse custom display names, public codes or retired codes. Reconcile the registry, gateway configuration and client endpoints before a downgrade. Preserve subsequent permission changes and live databases.
 
 [Maintenance windows and reference refresh](SCHEDULES_EN.md) are opt-in. Verify adapters, unique triggers and task state first. Before downgrade, pause new policies and restore the matching configuration, clocks, timers and commands together. Install the new version before editing schedules. The retiming guard is absent from 0.6.0 and 0.6.1.
 
-If **0.6.0, 0.6.1 or 0.6.2** already has a bound updater, a global admin can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.6.3 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
+If **0.6.0, 0.6.1, 0.6.2 or 0.6.3** already has a bound updater, a global admin can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.6.4 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
 
 The database format, dependency locks and 17 asset names are unchanged. Back up configuration and state and record update modes and next runs. After upgrading, verify the service version, UI and permissions, then check that each task has a single trigger. For rollback restore the old program and matching UI together, preserving later data and task records.
 
@@ -111,11 +113,17 @@ A normal rollback keeps current state, including later revocations. Upstream wri
 
 ## Unconfirmed operations
 
-A write that could not be verified pauses further native mutations in that pool. Check the request ID, time and short key identifier.
+In standalone mode, reopen **Members & keys** after an upgrade, rollback or member rename. Verify the pool, member and key before submitting. Older forms may report a conflict. If the limits dialog says the list changed, reload it to review the current member, budget and concurrency limit.
+
+If the connection drops while issuing or revoking a key or changing a limit, sign in as the original administrator and select **Verify again** in **Members & keys**. If the prompt is gone after a restart or browser change, open **Pool overview → Activity → Alerts & other activity**. Use **Check operation** on your own request among the last 30 events for the pool. This lookup never repeats a write or returns the full key.
+
+New standalone requests store only the pool, action, request ID, time and any applicable short key identifier in the tab for recovery. Names and limit settings stay out of the receipt. If you see “This request was not applied”, wait for a global admin to verify the earlier operation, then refresh. Managed installations retain the original submission to verify it under the same ID.
+
+If there is no match, check the live list and history. Dismissing a browser reminder does not cancel an operation or lift a write hold. If Deck cannot verify a write, it pauses further key and limit changes in that pool. Check the request ID, time and short key identifier.
 
 1. Compare the live CPA key list with Billing membership, plan bindings and per-key concurrency. Reconcile only the confirmed active set. Never synchronize an empty set to clear a discrepancy.
 2. A successfully issued key whose response was lost cannot be displayed again. Investigate before revoking any unknown key.
-3. Once the outcome is known and writers have stopped, enter the complete reviewed request ID without hyphens. This marks the operation reviewed. It cannot replay, undo or repair the upstream action or recover key material.
+3. Once the outcome is known and writers have stopped, paste the complete request ID as a standard UUID or 32 lowercase hex digits. This marks the operation reviewed. It cannot replay, undo or repair the upstream action or recover key material.
 
 ```bash
 read -r -p "Reviewed request ID: " REQUEST

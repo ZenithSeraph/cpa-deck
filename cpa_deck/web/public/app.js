@@ -133,7 +133,8 @@ function fmtTime(value) {
 }
 
 function modelEntries(stack) {
-  return Array.isArray(stack.modelUsage) ? stack.modelUsage : [];
+  const items = stack.modelUsage;
+  return Array.isArray(items) ? items.filter(item => item && (item.model === null || typeof item.model === 'string')) : [];
 }
 
 function renderWeeklyQuota(stack) {
@@ -170,11 +171,12 @@ function renderWeeklyQuota(stack) {
 }
 
 function syncModelOptions(stack) {
-  const entries = modelEntries(stack);
   const hasUsage = stack.usageSummary?.available === true;
   const unavailable = !hasUsage || stack.usageSummary.modelsAvailable === false;
+  const entries = unavailable ? [] : modelEntries(stack);
   els.modelNotice.hidden = !hasUsage || !unavailable;
-  els.modelNotice.textContent = els.modelNotice.hidden ? '' : deckT("暂时无法按模型筛选，仍可查看全部模型用量。");
+  els.modelNotice.textContent = els.modelNotice.hidden ? '' : selectedModel
+    ? deckT("模型明细暂不可用，可切换到「全部模型」。") : deckT("暂时无法按模型筛选，仍可查看全部模型用量。");
   // Keep the original native select AND its options connected while the
   // picker is active. Removing/re-focusing it can reopen the picker on phones.
   if (document.activeElement === els.model) {
@@ -182,27 +184,30 @@ function syncModelOptions(stack) {
     return;
   }
   modelOptionsDeferred = false;
-  if (unavailable || !entries.some(item => JSON.stringify(item.model) === selectedModel)) selectedModel = '';
-  if (!sectionChanged('models', [unavailable, selectedModel,
+  if (!unavailable && !entries.some(item => JSON.stringify(item.model) === selectedModel)) selectedModel = '';
+  const waiting = unavailable && !!selectedModel;
+  if (!sectionChanged('models', [hasUsage, unavailable, selectedModel,
     entries.map(item => [item.model, item.label])])) return;
-  const markup = `<option value="">${deckT("全部模型")}</option>${entries.map(item => {
+  const retained = waiting ? `<option value="${escapeHtml(selectedModel)}">${escapeHtml(els.model.selectedOptions[0]?.textContent || deckT("未记录模型"))}</option>` : '';
+  const markup = `<option value="">${deckT("全部模型")}</option>${retained}${entries.map(item => {
     const value = JSON.stringify(item.model);
     return `<option value="${escapeHtml(value)}">${escapeHtml(item.model == null ? deckT("未记录模型") : item.label || item.model)}</option>`;
   }).join('')}`;
   updateMarkup(els.model, markup);
-  els.model.disabled = unavailable || !entries.length;
+  els.model.disabled = !hasUsage || (!entries.length && !waiting);
   els.model.value = selectedModel;
   els.model.title = els.model.selectedOptions[0]?.textContent || deckT("全部模型");
 }
 
 function renderUsage(stack) {
-  const model = selectedModel && modelEntries(stack).find(item => JSON.stringify(item.model) === selectedModel);
+  const ready = stack.usageSummary?.available === true && stack.usageSummary.modelsAvailable !== false;
+  const model = selectedModel && ready && modelEntries(stack).find(item => JSON.stringify(item.model) === selectedModel);
   const source = model || stack;
   const summary = model || stack.usageSummary || {};
   const total = summary[selectedPeriod];
   const windowItems = selectedPeriod === 'usage72h' ? source.keyUsage72h : source.keyUsage24h;
   const sourceItems = Array.isArray(windowItems) ? windowItems : source.keyUsage || [];
-  if (!sectionChanged('usage', [selectedPeriod, selectedModel, Boolean(selectedModel && !model),
+  if (!sectionChanged('usage', [selectedPeriod, selectedModel, ready, Boolean(selectedModel && !model),
     summary.available, total, sourceItems, model?.label, model?.model,
     model?.billingCoverage || stack.billingCoverage])) return;
   if (summary.available !== true || !total || total.available === false
@@ -211,7 +216,7 @@ function renderUsage(stack) {
     return;
   }
   if (selectedModel && !model) {
-    updateMarkup(els.content, `<p class="empty">${deckT("所选模型不在本次统计中，请选择其它模型。")}</p>`);
+    updateMarkup(els.content, ready ? `<p class="empty">${deckT("所选模型不在本次统计中，请选择其它模型。")}</p>` : '');
     return;
   }
   const items = sourceItems.slice().sort((a, b) => {
@@ -425,6 +430,7 @@ document.addEventListener('click', event => {
 els.model.addEventListener('change', () => {
   selectedModel = els.model.value;
   els.model.title = els.model.selectedOptions[0]?.textContent || deckT("全部模型");
+  if (lastPayload?.stacks[0]?.usageSummary?.modelsAvailable === false) syncModelOptions(lastPayload.stacks[0]);
   renderFilterChange();
 });
 els.model.addEventListener('focusout', () => {

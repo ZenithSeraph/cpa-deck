@@ -72,6 +72,21 @@ def port(value):
     return value
 
 
+def keeper_base(value):
+    """Normalize APP_BASE_PATH once. A host, query or alternate login URL is never accepted."""
+    check(
+        type(value) is str
+        and len(value) <= 256
+        and not value.rstrip("/").lower().endswith("/api/v1")
+        and (
+            value in ("", "/")
+            or re.fullmatch(r"(?:/[A-Za-z0-9_~-]+(?:\.[A-Za-z0-9_~-]+)*)+/?", value)
+        ),
+        "invalid Keeper base path",
+    )
+    return value.rstrip("/")
+
+
 @dataclass(frozen=True)
 class Pool:
     id: str
@@ -98,6 +113,7 @@ class Pool:
     api_url: str = ""
     banked_reset: bool = False
     codex_login: bool = False
+    keeper_base_path: str = ""
 
     @property
     def number(self):
@@ -129,6 +145,7 @@ def pool_config(row):
     }
     optional = {
         "legacy_credentials",
+        "keeper_base_path",
         "billing_namespace",
         "api_url",
         "ledger",
@@ -153,8 +170,9 @@ def pool_config(row):
         check(re.fullmatch(rf"https://{HOST}(?:/[a-zA-Z0-9_~-]+)*/v1", row["api_url"]))
     row["secret"] = credential(row.pop("management_file"), legacy)
     check(not row.get("billing_write") or row.get("billing"), "billing is disabled")
-    if keeper & row.keys():
+    if keeper & row.keys() or "keeper_base_path" in row:
         check(keeper <= row.keys(), "incomplete Keeper settings")
+        row["keeper_base_path"] = keeper_base(row.get("keeper_base_path", ""))
         port(row["keeper_port"])
         row["keeper_secret"] = credential(row.pop("keeper_file"), legacy)
         row["keeper_db"] = absolute(row["keeper_db"])

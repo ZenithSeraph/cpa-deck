@@ -13,7 +13,7 @@ import sys
 import time
 
 from .. import __version__
-from ..config import port
+from ..config import keeper_base, port
 from ..cpa_api import KEYS, PLUGINS, active_billing
 from ..native import exchange
 from . import preflight, seed, settings
@@ -161,6 +161,7 @@ class Connections:
     keeper_port: int | None = None
     keeper_password: str = field(default="", repr=False)
     codex_login: bool = False
+    keeper_base_path: str = ""
 
 
 def check_database(kind, name):
@@ -249,10 +250,16 @@ def terminal_addons(selected, number, key):
     result = Connections(billing=billing)
     if "keeper" not in selected:
         return result
-    text = input("Existing local Keeper port / 现有 Keeper 本机端口 (SKIP 跳过): ").strip()
+    text = input(
+        "Keeper local port + optional APP_BASE_PATH / Keeper 本机端口及可选路径 "
+        "(8080, 8080/usage, SKIP 跳过): "
+    ).strip()
     if text == "SKIP":
         return result
-    keeper_port = port(int(text))
+    number_text, sep, prefix = text.partition("/")
+    require(re.fullmatch("[0-9]{1,5}", number_text), "invalid Keeper port")
+    keeper_port = port(int(number_text))
+    base = keeper_base(sep + prefix)
     require(keeper_port not in (number, 8740, 18742), "occupied port")
     secret = getpass("Existing Keeper password / 已核实的 Keeper 登录密码: ")
     require(
@@ -261,7 +268,7 @@ def terminal_addons(selected, number, key):
         and getpass("Confirm Keeper password / 再次输入密码: ") == secret,
         "credential mismatch",
     )
-    return replace(result, keeper_port=keeper_port, keeper_password=secret)
+    return replace(result, keeper_port=keeper_port, keeper_password=secret, keeper_base_path=base)
 
 
 def terminal_connections(links):
@@ -301,6 +308,8 @@ billing_write = false
             f'keeper_file = "/etc/cpa-deck/{slug}.keeper"\n'
             f"keeper_port = {port(links.keeper_port)}\n"
         )
+        if links.keeper_base_path:
+            body += f"keeper_base_path = {json.dumps(keeper_base(links.keeper_base_path))}\n"
     return body
 
 

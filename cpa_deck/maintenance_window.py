@@ -35,6 +35,14 @@ def reserve(cfg, component, count=1):
     return base * (max(1, count) if component in ("billing", "keeper") else 1)
 
 
+def local_instants(wall, zone):
+    """A local clock reading may correspond to zero, one or two instants."""
+    for fold in (0, 1):
+        stamp = wall.replace(tzinfo=zone, fold=fold).timestamp()
+        if datetime.fromtimestamp(stamp, zone).replace(tzinfo=None) == wall:
+            yield int(stamp)
+
+
 def latest(zone, value, minutes, now):
     """Last safe start in this window. Fail closed for a nonexistent local end."""
     from .managed.maintenance import ensure
@@ -48,16 +56,118 @@ def latest(zone, value, minutes, now):
     end = clock.fromisoformat(value[6:])
     date = local.date() + timedelta(days=int(end <= local.time()))
     wall = datetime.combine(date, end)
-    candidates = []
-    for fold in (0, 1):
-        finish = wall.replace(tzinfo=local.tzinfo, fold=fold).timestamp()
-        if datetime.fromtimestamp(finish, local.tzinfo).replace(tzinfo=None) == wall:
-            candidates.append(int(finish))
     # On a repeated hour choose the earlier end. Never reopen the same window.
-    ensure(candidates, "window")
-    limit = min(candidates) - minutes * 60
+    finish = min(local_instants(wall, local.tzinfo), default=None)
+    ensure(finish is not None, "window")
+    limit = finish - minutes * 60
     ensure(now < limit, "window")
     return limit
+
+
+def enabled_after_slot(record, schedule, kind, start, end, zone):
+    """Did this grant miss the current window's planned tick by starting later?"""
+    since = record.get("enabledAt")
+    if type(since) is not int or since <= start:
+        return False
+    if since >= end:
+        return True
+    at = (schedule.get("times") or {}).get(kind) or record.get("at")
+    try:
+        slot = clock.fromisoformat(at)
+    except (ValueError, TypeError):
+        return False
+    if slot.tzinfo:
+        return False
+    opening = datetime.fromtimestamp(start, zone)
+    day = opening.date() + timedelta(days=int(slot < opening.time()))
+    tick = min(local_instants(datetime.combine(day, slot), zone), default=None)
+    return tick is not None and start <= tick < end and since > tick
+
+
+def summary(items, schedule, now):
+    """Summarize this local window using receipts alone, never timer activations."""
+    period = schedule.get("window")
+    if not period or not valid(period):
+        return None
+    try:
+        zone = ZoneInfo(schedule["timezone"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    opening, closing = map(clock.fromisoformat, period.split("-"))
+    local = datetime.fromtimestamp(now, zone)
+    day = local.date() - timedelta(days=int(local.time() < opening))
+    start = min(local_instants(datetime.combine(day, opening), zone), default=None)
+    end_day = day + timedelta(days=int(closing < opening))
+    end = min(local_instants(datetime.combine(end_day, closing), zone), default=None)
+    if start is None or end is None:
+        return None
+    successes = []
+    ended = []
+    checks = []
+    total = skipped = failures = running = 0
+    for item in items:
+        kind = item["component"]
+        if kind == "prices":
+            if item.get("external"):
+                continue
+            active = item.get("automatic")
+            grant = item
+            record = item.get("last", {})
+            if record.get("scheduled") is not True:
+                record = item.get("lastScheduled", {})
+            if record.get("scheduled") is not True:
+                record = {}
+            if not active and item.get("reason") and not record:
+                return None  # An unreadable binding is not a confirmed opt-out.
+        else:
+            record = item.get("daily", {})
+            grant = record
+            active = record.get("updates") or record.get("backups") or record.get("checkOnly")
+        began, finished = record.get("startedAt", 0), record.get("updated", 0)
+        current = (
+            type(began) is int
+            and type(finished) is int
+            and start <= (began or finished) <= finished <= now
+        )
+        status = record.get("status") if current else ""
+        if not status and enabled_after_slot(grant, schedule, kind, start, end, zone):
+            continue
+        failed = status in ("failed", "interrupted")
+        # A mid-wave failure can itself have revoked the remaining grants.
+        if not active and not failed and status != "skipped":
+            continue
+        total += 1
+        failures += int(failed)
+        skipped += int(status == "skipped")
+        running += int(status == "running")
+        if began and status in ("updated", "unchanged", "backed_up", "succeeded", "available"):
+            successes.append(finished)
+            ended.append(finished)
+        elif began and status == "failed":
+            ended.append(finished)
+        if kind in ("cpa", "keeper", "billing") and record.get("updates"):
+            checks.extend(
+                row.get("outcome", {}).get("upgrade") == "unchanged"
+                for row in item.get("members") or [record]
+            )
+    if not total:
+        return None
+    result = dict(
+        date=day.isoformat(),
+        total=total,
+        completed=len(successes),
+        failed=failures,
+        skipped=skipped,
+    )
+    if len(successes) == total:
+        last = max(successes)
+        result.update(finishedAt=last, remaining=end - last, unchanged=bool(checks) and all(checks))
+    else:
+        if ended:
+            result["lastFinishedAt"] = max(ended)
+        if now >= end:
+            result["unconfirmed"] = total - len(successes) - skipped - failures - running
+    return result
 
 
 def policy(cfg):

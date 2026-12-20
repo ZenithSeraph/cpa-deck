@@ -314,17 +314,15 @@ class Guide(setup.Setup):
             <div class="optional-clock">{"" if fresh else zone_field}
             <label class="field">{t("每日时间 · 5 分钟一档", "Daily time · 5-minute steps")}<input type="time" step="300" name="deck_time" value="{escape(self.deck_time)}" required></label></div></fieldset>"""
             error = ""
-            if self.invalid:
-                error = (
-                    t(
-                        "请避开系统保留的池代号，并使用与管理域不同的 API 域名。",
-                        "Use a non-reserved pool ID and a separate API hostname.",
-                    )
-                    if fresh
-                    else t(
-                        "池代号无效或被系统保留，请换一个，例如 spruce。",
-                        "Invalid or reserved pool ID. Try a different ID, such as spruce.",
-                    )
+            if self.invalid == "slug":
+                error = t(
+                    "请填写有效且未被保留的池代号，例如 spruce。",
+                    "Enter a valid, non-reserved pool ID, such as spruce.",
+                )
+            if self.invalid == "host":
+                error = t(
+                    "请填写不同于管理域的 API 域名，例如 api.example.com。",
+                    "Enter an API hostname different from the admin domain, such as api.example.com.",
                 )
             if self.invalid == "zone":
                 error = t("请从列表中选择时区。", "Choose a time zone from the list.")
@@ -338,9 +336,12 @@ class Guide(setup.Setup):
                     "请按 5 分钟一档，分别选择不同的有效时间。",
                     "Choose distinct times in five-minute steps.",
                 )
+            # A CSS-hidden time input still participates in browser validation.
+            # Review validates only active settings on the server. The separate
+            # installation form still requires explicit browser confirmation.
             body = f"""<p>{note}</p><strong role="alert">{error}</strong>{form}
             <label class="field">{t("池代号 · 2–20 位小写字母和数字，以字母开头", "Pool ID · 2–20 lowercase letters and digits, starting with a letter")}<input name="slug" required pattern="[a-z][a-z0-9]{{1,19}}" maxlength="20" autocomplete="off" placeholder="spruce" autocapitalize="none" value="{escape(self.inputs.get("slug", ""))}"></label>
-            {extra}<button name="go" value="review">{t("查看安装内容", "Review installation")}</button></form>{back}"""
+            {extra}<button name="go" value="review" formnovalidate>{t("查看安装内容", "Review installation")}</button></form>{back}"""
         elif state == "confirm":
             mode, slug, api, writes = self.plan
             fresh = mode == "new"
@@ -681,25 +682,22 @@ class Guide(setup.Setup):
                                 self.times[k] = v
                     else:
                         self.times = times
+                else:
+                    self.times = times
+                    for key in choices | {"prices", "price_time"}:
+                        self.inputs.pop(key, None)
             else:
                 self.inputs = fields.copy()
                 self.connections = frozenset(fields.keys() - {"slug"})
                 if self.codex_login:
                     self.inputs["codex_login"] = "yes"
             slug, api = fields["slug"], fields.get("api", "").strip().lower()
-            if (
-                not re.fullmatch("[a-z][a-z0-9]{1,19}", slug)
-                or slug in settings.RESERVED_SLUGS
-                or (
-                    self.state == "new"
-                    and (
-                        not re.fullmatch(HOST, api)
-                        or len(api) > 253
-                        or api == self.cfg.site.portal_host
-                    )
-                )
+            if not re.fullmatch("[a-z][a-z0-9]{1,19}", slug) or slug in settings.RESERVED_SLUGS:
+                self.invalid = "slug"
+            elif self.state == "new" and (
+                not re.fullmatch(HOST, api) or len(api) > 253 or api == self.cfg.site.portal_host
             ):
-                self.invalid = True
+                self.invalid = "host"
             elif not self.invalid:
                 self.plan = (self.state, slug, api, "writes" in fields)
                 self.state = "confirm"

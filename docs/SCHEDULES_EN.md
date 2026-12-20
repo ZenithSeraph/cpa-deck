@@ -32,6 +32,12 @@ Use whole minutes from 1 to 180. Saved clocks and windows take precedence over i
 
 Custom component adapters must advertise `timeGuard=true` per target. Immediately before the first step that may interrupt service, check `switchBy` on scheduled upgrades. This Unix timestamp already deducts the budgets of this and subsequent targets. At or after the cutoff return `{"ok":false,"reason":"window"}` before switching. The original nine-field request remains unchanged without a window. External Deck activators support manual installation or scheduled checks only when using a window. Advertise only capabilities you enforce.
 
+## Reading the latest run
+
+**Automatic tasks** shows the most recently opened maintenance window in the site timezone. Overnight windows use their opening date. Only jobs scheduled by Deck count. A job first enabled after its scheduled time counts from the next window. While work is incomplete, the summary shows when the last task ended. When all jobs succeed, it shows how early or late they finished. It reports no component updates only when the checks support that conclusion.
+
+Expand a component to see checks, backups and upgrades by pool. Elapsed time starts when work is claimed or a job is created. It excludes earlier lock waits and gaps between scheduled jobs. It does not measure downtime. A timer activation, a manual refresh or an earlier success cannot stand in for a scheduled result. After the window closes, missing results are marked as unconfirmed.
+
 ## Billing reference prices
 
 This permission is independent of plugin updates. It works on days without a release. A new host can opt in during setup. Existing schedules remain external until takeover. Deck can display existing receipts read-only. Controls require a verified, unique entry point.

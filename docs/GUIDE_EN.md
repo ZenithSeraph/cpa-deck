@@ -24,8 +24,8 @@ Place the source tarball, wheel and `SHA256SUMS` from one release together. Veri
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.3.tar.gz &&
-cd cpa-deck-0.6.3 &&
+tar -xzf cpa-deck-0.6.4.tar.gz &&
+cd cpa-deck-0.6.4 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -53,9 +53,11 @@ Both paths offer **Deck updates**, off by default. Select **Manual only** for fu
 1. Choose **Connect an existing CPA** and give this local instance an ID such as `spruce`. CPA is required. Both **Key Billing** and **Usage Keeper** start selected. Uncheck either or both if absent. This path never installs add-ons into an existing service.
 2. Optionally allow adding Codex accounts. Off by default, this grants global and assigned administrators native sign-in for this pool. It does not grant key writes, resets or host access.
 3. Confirm and return to the original terminal for the local CPA port and the verified management secret. Enter the secret twice at the hidden prompts. Never use a client key, hash or Access token. Deck reads the CPA v8 key list once and stops on authentication failure.
-4. Selecting Billing checks the active CPA plugin. Type `SKIP` if inactive. For Keeper enter its local port and login password or type `SKIP` at the port prompt. Check existing secrets first. They stay out of the browser and are never changed upstream.
+4. Selecting Billing checks that its plugin is active. For Keeper, enter the local port (e.g. `8080`) in the terminal. If Keeper uses `APP_BASE_PATH=/usage`, enter `8080/usage`. Confirm the existing password in the terminal. Enter `SKIP` at the add-on or port prompt to skip a connection. Deck never changes the password or probes other login paths.
 5. After staging, enter absolute paths to the requested SQLite files. Deck verifies read access and schema as its service user. Correct the path or permissions without exposing whole data directories. Enter `SKIP` for the ledger to keep Billing limits only. Skipping Keeper's database omits Keeper.
 6. Review the connected features and point the Tunnel at `http://127.0.0.1:8740`. Key management and per-account Banked Reset require separate `keys_write` and `banked_reset` grants. Standalone does not take over host maintenance, backups or automatic account protection.
+
+**First visit.** Check the pool name and service status on the overview, then open Members & keys. Empty pools and read-only connections are supported. With writes enabled, create a replacement for the last key and switch your clients before revoking the old key. If you see “Waiting for Billing sync”, wait for the plugin to recognize the key before setting limits.
 
 **Connect more later.** See [pool configuration](CONFIGURATION_EN.md) to add these features while retaining your services, grants and client keys.
 

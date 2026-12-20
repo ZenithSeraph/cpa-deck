@@ -77,6 +77,8 @@ def propose(request, email, accounts, pool_names, owner_id):
     if "memberId" in request:
         raise ValueError(MEMBER_BINDING_ERROR)
     current = accounts.get(email)
+    if request["action"] == "Add" and current is not None:
+        raise RosterConflict("该邮箱已在管理员名单中，请从名单编辑权限。")
     if request["action"] == "Remove":
         if current and current["memberId"] == owner_id:
             raise ValueError("不能撤销所有者的管理员权限")

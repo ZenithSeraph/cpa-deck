@@ -355,8 +355,14 @@ input::placeholder,textarea::placeholder { color: #aaa; opacity: 1; }
 }
 .portal-console .quota-bar-label { flex-wrap:wrap; }
 .portal-console .quota-bar-stats span:empty { display:none; }
-.portal-console .budget-rule { margin-block:8px 14px; max-width:52ch; }
-.portal-console :is(.budget-summary,.budget-fields,.budget-form fieldset) { row-gap:16px; }
+.portal-console .budget-rule { margin:0; }
+.portal-console .budget-form fieldset { row-gap:16px; }
+@media(max-width:540px) {
+  .portal-console .budget-form fieldset { row-gap:12px; }
+  .portal-console .budget-summary { grid-template-columns:minmax(0,1fr); gap:8px; padding-block:10px; }
+  .portal-console .budget-summary > div { display:flex; align-items:baseline; justify-content:space-between; gap:12px; }
+  .portal-console .budget-summary strong { font-size:16px; text-align:right; flex-shrink:0; max-width:58%; }
+}
 .portal-console .quota-summary-head strong,.portal-console .key-usage-head strong { font-size:17px; }
 .portal-console .resource-item { padding-block:12px; }
 .portal-console .telemetry-item { padding-block:8px; }

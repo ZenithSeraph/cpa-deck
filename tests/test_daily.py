@@ -9,7 +9,8 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from cpa_deck import managed
+from cpa_deck import maintenance_window, managed
+from cpa_deck.managed import batches
 from cpa_deck.managed import daily as d, maintenance as m, settings, owner_policy as policy
 from tests.managed_support import config_text, registry_row
 
@@ -270,6 +271,47 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(d.run(self.cfg), 0)
         self.assertEqual(len(self.actions), 2)
 
+    def test_summary_includes_both_pool_receipts_and_no_replay(self):
+        self.with_window()
+        self.offer = ""
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        now = self.t.return_value
+        self.t.return_value += 200
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        rows = self.api()["items"]
+        schedule = dict(window=self.cfg.site.maintenance_window, timezone=self.cfg.site.timezone)
+        summary = maintenance_window.summary(rows, schedule, self.t.return_value)
+        self.assertEqual((summary["total"], summary["completed"]), (1, 1))
+        self.assertEqual(summary["finishedAt"], now)
+        self.assertEqual(summary["remaining"], 5400)
+        self.assertTrue(summary["unchanged"])
+        self.assertEqual(len(self.actions), 4)
+
+    def test_only_the_current_wave_can_report_a_revoked_failure(self):
+        info = dict(at="01:00:00", timezone="Etc/UTC")
+        first = dict(
+            scope="first",
+            daily=dict(
+                info,
+                startedAt=110,
+                updated=113,
+                backups=True,
+                backupSucceeded=True,
+                status="backed_up",
+            ),
+        )
+        other = dict(scope="second", daily=dict(info, startedAt=10, updated=16, status="failed"))
+        status = batches.policy([first, other], [], ["first", "second"])
+        self.assertTrue(status["backupSucceeded"])
+        self.assertEqual((status["status"], status["startedAt"]), ("backed_up", 110))
+        self.assertTrue(status["backupsMixed"])
+        other["daily"].update(startedAt=110, updated=117)
+        status = batches.policy([first, other], [], ["first", "second"])
+        self.assertFalse(status["backupSucceeded"])
+        self.assertEqual((status["status"], status["updated"]), ("failed", 117))
+
     def test_upgrade_and_backup_use_one_verified_point(self):
         self.offer = "1.2"
         self.enable(self.keeper)
@@ -337,10 +379,12 @@ class DailyTests(unittest.TestCase):
         self.enable(self.cpa)
         self.enable(self.cpa, "disable_daily")
         self.assertEqual(d.rules(self.cfg)[self.cpa]["backupsSince"], start)
+        self.assertEqual(self.api()["items"][0]["daily"]["enabledAt"], start)
         self.assertTrue(self.api()["items"][0]["daily"]["backupStale"])
         self.enable(self.cpa, "disable_backup")
         self.enable(self.cpa, "enable_backup")
         self.assertFalse(self.api()["items"][0]["daily"]["backupStale"])
+        self.assertEqual(self.api()["items"][0]["daily"]["enabledAt"], self.t.return_value)
 
     def test_billing_is_backup_only(self):
         with self.assertRaises(m.Rejected):
@@ -747,6 +791,126 @@ class DailyTests(unittest.TestCase):
         )
         self.assertEqual(d.rules(self.cfg)[self.cpa]["reason"], "review")
 
+    def test_retired_pool_history_does_not_mask_current_backups(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        retired = ("keeper", "retired")
+        history = dict(updates=None, backups=None, reason="changed", updated=1, status="failed")
+        d.save(self.cfg, retired, history)
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        daily = self.api()["items"][1]["daily"]
+        self.assertEqual(daily["status"], "backed_up")
+        self.assertTrue(daily["backupSucceeded"])
+        self.assertEqual(d.rules(self.cfg)[retired], history)
+        # An orphaned permission must still be visible and revocable.
+        d.save(self.cfg, retired, dict(history, backups=dict(actor="owner")))
+        self.assertTrue(self.api()["items"][1]["daily"]["backups"])
+        self.enable(self.keeper, "disable_backup")
+        self.assertFalse(d.active(d.rules(self.cfg)[retired]))
+
+    def test_abandoned_claim_can_be_revoked_without_replaying_an_action(self):
+        self.enable(self.cpa)
+        self.enable(self.cpa, "enable_backup")
+        self.assertEqual(d.run(self.cfg, "cpa"), 0)
+        rule = d.rules(self.cfg)[self.cpa]
+        d.save(self.cfg, self.cpa, dict(rule, status="running", backupSucceeded=False))
+        self.enable(self.cpa, "disable_daily")
+        self.enable(self.cpa, "disable_backup")
+        paused = d.rules(self.cfg)[self.cpa]
+        self.assertEqual((paused["status"], paused["reason"]), ("interrupted", "review"))
+        self.assertEqual(paused["claimedAt"], rule["claimedAt"])
+        # Also accept old journals that predate interruption handling on opt-out.
+        with d.database(self.cfg, write=True) as db:
+            db.execute(
+                "UPDATE daily SET body=? WHERE target='cpa/all'",
+                (m.encode(dict(paused, status="running", reason="")),),
+            )
+        self.enable(self.cpa, "enable_backup")
+        self.assertEqual(d.run(self.cfg, "cpa"), 1)
+        self.assertEqual(len(self.actions), 2)
+        self.t.return_value += 86400
+        self.assertEqual(d.run(self.cfg, "cpa"), 0)
+        self.assertEqual(self.actions[2:], [(*self.cpa, "backup")])
+
+    def test_owner_can_revoke_an_interrupted_grant_but_not_expand_it(self):
+        request = self.owner_request()
+        request["targets"] = request["targets"][:1]
+        ticket = policy.manage(self.cfg, "preview", request)["ticket"]
+        policy.manage(self.cfg, "apply", dict(request, ticket=ticket))
+        d.save(self.cfg, self.cpa, dict(d.rules(self.cfg)[self.cpa], status="running"))
+        request["targets"][0]["updates"] = True
+        with self.assertRaises(m.Rejected):
+            policy.manage(self.cfg, "preview", request)
+        request["targets"][0].update(updates=False, backups=False)
+        ticket = policy.manage(self.cfg, "preview", request)["ticket"]
+        policy.manage(self.cfg, "apply", dict(request, ticket=ticket))
+        self.assertEqual(d.rules(self.cfg)[self.cpa]["status"], "interrupted")
+        self.assertEqual(self.actions, [])
+
+    def test_daily_reads_one_fresh_plan_and_one_receipt_per_action(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        m.exchange.reset_mock()
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        calls = [c.args[1]["op"] for c in m.exchange.call_args_list]
+        self.assertEqual(calls, ["status", "run", "status"] * 4)
+
+    def test_pool_order_change_during_status_read_blocks_dispatch(self):
+        self.enable(self.cpa)
+
+        def drift(cfg, request):
+            result = self.exchange(cfg, request)
+            if request["op"] == "status":
+                self.registry.reverse()
+            return result
+
+        m.exchange.side_effect = drift
+        self.assertEqual(d.run(self.cfg, "cpa"), 1)
+        self.assertEqual(self.actions, [])
+
+    def test_drift_before_dispatch_does_not_consume_independent_backups(self):
+        self.offer = "1.1"
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        reads = 0
+
+        def drift(cfg, request):
+            nonlocal reads
+            if len(self.actions) == 2 and request["op"] == "status":
+                reads += 1
+                # Second check receipt, wave preflight, then the first individual plan.
+                if reads == 3:
+                    self.rows[self.keeper]["revision"] = "e" * 64
+            return self.exchange(cfg, request)
+
+        m.exchange.side_effect = drift
+        self.assertEqual(d.run(self.cfg, "keeper"), 1)
+        self.assertEqual([a for _, _, a in self.actions], ["check", "check", "backup", "backup"])
+        for rule in d.rules(self.cfg).values():
+            self.assertIsNone(rule["updates"])
+            self.assertEqual(rule["reason"], "changed")
+            self.assertEqual(
+                rule["outcome"], dict(check="succeeded", upgrade="skipped", backup="succeeded")
+            )
+
+    def test_lost_upgrade_reply_never_creates_a_second_backup_for_that_pool(self):
+        self.offer = "1.1"
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+
+        def lost(cfg, request):
+            result = self.exchange(cfg, request)
+            if request.get("action") == "upgrade":
+                raise TimeoutError
+            return result
+
+        m.exchange.side_effect = lost
+        self.assertEqual(d.run(self.cfg, "keeper"), 1)
+        self.assertEqual(self.actions[2:], [(*self.keeper, "upgrade"), (*self.second, "backup")])
+        rules = d.rules(self.cfg)
+        self.assertEqual(rules[self.keeper]["outcome"]["backup"], "review")
+        self.assertEqual(rules[self.second]["outcome"]["backup"], "succeeded")
+
     def test_components_present_one_decision_and_reject_pool_selection(self):
         items = self.api()["items"]
         self.assertEqual(
@@ -841,6 +1005,8 @@ class DailyTests(unittest.TestCase):
         self.enable(self.keeper, "enable_backup")
         self.offers[self.keeper] = "1.2"
         self.rows[self.second]["current"] = "1.2"
+        start = self.t.return_value
+        self.after_action = lambda *_: setattr(self.t, "return_value", self.t.return_value + 2)
         self.assertEqual(d.run(self.cfg, "keeper"), 0)
         self.assertEqual(
             self.actions,
@@ -852,6 +1018,9 @@ class DailyTests(unittest.TestCase):
             ],
         )
         self.assertEqual(self.api()["items"][1]["current"], "1.2")
+        daily = self.api()["items"][1]["daily"]
+        self.assertEqual(daily["status"], "updated")
+        self.assertEqual((daily["startedAt"], daily["updated"]), (start, start + 8))
 
     def test_upgrade_failure_halts_rollout_and_backs_up_untouched_pool(self):
         self.enable(self.keeper)

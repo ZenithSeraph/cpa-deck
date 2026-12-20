@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from cpa_deck import managed, update_setup
 from cpa_deck.managed import seed, settings, setup, first_install, guide
 from tests.managed_support import config_text, registry_row
 from tests.support import Issuer, MEMBER, OWNER
@@ -135,6 +136,83 @@ class PortalTests(unittest.TestCase):
         self.assertIn("Management writes", page)
         self.assertIn("CPAMC", page)
         self.assertIn("127.0.0.1:18743", self.http()[1])
+
+    def test_new_host_confirmed_plan_reaches_the_installer_and_first_owner(self):
+        self.use_guide()
+        root = Path(self.cfg.paths.registry).parent
+        self.app.bundle = (root, root / "deck.whl", root / "wheels")
+        self.step("go=new")
+        self.step(
+            "go=review&slug=spruce&api=api.example.com&timezone=Europe%2FParis"
+            "&writes=yes&native_write=yes&quota_refresh=yes&quota_guard=yes"
+            "&maintenance=yes&keeper_backups=yes&prices=yes&price_time=02:35&deck_mode=manual"
+        )
+        self.assertFalse(self.app.invalid)
+        conf = root / "config"
+        template = first_install.managed
+
+        def local(cfg):
+            return replace(
+                cfg,
+                paths=replace(
+                    self.cfg.paths,
+                    database=str(root / "state" / "ops.db"),
+                    ops_proof=str(conf / "ops"),
+                    portal_proof=str(conf / "portal"),
+                ),
+            )
+
+        def render(*args, **kwargs):
+            text, cfg = template(*args, **kwargs)
+            return text, local(cfg)
+
+        def readback(path):
+            self.assertEqual(Path(path), conf / "managed.toml")
+            return local(settings.parse(Path(path).read_bytes(), path))
+
+        with (
+            patch.object(settings, "_active", None),
+            patch.object(first_install, "CONF", conf),
+            patch.object(first_install, "check_empty"),
+            patch.object(first_install, "command", return_value="192.0.2.1") as command,
+            patch.object(first_install, "managed", side_effect=render),
+            patch.object(
+                first_install, "put", side_effect=lambda path, text: path.write_text(text)
+            ),
+            patch.object(first_install.preflight, "trusted"),
+            patch.object(managed, "pool_service", create=True),
+            patch.object(seed, "requirements"),
+            patch.object(seed, "first_registry", return_value=self.registry),
+            patch.object(settings, "load", side_effect=readback),
+            patch.object(first_install, "activate_portal") as portal,
+            patch.object(update_setup, "preflight"),
+            patch.object(update_setup, "provision") as updater,
+        ):
+            self.step("go=install&confirm=yes")
+            self.app.worker.join(5)
+            self.assertEqual(self.app.state, "done", self.app.failed_at)
+            self.assertEqual(command.call_count, 2)
+            self.assertIn("--managed", command.call_args.args)
+            cfg = settings.current()
+            self.assertEqual(cfg, readback(cfg.source))
+            self.assertTrue(cfg.features.keys and cfg.features.native_write)
+            self.assertTrue(cfg.features.quota_guard and cfg.features.quota_refresh)
+            self.assertTrue(cfg.features.prices)
+            self.assertEqual(cfg.site.price_time, "02:35:00")
+            self.assertEqual(len(first_install.timer_names(cfg)), 4)
+            self.install.assert_called_once()
+            self.assertTrue(self.install.call_args.args[2]())
+            self.assertEqual(
+                portal.call_args.args[4:], (OWNER, {"keeper": {"backups": True, "updates": False}})
+            )
+            self.assertEqual(updater.call_args.args[2], "Europe/Paris")
+            self.assertEqual(updater.call_args.kwargs["mode"], "manual")
+            self.roster.clear()
+            self.assertFalse(updater.call_args.kwargs["approve"]())
+        roster = json.loads(Path(self.cfg.paths.roster).read_bytes())
+        self.assertEqual(list(roster["accounts"]), [OWNER])
+        self.assertEqual(roster["ownerMemberId"], roster["accounts"][OWNER]["memberId"])
+        self.assertNotEqual((conf / "ops").read_bytes(), (conf / "portal").read_bytes())
 
     def test_distinct_setup_and_guide_post_limits(self):
         for limit in (256, 1536):

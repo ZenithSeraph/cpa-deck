@@ -27,6 +27,7 @@ billing_write = false
 # keeper_port = 8080
 # keeper_file = "/etc/cpa-deck/spruce.keeper"
 # keeper_db = "/var/lib/example-keeper/app.db"
+# keeper_base_path = "/usage"  # Only if Keeper uses this APP_BASE_PATH.
 # public_slug = "demo"
 # public_name = "Example"
 # public_models = ["example-lite", "example-pro"]

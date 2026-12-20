@@ -326,7 +326,9 @@ class Agent:
             daily=dict(
                 updates=effective_mode == "upgrade",
                 checkOnly=effective_mode == "check",
+                enabledAt=state.get("enabledAt", 0) if effective_mode else 0,
                 status=last.get("result") or last.get("status", ""),
+                startedAt=last.get("created", 0),
                 updated=last.get("updated", 0),
                 reason=last.get("reason", ""),
                 at=clock["times"]["deck"] if clock else "",
@@ -545,7 +547,10 @@ class Agent:
                         if not mode:
                             state.update(mode="", grant="")
                             self.persist(state)
+                        was_enabled = state.get("mode") and view["schedule"].get("deckActive")
                         schedules.set_deck_timer(self.timers, view["schedule"], bool(mode))
+                        if mode and not was_enabled:
+                            state["enabledAt"] = int(time.time())
                         state.update(mode=mode, grant=actor if mode else "")
                 self.finish(state)
             except Exception as exc:

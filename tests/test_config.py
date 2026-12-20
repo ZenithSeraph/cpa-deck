@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 from cpa_deck.config import load, credential, pool_config
 from cpa_deck import metrics
+from cpa_deck.state import State
 from tools.export_ui import export, INTERNAL, PUBLIC
 from tests.support import BILLING_LINK
 
@@ -58,17 +59,62 @@ class ConfigTests(TestCase):
         ]:
             self.assertFalse(asdict(pool)[key])
 
+    def test_keeper_base_requires_complete_local_configuration(self):
+        with self.assertRaises(ValueError):
+            self.parse(self.valid + '\nkeeper_base_path = "/cache"\n')
+        ready = (
+            self.valid
+            + f"""
+keeper_port = 8350
+keeper_db = {json.dumps(str(self.root / "cache.db"))}
+keeper_file = {json.dumps(str(self.secret))}
+"""
+        )
+        for path in ("", "/", "/cache", "/team/A-b_1/", "/cache.v1"):
+            row = self.parse(ready + "keeper_base_path = " + json.dumps(path))
+            self.assertEqual(row.pools["spruce"].keeper_base_path, path.rstrip("/"))
+        for path in (
+            False,
+            "http://example.com",
+            "usage",
+            "//example.com",
+            "/a//b",
+            "/a/../b",
+            "/api/v1",
+            "/usage/API/v1/",
+            "/.",
+            "/%2e",
+            "/a?b",
+            "/a#b",
+            "/a@b",
+            "/a:80",
+            "/a\\b",
+            "/a\nb",
+            "/" + "z" * 256,
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.parse(ready + "keeper_base_path = " + json.dumps(path))
+
     def test_existing_cpa_without_addons_never_probes_them(self):
-        pool = self.parse(self.valid).pools["spruce"]
+        cfg = self.parse(self.valid)
+        state = State(cfg)
+        state.initialize("owner@example.com")
+        pool = cfg.pools["spruce"]
         native = Mock(pool=pool)
         native.keys.return_value = (["example"], '"1"')
         with (
             patch.object(metrics, "exchange") as remote,
             patch.object(metrics, "read_usage") as usage,
         ):
-            stack, public = metrics.collect(Mock(), native, metrics.Keeper(pool))
+            stack, public = metrics.collect(state, native, metrics.Keeper(pool))
         native.keys.assert_called_once()
         self.assertTrue(stack["ok"])
+        self.assertTrue(stack["keyUsage"]["keysAvailable"])
+        self.assertEqual(
+            stack["memberRevision"],
+            state.directory_version(pool.id, '"1"', state.directory(pool.id, ["example"])),
+        )
+        self.assertFalse(stack["writePending"])
         self.assertEqual(stack["apiKeyCount"], 1)
         self.assertFalse(stack["keyUsage"]["available"])
         self.assertFalse(stack["quotaSummary"]["sourceAvailable"])

@@ -39,8 +39,11 @@ MESSAGES = {
     "last-key": "请保留至少一把有效 Key。",
     "alias-in-use": "该池已有同名成员，请选择已有成员。",
     "pending": "写入结果待核实，已暂停本池变更，请联系总管理员。",
+    "pool-held": "本池有其他变更待核实。本次未执行，请联系总管理员。",
     "duplicate": "请求已登记，请先查阅操作记录。新密钥仅在首次成功时返回。",
     "upstream-auth": "上游拒绝认证，已暂停访问。请检查凭据及访问策略。",
+    "billing-unavailable": "Billing 暂不可用，请确认插件已启用并就绪后重试。",
+    "keys-unavailable": "暂时无法读取 CPA 的 Key 列表，请稍后重试。",
     "limited": "上游限流，请稍后重试。",
     "external-plan": "此预算由外部管理或尚未同步。",
     "demo": "离线演示不保存修改。",
@@ -165,6 +168,18 @@ def public_page(path, service):
 def admin_read(path, service, actor, params):
     if path == "/ops-access":
         return answer(service.read(actor, None, "access", params))
+    if path.startswith(("/ops-api/", "/ops-pool-api/")):
+        slug, route = api_route(path)
+        if route == "codex/connect":
+            raise Problem("method", 405)
+        allowed_params = {
+            "status": {"compact", "t", "refresh", "since"},
+            "keys": {"pool", "t"},
+            "keys/limits": {"pool", "t"},
+        }
+        check(params.keys() <= allowed_params.get(route, set()))
+        # Service.read checks the current grant for each API route.
+        return answer(service.read(actor, slug, route, params))
     owner, allowed = service.authorized(actor)
     language = params.get("lang")
     suffix = "?lang=" + language if language in ("en", "zh") else ""
@@ -187,16 +202,7 @@ def admin_read(path, service, actor, params):
             return page("internal", "index.html")
         if page_match["file"] in ASSETS:
             return page("internal", page_match["file"])
-    slug, route = api_route(path)
-    if route == "codex/connect":
-        raise Problem("method", 405)
-    allowed_params = {
-        "status": {"compact", "t", "refresh", "since"},
-        "keys": {"pool", "t"},
-        "keys/limits": {"pool", "t"},
-    }
-    check(params.keys() <= allowed_params.get(route, set()))
-    return answer(service.read(actor, slug, route, params))
+    raise Problem("missing", 404)
 
 
 def api_route(path):

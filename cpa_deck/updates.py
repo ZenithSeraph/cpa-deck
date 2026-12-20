@@ -94,6 +94,13 @@ def dashboard(profile, actor, result=None):
         except Exception:
             row["reason"] = "unavailable"
     response["items"] = [row, *response["items"]]
+    if profile == "managed" and response.get("schedule") and not response.get("componentError"):
+        from .maintenance_window import summary
+        import time
+
+        response["dailySummary"] = summary(
+            response["items"], response["schedule"], int(time.time())
+        )
     return response
 
 

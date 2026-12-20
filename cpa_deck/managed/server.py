@@ -32,7 +32,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 from .. import __version__, updates
-from ..cpa_api import BILLING as KEY_BILLING_BASE, BILLING_CONFIG, KEYS, PLUGINS, active_billing
+from ..cpa_api import (
+    BILLING as KEY_BILLING_BASE,
+    BILLING_CONFIG,
+    KEYS,
+    PLUGINS,
+    active_billing,
+    plan_members,
+)
 from ..plans import PLANS as QUOTA_PLAN_LABELS
 from ..plans import shared_windows, subscription
 from .upstream import gate
@@ -609,10 +616,24 @@ def codex_base_url_for_stack(cfg):
     return cfg["apiExternalUrl"]
 
 
+POOL_HELD = "本池有其他变更待核实。本次未执行，请联系总管理员。"
+
+
 class KeyOperationError(RuntimeError):
-    def __init__(self, message, request_id, status="reconcile_required", http_status=409):
+    def __init__(
+        self, message, request_id, status="reconcile_required", http_status=409, *, code=None
+    ):
         super().__init__(message)
         self.request_id, self.status, self.http_status = request_id, status, http_status
+        self.code = code
+
+    def payload(self):
+        data = dict(
+            ok=False, error=str(self), requestId=self.request_id, operationStatus=self.status
+        )
+        if self.code:
+            data["code"] = self.code
+        return data
 
 
 def pending_key_write(meta, pool):
@@ -658,6 +679,7 @@ def operations_snapshot(meta=None, meta_error=None, pool=None):
             ]
         unresolved = [op for op in items if op.get("status") in ("running", "reconcile_required")]
         selected = unresolved + [op for op in items if op not in unresolved][:20]
+        actor = request_actor.get()
         snapshot["keyOperations"] = [
             {
                 key: op.get(key)
@@ -671,6 +693,7 @@ def operations_snapshot(meta=None, meta_error=None, pool=None):
                     "finishedAt",
                     "errorClass",
                 )
+                if key != "requestId" or not cfg or (actor and op.get("actor") == actor)
             }
             for op in selected
         ]
@@ -999,7 +1022,7 @@ def mutate_api_key(
             )
         # Do not begin another mutation while a crash or rollback failure is unresolved.
         if pending_key_write(meta, cfg["id"]):
-            raise KeyOperationError("该池有待核对的 Key 操作。", request_id, "reconcile_required")
+            raise KeyOperationError(POOL_HELD, request_id, "failed", code="pool-held")
         member = None
         if kind == "create" and member_payload is not None:
             member = prepare_member_identity(
@@ -1009,7 +1032,7 @@ def mutate_api_key(
         before, _ = cpa_api_key_snapshot(cfg)
         if set(before) != set(read_api_keys(cfg["configPath"])):
             raise KeyOperationError(
-                "CPA 当前列表与持久配置不一致，请稍后重试。", request_id, "reconcile_required"
+                "CPA 当前列表与持久配置不一致，请稍后重试。", request_id, "conflict"
             )
         if kind == "create":
             target = "sk-" + secrets.token_hex(32)
@@ -1254,13 +1277,18 @@ def limit_amount(value, input_value=False):
         amount = Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError("invalid amount") from exc
-    if not amount.is_finite() or amount < 0 or amount > Decimal("1e30"):
+    if (
+        not amount.is_finite()
+        or amount < 0
+        or amount > Decimal("1e30")
+        or amount.as_tuple().exponent < -324
+    ):
         raise ValueError("invalid amount")
     if input_value:
         if amount <= 0 or amount > 1000000:
             raise ValueError("amount must be greater than zero and at most 1000000 USD")
         return format(amount.quantize(Decimal("0.01")), "f")
-    return format(amount, "f")
+    return format(amount.copy_abs(), "f")
 
 
 def valid_concurrency(value):
@@ -1335,6 +1363,15 @@ def billing_snapshot(cfg):
     return {"records": records, "plans": catalog}
 
 
+def limit_bindings(snapshot, plan_id):
+    # Reuse a single reverse index for a list response. Never share it across
+    # snapshots or use an earlier read to authorize a write.
+    bindings = snapshot.get("_bindings")
+    if bindings is None:
+        bindings = plan_members(snapshot["records"])
+    return bindings.get(plan_id, [])
+
+
 def limit_version(cfg, api_key, snapshot):
     scope = billing_scope(api_key)
     row = snapshot["records"].get(scope, {})
@@ -1345,9 +1382,7 @@ def limit_version(cfg, api_key, snapshot):
         "keyId": key_id(api_key),
         "boundPlan": row.get("plan_id") or "",
         "plan": snapshot["plans"].get(row.get("plan_id") or plan_id),
-        "bindings": sorted(
-            other for other, item in snapshot["records"].items() if item.get("plan_id") == plan_id
-        ),
+        "bindings": limit_bindings(snapshot, plan_id),
     }
     if row.get("concurrency_limit"):
         value["concurrency"] = row["concurrency_limit"]
@@ -1362,10 +1397,7 @@ def owned_limit_plan(cfg, api_key, snapshot):
     own_id = billing_plan_id(cfg, scope)
     if row.get("plan_id") and row["plan_id"] != own_id:
         raise ValueError("policy is managed outside Ops")
-    if any(
-        other != scope and item.get("plan_id") == own_id
-        for other, item in snapshot["records"].items()
-    ):
+    if any(other != scope for other in limit_bindings(snapshot, own_id)):
         raise ValueError("policy is shared outside Ops")
     plan = snapshot["plans"].get(own_id)
     if plan is not None:
@@ -1430,6 +1462,14 @@ def key_limit_row(cfg, api_key, meta, snapshot=None):
         return result
     if native_row.get("deleted_at"):
         return result
+    if scope not in snapshot["records"] or native_row.get("in_config") is False:
+        # A brand new key can be synchronized during its first budget save.
+        # Explicitly inactive entries must first return to the live roster.
+        if not native_row.get("plan_id"):
+            result["state"] = "syncing"
+        if native_row.get("in_config") is False:
+            result["version"] = None
+        return result
     if not native_row.get("plan_id"):
         result.update(policy={"enabled": False, "amount": None, "period": None}, state="unlimited")
         return result
@@ -1477,6 +1517,8 @@ def key_limit_row(cfg, api_key, meta, snapshot=None):
 
 def key_limits_payload(cfg, native_keys, snapshot=None):
     meta = load_key_meta()
+    if snapshot is not None:
+        snapshot = dict(snapshot, _bindings=plan_members(snapshot["records"]))
     rows = [key_limit_row(cfg, api_key, meta, snapshot) for api_key in native_keys]
     available = snapshot is not None and all(row["state"] != "unavailable" for row in rows)
     result = {
@@ -1543,10 +1585,10 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
             )
             return result
         if pending_key_write(meta, cfg["id"]):
-            raise KeyOperationError("该池有限额操作待核对。", request_id, "reconcile_required")
+            raise KeyOperationError(POOL_HELD, request_id, "failed", code="pool-held")
         keys = cpa_api_keys(cfg)
         if set(keys) != set(read_api_keys(cfg["configPath"])):
-            raise KeyOperationError("原生 Key 列表待核对。", request_id, "reconcile_required")
+            raise KeyOperationError("原生 Key 列表待核对。", request_id, "conflict")
         api_key = next((key for key in keys if key_id(key) == kid), None)
         if api_key is None:
             raise ValueError("key not found in this pool")
@@ -1568,6 +1610,10 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                     "该预算由其他方式维护，请在 Billing 核对。", request_id, "conflict"
                 ) from exc
             own_id = billing_plan_id(cfg, scope)
+            if before_row["state"] == "syncing" and (
+                not before_row["version"] or not policy["enabled"]
+            ):
+                raise KeyOperationError("请等待 Billing 同步后重试。", request_id, "conflict")
             if before_row["state"] == "unavailable":
                 raise RuntimeError("billing usage unavailable")
         operation = {
@@ -1603,6 +1649,11 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
             ):
                 raise RuntimeError("policy changed before write")
             attempted = not concurrent or policy["concurrency"] != before_row["concurrencyLimit"]
+            same_cycle = (
+                policy.get("enabled")
+                and before_row["policy"].get("enabled")
+                and before_row["policy"].get("period") == policy["period"]
+            )
             if concurrent:
                 if attempted:
                     billing_request(
@@ -1620,7 +1671,7 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                 if plan is not None:
                     window["id"] = plan["windows"][0]["id"]
                     anchor = plan["windows"][0].get("cycle_anchor_at")
-                    if anchor and plan["windows"][0]["period_seconds"] == window["period_seconds"]:
+                    if anchor and same_cycle:
                         window["cycle_anchor_at"] = anchor
                 body = {"id": own_id, "currency": "USD", "windows": [window], "scopes": [scope]}
                 if plan is None:
@@ -1636,13 +1687,14 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
             elif after_row["policy"] != policy or after_row["state"] in (
                 "unavailable",
                 "unmanaged",
+                "syncing",
             ):
                 raise RuntimeError("quota policy read-back failed")
             if policy.get("enabled") and plan is not None:
                 after_window = after["plans"][own_id]["windows"][0]
                 if after_window["id"] != plan["windows"][0]["id"]:
                     raise RuntimeError("quota window identity changed")
-                if policy["period"] == before_row["policy"].get("period") and (
+                if same_cycle and (
                     after_window.get("cycle_anchor_at") != plan["windows"][0].get("cycle_anchor_at")
                 ):
                     raise RuntimeError("quota cycle anchor changed")
@@ -1650,11 +1702,7 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                 keys
             ):
                 raise RuntimeError("native key list changed during quota update")
-            if (
-                policy.get("enabled")
-                and before_row["policy"].get("enabled")
-                and before_row["policy"].get("period") == policy["period"]
-            ):
+            if same_cycle:
                 old, new = before_row["usage"], after_row["usage"]
                 if (
                     old["periodStart"]
@@ -5620,7 +5668,8 @@ def pool_limit_row(value):
     result["concurrencyLimit"] = limit if valid_concurrency(limit) else None
     result["state"] = (
         value.get("state")
-        if value.get("state") in ("unlimited", "active", "exhausted", "unavailable", "unmanaged")
+        if value.get("state")
+        in ("unlimited", "active", "exhausted", "unavailable", "unmanaged", "syncing")
         else "unavailable"
     )
     policy = value.get("policy") if isinstance(value.get("policy"), dict) else {}
@@ -5901,15 +5950,7 @@ class Handler(BaseHTTPRequestHandler):
                     data["requestId"],
                 )
             except KeyOperationError as exc:
-                self._send(
-                    exc.http_status,
-                    {
-                        "ok": False,
-                        "error": str(exc),
-                        "requestId": exc.request_id,
-                        "operationStatus": exc.status,
-                    },
-                )
+                self._send(exc.http_status, exc.payload())
             except ValueError:
                 self._send(
                     400,
@@ -6006,15 +6047,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = create_member_api_key(data.get("pool"), data)
             except KeyOperationError as e:
-                self._send(
-                    e.http_status,
-                    {
-                        "ok": False,
-                        "error": str(e),
-                        "requestId": e.request_id,
-                        "operationStatus": e.status,
-                    },
-                )
+                self._send(e.http_status, e.payload())
                 return
             except ValueError as e:
                 self._send(
@@ -6036,15 +6069,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = delete_api_key(data.get("pool"), data.get("keyId"), data.get("requestId"))
             except KeyOperationError as e:
-                self._send(
-                    e.http_status,
-                    {
-                        "ok": False,
-                        "error": str(e),
-                        "requestId": e.request_id,
-                        "operationStatus": e.status,
-                    },
-                )
+                self._send(e.http_status, e.payload())
                 return
             except ValueError as e:
                 self._send(
@@ -6088,7 +6113,14 @@ def pool_operations_snapshot(cfg, snapshot=None):
         if belongs(row):
             events.append(
                 {
-                    **pool_fields(row, ("id", "createdAt", "operationId")),
+                    **pool_fields(row, ("id", "createdAt")),
+                    # A Key event stores the originating request ID but has no actor.
+                    # Its owner gets that ID from keyOperations above.
+                    **(
+                        pool_fields(row, ("operationId",))
+                        if row.get("kind") == "diagnostic"
+                        else {}
+                    ),
                     "kind": row.get("kind") if row.get("kind") in titles else "operation",
                     "pool": cfg["id"],
                     "status": pool_operation_status(row.get("status")),
@@ -6291,6 +6323,10 @@ def pool_response_payload(payload, code, cfg):
             413: "请求内容过大。",
             415: "请使用 JSON 请求。",
         }.get(code, "本池服务暂不可用，请联系总管理员核对。")
+        if code == 409 and payload.get("operationStatus") == "conflict":
+            result["error"] = "内容已变化，请刷新后再操作。"
+        elif code == 409 and payload.get("code") == "pool-held":
+            result.update(code="pool-held", error=POOL_HELD)
     return result
 
 
@@ -7153,14 +7189,14 @@ class Handler(RequestBoundary, LegacyHandler):
                 raise ValueError(portal_admin_roster.MEMBER_BINDING_ERROR)
             if (
                 set(data) - {"action", "email", "pools", "global", "alias", "fullname", "version"}
-                or data.get("action") not in ("Set", "Remove")
+                or data.get("action") not in ("Add", "Set", "Remove")
                 or not isinstance(data.get("email"), str)
                 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data["email"])
                 or not isinstance(data.get("version"), str)
                 or not re.fullmatch(r"[a-f0-9]{64}", data["version"])
             ):
                 raise ValueError("请核对邮箱和操作内容")
-            if data["action"] == "Set" and (
+            if data["action"] in ("Add", "Set") and (
                 type(data.get("global")) is not bool
                 or not isinstance(data.get("pools"), list)
                 or len(data["pools"]) > len(peer_policy.POOLS)
@@ -7816,15 +7852,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         data["requestId"],
                     )
         except KeyOperationError as error:
-            self._send(
-                error.http_status,
-                {
-                    "ok": False,
-                    "error": str(error),
-                    "requestId": error.request_id,
-                    "operationStatus": error.status,
-                },
-            )
+            self._send(error.http_status, error.payload())
         except native_management.NativeError as error:
             self._send(error.status, {"ok": False, "error": error.message})
         except (ValueError, KeyError) as error:
