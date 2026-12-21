@@ -1,3 +1,4 @@
+from copy import deepcopy
 from hashlib import sha256
 import http.client
 import json
@@ -5,7 +6,7 @@ from pathlib import Path
 import secrets
 import socket
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import patch
@@ -392,6 +393,261 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(before, file.read_bytes())
         with ops_runtime.db() as db:
             db.execute("delete from codex_quota_pauses where auth_index='example'")
+
+
+def report(*, sparse=True, active=("alpha", "beta", "idle"), limit=None):
+    """Two periods, duplicate labels, a historical key and a real zero-cost request."""
+
+    def stat(n, cost, day=True):
+        row = {"last_seen": "2026-01-07T12:15:00Z"}
+        for h in (24, 72):
+            count = n if day or h == 72 else 0
+            row[f"requests_{h}h"] = count
+            row[f"successes_{h}h"] = count
+            row[f"total_tokens_{h}h"] = count * 20
+            row[f"money_{h}h"] = (
+                server.billing_usage.unknown(count)
+                if cost is None and count
+                else server.billing_usage.known(cost if count else 0)
+            )
+        return row
+
+    rows = {"alpha": stat(2, 1), "beta": stat(1, 0, False), "past": stat(1, None)}
+    models = {
+        "blue": {"alpha": rows["alpha"], "past": rows["past"]},
+        "gold": {"beta": rows["beta"]},
+    }
+    data = dict(available=True, stats=rows, modelStats=models, historicalKeys={})
+    meta = {"8317": {server.key_id(k): {"alias": "same"} for k in ("alpha", "beta")}}
+    with (
+        patch.object(server, "sqlite_connect_ro", side_effect=OSError),
+        patch.object(server, "billing_request", return_value={}),
+        patch.object(server.billing_usage, "read_usage", return_value=data),
+    ):
+        return server.usage_key_summary(
+            "",
+            active,
+            "8317",
+            limit,
+            meta,
+            {24: "2026-01-08T00:00:00Z", 72: "2026-01-06T00:00:00Z"},
+            sparse_models=sparse,
+        )
+
+
+class RankingTests(unittest.TestCase):
+    def test_cached_pool_is_shared_internally_but_isolated_on_every_response(self):
+        cfg = server.CLIPROXY_STACKS[0]
+        server.invalidate_status_cache()
+        self.addCleanup(server.invalidate_status_cache)
+        usage = report()
+
+        def collect(*args, **kwargs):
+            return dict(
+                id=cfg["id"], ok=True, name=cfg["name"], checks=[], keyUsage=deepcopy(usage)
+            )
+
+        with (
+            patch.object(server, "F", settings.Features()),
+            patch.object(server, "CLIPROXY_STACKS", [cfg]),
+            patch.object(server, "build_cliproxy_stack", side_effect=collect) as build,
+            patch.object(server, "snapshot_action_state", return_value={}),
+            patch.object(server, "operations_snapshot", return_value={}),
+        ):
+            for first_pool in (True, False):
+                server.invalidate_status_cache()
+                build.reset_mock()
+                if first_pool:
+                    server.build_pool_status_payload(cfg)
+                full = server.build_status_payload()
+                cached = server.STATUS_CACHE["payload"]["cliproxyStacks"][0]
+                self.assertIs(server.get_status_collection()["stacks"][cfg["id"]], cached)
+                for result in (
+                    full,
+                    server.build_pool_status_payload(cfg),
+                    server.build_status_payload(),
+                ):
+                    projected = result["cliproxyStacks"][0]["keyUsage"]
+                    self.assertEqual(projected, usage)
+                    server.expand_model_rows(projected)
+                    server.compact_status_rankings(result)
+                    projected["modelUsage"][0]["items"][0]["usage24h"]["money"].clear()
+                    self.assertEqual(cached["keyUsage"], usage)
+                build.assert_called_once()
+                old = full["snapshotId"]
+                # A forced or expired snapshot cannot use the short response.
+                new = server.build_status_payload(force=True, since=old)
+                self.assertNotEqual(old, new["snapshotId"])
+                self.assertIn("cliproxyStacks", new)
+                server.STATUS_CACHE["expiresAt"] = time.monotonic() - 1
+                server.get_status_collection()["builtAt"] -= server.STATUS_CACHE_TTL + 1
+                expired = server.build_status_payload(since=new["snapshotId"])
+                self.assertNotEqual(new["snapshotId"], expired["snapshotId"])
+                self.assertEqual(build.call_count, 3)
+
+    def test_sparse_models_keep_all_actual_events_and_restore_each_window(self):
+        full, shared = report(sparse=False), report()
+        self.assertIn("modelIdle", shared)
+        self.assertEqual(sum(len(m["items"]) for m in shared["modelUsage"]), 3)
+        for group in shared["modelUsage"]:
+            self.assertEqual(group["activeItems"], 3)
+            self.assertEqual(group["totalItems"], 3 + group["historyItems"])
+        projected = server.pool_key_usage(shared)
+        self.assertEqual(shared["usage72h"]["requests"], 4)
+        self.assertEqual(shared["usage24h"]["requests"], 3)
+        self.assertFalse(shared["usage72h"]["money"]["complete"])
+        for value, expected in [(shared, full), (projected, server.pool_key_usage(full))]:
+            server.expand_model_rows(value)
+            self.assertEqual(value, expected)
+
+    def test_http_output_does_not_copy_rows_or_mutate_shared_snapshots(self):
+        cfg = server.CLIPROXY_STACKS[0]
+        data = report()
+        stack = dict(
+            id=cfg["id"],
+            name=cfg["name"],
+            ok=True,
+            checks=[],
+            keyUsage=data,
+            billingRefresh=dict(pending=["demo"]),
+            quotaSummary=dict(accounts=[dict(label="first")]),
+        )
+        original = deepcopy(stack)
+        server.invalidate_status_cache()
+        self.addCleanup(server.invalidate_status_cache)
+        with (
+            patch.object(server, "F", settings.Features()),
+            patch.object(server, "CLIPROXY_STACKS", [cfg]),
+            patch.object(server, "build_cliproxy_stack", return_value=stack),
+            patch.object(server, "operations_snapshot", side_effect=lambda **kw: {"events": [1]}),
+            patch.object(server, "snapshot_action_state", return_value={}),
+        ):
+            for first_pool in (True, False):
+                server.invalidate_status_cache()
+                paths = [
+                    (server.build_pool_status_payload, (cfg,)),
+                    (server.build_status_payload, ()),
+                ]
+                for read, args in paths if first_pool else reversed(paths):
+                    result = read(*args, _for_http=True)
+                    selected = result["cliproxyStacks"][0]
+                    usage = selected["keyUsage"]
+                    self.assertIs(usage["items"][0], data["items"][0])
+                    self.assertIsNot(usage["modelUsage"][0], data["modelUsage"][0])
+                    server.compact_status_rankings(result)
+                    usage["modelIdle"]["usage24h"]["money"].clear()
+                    selected["billingRefresh"]["pending"].clear()
+                    selected["quotaSummary"]["accounts"][0]["label"] = "changed"
+                    result["operations"]["events"].clear()
+                    self.assertEqual(stack, original)
+                again = server.build_status_payload()
+                self.assertEqual(again["cliproxyStacks"], [original])
+                self.assertEqual(again["operations"]["events"], [1])
+
+    def test_failed_force_and_late_collection_never_replace_a_new_generation(self):
+        cfg = server.CLIPROXY_STACKS[0]
+        server.invalidate_status_cache()
+        self.addCleanup(server.invalidate_status_cache)
+        started, resume = Event(), Event()
+        pending, results = [], []
+
+        def build(*args, context, **kw):
+            pending.append(context)
+            if len(pending) == 2:
+                raise OSError("unavailable")
+            if len(pending) == 3:
+                started.set()
+                self.assertTrue(resume.wait(5))
+            return dict(id=cfg["id"], ok=True, checks=[])
+
+        with patch.object(server, "build_cliproxy_stack", side_effect=build):
+            first = server.get_pool_status(cfg)[1]
+            with self.assertRaises(OSError):
+                server.get_pool_status(cfg, force=True)
+            self.assertIs(server.get_pool_status(cfg)[1], first)
+            self.assertFalse(first["scoped"])
+            thread = Thread(target=lambda: results.append(server.get_pool_status(cfg, force=True)))
+            thread.start()
+            try:
+                self.assertTrue(started.wait(5))
+                server.invalidate_status_cache()
+                next_context = server.get_status_collection()
+            finally:
+                resume.set()
+                thread.join(5)
+            self.assertEqual(len(results), 1)
+            self.assertFalse(next_context["scoped"] or next_context["stacks"])
+            self.assertIs(server.get_pool_status(cfg)[1], next_context)
+            self.assertEqual([ctx["building"] for ctx in pending], [0] * 4)
+            self.assertFalse(server.POOL_BUILD_LOCKS[cfg["id"]].locked())
+
+    def test_no_inference_on_incomplete_inventory_or_limited_windows(self):
+        for kwargs in (dict(active=None), dict(active=()), dict(limit=1), dict(limit=0)):
+            self.assertEqual(report(**kwargs), report(sparse=False, **kwargs))
+        with (
+            patch.object(server, "sqlite_connect_ro", side_effect=OSError),
+            patch.object(server.billing_usage, "read_usage", return_value={"available": False}),
+        ):
+            lost = server.usage_key_summary("", ["alpha"], meta={}, sparse_models=True)
+        self.assertFalse(lost["available"])
+        self.assertNotIn("modelIdle", lost)
+
+    def test_tied_member_aliases_and_idle_keys_have_a_stable_order(self):
+        rows = [dict(label="same", keyId=key) for key in ("b", "a", "d", "c")]
+        for ordering in (rows, reversed(rows)):
+            ranked = server.sorted_usage_items_for_window(list(ordering), "usage24h")
+            self.assertEqual([r["keyId"] for r in ranked], ["a", "b", "c", "d"])
+        for active in (("alpha", "beta", "past"), ("alpha", "beta")):
+            data = report(active=active)
+            for key in ("24h", "72h"):
+                all_keys, current = data["usage" + key], data["activeUsage" + key]
+                self.assertEqual(
+                    all_keys["requests"] - current["requests"], int("past" not in active)
+                )
+                if "past" in active:
+                    self.assertEqual(current, all_keys)
+                    self.assertIsNot(current["money"], all_keys["money"])
+
+    def test_projection_reuses_only_the_same_row_inside_the_same_group(self):
+        a, b = report(), report()
+        a["modelIdle"]["secret"] = "never-copy"
+        a["items"][0]["secret"] = "never-copy"
+        b["items"][0]["label"] = "other"
+        with patch.object(server, "pool_key_row", wraps=server.pool_key_row) as fn:
+            first = server.pool_key_usage(a)
+            self.assertEqual(fn.call_count, 7)
+        self.assertNotIn("never-copy", json.dumps(first))
+        self.assertNotEqual(first, server.pool_key_usage(b))
+        row = a["items"][0]
+        # Two separate observations may have identical labels and key IDs.
+        other = dict(row, label="different")
+        projected = server.pool_key_usage(dict(items=[row], items72h=[other]))
+        self.assertEqual(projected["items72h"][0]["label"], "different")
+        prior = deepcopy(a)
+        server.compact_status_rankings({"cliproxyStacks": [{"keyUsage": first}]})
+        self.assertEqual(a, prior)
+
+    def test_no_host_probes_build_the_directory_from_the_same_ledger_read(self):
+        stack = server.CLIPROXY_STACKS[0]
+        readings = report()
+        server.invalidate_status_cache()
+        self.addCleanup(server.invalidate_status_cache)
+        with (
+            patch.object(server, "F", settings.Features()),
+            patch.object(server, "usage_key_summary", return_value=readings) as read,
+            patch.object(server, "usage_quota_summary", return_value={}),
+            patch.object(server, "usage_identity_summary", return_value={}),
+            patch.object(server, "read_config_snapshot", return_value={}),
+            patch.object(server, "read_config_counts", return_value={}),
+            patch.object(server, "read_api_key_state", return_value=dict(ok=True, items=["alpha"])),
+            patch.object(server, "load_key_meta", return_value={}),
+        ):
+            data = server.build_cliproxy_stack(stack)
+            read.assert_called_once()
+            self.assertEqual(data["keyDirectory"][0]["usage72h"]["requests"], 2)
+        with patch.object(server, "usage_key_summary", return_value=readings) as read:
+            server.key_directory_for_stack(stack, api_keys=["alpha"], meta={})
+            self.assertFalse(read.call_args.kwargs["include_models"])
 
 
 class AccessTests(unittest.TestCase):
@@ -794,6 +1050,85 @@ class AccessTests(unittest.TestCase):
                 self.request("/ops-pool-api/ocean/keys/limits", self.headers(), "POST", {})[0], 403
             )
             op.assert_not_called()
+
+    def test_usage_protocol_opt_in_legacy_and_scope(self):
+        original = report()
+        full = report(sparse=False)
+        payload = dict(
+            ok=True,
+            snapshotId="test",
+            generatedAt=123,
+            cached=False,
+            cliproxyStacks=[
+                dict(id="8317", keyUsage=original),
+                dict(id="8402", keyUsage={"privateValue": "other-pool-only"}),
+            ],
+        )
+        with (
+            patch.object(
+                server, "build_status_payload", side_effect=lambda **kw: deepcopy(payload)
+            ),
+            patch.object(
+                server, "build_pool_status_payload", side_effect=lambda *a, **kw: deepcopy(payload)
+            ),
+        ):
+            for name, url in (
+                ("owner", "/ops-api/status"),
+                ("single", "/ops-pool-api/spruce/status"),
+            ):
+                headers = self.headers(name)
+                for query in ("", "?compact=1", "?compact=2", "?compact=2&compact=1"):
+                    code, doc = self.request(url + query, headers)
+                    self.assertEqual(code, 200)
+                    if name == "single":
+                        self.assertEqual(len(doc["cliproxyStacks"]), 1)
+                        self.assertNotIn("other-pool-only", json.dumps(doc))
+                    usage = doc["cliproxyStacks"][0]["keyUsage"]
+                    expected = deepcopy(original if query == "?compact=2" else full)
+                    if name == "single":
+                        expected = server.pool_key_usage(expected)
+                    if query in ("?compact=1", "?compact=2"):
+                        server.compact_status_rankings({"cliproxyStacks": [{"keyUsage": expected}]})
+                    self.assertEqual(usage, expected)
+            self.assertEqual(self.request("/ops-api/status?compact=2", self.headers())[0], 403)
+        public = server.public_stack_status(dict(id="8317", keyUsage=original))
+        self.assertEqual(public, server.public_stack_status(dict(id="8317", keyUsage=full)))
+        self.assertNotIn("modelIdle", json.dumps(public))
+        self.assertNotIn("keyId", json.dumps(public))
+
+    def test_warm_status_polls_do_not_copy_rows_or_bypass_revocation(self):
+        class Uncopyable(dict):
+            def __deepcopy__(self, memo):
+                raise AssertionError("copied a cached stack for an unchanged response")
+
+        server.invalidate_status_cache()
+        self.addCleanup(server.invalidate_status_cache)
+        context = server.get_status_collection()
+        context.update(builtAt=time.monotonic(), stacks={"8317": Uncopyable(id="8317")})
+        server.STATUS_CACHE.update(
+            builtAt=time.monotonic(),
+            payload=dict(
+                ok=True, snapshotId="global", generatedAt=100, cliproxyStacks=[Uncopyable()]
+            ),
+        )
+        url = "/ops-pool-api/spruce/status?compact=2&since=" + context["snapshotId"] + "-spruce"
+        headers = self.headers()
+        with patch.object(server, "operations_snapshot", return_value={}) as history:
+            code, body = self.request(url, headers)
+            self.assertEqual(code, 200)
+            self.assertIs(body.get("unchanged"), True)
+            history.assert_called_once_with(pool="8317")
+        code, body = self.request("/ops-api/status?compact=2&since=global", self.headers("owner"))
+        self.assertEqual(code, 200)
+        self.assertIs(body.get("unchanged"), True)
+        self.assertNotIn("cliproxyStacks", body)
+
+        def revoke(**kw):
+            self.accounts["single@example.com"]["enabled"] = False
+            return {}
+
+        with patch.object(server, "operations_snapshot", side_effect=revoke):
+            self.assertEqual(self.request(url, headers)[0], 403)
 
     def test_pool_history_shows_only_the_operators_own_key_request_ids(self):
         def operation(actor, kind):

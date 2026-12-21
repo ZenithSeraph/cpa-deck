@@ -17,6 +17,7 @@ from pathlib import Path
 from . import gateway as web
 from . import pool_registry as registry
 from . import pool_service as service
+from . import storage
 from .settings import current as settings
 
 CONFIG = settings()
@@ -221,6 +222,8 @@ def plan(data):
     idle()
     try:
         service.preflight(pool, action)
+    except storage.StorageError as exc:
+        raise Conflict(storage.REASONS[exc.reason]) from None
     except (RuntimeError, OSError):
         raise Conflict("服务、端口或部署文件预检失败，请核对名称及服务器状态") from None
     return old, new, pool
@@ -276,6 +279,7 @@ def worker(job_id):
         message = (
             str(exc) if isinstance(exc, Conflict) else "操作未完成，请核对服务、网关及号池目录"
         )
+        message = storage.REASONS.get(storage.reason(exc), message)
         record(job, "failed", message)
         print(type(exc).__name__, file=sys.stderr)
         return 1

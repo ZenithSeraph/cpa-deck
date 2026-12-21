@@ -71,8 +71,11 @@ function isNumber(value) {
   return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) && Number(value) >= 0;
 }
 
+let countFormat = new Intl.NumberFormat(deckLocale.tag);
+let labelOrder = new Intl.Collator(deckLocale.tag);
+
 function fmtNumber(value) {
-  return isNumber(value) ? Number(value).toLocaleString(deckLocale.tag) : '—';
+  return isNumber(value) ? countFormat.format(Number(value)) : '—';
 }
 
 function usageMoney(usage) {
@@ -224,7 +227,7 @@ function renderUsage(stack) {
     const second = b[selectedPeriod] || {};
     return (usageMoney(second).amount ?? -1) - (usageMoney(first).amount ?? -1)
       || Number(second.requests || 0) - Number(first.requests || 0)
-      || String(a.label || '').localeCompare(String(b.label || ''), deckLocale.tag);
+      || labelOrder.compare(a.label || '', b.label || '');
   });
   const label = selectedPeriod === 'usage72h' ? deckT("近 72 小时") : deckT("近 24 小时");
   const modelLabel = model?.model === null ? deckT("未记录模型") : model?.label || model?.model || deckT("全部模型");
@@ -319,6 +322,8 @@ function showPoolTitle(stack, demo) {
 // Reformat the current snapshot without another public request or changing filters.
 deckLocale.onChange(() => {
   sectionInputs.clear();
+  countFormat = new Intl.NumberFormat(deckLocale.tag);
+  labelOrder = new Intl.Collator(deckLocale.tag);
   publicPageTitle = document.title;
   publicTime = makePublicTime();
   usagePercentFormatter = new Intl.NumberFormat(deckLocale.tag, { maximumFractionDigits: 1 });

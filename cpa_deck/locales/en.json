@@ -1,5 +1,11 @@
 {
   "setup": {
+    "Deck 安装目录": "Deck installation",
+    "CPA 下载与解包": "CPA download and extraction",
+    "号池数据和插件": "Pool data and plugins",
+    "管理页面": "Management pages",
+    "临时工作区": "Temporary workspace",
+    "共用分区": "Shared filesystem",
     "安装第一个号池": "Install the first pool",
     "正在检查本机环境": "Checking the host",
     "正在下载并校验发行文件": "Downloading and verifying releases",
@@ -947,6 +953,11 @@
     "号池目录已更新，请刷新后重试": "Pool registry changed. Refresh to retry.",
     "存在同名号池的历史授权，请先清理授权": "Review previous grants for this pool ID first.",
     "服务、端口或部署文件预检失败，请核对名称及服务器状态": "Service, port or file checks failed. Verify the name and server state.",
+    "可用空间不足": "Not enough free disk space",
+    "文件系统可用 inode 不足": "Not enough free inodes",
+    "磁盘配额已用尽": "Disk quota exhausted",
+    "安装目录只读或无权访问": "Storage is read-only or inaccessible",
+    "无法确认可用空间": "Could not verify free disk space",
     "任务已失效": "Task expired",
     "正在检查服务、更新号池目录和入口": "Checking services and updating pools and routes",
     "操作未完成，请核对服务、网关及号池目录": "Operation incomplete. Check services, the gateway and the pool registry.",

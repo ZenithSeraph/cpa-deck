@@ -552,8 +552,18 @@ class Guide(setup.Setup):
                 body += f'<details class="prep"><summary>{t("接下来怎么用？", "What comes next?")}</summary>'
                 body += f"<p>{t('在管理内页分配号池和核对权限。把已验证的 API 地址、可用模型名和单独发放的 Key 交给使用者。公开页只用于展示选定汇总。', 'Assign pools and review permissions in the private console. Give each user a verified API address, an available model ID and their own key. The optional public page shows selected totals.')}</p>{instructions(english)}</details>"
             elif state == "failed":
-                body = f"""<p>{t("停止阶段", "Stopped during")} · {t(*STATES[self.failed_at])}</p>
-                <p>{t("请检查终端提示、权限、端口、服务和已创建的文件。保留当前数据，不要反复认证或重新安装。", "Check the terminal, permissions, ports, services and files created so far. Preserve data and avoid repeated sign-in or installation attempts.")}</p>"""
+                body = (
+                    f"""<p>{t("停止阶段", "Stopped during")} · {t(*STATES[self.failed_at])}</p>"""
+                )
+                issue = self.storage_message(english)
+                if issue:
+                    body += f'<p role="alert">{escape(issue)}</p>'
+                    if self.failed_at == "check":
+                        body += f"<p>{t('尚未写入安装文件。请核对目标分区和临时目录，再重新打开引导。', 'No installation files were written. Check destination and temporary storage before restarting setup.')}</p>"
+                    else:
+                        body += f"<p>{t('请核对目标分区、临时目录及已创建的文件。保留原数据，确认安装进度后再继续。', 'Check destination and temporary storage. Preserve existing files and verify how far setup got before continuing.')}</p>"
+                else:
+                    body += f"""<p>{t("请检查终端提示、权限、端口、服务和已创建的文件。保留当前数据，不要反复认证或重新安装。", "Check the terminal, permissions, ports, services and files created so far. Preserve data and avoid repeated sign-in or installation attempts.")}</p>"""
                 if self.failed_at == "addons":
                     body += f"<p>{t('尚未安装 Deck。请核对插件与端口，也可以重新打开引导取消勾选。', 'Deck has not been installed. Check add-ons and ports or restart setup with those options unchecked.')}</p>"
             else:
@@ -809,9 +819,7 @@ class Guide(setup.Setup):
         try:
             first_install.install(self, lambda: self.actor(token) == actor, self.progress)
         except Exception as exc:
-            self.failed_at = self.state
-            self.state = "failed"
-            print("Install stopped:", self.failed_at, type(exc).__name__, flush=True)
+            self.stopped(exc)
         else:
             self.state = "done"
             print("Deck ready. Complete the Tunnel switch in the guide.", flush=True)

@@ -231,6 +231,55 @@ def check_usage_recovery(picker):
     }""")
 
 
+def inspect_deferred_rankings(page):
+    """A pool switch reuses its own snapshot and frees the previous table."""
+    page.evaluate("""() => {
+      const [a, b] = lastPayload.cliproxyStacks;
+      const original = a.keyUsage;
+      const count = () => document.querySelectorAll('[data-usage-scope]').length;
+      if (count()) throw Error('rankings rendered on the overview');
+      const empty = {available:true,requests:0,successRate:null,totalTokens:0,
+        money:{amountUsd:0,available:true,complete:true,basis:'billing-recorded-cost',currency:'USD'}};
+      const modelIdle = {usage24h:empty, usage72h:empty};
+      const entry = original.modelUsage[0];
+      const extra = Array.from({length:32}, (_,i) => ({
+        ...original.items[0], active:true, keyId:'idle'+i, label:'Sample idle '+i
+      }));
+      const missing = {...extra[0],keyId:'old',active:false,label:'Other history'};
+      a.keyUsage = {...original, modelIdle, items:[...original.items,...extra,missing],
+        modelUsage:[{...entry,totalItems:entry.items.length+extra.length}]};
+      const before = JSON.stringify(a.keyUsage);
+      workspaceNavigate('usage',a.id,false);
+      const panel = () => document.querySelector('[data-usage-scope]');
+      const picker = () => panel().querySelector('[data-usage-model]');
+      picker().selectedIndex = 1;
+      picker().dispatchEvent(new Event('change',{bubbles:true}));
+      panel().querySelector('[data-usage-period="usage72h"]').click();
+      const list = () => panel().querySelector('[data-window="usage72h"] .usage-column-list');
+      const choice = picker().value;
+      if (!choice || count()!==1 || list().children.length!==entry.items.length+extra.length ||
+          panel().textContent.includes(missing.label) ||
+          !list().querySelector('[data-usage-user="Sample idle 0"] .usage-requests').textContent.trim().startsWith('0 '))
+        throw Error('incorrect sparse expansion');
+      panel().querySelector('details').open = true;
+      list().scrollTop = 83;
+      const scroll = list().scrollTop;
+      if (innerWidth >= 1024 && scroll !== 83) throw Error('desktop list did not scroll');
+      workspaceNavigate('usage',b.id,false);
+      if (count()!==1 || panel().dataset.usageScope!==String(b.id) || picker().value ||
+          panel().textContent.includes('Sample idle')) throw Error('stale pool rows');
+      workspaceNavigate('usage',a.id,false);
+      if (picker().value!==choice || list().closest('[data-window]').hidden ||
+          list().scrollTop!==scroll || !panel().querySelector('details').open ||
+          JSON.stringify(a.keyUsage)!==before) throw Error('ranking state was lost '+JSON.stringify([
+            innerWidth, picker().value===choice, list().closest('[data-window]').hidden, scroll,
+            list().scrollTop,panel().querySelector('details').open,JSON.stringify(a.keyUsage)===before]));
+      workspaceNavigate('pools',a.id,false);
+      if (count()) throw Error('old ranking not released');
+      a.keyUsage = original;
+    }""")
+
+
 def inspect_demo(browser, save):
     errors = []
     with local_server(demo, factory=True) as address:
@@ -273,6 +322,8 @@ def inspect_demo(browser, save):
             disclosure.locator("summary").click()
             expect(health.get_by_text("Example Render", exact=False).first).to_be_visible()
             fits(page)
+            if width in (1440, 390):
+                inspect_deferred_rankings(page)
             page.goto(address + "/ops/#usage")
             picker = page.locator("select[data-usage-model]:visible").first
             if width in (1440, 390):
@@ -1152,6 +1203,7 @@ def inspect_managed_language(browser, save=False):
                     )
                     data["keys"].append(dict(keyId="f" * 18, state="unavailable", version=None))
                 if path.endswith("/status"):
+                    assert parse_qs(urlsplit(url).query)["compact"] == ["2"]
                     data["cliproxyStacks"] = [
                         pool for pool in data["cliproxyStacks"] if pool["publicSlug"] in names
                     ]

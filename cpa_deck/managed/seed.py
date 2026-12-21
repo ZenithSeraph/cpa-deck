@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import urllib.request
 
 from ..release_feed import keeper_record
+from . import storage
 from .settings import require, trusted
 
 
@@ -152,6 +153,32 @@ def check_empty(cfg):
     require(not os.path.lexists(p.jobs), "existing jobs directory")
 
 
+def storage_needs(cfg):
+    paths = cfg.paths
+    stage = sum(asset.size + asset.unpacked for asset in (CPA, BILLING, PANEL))
+    return [
+        ("stage", Path(paths.cpa_binary).parent, stage, 8),
+        *storage.pool_needs(
+            paths.data_root,
+            paths.native_root,
+            paths.keeper_root,
+            paths.config_root,
+            "/etc/systemd/system",
+            BILLING.unpacked,
+            PANEL.size,
+            "/tmp",
+        ),
+    ]
+
+
+def check_storage(cfg, *, pending=()):
+    # Deck is still on disk when provision checks the CPA staging floor.
+    # The floor already covers the component archives on that device.
+    minimum = ("stage", Path(cfg.paths.cpa_binary).parent, (256 << 20) + 1, 1)
+    storage.check([*pending, minimum])
+    storage.check([*pending, *storage_needs(cfg)])
+
+
 def requirements(cfg, service):
     require(platform.machine().lower() in ("x86_64", "amd64"), "Linux x86-64 required")
     for binary in ("systemctl", "socat", "docker"):
@@ -164,10 +191,7 @@ def requirements(cfg, service):
         "docker", "network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}", "bridge"
     )
     require(address == cfg.site.bridge, "Docker bridge mismatch")
-    require(
-        shutil.disk_usage(Path(cfg.paths.cpa_binary).parent).free > 256 * 1024**2,
-        "insufficient space",
-    )
+    check_storage(cfg)
 
 
 def prepare_roots(cfg):

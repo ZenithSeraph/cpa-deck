@@ -290,6 +290,7 @@ function workspaceApplyView() {
   if (title.textContent !== workspaceNames[workspaceView]) title.textContent = workspaceNames[workspaceView];
   for (const node of els.stackList.querySelectorAll('.stack-row')) node.hidden = node.id !== `pool-${workspacePool}`;
   for (const node of els.stackList.querySelectorAll('[data-pool-content]')) node.hidden = node.dataset.poolContent !== workspaceView;
+  if (workspaceView === 'usage') showUsagePanel(workspacePool);
   for (const node of document.querySelectorAll('[data-operations-pool]')) node.hidden = node.dataset.operationsPool !== workspacePool;
   for (const node of document.querySelectorAll('[data-workspace-pool]')) node.setAttribute('aria-pressed', String(node.dataset.workspacePool === workspacePool));
   refreshPoolLinks();
@@ -316,6 +317,7 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
       (view === 'maintenance' && !canMaintain) || (view === 'registry' && !canManagePools)) view = 'pools';
   const previousView = workspaceView, previousPool = workspacePool;
   if (pool) workspaceSelectPool(pool);
+  if (previousView === 'usage' && (view !== 'usage' || previousPool !== workspacePool)) releaseUsagePanel(previousPool);
   if (codexFlow && (view !== 'pools' || codexFlow.pool !== workspacePool)) closeModal();
   if (document.getElementById('quotaGuardForm') && (view !== previousView || previousPool !== workspacePool)) closeModal();
   pendingSection = section;

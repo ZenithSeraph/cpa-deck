@@ -1,6 +1,5 @@
 /* HTTPS member and Key controls share the existing Ops modal and request flow. */
 const expandedMembers = new Set();
-const memberCollator = new Intl.Collator(deckLocale.tag);
 let searchFrame;
 const memberKeyDirectory = new Map();
 let directoryScope = '';
@@ -359,7 +358,7 @@ function renderMembers(updateWorkspace = true) {
     const hasMembership = !pool && member.selectable;
     return {identifier, member, keys, visible:(!search || text.includes(search)) &&
       (hasMembership || keys.length > 0)};
-  }).filter(row => row.visible).sort((a,b) => memberCollator.compare(a.member.alias,b.member.alias));
+  }).filter(row => row.visible).sort((a,b) => labelOrder.compare(a.member.alias,b.member.alias));
   const duplicates = new Map();
   inventory.forEach(member => {
     const label = `${memberDisplayName(member)}\0${memberFullname(member)}`;

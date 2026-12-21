@@ -201,6 +201,31 @@ class LedgerTests(TestCase):
             publication(self.pool, data, {}, STAMP, {})["stacks"][0]["keyUsage72h"], []
         )
 
+    def test_identical_events_survive_grouping_and_a_late_error_publishes_no_partial_total(self):
+        for key in ("one", "two"):
+            for model in ("red", "blue"):
+                for _ in range(2):
+                    self.add(key, 7, model=model, tokens=12, amount=0.125)
+        with patch("cpa_deck.ledger.MAX_GROUPS", 4):
+            stats = self.read("one", "two")
+        self.assertEqual(stats["diagnostics"]["groups"], 4)
+        for key in ("one", "two"):
+            row = stats["stats"][key_id(key)]
+            self.assertEqual(row["requests_72h"], 4)
+            self.assertEqual(row["total_tokens_24h"], 48)
+            self.assertEqual(row["money_24h"]["amountUsd"], 0.5)
+        with patch("cpa_deck.ledger.MAX_GROUPS", 3):
+            blocked = self.read("one", "two")
+        self.assertFalse(blocked["available"])
+        self.assertEqual(blocked["diagnostics"]["reason"], "group-limit")
+        self.assertEqual(blocked["stats"], {})
+        self.add("two", 9, model="zzz", tokens=-1)
+        bad = self.read("one", "two")
+        self.assertFalse(bad["available"])
+        self.assertFalse(bad["stats"] or bad["modelStats"])
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
+
     def test_large_ledger_stays_bounded(self):
         self.add("key", 1, amount=2)
         for _ in range(15):

@@ -16,6 +16,7 @@ import bcrypt
 import yaml
 
 from ..cpa_api import BILLING, KEYS, PLUGINS, active_billing
+from . import storage
 from .pool_registry import active_pools, validate_registry
 from .settings import current
 
@@ -37,10 +38,16 @@ def _run(command, *args):
     # Never include child output in job records. The arguments never contain secrets.
     try:
         result = subprocess.run(["/usr/bin/" + command, *args], capture_output=True, timeout=130)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError as exc:
+        if storage.reason(exc):
+            raise storage.StorageError(storage.reason(exc)) from None
+        raise RuntimeError(f"{command} {args[0]} 执行失败或超时") from None
+    except subprocess.TimeoutExpired:
         raise RuntimeError(f"{command} {args[0]} 执行失败或超时") from None
     if command == "systemctl" and args[0] == "show" and result.stdout.strip() == b"not-found":
         return "not-found"
+    if result.returncode:
+        storage.command_failure(result.stderr)
     _require(result.returncode == 0, f"{command} {args[0]} 执行失败")
     return result.stdout.decode().strip()
 
@@ -146,6 +153,21 @@ def _check_free(p):
             raise RuntimeError(f"本地端口 {port} 已占用或不可绑定") from None
 
 
+def _capacity(p, plugin, page):
+    storage.check(
+        storage.pool_needs(
+            p.data,
+            p.static,
+            p.keeper,
+            p.config,
+            p.units[0].parent,
+            plugin.stat().st_size,
+            page.stat().st_size,
+            ROOT / "tmp",
+        )
+    )
+
+
 def preflight(pool, action, *, first_install=False):
     p = _Pool(pool)
     _require(action in ("create", "enable", "disable"), "号池操作无效")
@@ -164,7 +186,8 @@ def preflight(pool, action, *, first_install=False):
         _require(not _has_keeper(p), "同名 Keeper 已存在")
         _check_free(p)
         if not first_install:
-            _artifacts(p)
+            plugin, page, *_ = _artifacts(p)
+            _capacity(p, plugin, page)
     else:
         for directory in p.dirs:
             _trusted(directory, directory=True)
@@ -313,6 +336,7 @@ def provision(pool, *, seed=None):
         S.new_port_first <= p.port <= S.new_port_last and p.slug not in _pending, "号池创建事务无效"
     )
     plugin, page, image, uid, gid = _artifacts(p) if seed is None else seed
+    _capacity(p, plugin, page)
     owned = []
     _pending[p.slug] = {"port": p.port, "paths": owned, "started": False}
     for path in p.dirs:

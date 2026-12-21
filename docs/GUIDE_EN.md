@@ -24,8 +24,8 @@ Place the source tarball, wheel and `SHA256SUMS` from one release together. Veri
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.7.tar.gz &&
-cd cpa-deck-0.6.7 &&
+tar -xzf cpa-deck-0.6.8.tar.gz &&
+cd cpa-deck-0.6.8 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -45,6 +45,8 @@ Source mode needs neither Git nor separate release assets. A temporary environme
 **Open the wizard**
 
 Enter the admin hostname, Access team slug, application audience and sole owner email in the terminal. Sign in as that same person at `/ops/setup/?lang=en` on the admin host. Keep the terminal open. The session lasts 15 minutes. Each step has a two-minute confirmation. If a form expires, reopen the guide and check your inputs. Review the plan again before confirming. Changing language or refreshing cannot extend the session or authorize installation. No default login is created.
+
+**If setup stops for storage.** The wizard checks the known space and inode needs of each filesystem before staging Deck. Directories on one device share its budget. Leave headroom for downloads, image layers, temporary files and backups. The check reserves no space. If it fails before staging, free space on the indicated filesystem and reopen setup. If a later step fails, preserve existing data and check which steps ran before retrying. See [recovery](UPGRADE_EN.md#recover-from-a-failure).
 
 ## 2A. Existing CPA
 

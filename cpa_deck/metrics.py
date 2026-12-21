@@ -16,17 +16,24 @@ from .plans import PLANS, latest_samples, shared_windows, subscription
 
 
 def aggregate(stats, hours):
-    active = [s for s in stats if s[f"requests_{hours}h"]]
-    count = sum(s[f"requests_{hours}h"] for s in active)
-    failed = sum(s[f"failures_{hours}h"] for s in active)
+    requests, failures = f"requests_{hours}h", f"failures_{hours}h"
+    tokens, money = f"total_tokens_{hours}h", f"money_{hours}h"
+    count = failed = total = 0
+    costs = []
+    for stat in stats:
+        if stat[requests]:
+            count += stat[requests]
+            failed += stat[failures]
+            total += stat[tokens]
+            costs.append(stat[money])
     return dict(
         hours=hours,
         available=True,
         successRate=round(100 * (count - failed) / count, 2) if count else None,
         requests=count,
         failures=failed,
-        totalTokens=sum(s[f"total_tokens_{hours}h"] for s in active),
-        money=_aggregate_money(s[f"money_{hours}h"] for s in active),
+        totalTokens=total,
+        money=_aggregate_money(costs),
     )
 
 

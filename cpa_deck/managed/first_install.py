@@ -16,7 +16,7 @@ from .. import __version__
 from ..config import keeper_base, port
 from ..cpa_api import KEYS, PLUGINS, active_billing
 from ..native import exchange
-from . import preflight, seed, settings
+from . import preflight, seed, settings, storage
 from .settings import require, trusted
 from .recovery import digest
 
@@ -52,6 +52,8 @@ ENV = dict(
 
 def command(*args, data=None, timeout=180, codes=(0,)):
     proc = subprocess.run(args, input=data, capture_output=True, timeout=timeout, cwd="/", env=ENV)
+    if proc.returncode not in codes:
+        storage.command_failure(proc.stderr)
     require(proc.returncode in codes, "local command failed")
     return proc.stdout.strip().decode("utf8")
 
@@ -79,7 +81,41 @@ def free(port_number):
         sock.bind(("127.0.0.1", port_number))
 
 
-def check_empty(fresh, prices=False):
+def stage_needs(bundle, cfg):
+    """Read only the central directories of the trusted offline wheels."""
+    from zipfile import ZipFile
+
+    src, wheel, house = bundle
+    pins = (src / "requirements-linux.txt").read_text("utf-8")
+    if cfg:
+        pins += "\n" + (src / "requirements-managed.txt").read_text("utf-8")
+    packages = {
+        (name.lower().replace("-", "_"), version)
+        for name, version in re.findall(r"(?m)^([\w-]+)(?:\[[\w,.-]+\])?==([^\s\\]+)", pins)
+    }
+    archives = [p for p in house.glob("*.whl") if tuple(p.stem.lower().split("-")[:2]) in packages]
+    size = entries = web = 0
+    for path in (wheel, *archives):
+        trusted(path)
+        with ZipFile(path) as archive:
+            for item in archive.infolist():
+                size += item.file_size
+                entries += 1
+                if path == wheel and item.filename.startswith(
+                    ("cpa_deck/web/", "cpa_deck/locales/")
+                ):
+                    web += item.file_size
+    return [
+        ("deck", ROOT, size, entries),
+        ("deck", CONF, 1, 2),
+        ("deck", SYSTEM, 1, 1),
+        ("deck", "/var/lib", 1, 2),
+        ("temp", "/tmp", 1, 1),
+        *([("web", "/var/www", web, 1)] if cfg else []),
+    ]
+
+
+def check_empty(fresh, prices=False, *, bundle=None, cfg=None):
     import pwd
 
     for path in (
@@ -126,6 +162,12 @@ def check_empty(fresh, prices=False):
             free(number)
     else:
         free(8740)
+    if bundle:
+        pending = stage_needs(bundle, cfg)
+        if fresh:
+            seed.check_storage(cfg, pending=pending)
+        else:
+            storage.check(pending)
 
 
 def terminal_account():
@@ -696,8 +738,9 @@ def install(app, approve, progress):
         require(approve(), "grant changed")
         links = terminal_addons(selected, number, key)
     require(approve(), "grant changed")
+    progress("check")
+    check_empty(fresh, bool(price_time), bundle=app.bundle, cfg=cfg if fresh else None)
     progress("deck")
-    check_empty(fresh, True) if price_time else check_empty(fresh)
     command(
         "bash",
         src / "deploy/stage.sh",

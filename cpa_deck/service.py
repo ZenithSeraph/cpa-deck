@@ -158,7 +158,7 @@ class Service:
                 None,
             )
         stamp = time.monotonic()
-        self.cache[pool.id] = (stamp, stack)
+        self.cache[pool.id] = (stamp, stack, secrets.token_hex(12))
         if public:
             self.published[pool.id] = (stamp, public)
         else:
@@ -318,6 +318,18 @@ class Service:
             updatedAt=int(time.time()),
         )
 
+    def _snapshot_id(self, actor, owner, slug, pools, stacks):
+        """Bind a short poll to the exact in-memory generations the caller read."""
+        revisions = []
+        for pool, stack in zip(pools, stacks):
+            entry = self.cache.get(pool.id)
+            # Live reset balances are attached after collection. A racing
+            # invalidation or a new collection must not certify an old reply.
+            if pool.banked_reset or entry is None or entry[1] is not stack:
+                return None
+            revisions.append((pool.id, entry[2]))
+        return version([self.salt, actor, owner, slug, revisions])[:32]
+
     def read(self, actor, slug, route, params):
         owner, pools = self.authorized(actor)
         if route == "access" and slug is None:
@@ -329,9 +341,8 @@ class Service:
         elif not owner:
             raise Problem("forbidden", 403)
         if route == "status":
-            jobs = [
-                self.workers.submit(self.snapshot, p, params.get("refresh") == "1") for p in pools
-            ]
+            force = params.get("refresh") == "1"
+            jobs = [self.workers.submit(self.snapshot, p, force) for p in pools]
             stacks = [
                 banked.for_admin(job.result(), self.reset_client(pool))
                 if pool.banked_reset
@@ -345,6 +356,13 @@ class Service:
                 cliproxyStacks=stacks,
                 operations=self.events(pools, owner, actor),
             )
+            if params.get("compact") == "2":
+                tag = self._snapshot_id(actor, owner, slug, pools, stacks)
+                if tag:
+                    result["snapshotId"] = tag
+                    if not force and params.get("since") == tag:
+                        del result["cliproxyStacks"]
+                        result["unchanged"] = True
         elif route == "operations":
             result = self.events(pools, owner, actor)
         elif route in ("keys", "keys/limits"):

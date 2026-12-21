@@ -9,11 +9,31 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from types import SimpleNamespace
 
 BASIS = "billing-recorded-cost"
 QUERY_BUDGET_SECONDS = 2
 MAX_GROUPS = 50000
 MAX_AMOUNT = Decimal("1e30")
+# Share the fixed column names across all key/model groups in both windows.
+_WINDOWS = tuple(
+    SimpleNamespace(
+        **{
+            field: f"{field}_{hours}h"
+            for field in (
+                "requests",
+                "failures",
+                "successes",
+                "total_tokens",
+                "amount",
+                "money",
+                "invalid",
+                "issues",
+            )
+        }
+    )
+    for hours in (24, 72)
+)
 TOKEN_FIELDS = (
     "uncached_input_tokens",
     "cache_read_tokens",
@@ -132,18 +152,21 @@ def history_coverage(cutoffs, now, introduced_at=None, retention_days=None):
 
 
 def _aggregate_money(values):
-    values = list(values)
-    if not values:
-        return known()
-    usable = [row for row in values if row["available"]]
-    missing = sum(row["unpricedRequests"] for row in values)
-    if not usable:
+    # Keep an empty window distinct from a window with only unknown prices.
+    total = Decimal(0)
+    missing = 0
+    complete = True
+    seen = usable = False
+    for row in values:
+        seen = True
+        missing += row["unpricedRequests"]
+        complete = complete and row["complete"]
+        if row["available"]:
+            usable = True
+            total += _amount(row["amountUsd"])
+    if seen and not usable:
         return unknown(missing)
-    return known(
-        sum((_amount(row["amountUsd"]) for row in usable), Decimal(0)),
-        missing,
-        all(row["complete"] for row in values),
-    )
+    return known(total, missing, complete)
 
 
 def _read_query(cutoff24):
@@ -240,6 +263,9 @@ def read_usage(path, scope_map, cutoffs, *, now, introduced_at=None, retention_d
             return result
         model_stats, stats, historical = {}, {}, {}
         for index, row in enumerate(rows):
+            # Release each raw row as its validated projection replaces it.
+            # The read transaction already ended before this CPU-bound pass.
+            rows[index] = None
             if index % 128 == 0 and time.monotonic() >= deadline:
                 raise TimeoutError()
             scope = row["scope"]
@@ -255,27 +281,23 @@ def read_usage(path, scope_map, cutoffs, *, now, introduced_at=None, retention_d
             if row["invalid_tokens"] or row["invalid_failed"]:
                 raise ValueError("invalid ledger tokens")
             stat = {"last_seen": _iso(row["last_seen"])}
-            for hours in (24, 72):
-                count = row[f"requests_{hours}h"]
-                failed = row[f"failures_{hours}h"]
-                tokens = row[f"total_tokens_{hours}h"]
+            for window in _WINDOWS:
+                count = row[window.requests]
+                failed = row[window.failures]
+                tokens = row[window.total_tokens]
                 if any(type(value) is not int or value < 0 for value in (count, failed, tokens)):
                     raise ValueError("invalid ledger counters")
                 if failed > count:
                     raise ValueError("invalid failed count")
-                stat.update(
-                    {
-                        f"requests_{hours}h": count,
-                        f"successes_{hours}h": count - failed,
-                        f"failures_{hours}h": failed,
-                        f"total_tokens_{hours}h": tokens,
-                    }
-                )
-                invalid, issues = row[f"invalid_{hours}h"], row[f"issues_{hours}h"]
-                stat[f"money_{hours}h"] = (
+                stat[window.requests] = count
+                stat[window.successes] = count - failed
+                stat[window.failures] = failed
+                stat[window.total_tokens] = tokens
+                invalid, issues = row[window.invalid], row[window.issues]
+                stat[window.money] = (
                     unknown(issues)
                     if count and invalid == count
-                    else known(row[f"amount_{hours}h"], issues, issues == 0)
+                    else known(row[window.amount], issues, issues == 0)
                 )
             model_stats.setdefault(model, {})[key] = stat
             stats.setdefault(key, []).append(stat)
@@ -284,13 +306,17 @@ def read_usage(path, scope_map, cutoffs, *, now, introduced_at=None, retention_d
             if index % 128 == 0 and time.monotonic() >= deadline:
                 raise TimeoutError()
             total = {"last_seen": max(row["last_seen"] for row in members)}
-            for hours in (24, 72):
-                for field in ("requests", "successes", "failures", "total_tokens"):
-                    name = f"{field}_{hours}h"
+            for window in _WINDOWS:
+                for name in (
+                    window.requests,
+                    window.successes,
+                    window.failures,
+                    window.total_tokens,
+                ):
                     total[name] = sum(row[name] for row in members)
                 # An empty window is not a priced zero for another model's requests.
-                total[f"money_{hours}h"] = _aggregate_money(
-                    row[f"money_{hours}h"] for row in members if row[f"requests_{hours}h"]
+                total[window.money] = _aggregate_money(
+                    row[window.money] for row in members if row[window.requests]
                 )
             totals[key] = total
         if time.monotonic() >= deadline:

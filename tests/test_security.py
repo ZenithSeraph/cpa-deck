@@ -227,6 +227,31 @@ class PublicRefreshTests(unittest.TestCase):
         self.service = Service(replace(s.cfg, pools={p.id: p for p in (self.a, self.b)}))
         self.addCleanup(self.service.shutdown)
 
+    def test_repeated_admin_polls_reuse_only_current_generations(self):
+        service = self.service
+        params = dict(compact="2")
+        first = service.read(OWNER, None, "status", params)
+        params["since"] = first["snapshotId"]
+        with (
+            patch.object(service, "events", return_value={"events": [{"title": "Latest"}]}),
+            patch("cpa_deck.service.collect") as collect,
+        ):
+            same = service.read(OWNER, None, "status", params)
+            self.assertTrue(same["unchanged"])
+            self.assertNotIn("cliproxyStacks", same)
+            self.assertEqual(same["operations"]["events"], [{"title": "Latest"}])
+            collect.assert_not_called()
+        self.assertNotIn("snapshotId", service.public("one"))
+        original = first["cliproxyStacks"]
+        service.invalidate(self.b, refresh=False)
+        self.assertIsNone(service._snapshot_id(OWNER, True, None, [self.a, self.b], original))
+        renewed = service.read(OWNER, None, "status", params)
+        self.assertNotEqual(first["snapshotId"], renewed["snapshotId"])
+        self.assertIs(renewed["cliproxyStacks"][0], original[0])
+        self.assertIsNot(renewed["cliproxyStacks"][1], original[1])
+        live = replace(self.a, banked_reset=True)
+        self.assertIsNone(service._snapshot_id(OWNER, True, live.id, [live], [original[0]]))
+
     def test_one_locked_read_skips_only_that_pool_then_recovers(self):
         service = self.service
         enabled = service.state.enabled
@@ -318,6 +343,32 @@ class PublicRefreshTests(unittest.TestCase):
 
 
 class ScopeTests(unittest.TestCase):
+    def test_standalone_poll_tokens_are_private_and_bound_to_the_exact_scope(self):
+        with site() as s:
+            s.grant([s.a.number, s.b.number])
+            path = "/ops-pool-api/spruce/status?compact=2"
+            data = s.data(path, MEMBER)
+            tag = data["snapshotId"]
+            self.assertEqual(data["role"], "pool-admin")
+            self.assertNotIn("snapshotId", s.data("/ops-api/status?compact=1"))
+            poll = path + "&since=" + tag
+            unchanged = s.data(poll, MEMBER)
+            self.assertTrue(unchanged["unchanged"])
+            self.assertEqual(unchanged["scope"], data["scope"])
+            self.assertIn("operations", unchanged)
+            self.assertNotIn("cliproxyStacks", unchanged)
+            for url, actor in (
+                (poll, OWNER),
+                (poll.replace("spruce", "ocean"), MEMBER),
+                (poll.replace("/ops-pool-api/spruce", "/ops-api"), OWNER),
+                (poll + "&refresh=1", MEMBER),
+            ):
+                self.assertIn("cliproxyStacks", s.data(url, actor))
+            self.assertEqual(s.request(poll + "&since=" + tag, MEMBER).status_code, 400)
+            s.grant([s.b.number])
+            self.assertEqual(s.request(poll, MEMBER).status_code, 403)
+            self.assertEqual(s.request(poll, None).status_code, 401)
+
     def test_slow_pool_read_rechecks_scope_before_returning(self):
         with site() as s, ThreadPoolExecutor(max_workers=1) as worker:
             for route, method, who in (
@@ -328,6 +379,9 @@ class ScopeTests(unittest.TestCase):
                 ("keys?pool=" + s.a.number, "directory", OWNER),
             ):
                 s.grant([s.a.number, s.b.number])
+                if route == "status":
+                    tag = s.data("/ops-pool-api/spruce/status?compact=2", who)["snapshotId"]
+                    route += "?compact=2&since=" + tag
                 collected, release = Event(), Event()
                 original = getattr(Service, method)
 

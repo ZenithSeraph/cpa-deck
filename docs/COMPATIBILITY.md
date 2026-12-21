@@ -6,7 +6,7 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.zh-CN.md)
 
-## 0.6.7 的范围
+## 0.6.8 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
@@ -54,14 +54,14 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.6.7` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.6.8` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
 | `/ops/`、`/ops/pools/`、`/ops/pools/<slug>/` | 全局管理、已授权池列表、单池管理 |
 | `GET /ops-access` | `role`、`sessionActor`、`accessMode`、`pools[]`、`canManagePools`。池对象含字符串 `id`、`slug`、`name`、`role` |
 | `/ops-api/`、`/ops-pool-api/<slug>/` | 总管理员与按池授权的两个 API 前缀。每次访问都由后端检查当前权限和实际目标 |
-| `GET status?compact=1`、`GET operations` | 当前授权范围的 `cliproxyStacks`、采样时间和事件，单池响应同时返回 `scope.pool` |
+| `GET status?compact=2`、`GET operations` | 当前授权范围的 `cliproxyStacks`、采样时间和事件，单池响应同时返回 `scope.pool` |
 | `GET keys?pool=…`、`GET keys/limits?pool=…` | 受限的成员与原生 Key 标识、版本、预算和并发 |
 | `POST members/update`、`keys/create`、`keys/delete`、`keys/limits` | 变更使用请求编号和当前版本。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
 | `GET/POST admins`、`GET/POST pools` | 仅全局前缀。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
@@ -74,9 +74,15 @@ python3 tools/export_ui.py --output ./exported \
 
 `portal-native-scope.js` 仅供已有受保护代理集成，处理浏览器路径与存储前缀。脚本中的会话标记是公开常量，不能作为认证依据。代理必须自己验证 Access、实际身份、池权限和上游目标，并在服务端处理凭据。独立后端不提供该代理，不会用此标记登录。
 
+### 重复读取与模型排行
+
+管理页再次请求同一接口时，可用 `since` 传回上一次的 `snapshotId`。只有收到 `unchanged=true`、编号一致且当前身份、角色、号池范围仍然相符时，才复用原号池数据。另行更新随响应返回的操作记录。权限变化时清除旧视图。主动刷新请求完整结果。
+
+托管版 `compact=2` 仅在密钥列表完整时才可能返回 `keyUsage.modelIdle`。按 `keyId` 对照 `keyUsage.items`，只为当前所选模型补齐缺少的在用密钥，每把一次。用模板覆盖该行用量和最近活动字段。没有模板时直接使用返回的行，账本不可用时不得补零。旧管理页仍可用 `compact=1` 或默认格式。公开响应继续使用独立的字段白名单。
+
 ## 验证边界
 
-0.6.7 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.6.8 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

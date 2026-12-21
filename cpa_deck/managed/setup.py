@@ -11,12 +11,23 @@ import socket
 from threading import Thread
 import time
 
-from . import preflight, seed
+from . import preflight, seed, storage
 from .portal_auth import PortalAuth
 from .settings import load, require, trusted
 
 
-TRANSLATIONS = json.loads((LOCALES / "en.json").read_bytes())["setup"]
+_catalog = json.loads((LOCALES / "en.json").read_bytes())
+TRANSLATIONS = _catalog["setup"]
+TRANSLATIONS.update({key: _catalog["messages"][key] for key in storage.REASONS.values()})
+del _catalog
+AREAS = {
+    "deck": "Deck 安装目录",
+    "stage": "CPA 下载与解包",
+    "data": "号池数据和插件",
+    "web": "管理页面",
+    "temp": "临时工作区",
+    "shared": "共用分区",
+}
 ROUTE = "/ops/setup/"
 COPY = {
     "ready": "安装第一个号池",
@@ -43,7 +54,7 @@ cursor:pointer;border:0;border-radius:10px}button:hover{background:#b4e9dc}
 """
 
 
-def page(english, pool, state, ticket="", failed_at=""):
+def page(english, pool, state, ticket="", failed_at="", issue=""):
     def t(zh, en=None):
         return (en or TRANSLATIONS[zh]) if english else zh
 
@@ -79,6 +90,7 @@ def page(english, pool, state, ticket="", failed_at=""):
             + t("失败阶段")
             + " · "
             + t(COPY[failed_at])
+            + (f'</p><p role="alert">{escape(issue)}' if issue else "")
             + "</p><p>"
             + t("请在本机核实服务、文件和回退结果。向导不会自动重试。")
             + "</p>"
@@ -102,6 +114,7 @@ class Setup:
         self.key = secrets.token_bytes(32)
         self.state = "ready"
         self.failed_at = ""
+        self.storage_issue = ("", "")
         self.deadline = time.monotonic() + 900
         self.worker = None
 
@@ -114,6 +127,7 @@ class Setup:
             self.state,
             self.ticket(actor, int(time.time())),
             self.failed_at,
+            self.storage_message(english),
         )
 
     def actor(self, token):
@@ -129,6 +143,26 @@ class Setup:
     def progress(self, state):
         self.state = state
 
+    def storage_message(self, english):
+        reason, area = self.storage_issue
+        if reason not in storage.REASONS:
+            return ""
+        parts = (AREAS.get(area), storage.REASONS[reason])
+        return " · ".join(TRANSLATIONS[text] if english else text for text in parts if text)
+
+    def stopped(self, error):
+        self.failed_at = self.state
+        area = error.area if isinstance(error, storage.StorageError) else ""
+        self.storage_issue = (storage.reason(error), area)
+        self.state = "failed"
+        print(
+            "Setup stopped:",
+            self.failed_at,
+            type(error).__name__,
+            self.storage_message(True),
+            flush=True,
+        )
+
     def run(self, actor, token):
         def approve():
             return self.actor(token) == actor and load(self.cfg.source) == self.cfg
@@ -136,9 +170,7 @@ class Setup:
         try:
             seed.install(self.cfg, self.registry, approve, self.progress)
         except Exception as err:
-            self.failed_at = self.state
-            self.state = "failed"
-            print("Setup stopped:", self.failed_at, type(err).__name__, flush=True)
+            self.stopped(err)
         else:
             self.state = "done"
             print("First pool installed and verified.", flush=True)

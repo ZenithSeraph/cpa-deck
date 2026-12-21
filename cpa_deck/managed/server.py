@@ -61,6 +61,18 @@ from .boundary import RequestBoundary, request_actor
 from .portal_auth import PortalAuth
 from .. import banked
 from .settings import current
+from .rankings import (
+    compact_status_rankings,
+    display_label_for_key,
+    empty_usage_window,
+    expand_model_rows,
+    key_id,
+    mask_key,
+    model_idle,
+    sorted_usage_items_for_window,
+    summarize_key_usage_stats,
+    unknown_usage_window,
+)
 
 CONFIG = current()
 S, P, F, PUBLIC = CONFIG.site, CONFIG.paths, CONFIG.features, CONFIG.public
@@ -512,20 +524,6 @@ def stack_by_id(pool_id):
     return None
 
 
-def key_id(api_key):
-    return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:18]
-
-
-def mask_key(api_key):
-    if not api_key:
-        return "--"
-    if len(api_key) <= 7:
-        return "***"
-    if len(api_key) <= 18:
-        return api_key[:4] + "..." + api_key[-3:]
-    return f"{api_key[:10]}...{api_key[-8:]}"
-
-
 def slugify(value, fallback="user"):
     value = (value or "").strip().lower()
     value = re.sub(r"[^a-z0-9]+", "-", value).strip("-")
@@ -568,22 +566,14 @@ def key_meta_for(pool_id, api_key, meta=None):
     return pool_meta.get(key_id(api_key), {}) if isinstance(pool_meta, dict) else {}
 
 
-def display_label_for_key(api_key, meta_item=None, display_key="", key_alias=""):
-    meta_item = meta_item or {}
-    if meta_item.get("alias"):
-        return str(meta_item["alias"]).upper()
-    identity = (meta_item.get("identity") or "").strip()
-    if identity:
-        return identity
-    return key_alias or display_key or mask_key(api_key)
-
-
 def key_directory_for_stack(cfg, api_keys=None, usage=None, meta=None):
     if api_keys is None:
         api_keys = read_api_keys(cfg["configPath"])
     meta = meta if meta is not None else load_key_meta()
     if usage is None:
-        usage = usage_key_summary(cfg["keeperDataDir"], api_keys, cfg["id"], limit=None, meta=meta)
+        usage = usage_key_summary(
+            cfg["keeperDataDir"], api_keys, cfg["id"], meta=meta, include_models=False
+        )
     usage_by_id = {item.get("keyId"): item for item in usage.get("items", [])}
     items = []
     for api_key in api_keys:
@@ -3048,202 +3038,17 @@ def usage_window_cutoffs():
     }
 
 
-def empty_usage_window(hours):
-    return {
-        "hours": hours,
-        "available": True,
-        "requests": 0,
-        "successes": 0,
-        "failures": 0,
-        "totalTokens": 0,
-        "totalTokensText": "0",
-        "successRate": None,
-        "money": billing_usage.known(),
-    }
-
-
-def unknown_usage_window(hours):
-    return {
-        "hours": hours,
-        "available": False,
-        "requests": None,
-        "successes": None,
-        "failures": None,
-        "totalTokens": None,
-        "totalTokensText": "--",
-        "successRate": None,
-        "money": billing_usage.unknown(),
-    }
-
-
-def usage_window_from_stat(stat, hours):
-    suffix = f"{hours}h"
-    requests = int(stat.get(f"requests_{suffix}") or 0)
-    successes = int(stat.get(f"successes_{suffix}") or 0)
-    failures = int(stat.get(f"failures_{suffix}") or 0)
-    total_tokens = int(stat.get(f"total_tokens_{suffix}") or 0)
-    return {
-        "hours": hours,
-        "available": True,
-        "requests": requests,
-        "successes": successes,
-        "failures": failures,
-        "totalTokens": total_tokens,
-        "totalTokensText": f"{total_tokens:,}",
-        "successRate": round((successes / requests * 100), 1) if requests else None,
-        "money": money_usage.project(stat.get(f"money_{suffix}"))
-        if f"money_{suffix}" in stat
-        else (
-            billing_usage.known()
-            if not requests and not total_tokens
-            else billing_usage.unknown(requests)
-        ),
-    }
-
-
-def sum_usage_windows(items, key, hours):
-    total = empty_usage_window(hours)
-    money_values = []
-    for item in items:
-        usage = item.get(key) or {}
-        total["requests"] += int(usage.get("requests") or 0)
-        total["successes"] += int(usage.get("successes") or 0)
-        total["failures"] += int(usage.get("failures") or 0)
-        total["totalTokens"] += int(usage.get("totalTokens") or 0)
-        if usage.get("requests") or usage.get("totalTokens"):
-            money_values.append(usage.get("money"))
-    total["totalTokensText"] = f"{total['totalTokens']:,}"
-    total["successRate"] = (
-        round((total["successes"] / total["requests"] * 100), 1) if total["requests"] else None
-    )
-    total["money"] = money_usage.aggregate(money_values) if money_values else billing_usage.known()
-    return total
-
-
-def sorted_usage_items_for_window(items, key):
-    # Retain the counter ranking when no non-zero monetary estimate is usable.
-    money_order = any(
-        (
-            ((item.get(key) or {}).get("money") or {}).get("available") is True
-            and (((item.get(key) or {}).get("money") or {}).get("amountUsd") or 0) > 0
-        )
-        for item in items or []
-    )
-    return sorted(
-        items or [],
-        key=lambda item: (
-            not bool(((item.get(key) or {}).get("money") or {}).get("available"))
-            if money_order
-            else False,
-            -float((((item.get(key) or {}).get("money") or {}).get("amountUsd")) or 0)
-            if money_order
-            else 0,
-            -int((item.get(key) or {}).get("totalTokens") or 0),
-            -int((item.get(key) or {}).get("requests") or 0),
-            str(item.get("label") or item.get("displayKey") or ""),
-        ),
-    )
-
-
-def summarize_key_usage_stats(key_rows, stats, active_api_keys, pool_id, meta, cutoffs, limit=None):
-    """Build one independent all-model or single-model Key ranking."""
-    active_set = set(active_api_keys or [])
-    keys = set(stats) | active_set
-    if active_api_keys is None:
-        keys.update(key_rows)
-    items = []
-    for key in keys:
-        row = key_rows.get(key, {})
-        stat = stats.get(key, {})
-        meta_item = key_meta_for(pool_id, key, meta) if pool_id else {}
-        usage24h = usage_window_from_stat(stat, 24)
-        usage72h = usage_window_from_stat(stat, 72)
-        active = key in active_set if active_api_keys is not None else None
-        deleted = not active if active is not None else None
-        items.append(
-            {
-                "keyId": key_id(key),
-                "label": display_label_for_key(
-                    key, meta_item, row.get("display_key") or "", row.get("key_alias") or ""
-                ),
-                "alias": meta_item.get("alias"),
-                "memberId": meta_item.get("memberId"),
-                "note": meta_item.get("note") or "",
-                "createdAt": meta_item.get("createdAt"),
-                "displayKey": row.get("display_key")
-                or (f"{key[:6]}...{key[-6:]}" if key else "--"),
-                "maskedKey": mask_key(key),
-                "active": active,
-                "deleted": deleted,
-                "usage24h": usage24h,
-                "usage72h": usage72h,
-                "lastSeen": stat.get("last_seen") or "",
-            }
-        )
-
-    items.sort(
-        key=lambda x: (
-            bool(x["active"]),
-            x["usage72h"]["totalTokens"],
-            x["usage24h"]["totalTokens"],
-            x["usage72h"]["requests"],
-        ),
-        reverse=True,
-    )
-    active_items = [item for item in items if item["active"]]
-    visible = [
-        item
-        for item in items
-        if item["active"] or item["usage72h"]["requests"] > 0 or item["active"] is None
-    ]
-    history_count = len([item for item in visible if item["deleted"] is True])
-    max_tokens_24h = max([item["usage24h"]["totalTokens"] for item in visible] or [0])
-    max_tokens_72h = max([item["usage72h"]["totalTokens"] for item in visible] or [0])
-    for item in visible:
-        item["sharePct24h"] = (
-            round((item["usage24h"]["totalTokens"] / max_tokens_24h * 100), 1)
-            if max_tokens_24h
-            else 0
-        )
-        item["sharePct72h"] = (
-            round((item["usage72h"]["totalTokens"] / max_tokens_72h * 100), 1)
-            if max_tokens_72h
-            else 0
-        )
-    visible24h = sorted_usage_items_for_window(visible, "usage24h")
-    visible72h = sorted_usage_items_for_window(visible, "usage72h")
-    if limit is not None:
-        visible24h, visible72h = visible24h[:limit], visible72h[:limit]
-    return {
-        "ok": True,
-        "available": True,
-        "keysAvailable": active_api_keys is not None,
-        "items": visible24h,
-        "items24h": visible24h,
-        "items72h": visible72h,
-        "hiddenHistoryCount": 0,
-        "totalItems": len(visible),
-        "activeItems": len(active_items) if active_api_keys is not None else None,
-        "historyItems": history_count if active_api_keys is not None else None,
-        "hasMore": limit is not None and len(visible) > limit,
-        "syncSource": "config.yaml + Billing recorded request ledger",
-        "usageScope": "all-upstreams-all-models",
-        "windowHours": [24, 72],
-        "windowCutoffs": {"24h": cutoffs[24], "72h": cutoffs[72]},
-        "maxTokens24h": max_tokens_24h,
-        "maxTokens72h": max_tokens_72h,
-        "usage24h": sum_usage_windows(items, "usage24h", 24),
-        "usage72h": sum_usage_windows(items, "usage72h", 72),
-        "activeUsage24h": sum_usage_windows(active_items, "usage24h", 24)
-        if active_api_keys is not None
-        else unknown_usage_window(24),
-        "activeUsage72h": sum_usage_windows(active_items, "usage72h", 72)
-        if active_api_keys is not None
-        else unknown_usage_window(72),
-    }
-
-
-def usage_key_summary(data_dir, active_api_keys, pool_id=None, limit=None, meta=None, cutoffs=None):
+def usage_key_summary(
+    data_dir,
+    active_api_keys,
+    pool_id=None,
+    limit=None,
+    meta=None,
+    cutoffs=None,
+    *,
+    include_models=True,
+    sparse_models=False,
+):
     """Read recorded Billing amounts and counters without repricing history."""
     cutoffs = usage_window_cutoffs() if cutoffs is None else cutoffs
     now = datetime.fromisoformat(cutoffs[24]) + timedelta(hours=24)
@@ -3312,10 +3117,21 @@ def usage_key_summary(data_dir, active_api_keys, pool_id=None, limit=None, meta=
         billingCoverage=coverage,
         moneyDiagnostics=ledger.get("diagnostics", {}),
     )
+    if not include_models:
+        return result
+    # Keep a full directory once. Never infer absence from a partial ranking,
+    # unavailable inventory, or ambiguous identifiers.
+    sparse = (
+        sparse_models
+        and limit is None
+        and bool(active_api_keys)
+        and len({row["keyId"] for row in result["items"]}) == result["totalItems"]
+    )
+    active = set(active_api_keys) if sparse else active_api_keys
     models = []
     for model, grouped in model_stats.items():
         summary = summarize_key_usage_stats(
-            key_rows, grouped, active_api_keys, pool_id, meta, cutoffs, limit
+            key_rows, grouped, active, pool_id, meta, cutoffs, limit, sparse=sparse
         )
         summary.update(
             model=model,
@@ -3324,6 +3140,8 @@ def usage_key_summary(data_dir, active_api_keys, pool_id=None, limit=None, meta=
             billingCoverage=coverage,
         )
         models.append(summary)
+    if sparse and any(len(group["items"]) < group["totalItems"] for group in models):
+        result["modelIdle"] = model_idle()
     models.sort(
         key=lambda item: (
             -item["usage72h"]["totalTokens"],
@@ -4136,7 +3954,12 @@ def make_check(key, label, ok, detail="", required=True, code=None):
 def read_pool_usage(cfg, api_keys, key_meta, cutoffs):
     return {
         "keyUsage": usage_key_summary(
-            cfg["keeperDataDir"], api_keys, cfg["id"], meta=key_meta, cutoffs=cutoffs
+            cfg["keeperDataDir"],
+            api_keys,
+            cfg["id"],
+            meta=key_meta,
+            cutoffs=cutoffs,
+            sparse_models=True,
         ),
         "quotaSummary": usage_quota_summary(cfg),
     }
@@ -4176,7 +3999,9 @@ def build_cliproxy_stack(
             "statusText": "配置已读取" if keys["ok"] else "配置不可用",
             "apiKeyCount": len(items),
             "apiKeysAvailable": keys["ok"],
-            "keyDirectory": key_directory_for_stack(cfg, api_keys=items),
+            "keyDirectory": key_directory_for_stack(
+                cfg, api_keys=items, usage=usage["keyUsage"], meta=key_meta
+            ),
             "identitySummary": usage_identity_summary(cfg["keeperDataDir"]),
             "configCounts": read_config_counts(cfg["configPath"], snapshot=snapshot),
             "actions": [],
@@ -4673,17 +4498,32 @@ def read_billing_refresh():
 
 
 def get_pool_status(
-    cfg, context=None, listener_snapshot=None, key_meta=None, unit_snapshot=None, *, force=False
+    cfg,
+    context=None,
+    listener_snapshot=None,
+    key_meta=None,
+    unit_snapshot=None,
+    *,
+    force=False,
+    since=None,
+    _for_cache=False,
 ):
     """Collect at most one pool; never acquire the full-status build lock here."""
     global POOL_STATUS_CONTEXT
     pool = cfg["id"]
+
+    def cached(stack, selected):
+        # A matching poll only needs the header and a fresh operations timeline.
+        if not force and since and since == selected["snapshotId"] + "-" + cfg["slug"]:
+            return None, selected, True
+        return (stack if _for_cache else copy.deepcopy(stack)), selected, True
+
     initial = context if context is not None else get_status_collection(pool=pool)
     with STATUS_LOCK:
         stored = initial["stacks"].get(pool)
         lock = POOL_BUILD_LOCKS.setdefault(pool, threading.Lock())
     if not force and stored is not None:
-        return copy.deepcopy(stored), initial, True
+        return cached(stored, initial)
     with lock:
         selected = context if context is not None else get_status_collection(pool=pool)
         with STATUS_LOCK:
@@ -4696,7 +4536,7 @@ def get_pool_status(
             if stored is None:
                 selected["building"] += 1
         if stored is not None:
-            return copy.deepcopy(stored), selected, True
+            return cached(stored, selected)
         try:
             stack = build_cliproxy_stack(
                 cfg,
@@ -4740,13 +4580,35 @@ def get_pool_status(
                     parent["scoped"][pool] = selected
                 if force or selected is parent:
                     selected["stacks"][pool] = stack
-    return copy.deepcopy(stack), selected, False
+    return (stack if _for_cache else copy.deepcopy(stack)), selected, False
 
 
-def build_status_payload(force=False):
+def _http_stack(stack):
+    """Detach response metadata. Ranking rows stay read-only through projection and encoding."""
+    other = dict(stack)
+    usage = other.pop("keyUsage", None)
+    result = copy.deepcopy(other)
+    if usage is not None:
+        # Compact output drops redundant lists from groups, never editing the rows.
+        result["keyUsage"] = dict(usage)
+        if "modelIdle" in usage:
+            result["keyUsage"]["modelIdle"] = copy.deepcopy(usage["modelIdle"])
+        if "modelUsage" in usage:
+            result["keyUsage"]["modelUsage"] = [dict(group) for group in usage["modelUsage"]]
+    return result
+
+
+def build_status_payload(force=False, *, since=None, _for_http=False):
     # Identity works even when back-to-back reads share one clock tick.
     with STATUS_LOCK:
         previous = STATUS_CACHE["payload"] if force else None
+
+    def response(source):
+        if not _for_http:
+            return copy.deepcopy(source)
+        base = dict(source)
+        stacks = base.pop("cliproxyStacks")
+        return dict(copy.deepcopy(base), cliproxyStacks=[_http_stack(s) for s in stacks])
 
     def cached_payload():
         with STATUS_LOCK:
@@ -4758,7 +4620,12 @@ def build_status_payload(force=False):
             # they arrived, instead of each launching all host/API probes.
             if cached is None or not fresh or cached is previous:
                 return None
-        payload = copy.deepcopy(cached)
+            if not force and since and since == cached.get("snapshotId"):
+                return dict(
+                    pool_fields(cached, ("ok", "uiRevision", "snapshotId", "generatedAt")),
+                    cached=True,
+                )
+        payload = response(cached)
         payload["cached"] = True
         payload["system"]["repair"] = snapshot_action_state()
         return payload
@@ -4772,8 +4639,10 @@ def build_status_payload(force=False):
             return payload
         context = get_status_collection(force=force)
         generation = context["generation"]
-        payload = collect_status_payload(context=context)
-        published = copy.deepcopy(payload)
+        # The global cache and its constituent pool snapshots are read-only.
+        # Only the response needs its own independently mutable copy.
+        published = collect_status_payload(context=context, _for_cache=True)
+        payload = response(published)
         with STATUS_LOCK:
             # A key/action/quota mutation during collection must not be hidden
             # by publishing the snapshot collected before it completed.
@@ -4791,12 +4660,15 @@ def build_status_payload(force=False):
         return payload
 
 
-def collect_status_payload(context=None):
+def collect_status_payload(context=None, *, _for_cache=False):
     context = get_status_collection() if context is None else context
     now = context["generatedAt"]
     if not F.host:
         # Without host access do not run infrastructure, service or network probes.
-        stacks = [get_pool_status(cfg, context=context)[0] for cfg in CLIPROXY_STACKS]
+        stacks = [
+            get_pool_status(cfg, context=context, _for_cache=_for_cache)[0]
+            for cfg in CLIPROXY_STACKS
+        ]
         return dict(
             ok=True,
             uiRevision=UI_REVISION,
@@ -4850,6 +4722,7 @@ def collect_status_payload(context=None):
                     get_pool_status,
                     cfg,
                     context=context,
+                    _for_cache=_for_cache,
                     listener_snapshot=listener_snapshot,
                     key_meta=key_meta,
                     unit_snapshot=unit_snapshot,
@@ -5007,33 +4880,6 @@ def public_usage_rankings(value, public_slug, available):
     from .projection import rankings
 
     return rankings(value, available, PUBLIC, public_usage_window)
-
-
-def compact_status_rankings(payload):
-    """Trim only duplicate permutations on the request's own projected copy.
-
-    Both pages sort each period themselves. Preserve limited, empty or
-    otherwise different windows, including ties between identical labels.
-    """
-    public = payload.get("public") is True
-    field = "keyUsage" if public else "items"
-    for stack in payload.get("stacks" if public else "cliproxyStacks", []):
-        usage = stack if public else stack.get("keyUsage") or {}
-        for group in (usage, *usage.get("modelUsage", [])):
-            rows = group.get(field)
-            if not isinstance(rows, list):
-                continue
-
-            def ordered(items):
-                return sorted(
-                    items, key=lambda row: str(row.get("label") or row.get("displayKey") or "")
-                )
-
-            common = ordered(rows)
-            for period in ("24h", "72h"):
-                window = group.get(field + period)
-                if isinstance(window, list) and (window is rows or ordered(window) == common):
-                    del group[field + period]
 
 
 def public_weekly_quota(value):
@@ -5394,9 +5240,23 @@ def pool_key_usage(value, include_models=True):
     for key in ("usage24h", "usage72h", "activeUsage24h", "activeUsage72h"):
         if key in value:
             result[key] = pool_usage_window(value[key])
+    # Period orderings reference the same rows. Share only within this group
+    # and this response, after applying the pool field allowlist.
+    projected = {}
     for key in ("items", "items24h", "items72h"):
-        result[key] = [pool_key_row(item) for item in pool_rows(value.get(key))]
+        if key != "items" and value.get(key) is value.get("items"):
+            result[key] = result["items"]
+            continue
+        rows = []
+        for item in pool_rows(value.get(key)):
+            token = id(item)
+            if token not in projected:
+                projected[token] = pool_key_row(item)
+            rows.append(projected[token])
+        result[key] = rows
     if include_models:
+        if "modelIdle" in value:
+            result["modelIdle"] = model_idle()
         result["modelUsage"] = [
             pool_key_usage(item, False) for item in pool_rows(value.get("modelUsage"))
         ]
@@ -6314,15 +6174,23 @@ def pool_response_payload(payload, code, cfg):
     return result
 
 
-def build_pool_status_payload(cfg, *, force=False):
-    selected, context, cached = get_pool_status(cfg, force=force)
-    alerts = build_alerts([selected], [])
-    return {
+def build_pool_status_payload(cfg, *, force=False, since=None, _for_http=False):
+    selected, context, cached = get_pool_status(cfg, force=force, since=since, _for_cache=_for_http)
+    result = {
         "ok": True,
         "uiRevision": UI_REVISION,
         "generatedAt": context["generatedAt"],
         "cached": cached,
         "snapshotId": context["snapshotId"] + "-" + cfg["slug"],
+        "operations": operations_snapshot(pool=cfg["id"]),
+    }
+    if selected is None:
+        return result
+    if _for_http:
+        selected = _http_stack(selected)
+    alerts = build_alerts([selected], [])
+    return {
+        **result,
         "cliproxyStacks": [selected],
         "alerts": alerts,
         "summary": {
@@ -6333,7 +6201,6 @@ def build_pool_status_payload(cfg, *, force=False):
             "badCount": sum(row.get("severity") == "bad" for row in alerts),
             "warnCount": sum(row.get("severity") == "warn" for row in alerts),
         },
-        "operations": operations_snapshot(pool=cfg["id"]),
     }
 
 
@@ -6694,20 +6561,20 @@ class Handler(RequestBoundary, LegacyHandler):
     def _send_status(self, parsed, build, *args):
         qs = parse_qs(parsed.query)
         force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-        compact = qs.get("compact") == ["1"]
+        mode = qs.get("compact")
+        compact = 2 if mode == ["2"] else 1 if mode == ["1"] else 0
+        supplied = qs.get("since", [])
+        since = supplied[0] if compact and not force and len(supplied) == 1 else None
         try:
-            data = build(*args, force=force)
+            options = dict(since=since) if since else dict(force=force)
+            if compact == 2:
+                options["_for_http"] = True
+            data = build(*args, **options)
         except Exception:
             self._send(503, {"ok": False, "error": "status temporarily unavailable"})
             return
         # Reuse only an exact, in-scope snapshot. _send still rechecks the live grant.
-        if (
-            compact
-            and not force
-            and data.get("cached")
-            and data.get("snapshotId")
-            and qs.get("since") == [data["snapshotId"]]
-        ):
+        if since and data.get("cached") and since == data.get("snapshotId"):
             brief = pool_fields(data, ("ok", "uiRevision", "snapshotId", "cached", "generatedAt"))
             if args:
                 # The per-pool operations timeline is read fresh even on cache hits.
@@ -6783,6 +6650,9 @@ class Handler(RequestBoundary, LegacyHandler):
             cfg = None
         if cfg:
             payload = pool_response_payload(payload, code, cfg)
+        if code == 200 and compact != 2 and isinstance(payload, dict):
+            for stack in payload.get("cliproxyStacks", []):
+                expand_model_rows(stack.get("keyUsage") or {})
         if compact and code == 200:
             compact_status_rankings(payload)
         if cfg and "managementUrl" in payload:

@@ -202,6 +202,7 @@ const pendingActions = new Set();
 const pendingQuotaRefresh = new Set();
 const usagePeriods = new Map();
 const usageModels = new Map();
+const usagePositions = new Map();
 
 // Match display preferences against the next verified snapshot. No identifiers, form
 // values or model names travel in the URL or browser storage. This is not an auth check.
@@ -449,6 +450,15 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   document.getElementById('opsLoginHelp').hidden = !httpsAccess || !!deckOptions.standalone;
   if (alreadyVerified) {
     lastPayload = operationsPayload = null;
+    usagePositions.clear();
+    usagePeriods.clear();
+    usageModels.clear();
+    deferredUsageScopeId = null;
+    for (const view of [els.stackList, els.overviewGrid, els.alertList, els.operationJobs,
+        els.operationHistoryJobs, els.operationEvents, els.operationEventCount, els.operationsStatus]) {
+      lastMarkup.delete(view);
+      view.replaceChildren();
+    }
     setMarkup(document.getElementById('guideView'), '');
     clearKeyDirectory();
     keyLimitsRequests.clear();
@@ -505,6 +515,7 @@ function clearManagementView(message) {
     languageFilters = null;
     usagePeriods.clear();
     usageModels.clear();
+    usagePositions.clear();
     pendingActions.clear();
     pendingQuotaRefresh.clear();
     pendingDiagnostics.clear();
@@ -946,9 +957,12 @@ function fmtUptime(sec) {
   return `${m}m`;
 }
 
+const countFormat = new Intl.NumberFormat(deckLocale.tag);
+const labelOrder = new Intl.Collator(deckLocale.tag);
+
 function fmtNumber(value) {
   if (value === null || value === undefined || value === '') return '--';
-  return Number(value).toLocaleString(deckLocale.tag);
+  return countFormat.format(Number(value));
 }
 
 function fmtResourceBytes(value) {
@@ -1027,13 +1041,13 @@ function sortedUsageItems(items, key) {
     const bu = usageWindow(b, key, key === 'usage24h' ? 24 : 72);
     return (usageMoney(bu).amount ?? -1) - (usageMoney(au).amount ?? -1)
       || Number(bu.requests || 0) - Number(au.requests || 0)
-      || String(a.label || a.displayKey || '').localeCompare(String(b.label || b.displayKey || ''), deckLocale.tag);
+      || labelOrder.compare(a.label || a.displayKey || '', b.label || b.displayKey || '');
   });
 }
 
 function renderUsageWindowColumn(items, key, label, totalUsage, trackClass = '', modelSelected = false) {
   const totalMoney = usageMoney(totalUsage);
-  const rows = sortedUsageItems(items, key).map(item => {
+  const rows = totalUsage?.requests === 0 ? '' : sortedUsageItems(items, key).map(item => {
     const usage = usageWindow(item, key, key === 'usage24h' ? 24 : 72);
     const money = usageMoney(usage);
     const width = money.amount !== null && totalMoney.amount !== null
@@ -1686,6 +1700,49 @@ function renderQuotaSummary(stack) {
   </div>`;
 }
 
+// Only materialize missing active keys for the model actually on screen.
+// A zero template is sent only with a complete, in-scope key directory.
+function usageRows(usage, directory) {
+  const items = usage.items || [];
+  const day = usage.items24h || items;
+  const threeDays = usage.items72h || items;
+  if (!directory?.modelIdle || items.length === usage.totalItems) return [day, threeDays];
+  const present = new Set(items.map(row => row.keyId));
+  const idle = directory.items
+    .filter(row => row.active === true && !present.has(row.keyId))
+    .map(row => ({ ...row, ...directory.modelIdle }));
+  return [day.concat(idle), threeDays.concat(idle)];
+}
+
+// Keep only scroll positions and the disclosure state when leaving the ranking.
+// Switching pools can rebuild it from the current snapshot without another fetch.
+function releaseUsagePanel(id) {
+  const card = document.getElementById('pool-' + id);
+  const panel = card?.querySelector('[data-pool-content="usage"]');
+  if (!panel?.firstElementChild) return;
+  usagePositions.set(id, {
+    scroll: [...panel.querySelectorAll('.usage-column-list')].map(list => list.scrollTop),
+    open: !!panel.querySelector('details[open]')
+  });
+  deferredUsageScopeId = null;
+  panel.replaceChildren();
+  lastMarkup.delete(card);
+}
+
+function showUsagePanel(id) {
+  const card = document.getElementById('pool-' + id);
+  const panel = card?.querySelector('[data-pool-content="usage"]');
+  if (!panel || panel.firstElementChild) return;
+  const stack = poolById(id);
+  if (!stack || stack.unavailable) return;
+  lastMarkup.delete(card);
+  panel.innerHTML = renderKeyUsage(stack);
+  applyUsagePeriods(panel);
+  const saved = usagePositions.get(id);
+  if (saved?.open) panel.querySelector('details')?.setAttribute('open', '');
+  if (saved) panel.querySelectorAll('.usage-column-list').forEach((list, i) => { list.scrollTop = saved.scroll[i] || 0; });
+}
+
 function renderKeyUsage(stack) {
   if (deckOptions.standalone && deckPool(stack.id)?.ledger === false) {
     return `<div class="usage-not-connected"><strong>${deckT("尚未接入 Billing 账本")}</strong>
@@ -1706,9 +1763,7 @@ function renderKeyUsage(stack) {
   if (usage.available === false || usage.ok === false || (usage.available !== true && usage.ok !== true)) {
     return `<div class="key-usage empty-usage" id="key-usage-${encodeURIComponent(stack.id)}" data-usage-scope="${escapeHtml(stack.id)}">${head}<p class="usage-empty-message data-unavailable">${deckT("{0} · 暂不显示合计", escapeHtml(usage.error || deckT("用量尚未确认，请等待下次同步。")))}</p></div>`;
   }
-  const items = usage.items || [];
-  const items24h = usage.items24h || items;
-  const items72h = usage.items72h || items;
+  const [items24h, items72h] = usageRows(usage, modelUsage && stack.keyUsage);
   const coverage = recorded ? billingCoverageText(usage.billingCoverage || stack.keyUsage?.billingCoverage) : '';
   return `<div class="key-usage" id="key-usage-${encodeURIComponent(stack.id)}" data-usage-scope="${escapeHtml(stack.id)}">
     ${head}
@@ -1865,13 +1920,15 @@ function renderKeyManager(stack, members = [], selection = {}, configVersion) {
 const budgetPeriodLabels = { daily: deckT("24 小时"), weekly: deckT("7 天"), monthly: deckT("30 天") };
 const budgetStateLabels = { unlimited: deckT("未设预算"), active: deckT("预算生效"), exhausted: deckT("预算已用尽"), unavailable: deckT("暂不可读"), unmanaged: deckT("由其他方式管理"), syncing: deckT("待同步至 Billing") };
 
+const budgetFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 function usd(value) {
   if (typeof value !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(value)) return '—';
   // Test the decimal string before binary conversion can round it to zero or a cent.
   if (/^0+\.00\d*[1-9]/.test(value)) return '< $0.01';
   const amount = Number(value);
   if (!Number.isFinite(amount)) return '—';
-  return `$${(amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `$${budgetFormat.format(amount || 0)}`;
 }
 
 function budgetRecord(pool, keyId) {
@@ -2815,7 +2872,7 @@ function renderStacks(stacks) {
           ${renderHealth(stack)}
           ${deckOptions.standalone ? renderDeckUsage(stack) : ''}
         </div>
-        <div data-pool-content="usage">${renderKeyUsage(stack)}</div>
+        <div data-pool-content="usage">${workspaceView === 'usage' && String(stack.id) === workspacePool ? renderKeyUsage(stack) : ''}</div>
       </div>
     </article>`;
   };
@@ -2965,7 +3022,7 @@ async function readStatus(force = false) {
       els.syncStatus.className = 'sync-status';
     }
     const since = !force && !els.syncStatus.classList.contains('bad') && lastPayload?.snapshotId;
-    const url = `${apiBase}/status?compact=1` + (force ? `&refresh=1&t=${Date.now()}` : since ? `&since=${encodeURIComponent(since)}` : '');
+    const url = `${apiBase}/status?compact=2` + (force ? `&refresh=1&t=${Date.now()}` : since ? `&since=${encodeURIComponent(since)}` : '');
     const res = await fetchWithTimeout(url, { cache: 'no-store' }, timeoutMs);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = res.data;

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.8
+
+- Load the selected pool’s usage chart on demand. Keep its filters and scroll position when switching views.
+- Reuse a pool’s recorded usage for the member list and rankings. Skip unchanged dashboard data on repeat reads and send fewer empty rows for per-model breakdowns.
+- Reduce temporary allocations during ledger aggregation. Keep distinct requests, historical usage and unpriced entries in their original accounting windows.
+- Check available space and file counts across destination filesystems before setup. Explain how to proceed if a later write fails.
+- Keep existing permissions, stored data, dependencies and maintenance schedules. See the [upgrade guide](docs/UPGRADE_EN.md).
+
 ## 0.6.7
 
 - Align the console header, pool selector and public usage page on phones and desktops.

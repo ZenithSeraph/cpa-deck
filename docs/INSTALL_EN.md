@@ -43,24 +43,24 @@ See [application token fields](https://developers.cloudflare.com/cloudflare-one/
 
 Download the two named artifacts and `SHA256SUMS` from the **same GitHub Release** into an empty directory. Choose the project archives listed below. The automatically generated source archives have different hashes. Check the publisher, repository and version separately. A checksum from the same source verifies consistency.
 
-- `cpa-deck-0.6.7.tar.gz` contains the guide, source, tools and configuration templates.
-- `cpa_deck-0.6.7-py3-none-any.whl` contains the server, dashboards and translations.
+- `cpa-deck-0.6.8.tar.gz` contains the guide, source, tools and configuration templates.
+- `cpa_deck-0.6.8-py3-none-any.whl` contains the server, dashboards and translations.
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.6.7.tar.gz
-cd cpa-deck-0.6.7
+tar -xzf cpa-deck-0.6.8.tar.gz
+cd cpa-deck-0.6.8
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-linux.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.6.7-py3-none-any.whl &&
-sudo bash deploy/stage.sh ../cpa_deck-0.6.7-py3-none-any.whl wheelhouse
+  --wheel ../cpa_deck-0.6.8-py3-none-any.whl &&
+sudo bash deploy/stage.sh ../cpa_deck-0.6.8-py3-none-any.whl wheelhouse
 ```
 
 Both files must report `OK`. Stop if either fails. For an offline host, prepare the wheelhouse on a compatible machine with the same architecture and Python version. Transfer the complete wheelhouse and verified release files. Start with an empty wheelhouse for each release.
 
-The staging script installs from local files, creates the dedicated service account and release directory, and places a template for a first install. Check for name conflicts before running it. Expect `Staged 0.6.7`. The service remains stopped at this point.
+The staging script installs from local files, creates the dedicated service account and release directory, and places a template for a first install. Check for name conflicts before running it. Expect `Staged 0.6.8`. The service remains stopped at this point.
 
 ## 4. Connect a pool
 
@@ -80,7 +80,7 @@ Leave `keys_write`, `billing` and `billing_write` off. Omit `public_host` and th
 Replace `owner@example.com` with the email allowed in step 2. Check the spelling. Initialization runs once against an empty state database. Run Deck as its service account.
 
 ```bash
-DECK=/opt/cpa-deck/releases/0.6.7/bin/cpa-deck
+DECK=/opt/cpa-deck/releases/0.6.8/bin/cpa-deck
 sudo -u cpa-deck "$DECK" init --owner owner@example.com
 sudo -u cpa-deck "$DECK" check
 sudo -u cpa-deck "$DECK" probe
@@ -91,12 +91,12 @@ sudo -u cpa-deck "$DECK" probe
 ## 6. Start and verify the login boundary
 
 ```bash
-sudo bash deploy/activate.sh 0.6.7
+sudo bash deploy/activate.sh 0.6.8
 sudo systemctl is-active cpa-deck
 sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
 ```
 
-Expect `active` and `OK verify 0.6.7`. The local check requires a **401** from the current version for an unauthenticated admin request. Keep port 8740 bound to IPv4 loopback.
+Expect `active` and `OK verify 0.6.8`. The local check requires a **401** from the current version for an unauthenticated admin request. Keep port 8740 bound to IPv4 loopback.
 
 ## 7. Connect the hostname
 

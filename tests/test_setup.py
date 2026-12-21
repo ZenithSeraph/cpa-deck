@@ -1,6 +1,7 @@
 """Only generated tokens, synthetic archives, loopback HTTP and simulated host resources."""
 
 from dataclasses import replace
+import errno
 from hashlib import sha256
 import http.client
 import io
@@ -14,9 +15,10 @@ from threading import Thread
 import time
 import unittest
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 from cpa_deck import managed, update_setup
-from cpa_deck.managed import seed, settings, setup, first_install, guide
+from cpa_deck.managed import seed, settings, setup, first_install, guide, storage
 from tests.managed_support import config_text, registry_row
 from tests.support import Issuer, MEMBER, OWNER
 
@@ -602,6 +604,176 @@ class PortalTests(unittest.TestCase):
         self.assertNotIn("private detail", page)
         self.assertNotIn('name="ticket"', page)
 
+    def test_space_lost_during_staging_does_not_attach_or_replay(self):
+        self.use_guide()
+        root = Path(self.cfg.paths.registry).parent
+        self.app.bundle = (root, root / "deck.whl", root / "wheels")
+        self.step("go=existing")
+        self.step("go=review&slug=spruce")
+        with (
+            patch.object(first_install, "terminal_account", return_value=(8317, "example")),
+            patch.object(first_install, "verify_existing"),
+            patch.object(first_install, "terminal_addons"),
+            patch.object(first_install, "check_empty") as check,
+            patch.object(
+                first_install, "command", side_effect=OSError(errno.ENOSPC, "private detail")
+            ) as stage,
+            patch.object(first_install, "attach") as attach,
+            patch.object(first_install, "updater") as updater,
+        ):
+            self.step("go=install&confirm=yes")
+            self.app.worker.join(3)
+            self.assertEqual((self.app.state, self.app.failed_at), ("failed", "deck"))
+            for _ in range(2):
+                page = self.http(setup.ROUTE + "?lang=en")[1]
+                self.assertIn("free disk space", page)
+                self.assertIn("Preserve existing files", page)
+                self.assertNotIn("No installation files", page)
+                self.assertNotIn("private detail", page)
+                self.assertNotIn('name="ticket"', page)
+            self.assertEqual(check.call_args.kwargs["bundle"], self.app.bundle)
+            stage.assert_called_once()
+            attach.assert_not_called()
+            updater.assert_not_called()
+
+    def test_storage_stops_are_localized_and_never_echo_command_errors(self):
+        for exc, zh, en in [
+            (OSError(errno.ENOSPC, "private detail"), "空间不足", "free disk space"),
+            (storage.StorageError("files", "data"), "inode", "free inodes"),
+            (storage.StorageError("access", "temp"), "只读", "read-only"),
+            (storage.StorageError("unknown", "stage"), "无法确认", "Could not verify"),
+            (storage.StorageError("quota"), "配额", "quota"),
+        ]:
+            with self.subTest(kind=zh):
+                self.install.side_effect = exc
+                self.app.state = "check"
+                self.app.run("member-" + "a" * 32, self.issuer.assertion())
+                for english, expected in [(True, en), (False, zh)]:
+                    html = self.app.render(english, "example").decode()
+                    self.assertIn(expected, html)
+                    self.assertNotIn("private detail", html)
+                    self.assertNotIn('name="ticket"', html)
+        self.use_guide()
+        self.app.plan = ("new", "spruce", "api.example.com", False)
+        with patch.object(
+            first_install, "install", side_effect=storage.StorageError("files", "stage")
+        ) as install:
+            self.app.state = "check"
+            self.app.run("member-" + "a" * 32, self.issuer.assertion())
+            self.assertIn("free inodes", self.app.render(True, "example").decode())
+            self.assertIn("No installation files", self.app.render(True, "example").decode())
+            self.assertIn("下载与解包", self.app.render(False, "example").decode())
+            install.assert_called_once()
+
+
+class StorageTests(unittest.TestCase):
+    def test_checks_capacity_per_device_and_rechecks_current_values(self):
+        writes = [("stage", "/program", 70, 3), ("data", "/pool", 40, 2)]
+        for volumes, error in [
+            ([(1, 100, 20), (2, 50, 2)], None),
+            ([(1, 100, None), (1, 100, None)], "space"),
+            ([(1, 110, 5), (1, 110, 5)], None),
+            ([(1, 110, 5), (1, 110, 4)], "files"),
+            ([(1, 110, 5), (2, 39, 4)], "space"),
+            ([(1, 110, 5), PermissionError("private detail")], "access"),
+            ([(1, 110, 5), OSError("private detail")], "unknown"),
+        ]:
+            with (
+                self.subTest(expected=error),
+                patch.object(storage, "_measure", side_effect=volumes),
+            ):
+                if not error:
+                    storage.check(writes)
+                else:
+                    with self.assertRaises(storage.StorageError) as caught:
+                        storage.check(writes)
+                    self.assertEqual(caught.exception.reason, error)
+                    self.assertNotIn("private detail", str(caught.exception))
+
+    def test_first_run_uses_unpacked_deck_and_component_sizes_without_writing(self):
+        with TemporaryDirectory() as name:
+            base = Path(name)
+            house = base / "wheels"
+            house.mkdir()
+            (base / "requirements-linux.txt").write_text(
+                "one==1\nPyJWT[crypto]==2.15.1 \\\n    --hash=sha256:test\n", encoding="utf-8"
+            )
+            (base / "requirements-managed.txt").write_text("two==1\n", encoding="utf-8")
+            wheel = base / "deck.whl"
+            for path, size in (
+                (wheel, 10),
+                (house / "one-1.whl", 20),
+                (house / "two-1.whl", 40),
+                (house / "pyjwt-2.15.1-py3-none-any.whl", 8),
+                (house / "pyjwt-2.12.1-py3-none-any.whl", 10),
+                (house / "other-1.whl", 50),
+            ):
+                with ZipFile(path, "w") as z:
+                    z.writestr("cpa_deck/web/file", b"a" * size)
+            with patch.object(first_install, "trusted"):
+                bundle = base, wheel, house
+                existing = first_install.stage_needs(bundle, None)
+                fresh = first_install.stage_needs(bundle, config(base))
+            self.assertEqual(existing[0][2:4], (38, 3))
+            self.assertEqual(fresh[0][2:4], (78, 4))
+            self.assertIn(
+                seed.BILLING.unpacked, [row[2] for row in seed.storage_needs(config(base))]
+            )
+            self.assertFalse((base / "data_root").exists())
+
+    def test_cpa_space_floor_must_still_fit_after_staging_deck(self):
+        with TemporaryDirectory() as name:
+            cfg = config(Path(name))
+            pending = [("deck", "/deck", 30 << 20, 500)]
+            for shared, free, allowed in (
+                (True, 257 << 20, False),
+                (True, 286 << 20, False),
+                (True, (286 << 20) + 1, True),
+                (False, 257 << 20, True),
+            ):
+
+                def measure(path):
+                    return (1 if shared or path != "/deck" else 2, free, 1000)
+
+                with (
+                    self.subTest(shared=shared, free=free),
+                    patch.object(storage, "_measure", measure),
+                ):
+                    if allowed:
+                        seed.check_storage(cfg, pending=pending)
+                    else:
+                        with self.assertRaisesRegex(storage.StorageError, "space"):
+                            seed.check_storage(cfg, pending=pending)
+
+    def test_local_errors_are_classified_without_disclosing_paths(self):
+        for detail, code in [
+            (b"No space left on device", "space"),
+            (b"Disk quota exceeded", "quota"),
+            (b"Read-only file system", "access"),
+        ]:
+            failed = Mock(returncode=1, stderr=b"unpublished " + detail)
+            with patch.object(first_install.subprocess, "run", return_value=failed):
+                with self.assertRaises(storage.StorageError) as caught:
+                    first_install.command("bash", "stage.sh")
+            self.assertEqual(caught.exception.reason, code)
+            self.assertNotIn("unpublished", str(caught.exception))
+        storage.command_failure(b"another failure")
+        self.assertEqual(storage.reason(OSError(errno.EIO, "read failed")), "")
+        self.assertEqual(storage.reason(PermissionError(errno.EACCES, "login denied")), "")
+        for code in (errno.EACCES, errno.EPERM, errno.EROFS):
+            self.assertEqual(storage.reason(OSError(code, "write failed", "file")), "access")
+        if hasattr(errno, "EDQUOT"):
+            self.assertEqual(storage.reason(OSError(errno.EDQUOT, "detail")), "quota")
+
+    @unittest.skipUnless(hasattr(os, "statvfs"), "Linux filesystems")
+    def test_missing_subdirectory_uses_its_real_mount_without_creating_it(self):
+        with TemporaryDirectory() as name:
+            target = Path(name, "not-yet", "installed")
+            dev, size, _ = storage._measure(target)
+            self.assertEqual(dev, Path(name).stat().st_dev)
+            self.assertGreater(size, 0)
+            self.assertFalse(target.exists())
+
 
 class ArtifactTests(unittest.TestCase):
     def test_only_fixed_https_github_redirects(self):
@@ -741,6 +913,24 @@ class InstallationTests(unittest.TestCase):
         self.service.rollback_create.assert_called_once()
         self.assertFalse(self.binary.is_symlink() or self.version.exists())
         self.assertFalse(Path(self.cfg.paths.registry).exists())
+
+    def test_no_space_publishing_registry_rolls_back_and_allows_explicit_retry(self):
+        other = self.root / "unrelated"
+        other.write_bytes(b"retained")
+        with patch.object(seed.os, "fsync", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError) as failure:
+                self.provision()
+        self.assertEqual(storage.reason(failure.exception), "space")
+        self.service.health.assert_called_once()
+        self.service.rollback_create.assert_called_once()
+        self.service.commit_create.assert_not_called()
+        self.assertFalse(self.binary.is_symlink() or self.version.exists())
+        self.assertFalse(Path(self.cfg.paths.registry).exists())
+        self.service._run.side_effect = ["", seed.IMAGE]
+        self.provision()
+        self.service.commit_create.assert_called_once()
+        self.assertEqual(json.loads(Path(self.cfg.paths.registry).read_bytes()), self.registry)
+        self.assertEqual(other.read_bytes(), b"retained")
 
     def test_concurrent_registration_is_not_overwritten(self):
         registry = Path(self.cfg.paths.registry)
