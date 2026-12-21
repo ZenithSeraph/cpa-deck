@@ -730,7 +730,7 @@ def cpa_management_request(cfg, method="GET", keys=None, *, etag=None):
         method=method,
     )
     # A local management secret must never be forwarded through a proxy.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ops_runtime.NoRedirect())
+    opener = ops_runtime.loopback_opener()
     try:
         with gate.attempt("cpa", cfg["port"]), opener.open(request, timeout=8) as response:
             raw = response.read(2 * 1024 * 1024 + 1)
@@ -773,7 +773,7 @@ def key_authorization_status(cfg, api_key):
     request = urllib.request.Request(
         cfg["apiBase"] + "/v1/models", headers={"Authorization": "Bearer " + api_key}
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ops_runtime.NoRedirect())
+    opener = ops_runtime.loopback_opener()
     try:
         with opener.open(request, timeout=5) as response:
             response.read(1024)
@@ -1244,7 +1244,7 @@ def billing_request(cfg, method, path, body=None):
         data=json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None,
         headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ops_runtime.NoRedirect())
+    opener = ops_runtime.loopback_opener()
     with gate.attempt("cpa", cfg["port"]), opener.open(request, timeout=8) as response:
         raw = response.read(2 * 1024 * 1024 + 1)
     if len(raw) > 2 * 1024 * 1024:
@@ -1941,11 +1941,7 @@ def usage_keeper_session(cfg, login_timeout=5):
     if not password:
         raise RuntimeError("missing usage keeper LOGIN_PASSWORD")
     jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        ops_runtime.NoRedirect(),
-        urllib.request.HTTPCookieProcessor(jar),
-    )
+    opener = ops_runtime.loopback_opener(jar)
     try:
         try:
             with gate.attempt("keeper", cfg["port"]):

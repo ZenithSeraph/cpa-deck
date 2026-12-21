@@ -131,7 +131,7 @@ def _asset(cfg, path, prefix):
         if not match or match[1] not in _MIME:
             return None
         mime = _MIME[match[1]]
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ops_runtime.NoRedirect())
+    opener = ops_runtime.loopback_opener()
     with opener.open(base + "/" + path, timeout=5) as response:
         raw = response.read(8 * 1024 * 1024 + 1)
     if len(raw) > 8 * 1024 * 1024:

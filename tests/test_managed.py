@@ -2213,6 +2213,109 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(retry_delay("bogus"), 60)
 
 
+class LoopbackClientTests(unittest.TestCase):
+    @staticmethod
+    def response(req, status=200, body=b"{}", **headers):
+        from email.message import Message
+        from io import BytesIO
+        from urllib.response import addinfourl
+
+        message = Message()
+        for name, value in headers.items():
+            message[name] = value
+        reply = addinfourl(BytesIO(body), message, req.full_url, status)
+        reply.msg = "Test"
+        return reply
+
+    def test_local_requests_never_load_tls_or_consult_proxies(self):
+        from urllib import request
+
+        with (
+            patch.object(request.HTTPSHandler, "__init__", side_effect=AssertionError),
+            patch.object(request, "getproxies", side_effect=AssertionError),
+            patch.object(request.HTTPHandler, "http_open", side_effect=self.response) as send,
+            patch.object(server, "read_env_value", return_value="example"),
+        ):
+            pool = dict(port=8401, apiBase="http://127.0.0.1:8401", keeperDataDir="/example")
+            server.cpa_management_request(pool)
+            server.billing_request(pool, "GET", "/keys")
+            server.key_authorization_status(pool, "example")
+            self.assertEqual(
+                server.ops_runtime._request(
+                    pool["apiBase"], "example", "/v1/models", None, time.monotonic() + 30
+                ),
+                {},
+            )
+            pool["usageProbeUrl"] = "http://[::1]:8402/demo"
+            self.assertEqual(server.keeper_native._asset(pool, "assets/app.js", "/demo")[1], b"{}")
+            requests = [call.args[0] for call in send.call_args_list]
+            self.assertEqual([r.host for r in requests], ["127.0.0.1:8401"] * 4 + ["[::1]:8402"])
+            self.assertEqual([r.timeout for r in requests], [8, 8, 5, 25, 5])
+
+    def test_remote_urls_other_schemes_and_explicit_proxies_never_reach_transport(self):
+        from urllib import error, request
+
+        proxy = request.Request("http://127.0.0.1:8401/")
+        proxy.set_proxy("127.0.0.1:8402", "http")
+        with patch.object(request.HTTPHandler, "http_open", side_effect=AssertionError):
+            client = server.ops_runtime.loopback_opener()
+            for target in (
+                proxy,
+                "http://example.invalid/",
+                "http://127.0.0.1.example.invalid/",
+                "http://user@127.0.0.1/",
+                "https://127.0.0.1/",
+                "ftp://127.0.0.1/",
+                "file:///example",
+                "data:text/plain,example",
+            ):
+                with self.subTest(target=target), self.assertRaises(error.URLError):
+                    client.open(target)
+
+    def test_redirects_and_http_errors_are_not_retried(self):
+        from urllib import error, request
+
+        client = server.ops_runtime.loopback_opener()
+        for status in (301, 302, 303, 307, 308, 401, 403, 429, 503):
+            with (
+                self.subTest(status=status),
+                patch.object(request.HTTPHandler, "http_open") as send,
+            ):
+                send.side_effect = lambda req: self.response(
+                    req, status, Location="http://127.0.0.1:8402/other"
+                )
+                with self.assertRaises(error.HTTPError) as caught:
+                    client.open("http://127.0.0.1:8401/")
+                caught.exception.close()
+                self.assertEqual(caught.exception.code, status)
+                send.assert_called_once()
+
+    def test_keeper_sessions_keep_separate_cookies_and_logout_after_failure(self):
+        from urllib import request
+
+        pool = dict(port=8401, usageProbeUrl="http://127.0.0.1:8410/demo", keeperDataDir="/example")
+        cookies = []
+        sessions = iter(("first", "second"))
+
+        def serve(req):
+            cookies.append(req.get_header("Cookie"))
+            if req.selector.endswith("/auth/login"):
+                cookie = f"session={next(sessions)}; Path=/demo/; HttpOnly"
+                return self.response(req, 204, b"", **{"Set-Cookie": cookie})
+            return self.response(req)
+
+        with (
+            patch.object(request.HTTPSHandler, "__init__", side_effect=AssertionError),
+            patch.object(request.HTTPHandler, "http_open", side_effect=serve),
+            patch.object(server, "read_env_value", return_value="example"),
+            server.usage_keeper_session(pool) as (outer, base),
+        ):
+            with self.assertRaises(TimeoutError), server.usage_keeper_session(pool):
+                raise TimeoutError()
+            server.post_json_with_cookies(outer, base + "/quota/cache", method="GET")
+        self.assertEqual(cookies, [None, None, "session=second", "session=first", "session=first"])
+
+
 class ManagementContractTests(unittest.TestCase):
     inventory = "/v8/management/plugins"
     config = "/v8/management/config/plugins/configs/cpa-key-billing"
@@ -2244,7 +2347,7 @@ class ManagementContractTests(unittest.TestCase):
 
         with (
             patch.object(server, "read_env_value", return_value="example"),
-            patch.object(server.urllib.request, "build_opener") as opener,
+            patch.object(server.ops_runtime, "loopback_opener") as opener,
         ):
             opener.return_value.open.side_effect = serve
             self.assertEqual(server.billing_snapshot(pool), {"records": {}, "plans": {}})

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.9
+
+- Reduce memory use during managed dashboard and quota refreshes. Local HTTP requests to CPA, Billing and Keeper no longer load a certificate store for each client.
+- Keep each Keeper session separate and reject redirects, proxies and non-loopback destinations for these requests. HTTPS downloads and authentication are unchanged.
+- Upgrade from 0.6.8 without changing dependencies, configuration, roles or schedules. See the [upgrade guide](docs/UPGRADE_EN.md).
+
 ## 0.6.8
 
 - Load the selected pool’s usage chart on demand. Keep its filters and scroll position when switching views.

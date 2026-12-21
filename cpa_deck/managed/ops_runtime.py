@@ -29,6 +29,30 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _LoopbackHTTP(urllib.request.HTTPHandler):
+    def http_request(self, req):
+        if req.has_proxy() or not re.fullmatch(
+            r"(?:127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", req.host or ""
+        ):
+            raise urllib.error.URLError("Expected a loopback HTTP endpoint")
+        return super().http_request(req)
+
+
+def loopback_opener(jar=None):
+    """Direct local HTTP only. Keep each Keeper login in its own cookie jar."""
+    # build_opener also constructs an HTTPS handler and loads the trust store
+    # for every short-lived client, even when the URL is always loopback HTTP.
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.UnknownHandler())
+    opener.add_handler(_LoopbackHTTP())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(NoRedirect())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    if jar is not None:
+        opener.add_handler(urllib.request.HTTPCookieProcessor(jar))
+    return opener
+
+
 def safe_text(value, limit=500):
     value = str(value or "")
     value = re.sub(r"(?i)(?:bearer\s+|sk-)[A-Za-z0-9_.\-]+", "[redacted]", value)
@@ -349,7 +373,7 @@ def _request(base, key, path, payload, deadline, stream=False):
         headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
     )
     # Direct loopback; no environment proxy or response body enters the history.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    opener = loopback_opener()
     with opener.open(req, timeout=min(25, remaining)) as res:
         raw = bytearray()
         completed = None
