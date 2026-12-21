@@ -6,7 +6,7 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.zh-CN.md)
 
-## 0.6.9 的范围
+## 0.6.10 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
@@ -21,7 +21,7 @@
 
 ## CPA v8 接口
 
-[上游公告](https://github.com/router-for-me/CLIProxyAPI/blob/main/README_CN.md)计划于 2027 年 1 月 1 日 00:00 UTC 停用内置 v0 管理接口。Deck 0.3.0 使用 `/v8/management/plugins` 识别运行中的插件，通过 `/v8/management/config/plugins/configs/cpa-key-billing` 读取 Billing 配置。价格刷新从 `/v8/management/config/access/api-keys` 取得客户端 Key 数组。`/v8/management/config/api-keys` 是上游供应商配置，不能用作客户端 Key 列表。
+[上游公告](https://github.com/router-for-me/CLIProxyAPI/blob/main/README_CN.md)计划于 2027 年 1 月 1 日 00:00 UTC 停用内置 v0 管理接口。Deck 使用 `/v8/management/plugins` 识别运行中的插件，通过 `/v8/management/config/plugins/configs/cpa-key-billing` 读取 Billing 配置。价格刷新从 `/v8/management/config/access/api-keys` 取得客户端 Key 数组。`/v8/management/config/api-keys` 是上游供应商配置，不能用作客户端 Key 列表。
 
 保留插件自己注册的业务接口和资源路径。升级时请同时检查独立运行的维护脚本和第三方面板。托管代理只转换已核对的等价操作，不保证依赖旧内置接口的任意客户端可用。
 
@@ -54,7 +54,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.6.9` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.6.10` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -82,7 +82,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 验证边界
 
-0.6.9 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.6.10 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

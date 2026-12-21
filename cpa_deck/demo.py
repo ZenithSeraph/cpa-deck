@@ -7,6 +7,7 @@ from .config import Pool
 from .http import router, public_page, admin_read, answer, one
 from .ledger import known
 from .metrics import management_usage, publication, quotas
+from .plans import PLANS
 from .state import Problem, version
 
 NAMES = ("Atlas", "Birch", "Coral", "Dune", "Ember", "Fern", "Glacier", "Harbor")
@@ -48,12 +49,30 @@ def fixtures(pool, n, now):
                     row[f"failures_{hours}h"] = 0
                     row[f"total_tokens_{hours}h"] = num * 1743
                     row[f"money_{hours}h"] = known(usd)
-    cache = []
+    cache, accounts = [], []
     for i in range(12):
         plan = "plus" if i < 8 else "pro-200"
         windows = [dict(windowSeconds=604800, usedPercent=(i * 8 + 5 + n * 9) % 100)]
         if plan == "plus":
-            windows.append(dict(windowSeconds=18000, usedPercent=(i * 7 + n * 5) % 100))
+            windows.append(dict(windowSeconds=18000, usedPercent=100 if i == 7 else i * 7 + n * 5))
+        for window in windows:
+            window.update(
+                remainingPct=100 - window["usedPercent"],
+                label="5 小时" if window["windowSeconds"] == 18000 else "7 天",
+                resetAt=now + window["windowSeconds"] // 2 + i * 60,
+            )
+        accounts.append(
+            dict(
+                label=f"{pool.id.title()} {i + 1:02d}",
+                plan=plan,
+                planLabel=PLANS[plan],
+                cached=True,
+                refreshedAt=now - i * 21,
+                capacityStatus="limited" if i == 7 else "ready",
+                primary=windows[1] if plan == "plus" else None,
+                secondary=windows[0],
+            )
+        )
         cache.append(
             dict(
                 auth_index=str(i),
@@ -76,7 +95,7 @@ def fixtures(pool, n, now):
         ok=True,
         statusText="管理接口在线",
         apiKeyCount=len(people),
-        quotaSummary=quota,
+        quotaSummary=dict(quota, accounts=accounts),
         keyUsage=usage,
         httpHealth=dict(available=True, sampleSize=100, clientErrors=n, serverErrors=0),
         recentHealth=dict(
@@ -240,6 +259,8 @@ class Examples:
         return True, self.pools
 
     def read(self, actor, slug, route, params):
+        if slug is not None and route in ("access", "admins", "pools"):
+            raise Problem("missing", 404)
         now = int(time.time())
         pools = [
             dict(

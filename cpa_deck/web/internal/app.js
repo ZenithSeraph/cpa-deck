@@ -117,7 +117,8 @@ function deckAccess(data) {
   document.querySelector('[data-workspace-view="host"]').hidden = scopedAdmin || !deckHost();
   if (!deckHost() && workspaceView === 'host') window.workspaceNavigate('pools');
   if (!deckOptions.standalone) return;
-  if (deckOptions.demo) document.getElementById('workspaceScope').textContent = deckT("离线演示 · 只读");
+  if (deckOptions.demo) document.getElementById('workspaceScope').textContent =
+    scopedAdmin ? deckT("池管演示 · 只读") : deckT("离线演示 · 只读");
   document.querySelector('.brand span').textContent = deckOptions.demo ? deckT("离线演示 · 只读") : deckT("管理控制台");
   if (deckOptions.demo) {
     document.querySelector('.portal-logout').hidden = true;
@@ -192,6 +193,7 @@ let loadPromise = null;
 let queuedForce = false;
 let keyRequestId = 0;
 let modalReturnFocus = null;
+let modalStatusRevision = 0;
 let modalMutationPending = false;
 let currentBudgetKey = null;
 const keyLimitsByPool = new Map();
@@ -239,6 +241,8 @@ function restoreLanguageFilters(stacks) {
 }
 let deferredUsageScopeId = null;
 let operationsPayload = null;
+let operationsRead = 0;
+let operationsApplied = 0;
 let operationsTimer = null;
 let operationsPromise = null;
 let successfulKeyRequest = null;
@@ -383,6 +387,8 @@ function freshAccessScope(data) {
   const entries = Object.create(null);
   const ids = new Set();
   for (const pool of data.pools) {
+    // A demo URL previews one delegated pool. Live admins keep every grant.
+    if (data.capabilities?.demo === true && scopedAdmin && pool?.slug !== scopedPoolSlug) continue;
     if (typeof pool?.slug !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(pool.slug) ||
         typeof pool.id !== 'string' || !/^\d{1,5}$/.test(pool.id) ||
         typeof pool.name !== 'string' || !pool.name.trim() || pool.name.length > 120 ||
@@ -870,6 +876,11 @@ function renderStackMarkup(container, rows) {
     if (!card || lastMarkup.get(card) !== markup) {
       template.innerHTML = markup;
       const fresh = template.content.firstElementChild;
+      // Keep searches on their own pool card, never in browser storage.
+      const filters = card?.querySelector('.quota-account-filters');
+      const replacement = filters && fresh.querySelector('.quota-account-filters');
+      if (replacement && filters.dataset.slug === replacement.dataset.slug &&
+          filters.children.length === replacement.children.length) replacement.replaceWith(filters);
       const nextScope = picker && card?.contains(picker) && fresh.querySelector('[data-usage-scope]');
       if (nextScope) {
         // Refresh figures without closing a mobile picker or detaching its option list.
@@ -1421,34 +1432,89 @@ function renderQuotaAccounts(stack, quota) {
   const notice = mayReset(stack) && quota.resetUnavailable
     ? `<p class="quota-status-line">${deckT("暂时无法读取 CPA 账号。")}</p>` : '';
   if (!accounts.length) return notice;
-  return `<details class="quota-account-details" data-detail-id="quota-${escapeHtml(stack.id)}">
+  const filters = accounts.length < 5 ? '' : `<div class="quota-account-filters" data-slug="${escapeHtml(stack.publicSlug)}">
+    <input type="search" autocomplete="off" spellcheck="false" maxlength="120"
+      placeholder="${deckT("搜索账号或套餐")}" aria-label="${deckT("搜索账号或套餐")}">
+    ${accounts.some(a => a.capacityStatus || a.autoPaused) ? `<select aria-label="${deckT("额度状态")}">
+      <option value="">${deckT("全部状态")}</option>
+      <option value="ready">${deckT("预计可用")}</option>
+      <option value="limited">${deckT("受限")}</option>
+      <option value="stale">${deckT("缓存已过期")}</option>
+      <option value="unknown">${deckT("未知")}</option>
+    </select>` : ''}
+    <output aria-live="polite"></output>
+  </div>`;
+  return `<details class="quota-account-details" data-quota-pool="${escapeHtml(stack.id)}" data-detail-id="quota-${escapeHtml(stack.id)}">
     <summary>${deckT("账号额度详情 · {0} 个账号{1}", fmtNumber(accounts.length), controlIcon('chevron-down'))}</summary>
-    ${notice}<div class="quota-account-list">
-      ${accounts.map(account => {
-        if (account.nativeOnly) return `<div class="quota-account-row native-only">
-          <div class="quota-account-main"><strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
-            <span>${escapeHtml(account.planLabel || '')}${account.autoPaused ? ' ' + deckT("· 额度耗尽，已自动暂停") : ''}</span>
-          </div>${resetControl(stack,account)}</div>`;
-        const visible = [account.primary, account.secondary].filter(item => showQuotaWindow(item, account));
-        const cacheText = account.refreshedAt ? fmtShortTs(account.refreshedAt) : (account.cached ? '--' : deckT("无缓存"));
-        return `<div class="quota-account-row">
-          <div class="quota-account-main">
-            <strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
-            <span>${deckT("套餐 {0}{1}", escapeHtml(account.planLabel || account.plan || deckT("类型未知")), account.autoPaused ? ` ${deckT("· 额度耗尽，已自动暂停")}` : '')}</span>
-            <span class="quota-account-cache">${account.refreshedAt ? deckT("缓存于 {0}", escapeHtml(cacheText)) : escapeHtml(cacheText)}</span>
-          </div>
-          <div class="quota-account-windows">${(visible.length ? visible : [null]).map(item => `<div class="quota-account-window">
-            <span>${escapeHtml(item?.label || deckT("额度窗口"))}</span>
-            ${quotaWindowText(item, account.cached)}
-          </div>`).join('')}</div>
-          <div class="quota-account-credit">
-            ${resetControl(stack, account) || `<span>${deckT("主动重置")}</span>${resetCreditText(account)}`}
-          </div>
-        </div>`;
-      }).join('')}
-    </div>
+    ${notice}${filters}<div class="quota-account-list"></div>
   </details>`;
 }
+
+function quotaAccountState(account) {
+  // Use the same capacity decision as the server. A missing sample is not zero.
+  if (account.autoPaused) return 'limited';
+  return ['limited', 'ready', 'stale'].includes(account.capacityStatus) ? account.capacityStatus : 'unknown';
+}
+
+function quotaAccountRows(stack, accounts) {
+  const showCredits = mayReset(stack) || accounts.some(account => account.resetCredits != null);
+  return accounts.map(account => {
+    const note = account.autoPaused ? ' ' + deckT("· 额度耗尽，已自动暂停") :
+      account.capacityStatus === 'stale' ? ' · ' + deckT("缓存已过期") :
+      account.capacityStatus === 'limited' ? ' · ' + deckT("受限") :
+      account.capacityStatus === 'unknown' ? ' · ' + deckT("额度未知") : '';
+    if (account.nativeOnly) return `<div class="quota-account-row native-only">
+      <div class="quota-account-main"><strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
+        <span>${escapeHtml(account.planLabel || '')}${note}</span>
+      </div>${resetControl(stack,account)}</div>`;
+    const visible = [account.primary, account.secondary].filter(item => showQuotaWindow(item, account));
+    const cacheText = account.refreshedAt ? fmtShortTs(account.refreshedAt) : (account.cached ? '--' : deckT("无缓存"));
+    return `<div class="quota-account-row">
+      <div class="quota-account-main">
+        <strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
+        <span>${deckT("套餐 {0}{1}", escapeHtml(account.planLabel || account.plan || deckT("类型未知")), note)}</span>
+        <span class="quota-account-cache">${account.refreshedAt ? deckT("缓存于 {0}", escapeHtml(cacheText)) : escapeHtml(cacheText)}</span>
+      </div>
+      <div class="quota-account-windows">${(visible.length ? visible : [null]).map(item => `<div class="quota-account-window">
+        <span>${escapeHtml(item?.label || deckT("额度窗口"))}</span>
+        ${quotaWindowText(item, account.cached)}
+      </div>`).join('')}</div>
+      ${showCredits ? `<div class="quota-account-credit">
+        ${resetControl(stack, account) || `<span>${deckT("主动重置")}</span>${resetCreditText(account)}`}
+      </div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function updateQuotaAccounts(details) {
+  const list = details.querySelector('.quota-account-list');
+  const id = details.dataset.quotaPool;
+  if (!details.open || workspaceView !== 'pools' || id !== workspacePool || managementAccessBlocked) {
+    if (list.hasChildNodes()) setMarkup(list, '');
+    return;
+  }
+  const stack = poolById(id);
+  const accounts = stack?.quotaSummary?.accounts || [];
+  const filters = details.querySelector('.quota-account-filters');
+  const query = filters?.querySelector('input').value.trim().toLowerCase();
+  const state = filters?.querySelector('select')?.value;
+  const rows = accounts.filter(account => (!state || quotaAccountState(account) === state) &&
+    (!query || [account.label, account.planLabel, account.plan].join(' ').toLowerCase().includes(query)));
+  if (filters) {
+    const output = filters.querySelector('output');
+    const count = `${fmtNumber(rows.length)} / ${fmtNumber(accounts.length)}`;
+    if (output.textContent !== count) output.textContent = count;
+  }
+  setMarkup(list, rows.length ? quotaAccountRows(stack, rows)
+    : `<p class="quota-status-line">${deckT("没有匹配的账号。")}</p>`);
+}
+
+els.stackList.addEventListener('toggle', event => {
+  if (event.target.matches('[data-quota-pool]')) updateQuotaAccounts(event.target);
+}, true);
+els.stackList.addEventListener('input', event => {
+  if (event.target.closest('.quota-account-filters')) updateQuotaAccounts(event.target.closest('[data-quota-pool]'));
+});
 
 function showQuotaGuard(stack) {
   const slug = poolSlugById[stack?.id];
@@ -1782,7 +1848,10 @@ function openModal(title, subtitle, html) {
   if (managementAccessBlocked) return;
   endCodexLogin();
   if (typeof clearSensitiveMemberData === 'function') clearSensitiveMemberData();
-  if (!els.modalBackdrop.classList.contains('open')) modalReturnFocus = document.activeElement;
+  if (!els.modalBackdrop.classList.contains('open')) {
+    modalReturnFocus = document.activeElement;
+    modalStatusRevision = statusRevision;
+  }
   els.modalTitle.textContent = title || deckT("Key 管理");
   els.modalSubtitle.textContent = subtitle || '';
   els.modalBody.innerHTML = html || '';
@@ -1813,6 +1882,10 @@ function closeModal() {
   currentBudgetKey = null;
   document.querySelector('.shell').inert = false;
   document.body.classList.remove('modal-open');
+  // The member list defers directory reconciliation while an editor owns the form.
+  if (workspaceView === 'members' && !managementAccessBlocked && modalStatusRevision !== statusRevision) {
+    window.refreshMemberUsage?.();
+  }
   (modalReturnFocus?.isConnected ? modalReturnFocus : els.refreshBtn).focus();
 }
 
@@ -2610,8 +2683,12 @@ function renderPendingKeyOperations() {
   els.pendingKeyList.innerHTML = localRows + budgetRows + oldRows + remoteRows + (operationsPayload?.keyOperationsAvailable === false ? `<p class="data-unavailable operations-empty">${deckT("Key 操作记录暂不可读，无法确认是否有待处理变更。")}</p>` : '');
 }
 
-function renderOperations(data) {
+function renderOperations(data, read = 0) {
   data = scopedOperations(data);
+  // Status and progress are separate requests. The server timestamps both
+  // in seconds, so an older response can arrive after a newer one in a tie.
+  if (read && read < operationsApplied && operationsPayload &&
+      !(data?.updatedAt > operationsPayload.updatedAt)) return false;
   if (!data) {
     els.operationsStatus.textContent = deckT("记录暂不可用");
     return;
@@ -2623,7 +2700,18 @@ function renderOperations(data) {
     renderPendingKeyOperations();
     return;
   }
-  if (operationsPayload?.updatedAt && data.updatedAt && data.updatedAt < operationsPayload.updatedAt) return;
+  if (operationsPayload?.updatedAt && data.updatedAt && data.updatedAt < operationsPayload.updatedAt) return false;
+  if (read) operationsApplied = Math.max(operationsApplied, read);
+  if (operationsPayload?.updatedAt && data.updatedAt === operationsPayload.updatedAt &&
+      data.jobs?.some(job => ['queued','running'].includes(job.status))) {
+    // A later status request may reuse a slightly older snapshot. Keep a
+    // known terminal state only for the same job in the same visible pool.
+    data = {...data, jobs:data.jobs.map(job => {
+      if (!job.id || !['queued','running'].includes(job.status)) return job;
+      return operationsPayload.jobs?.find(old => old.id === job.id && old.pool === job.pool &&
+        ['succeeded','failed','interrupted'].includes(old.status)) || job;
+    })};
+  }
   operationsPayload = data;
   const jobs = (data.jobs || []).filter(workspaceMatchesOperation);
   // Completed checks live in history; their completion events would duplicate the same result.
@@ -2667,19 +2755,22 @@ function renderOperations(data) {
   });
   clearTimeout(operationsTimer);
   if (data.jobs?.some(job => ['queued','running'].includes(job.status)) && !document.hidden) operationsTimer = setTimeout(loadOperations, 3000);
+  return true;
 }
 
 function loadOperations() {
   if (managementAccessBlocked) return Promise.resolve(null);
   if (operationsPromise) return operationsPromise;
+  const read = ++operationsRead;
   operationsPromise = (async () => {
     try {
       const res = await fetchWithTimeout(`${apiBase}/operations`, { cache: 'no-store' }, 10000);
       if (!res.ok || !res.data.ok) throw new Error(`HTTP ${res.status}`);
       const hadRunning = (operationsPayload?.jobs || []).some(job => ['queued', 'running'].includes(job.status));
-      renderOperations(res.data);
-      if (hadRunning && !(res.data.jobs || []).some(job => ['queued', 'running'].includes(job.status))) void load(true);
-    } catch {
+      if (renderOperations(res.data, read) && hadRunning &&
+          !operationsPayload.jobs?.some(job => ['queued', 'running'].includes(job.status))) void load(true);
+    } catch (error) {
+      if (managementAccessBlocked || error?.name === 'ManagementAccessChanged' || read < operationsApplied) return;
       els.operationsStatus.textContent = deckT("进度暂未同步 · 稍后重试");
       if (!document.hidden && ((operationsPayload?.jobs || []).some(job => ['queued', 'running'].includes(job.status)) || pendingDiagnostics.size)) operationsTimer = setTimeout(loadOperations, 5000);
     }
@@ -3015,6 +3106,7 @@ async function readStatus(force = false) {
   if (managementAccessBlocked) { await verifyManagementAccess(); return; }
   if (renewalPending && !await verifyManagementAccess()) return;
   const timeoutMs = force ? 45000 : 20000;
+  const read = ++operationsRead;
   try {
     setRefreshBusy('status', true);
     if (force || !lastPayload) {
@@ -3029,7 +3121,7 @@ async function readStatus(force = false) {
     requireCurrentUi(data);
     if (data.unchanged && since && data.snapshotId === since && data.snapshotId === lastPayload?.snapshotId && data.role === lastPayload.role
         && (!scopedAdmin || (data.scope?.pool === scopedPoolId && data.scope.name === scopedPoolName))) {
-      if (data.operations) renderOperations(data.operations);
+      if (data.operations) renderOperations(data.operations, read);
       return;
     }
     if (data.unchanged || (!scopedAdmin && data.role !== 'full-admin') || (scopedAdmin && (data.role !== 'pool-admin' || data.scope?.pool !== scopedPoolId ||
@@ -3067,7 +3159,7 @@ async function readStatus(force = false) {
     if (!scopedAdmin && deckHost()) renderHost(data);
     renderOverview(data);
     renderStacks(data.cliproxyStacks || []);
-    renderOperations(data.operations || operationsPayload);
+    renderOperations(data.operations || operationsPayload, data.operations ? read : 0);
     if (!data.operations) void loadOperations();
     renderAlerts(data.alerts || []);
     if (!scopedAdmin && deckHost()) {
@@ -3076,7 +3168,9 @@ async function readStatus(force = false) {
     applyUsagePeriods();
     els.stackList.querySelectorAll('[data-usage-scope]').forEach(scope => scope.querySelectorAll('.usage-column-list').forEach((list, index) => { list.scrollTop = usageScroll.get(scope.dataset.usageScope)?.[index] || 0; }));
     els.stackList.querySelectorAll('details[data-detail-id]').forEach(item => { item.open = openDetails.has(item.dataset.detailId); });
-    if (!focusedModel && focusedUsageScope && focusedPeriod) {
+    if (focused.closest?.('.quota-account-filters') && focused.isConnected) {
+      focused.focus({preventScroll:true});
+    } else if (!focusedModel && focusedUsageScope && focusedPeriod) {
       const scope = [...els.stackList.querySelectorAll('[data-usage-scope]')].find(item => item.dataset.usageScope === focusedUsageScope);
       const target = [...(scope?.querySelectorAll('[data-usage-period]') || [])].find(button => button.dataset.usagePeriod === focusedPeriod);
       target?.focus({ preventScroll: true });
@@ -3100,7 +3194,7 @@ async function readStatus(force = false) {
     }
     els.syncStatus.textContent = lastPayload ? deckT("同步失败 · 当前为 {0} 的数据", fmtShortTs(lastPayload.generatedAt)) : deckT("连接失败 · 请点击右上角刷新");
     els.syncStatus.className = 'sync-status bad';
-    if (workspaceView === 'guide') window.workspaceUpdate?.();
+    if (workspaceView === 'guide' || workspaceView === 'members') window.workspaceUpdate?.();
     if (!lastPayload) {
       els.overviewGrid.innerHTML = `<div class="empty">${escapeHtml(scopedAdmin ? deckT("暂时无法获取 {0} 状态，请稍后同步。", scopedPoolName) : deckT("暂时无法获取服务状态，不能据此判断服务器是否异常。"))}</div>`;
       els.stackList.innerHTML = `<div class="empty">${deckT("号池数据尚未读取，请点击右上角刷新。")}</div>`;
@@ -3353,10 +3447,13 @@ document.addEventListener('keydown', event => {
 });
 
 let workspaceStarted = false;
+let workspacePoll = null;
 async function refreshVisibleView(event) {
   const returning = event?.type === 'visibilitychange';
   if (returning) {
-    // An earlier response cannot confirm the operator returning to this tab.
+    // Stop the old tick too. It could request status during the access check.
+    clearInterval(workspacePoll);
+    workspacePoll = null;
     document.body.classList.add('access-pending');
     accessCheck?.controller.abort();
     accessCheck = null;
@@ -3367,13 +3464,14 @@ async function refreshVisibleView(event) {
     return;
   }
   if (!workspaceStarted || window.isAdminView() || returning) {
-    if (!await verifyManagementAccess() || document.hidden) return;
-    if (!workspaceStarted) {
+    const verified = await verifyManagementAccess();
+    if (document.hidden || accessCheck) return;
+    if (verified && !workspaceStarted) {
       workspaceStarted = true;
       restorePendingManagementOperations();
-      setInterval(refreshVisibleView, 15000);
     }
-    if (window.isAdminView()) return;
+    if (workspaceStarted && workspacePoll === null) workspacePoll = setInterval(refreshVisibleView, 15000);
+    if (!verified || window.isAdminView()) return;
   }
   void load();
 }

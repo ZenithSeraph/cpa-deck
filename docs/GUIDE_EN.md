@@ -24,8 +24,8 @@ Place the source tarball, wheel and `SHA256SUMS` from one release together. Veri
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.9.tar.gz &&
-cd cpa-deck-0.6.9 &&
+tar -xzf cpa-deck-0.6.10.tar.gz &&
+cd cpa-deck-0.6.10 &&
 python3 -I -B tools/first_run.py
 ```
 

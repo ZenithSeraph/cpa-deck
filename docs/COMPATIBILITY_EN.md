@@ -10,7 +10,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.6.9 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
+| Deck 0.6.10 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Supports `credentials/sync` with just `config_ref` as the reference. Optional read-only access to SQLite `request_events`. |
@@ -21,7 +21,7 @@ The minimal deployment needs a CPA management endpoint and Cloudflare Access. Bi
 
 ## CPA v8 endpoints
 
-[Upstream plans](https://github.com/router-for-me/CLIProxyAPI/blob/main/README_CN.md) to retire built-in v0 management endpoints on January 1, 2027 at 00:00 UTC. Deck 0.3.0 checks running plugins at `/v8/management/plugins` and reads Billing settings at `/v8/management/config/plugins/configs/cpa-key-billing`. Price refresh reads the client key array from `/v8/management/config/access/api-keys`. The separate `/v8/management/config/api-keys` endpoint lists upstream provider groups.
+[Upstream plans](https://github.com/router-for-me/CLIProxyAPI#readme) to retire built-in v0 management endpoints on January 1, 2027 at 00:00 UTC. Deck checks running plugins at `/v8/management/plugins` and reads Billing settings at `/v8/management/config/plugins/configs/cpa-key-billing`. Price refresh reads the client key array from `/v8/management/config/access/api-keys`. The separate `/v8/management/config/api-keys` endpoint lists upstream provider groups.
 
 Keep the routes and resources registered by the plugin itself. Check external maintenance scripts and third-party panels during upgrades. The managed proxy translates only verified equivalents. Older clients that rely on other built-in v0 operations may fail.
 
@@ -82,7 +82,7 @@ Managed `compact=2` can include `keyUsage.modelIdle` alongside a complete key di
 
 ## Verification boundaries
 
-0.6.9 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
+0.6.10 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

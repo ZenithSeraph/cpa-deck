@@ -1,4 +1,5 @@
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 import json
 import sqlite3
@@ -7,8 +8,10 @@ import time
 import unittest
 from unittest.mock import patch
 
+from anyio.to_thread import current_default_thread_limiter
 from cpa_deck.auth import Access, parse
 from cpa_deck.demo import demo
+from cpa_deck.http import application
 from cpa_deck.service import Service
 from cpa_deck.state import Problem, State
 from tests.support import site, OWNER, MEMBER, PUBLIC, BILLING_LINK, Issuer, local_server, rid
@@ -341,8 +344,153 @@ class PublicRefreshTests(unittest.TestCase):
             self.assertEqual(jobs, [])
             collect.assert_not_called()
 
+    def test_public_and_admin_reads_share_a_slow_pool_without_starving_another(self):
+        service = self.service
+        started, release = Event(), Event()
+        calls = []
+
+        def collect(state, native, keeper):
+            pool = native.pool
+            calls.append(pool)
+            if pool == self.a:
+                started.set()
+                release.wait(5)
+            return {"id": pool.number}, {"pool": pool.public_name}
+
+        with (
+            patch("cpa_deck.service.collect", collect),
+            patch.object(service.workers, "submit", wraps=service.workers.submit) as submit,
+        ):
+            service.queue_public(self.a)
+            try:
+                self.assertTrue(started.wait(3))
+                waiting = [service._snapshot_job(self.a, bool(i % 2)) for i in range(12)]
+                self.assertEqual(len(set(waiting)), 1)
+                service.queue_public(self.b)
+                fast = service._snapshot_job(self.b)
+                self.assertEqual(fast.result(timeout=3), {"id": self.b.number})
+                self.assertEqual(service.public("two"), {"pool": "Two"})
+                self.assertFalse(waiting[0].done())
+                self.assertEqual(submit.call_count, 2)
+            finally:
+                release.set()
+            self.assertEqual(waiting[0].result(timeout=3), {"id": self.a.number})
+            self.assertEqual(service.queued, {})
+            self.assertEqual(calls, [self.a, self.b])
+            service.invalidate(self.a, refresh=False)
+            service.snapshot(self.a)
+            self.assertEqual(calls, [self.a, self.b, self.a])
+
+    def test_ordinary_hit_cannot_swallow_a_forced_refresh(self):
+        service = self.service
+        with (
+            patch("cpa_deck.service.time", wraps=time) as clock,
+            patch("cpa_deck.service.collect", side_effect=[({"v": n}, None) for n in range(3)]),
+        ):
+            clock.monotonic.return_value = 40
+            first = service.snapshot(self.a)
+            clock.monotonic.return_value = 42
+            self.assertIs(service.snapshot(self.a, True), first)
+            clock.monotonic.return_value = 43
+            self.assertIs(service.snapshot(self.a), first)
+            self.assertEqual(service.snapshot(self.a, True), {"v": 1})
+            clock.monotonic.return_value = 63
+            self.assertEqual(service.snapshot(self.a), {"v": 2})
+
+    def test_failed_activation_lookup_does_not_cache_a_failure_or_fetch_balances(self):
+        service = self.service
+        with (
+            patch.object(service.state, "enabled", side_effect=[sqlite3.OperationalError(), True]),
+            patch("cpa_deck.service.collect", return_value=({"ok": True}, None)) as collect,
+            patch("cpa_deck.service.banked.for_admin") as balances,
+            patch.dict(service.config.pools, {self.a.id: replace(self.a, banked_reset=True)}),
+        ):
+            data = service.read(OWNER, self.a.id, "status", {"compact": "2"})
+            self.assertTrue(data["cliproxyStacks"][0]["unavailable"])
+            self.assertNotIn("snapshotId", data)
+            self.assertEqual(service.queued, {})
+            self.assertNotIn(self.a.id, service.cache)
+            collect.assert_not_called()
+            balances.assert_not_called()
+            self.assertTrue(service.snapshot(self.a)["ok"])
+
+    def test_revoked_reader_does_not_start_a_personal_balance_lookup(self):
+        service = self.service
+        active = self.a.id, self.b.id
+        with (
+            patch.dict(service.config.pools, {self.a.id: replace(self.a, banked_reset=True)}),
+            patch.object(
+                service.state, "role", side_effect=[(False, active), (False, {self.b.id})]
+            ),
+            patch("cpa_deck.service.collect", return_value=({"ok": True}, None)),
+            patch("cpa_deck.service.banked.for_admin") as balances,
+        ):
+            read = service.start_status(MEMBER, self.a.id, {})
+            with self.assertRaises(Problem) as caught:
+                read.finish()
+            self.assertEqual(caught.exception.status, 403)
+            balances.assert_not_called()
+
 
 class ScopeTests(unittest.TestCase):
+    def test_slow_status_releases_http_workers_and_survives_a_cancelled_reader(self):
+        with site() as s:
+            s.grant([s.a.number, s.b.number])
+            service = Service(s.cfg)
+            self.addCleanup(service.shutdown)
+            with patch("cpa_deck.http.Service", return_value=service):
+                app = application(s.cfg)
+            slow = Future()
+            fast = Future()
+            fast.set_result({"id": s.b.number})
+
+            async def exercise():
+                loop = asyncio.get_running_loop()
+                waiting = asyncio.Queue()
+                limiter = current_default_thread_limiter()
+                previous = limiter.total_tokens
+                limiter.total_tokens = 2
+
+                def job(pool, force):
+                    if pool == s.b:
+                        return fast
+                    loop.call_soon_threadsafe(waiting.put_nowait, force)
+                    return slow
+
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="https://" + s.cfg.admin_host
+                ) as client:
+
+                    def read(pool, actor):
+                        return client.get(
+                            f"/ops-pool-api/{pool.id}/status?compact=2",
+                            headers={"Cf-Access-Jwt-Assertion": s.issuer.assertion(actor)},
+                        )
+
+                    with patch.object(service, "_snapshot_job", job):
+                        try:
+                            tasks = []
+                            for actor in (OWNER, MEMBER, OWNER):
+                                tasks.append(asyncio.create_task(read(s.a, actor)))
+                                await asyncio.wait_for(waiting.get(), 3)
+                            other = await asyncio.wait_for(read(s.b, MEMBER), 3)
+                            self.assertEqual(other.json()["cliproxyStacks"], [{"id": s.b.number}])
+                            tasks[0].cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await tasks[0]
+                            s.grant([s.b.number])
+                            self.assertFalse(slow.done())
+                        finally:
+                            limiter.total_tokens = previous
+                            if not slow.done():
+                                slow.set_result({"id": s.a.number})
+                        denied, owner = await asyncio.gather(*tasks[1:])
+                        self.assertEqual(denied.status_code, 403)
+                        self.assertNotIn("cliproxyStacks", denied.json())
+                        self.assertEqual(owner.json()["cliproxyStacks"], [{"id": s.a.number}])
+
+            asyncio.run(exercise())
+
     def test_standalone_poll_tokens_are_private_and_bound_to_the_exact_scope(self):
         with site() as s:
             s.grant([s.a.number, s.b.number])
@@ -542,6 +690,34 @@ class ScopeTests(unittest.TestCase):
             s.data(endpoint, body=body)
             self.assertEqual(s.state.role(MEMBER), (False, {s.b.id}))
 
+    def test_roster_belongs_to_the_owner_at_read_and_on_return(self):
+        with site() as s:
+            initial = s.state.role(OWNER)
+            changed = dict(s.state.roster(), owner=MEMBER)
+            preview = dict(
+                action="disable",
+                slug="spruce",
+                phase="preview",
+                version=s.data("/ops-api/pools")["version"],
+            )
+            for path, body in (
+                ("/ops-api/admins", None),
+                ("/ops-api/pools", None),
+                ("/ops-api/pools", preview),
+            ):
+                with self.subTest(path=path, preview=bool(body)):
+                    with patch.object(State, "roster", return_value=changed):
+                        reply = s.request(path, body=body)
+                        self.assertEqual(reply.status_code, 403)
+                        self.assertNotIn(MEMBER, reply.text)
+                    with patch.object(State, "role", side_effect=[initial, (False, {s.a.id})]):
+                        reply = s.request(path, body=body)
+                        self.assertEqual(reply.status_code, 403)
+                        self.assertTrue({"accounts", "pools", "pool"}.isdisjoint(reply.json()))
+            s.data("/ops-api/pools", body={**preview, "phase": "apply"})
+            self.assertEqual(len(s.data("/ops-api/pools")["pools"]), 2)
+            self.assertEqual(len(s.data("/ops-access")["pools"]), 1)
+
     def test_owner_must_remain_unique_after_startup(self):
         with site() as s:
             s.grant()
@@ -612,7 +788,24 @@ class ScopeTests(unittest.TestCase):
             ):
                 h = {"Host": "127.0.0.1:8741"}
                 self.assertEqual(client.get("/ops-access", headers=h).status_code, 200)
-                self.assertTrue(client.get("/ops-public-api/demo/status", headers=h).json()["demo"])
+                for route in ("admins", "pools"):
+                    self.assertEqual(client.get("/ops-api/" + route, headers=h).status_code, 200)
+                    for slug in ("demo", "unknown"):
+                        denied = client.get(f"/ops-pool-api/{slug}/{route}", headers=h)
+                        self.assertEqual(denied.status_code, 404)
+                        self.assertTrue({"accounts", "pools"}.isdisjoint(denied.json()))
+                view = client.get("/ops-pool-api/demo/status", headers=h).json()
+                self.assertEqual(view["role"], "pool-admin")
+                self.assertEqual([s["publicSlug"] for s in view["cliproxyStacks"]], ["demo"])
+                self.assertEqual(
+                    client.get("/ops-pool-api/demo/keys?pool=8002", headers=h).status_code, 404
+                )
+                accounts = view["cliproxyStacks"][0]["quotaSummary"]["accounts"]
+                self.assertEqual(sum(a["capacityStatus"] == "limited" for a in accounts), 1)
+                public = client.get("/ops-public-api/demo/status", headers=h).json()
+                self.assertTrue(public["demo"])
+                self.assertNotIn("capacityStatus", json.dumps(public))
+                self.assertNotIn(accounts[0]["label"], json.dumps(public))
                 self.assertEqual(client.post("/ops-api/keys/create", headers=h).status_code, 405)
                 with (
                     patch("cpa_deck.updates.exchange", side_effect=AssertionError),

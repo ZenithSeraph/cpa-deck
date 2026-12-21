@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.10
+
+- Keep other pools responsive when several people wait for the same slow pool in standalone mode. Each response still uses the reader's current permissions.
+- Keep member details and write controls in sync across pools. Retry failed directories separately and keep completed tasks from reverting to a running state.
+- Filter account quotas by status, account or plan. Details load on demand from the current snapshot. Hidden tabs pause routine polling.
+- Compare owner, pool admin and public views in the offline demo. The simulated pool admin API now rejects site-wide directory requests.
+- Improve setup diagnostics and clarify which permissions are needed to go live. Upgrading from 0.6.9 requires no changes to dependencies, configuration, schedules or stored data. See the [upgrade guide](docs/UPGRADE_EN.md).
+
 ## 0.6.9
 
 - Reduce memory use during managed dashboard and quota refreshes. Local HTTP requests to CPA, Billing and Keeper no longer load a certificate store for each client.

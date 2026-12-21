@@ -22,14 +22,22 @@ python3 -m venv .venv
 .venv/bin/python -m cpa_deck demo
 ```
 
-在同一台电脑打开[管理内页](http://127.0.0.1:8741/ops/?lang=zh)、[维护预览](http://127.0.0.1:8741/ops/?lang=zh#maintenance)或[公开外页](http://127.0.0.1:8741/demo/?lang=zh)。演示只用虚构数据，依赖装好后可离线运行，不会改动服务。请仅在本机访问，按 Ctrl+C 退出。
+用同一组虚构数据体验三种视图。依赖装好后可离线查看，演示只读，跳过真实身份验证。在[使用指南](http://127.0.0.1:8741/ops/?lang=zh#guide)里可以对照同一号池的不同视图。
+
+1. 打开[总管理员内页](http://127.0.0.1:8741/ops/?lang=zh)，展开「账号额度详情」，选择「受限」。可以看到 Demo 08 已用完 5 小时额度。
+2. 打开[池管理员的成员页](http://127.0.0.1:8741/ops/pools/demo/?lang=zh#members)，只显示一个池。[全站维护](http://127.0.0.1:8741/ops/?lang=zh#maintenance)由总管理员负责。
+3. 查看[公开用量页](http://127.0.0.1:8741/demo/?lang=zh)。访客能看用量，看不到上游账号详情或管理操作。
+
+**在远程服务器上试用？** 保持仅本机监听，在自己的电脑上运行 `ssh -N -L 127.0.0.1:8741:127.0.0.1:8741 user@server.example.com`，把末尾换成你的 SSH 登录目标。用上面的链接访问，保留 `127.0.0.1:8741`。结束时在两个终端分别按 Ctrl+C。
 
 ## 选择起点
 
+两种正式部署都需要用 [Cloudflare Access](docs/ACCESS.md) 保护管理域名。安装向导需要 root 权限。请在 root 所有的私有目录中重新解压，与演示目录和虚拟环境分开。
+
 | 现在的情况 | 入口 | 会发生什么 |
 | --- | --- | --- |
-| 本机已有 CPA v8 | [接入现有 CPA](docs/GUIDE.md#2a-已有-cpa) | 保留账号、Key、网关和服务。只勾选已有的插件。 |
-| 全新的 Linux x86-64 主机 | [从零安装](docs/GUIDE.md#2b-新主机) | 托管模式安装 CPA、原生管理页、Billing 和 Keeper。逐项确认主机权限和可选写操作。 |
+| 本机已有 CPA v8 | [接入现有 CPA](docs/GUIDE.md#2a-已有-cpa) | Deck 以非特权用户运行。保留账号、Key 和网关，只勾选已有的插件。 |
+| 全新的 Linux x86-64 主机 | [从零安装](docs/GUIDE.md#2b-新主机) | 托管模式以 root 运行，安装 CPA、原生管理页、Billing 和 Keeper。逐项确认可选写操作。 |
 | 已经在用 Deck | [检查升级条件](docs/UPGRADE.md) | 沿用原总管理员和数据，切换前核对旧授权。 |
 
 **已有 CPA 就能接入。** [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 负责预算和并发，接通它的账本后可查记账金额及近 24/72 小时用量。[Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 提供账号额度缓存。两者都可选。

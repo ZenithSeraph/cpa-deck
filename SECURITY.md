@@ -2,7 +2,7 @@
 
 [English](#security)
 
-使用最新已发布版本和受支持的上游组件。当前维护线为 0.3.x。发现可疑行为时，先限制入口和写操作，保留必要的本地审计信息。
+请使用[最新正式版](https://github.com/ZenithSeraph/cpa-deck/releases/latest)，升级前核对[组件兼容性](docs/COMPATIBILITY.md)和[升级说明](docs/UPGRADE.md)。发现可疑行为时，先限制入口和写操作，保留必要的本地审计信息。
 
 ## 报告安全问题
 
@@ -41,7 +41,7 @@
 
 Use the temporary installer only on an isolated, clean host. It requires a verified Access global administrator. Keep maintenance adapters limited to CPA components. Pool admins can disable automatic pausing and confirm immediate recovery in assigned pools, potentially increasing costs. A banked reset spends a finite entitlement. Preserve the deduplication table and maintenance journal and do not retry an uncertain redemption.
 
-Use the latest reviewed release on the 0.3.x line. If something looks wrong, restrict ingress and writes and preserve the minimum necessary private audit evidence.
+Use the [latest stable release](https://github.com/ZenithSeraph/cpa-deck/releases/latest). Review [component compatibility](docs/COMPATIBILITY_EN.md) and the [upgrade guide](docs/UPGRADE_EN.md) first. If something looks wrong, restrict ingress and writes and preserve the minimum necessary private audit evidence.
 
 **Report privately.** Use **Security → Report a vulnerability** on the repository if available. Otherwise open an issue asking for a private channel without disclosing exploit details. Include affected versions, prerequisites, impact and a minimal fictional reproduction. Omit real hostnames, email addresses, keys, tokens, data files, logs and identifying screenshots.
 

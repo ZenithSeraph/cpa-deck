@@ -22,14 +22,22 @@ python3 -m venv .venv
 .venv/bin/python -m cpa_deck demo
 ```
 
-On the same machine, open the [console](http://127.0.0.1:8741/ops/?lang=en), [maintenance preview](http://127.0.0.1:8741/ops/?lang=en#maintenance) or [public view](http://127.0.0.1:8741/demo/?lang=en). The demo uses fictional data and works offline after installation. It cannot change your services. Keep it on loopback and press Ctrl+C to stop.
+Explore three read-only views with fictional data. The demo works offline after installation and skips identity verification. [Quick start](http://127.0.0.1:8741/ops/?lang=en#guide) lets you compare views for the same pool.
+
+1. In the [owner console](http://127.0.0.1:8741/ops/?lang=en), expand **Account quotas** and select **Limited**. Demo 08 has exhausted its five-hour allowance.
+2. Open the [pool admin's member list](http://127.0.0.1:8741/ops/pools/demo/?lang=en#members). Only one pool is visible. [Site maintenance](http://127.0.0.1:8741/ops/?lang=en#maintenance) stays with the owner.
+3. Check the [public report](http://127.0.0.1:8741/demo/?lang=en). Visitors can see usage without upstream account details or admin controls.
+
+**Trying it on a remote server?** Keep the demo on loopback. On your computer, run `ssh -N -L 127.0.0.1:8741:127.0.0.1:8741 user@server.example.com` with your SSH destination. Open the links above using `127.0.0.1:8741` exactly. Press Ctrl+C in each terminal to stop.
 
 ## Choose a starting point
 
+Both live modes require [Cloudflare Access](docs/ACCESS_EN.md) on the admin hostname. The setup wizard runs as root. Start with a fresh extraction in a private, root-owned directory, separate from the demo and its virtual environment.
+
 | What you have | Where to start | What changes |
 | --- | --- | --- |
-| A working CPA v8 on the same host | [Connect an existing CPA](docs/GUIDE_EN.md#2a-existing-cpa) | Keep your accounts, keys, gateway and services. Select only the add-ons you use. |
-| A new Linux x86-64 host | [Install the full stack](docs/GUIDE_EN.md#2b-new-host) | Managed Deck installs CPA, its management UI, Billing and Keeper. Review root access and each optional write permission. |
+| A working CPA v8 on the same host | [Connect an existing CPA](docs/GUIDE_EN.md#2a-existing-cpa) | Run Deck as an unprivileged service. Keep your accounts, keys and gateway. Select only the add-ons you use. |
+| A new Linux x86-64 host | [Install the full stack](docs/GUIDE_EN.md#2b-new-host) | Managed Deck runs as root and installs CPA, its management UI, Billing and Keeper. Review the optional writes. |
 | A running Deck | [Check the upgrade path](docs/UPGRADE_EN.md) | Keep the existing owner and state. Check legacy grants before switching. |
 
 **CPA alone works.** [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) enforces budgets and concurrency. Connect its ledger for recorded costs and 24/72-hour reports. [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) supplies cached account quotas. Each is optional when connecting an existing CPA.

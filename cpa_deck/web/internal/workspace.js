@@ -147,6 +147,16 @@ function clientAddress(pool, stack) {
   return httpsApiBaseUrl(poolSlugById[pool.id], stack.apiExternalUrl);
 }
 
+function demoGuideLinks(slug, report, manual) {
+  const path = scopedAdmin ? `/ops/#pool-${slug}` : `/ops/pools/${slug}/#members`;
+  const label = scopedAdmin ? deckT("预览总管理员视图") : deckT("预览池管理员视图");
+  return `<aside class="guide-handoff guide-preview"><h2>${deckT("对照演示视图")}</h2>
+    <p>${deckT("演示使用虚构数据，只能查看。正式站点的视图由登录身份和授权决定。")}</p>
+    <a href="${escapeHtml(deckLocale.link(path))}">${label} →</a>
+    ${report ? `<a href="${escapeHtml(report)}">${deckT("公开用量页")} →</a>` : ''}
+    <p class="guide-privacy">${manual}</p></aside>`;
+}
+
 function renderGuide() {
   const view = document.getElementById('guideView');
   const pool = deckPool(workspacePool);
@@ -159,8 +169,8 @@ function renderGuide() {
   const issue = !demo && (solo ? pool.writable : deckFeature('keys'));
   const limits = solo ? pool.limits : deckFeature('billing');
   const ledger = !solo || pool.ledger;
-  const external = !document.getElementById('publicConsole').hidden &&
-    document.getElementById('publicConsole').hasAttribute('href');
+  const report = document.getElementById('publicConsole');
+  const external = !report.hidden && report.getAttribute('href');
   const steps = [];
   const jump = key => `<a href="#${key}">${escapeHtml(workspaceNames[key])} <span aria-hidden="true">→</span></a>`;
   const revision = /^\d+\.\d+\.\d+$/.test(deckOptions.version) ? 'v' + deckOptions.version : 'main';
@@ -172,7 +182,13 @@ function renderGuide() {
       <div>${paragraphs.map(text => `<p>${text}</p>`).join('')}${link}</div></details>`);
   };
   if (demo) {
-    step(deckT("查看演示"), [deckT("这里使用虚构数据，无法创建账号、发放 Key 或变更权限。正式部署请从图文教程开始。")], manual);
+    step(deckT("找出受限账号"), [
+      deckT("在「账号额度详情」选择「受限」，查看哪个额度窗口已用完，以及预计恢复时间。")
+    ], jump('pools'));
+    step(deckT("核对成员与密钥"), [scopedAdmin
+      ? deckT("这个示例只分配了当前池。展开成员查看每把 Key 的预算和并发上限。")
+      : deckT("查看当前池的成员与限制。总管理员还能切换号池、分配管理权限和安排全站维护。")
+    ], jump('members'));
   } else if (scopedAdmin) {
     step(deckT("核对当前池"), [deckT("用获授权的邮箱打开 /ops/pools/，在列表中选择号池。找不到目标池时，先请总管理员核对邮箱、池权限和启用状态。")], jump('pools'));
   } else {
@@ -224,11 +240,12 @@ function renderGuide() {
     <small>${deckT("不含 Key")}</small></div>` :
     `<p>${deckT("当前没有可供交付的地址。确认本池的外部 HTTPS 地址后再发给使用者。")}</p>
     ${solo && !scopedAdmin ? `<p>${deckT("已有 CPA 沿用原地址。若要在这里显示，请在池配置中填写 api_url。")}</p>` : ''}`;
-  const role = demo ? deckT("离线演示 · 只读") : scopedAdmin ? deckT("池管理员") : deckT("总管理员");
+  const role = scopedAdmin ? deckT("池管理员") : deckT("总管理员");
+  const side = demo ? demoGuideLinks(poolSlugById[workspacePool], external, manual) :
+    `<aside class="guide-handoff"><h2>${deckT("交给使用者")}</h2>${handoff}
+      <p class="guide-privacy">${deckT("先验证外部地址。只给客户端 Key，不发送管理密钥、登录信息或回调地址。")}</p></aside>`;
   setMarkup(view, `<div class="guide-intro"><h2>${escapeHtml(pool.name)}</h2><span>${role}</span></div>
-    <div class="guide-layout"><div class="guide-steps">${steps.join('')}</div>
-    ${demo ? '' : `<aside class="guide-handoff"><h2>${deckT("交给使用者")}</h2>${handoff}
-    <p class="guide-privacy">${deckT("先验证外部地址。只给客户端 Key，不发送管理密钥、登录信息或回调地址。")}</p></aside>`}</div>`);
+    <div class="guide-layout"><div class="guide-steps">${steps.join('')}</div>${side}</div>`);
 }
 
 const refreshing = new Set();
@@ -239,7 +256,7 @@ function setRefreshBusy(source, busy) {
 }
 function refreshSource() {
   if (window.isAdminView()) return 'admins';
-  return workspaceView === 'members' && lastPayload ? 'members' : 'status';
+  return workspaceView === 'members' && lastPayload && els.syncStatus.hidden ? 'members' : 'status';
 }
 function updateRefreshButton() {
   const busy = refreshing.has(refreshSource());
@@ -268,9 +285,10 @@ function workspaceApplyView() {
   for (const node of document.querySelectorAll('[data-workspace-section]')) {
     node.hidden = node === poolsView ? !business : node.dataset.workspaceSection !== workspaceView;
   }
-  els.syncStatus.hidden = window.isAdminView() || workspaceView === 'members' ||
+  const showCount = workspaceView === 'members' && lastPayload && !els.syncStatus.classList.contains('bad');
+  els.syncStatus.hidden = window.isAdminView() || Boolean(showCount) ||
     (workspaceView === 'guide' && !els.syncStatus.classList.contains('bad') && lastPayload !== null);
-  document.getElementById('peerStatus').hidden = workspaceView !== 'members';
+  document.getElementById('peerStatus').hidden = !showCount;
   const label = deckT("刷新{0}", workspaceNames[workspaceView]);
   els.refreshBtn.title = label;
   els.refreshBtn.setAttribute('aria-label',label);
@@ -290,6 +308,7 @@ function workspaceApplyView() {
   if (title.textContent !== workspaceNames[workspaceView]) title.textContent = workspaceNames[workspaceView];
   for (const node of els.stackList.querySelectorAll('.stack-row')) node.hidden = node.id !== `pool-${workspacePool}`;
   for (const node of els.stackList.querySelectorAll('[data-pool-content]')) node.hidden = node.dataset.poolContent !== workspaceView;
+  for (const details of els.stackList.querySelectorAll('[data-quota-pool][open]')) updateQuotaAccounts(details);
   if (workspaceView === 'usage') showUsagePanel(workspacePool);
   for (const node of document.querySelectorAll('[data-operations-pool]')) node.hidden = node.dataset.operationsPool !== workspacePool;
   for (const node of document.querySelectorAll('[data-workspace-pool]')) node.setAttribute('aria-pressed', String(node.dataset.workspacePool === workspacePool));

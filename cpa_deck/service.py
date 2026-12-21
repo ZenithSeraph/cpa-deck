@@ -1,10 +1,12 @@
 """Business API for the shared portal. Slugs bind requests, not caller-supplied URLs."""
 
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 import secrets
 import sqlite3
 import threading
 import time
+from typing import NamedTuple
 from . import __version__, updates, banked
 from .config import check, email, label, strict
 from .metrics import collect, Keeper
@@ -73,6 +75,13 @@ def policy_row(pool, key, records, plans, directory_version, *, bindings=None):
     return data
 
 
+class StatusRead(NamedTuple):
+    """Only the pool jobs can be shared. The final projection belongs to one reader."""
+
+    jobs: list[Future]
+    finish: Callable[[], dict]
+
+
 class Service:
     def __init__(self, config):
         self.config = config
@@ -83,7 +92,7 @@ class Service:
         self.locks = {p: threading.Lock() for p in config.pools}
         self.cache = {}
         self.published = {}
-        self.queued = set()
+        self.queued = {}
         self.queue_lock = threading.Lock()
         self.mutation = threading.Lock()
         self.logins = codex_login.Logins()
@@ -94,6 +103,8 @@ class Service:
     def shutdown(self):
         self.stop.set()
         self.workers.shutdown(wait=True, cancel_futures=True)
+        with self.queue_lock:
+            self.queued.clear()
 
     def scheduler(self):
         while not self.stop.is_set():
@@ -104,28 +115,42 @@ class Service:
     def queue_public(self, pool):
         if not pool.public_slug or self.stop.is_set():
             return
+        try:
+            self._snapshot_job(pool)
+        except RuntimeError:  # shutdown raced with submission
+            if not self.stop.is_set():
+                raise
+
+    def _snapshot_job(self, pool, force=False):
+        """Share collection, never a caller's permissions, events or reset balances."""
         with self.queue_lock:
             if pool.id in self.queued:
-                return
-            self.queued.add(pool.id)
-            try:
-                self.workers.submit(self._refresh_public, pool)
-            except RuntimeError:  # shutdown raced with submission
-                self.queued.discard(pool.id)
+                return self.queued[pool.id]
+            # Only a cache miss enters the executor. A concurrent forced read
+            # can join actual collection, never an ordinary 20-second hit.
+            entry = self.cache.get(pool.id)
+            if entry and time.monotonic() - entry[0] < (3 if force else 20):
+                job = Future()
+                job.set_result(entry[1])
+                return job
+            job = self.workers.submit(self._refresh, pool)
+            self.queued[pool.id] = job
+            return job
 
-    def _refresh_public(self, pool):
+    def _refresh(self, pool):
         with self.locks[pool.id]:
-            with self.queue_lock:
-                self.queued.discard(pool.id)
             try:
-                if self.stop.is_set() or not self.state.enabled(pool):
-                    return
-            except (sqlite3.Error, OSError):
-                # Fail closed for this pool. A transient read error must not
-                # terminate the periodic refresh loop for all public pools.
-                return
-            if not self.stop.is_set():
-                self._snapshot(pool)
+                try:
+                    enabled = not self.stop.is_set() and self.state.enabled(pool)
+                except (sqlite3.Error, OSError):
+                    enabled = False
+                if not enabled or self.stop.is_set():
+                    return None
+                return self._snapshot(pool)
+            finally:
+                # Retire this job before a mutation can invalidate its result.
+                with self.queue_lock:
+                    self.queued.pop(pool.id, None)
 
     def invalidate(self, pool, *, admin_only=False, refresh=True):
         with self.locks[pool.id]:
@@ -136,27 +161,24 @@ class Service:
             self.queue_public(pool)
 
     def snapshot(self, pool, force=False):
-        with self.locks[pool.id]:
-            return self._snapshot(pool, force)
+        return self._snapshot_job(pool, force).result() or self._unavailable(pool)
 
-    def _snapshot(self, pool, force=False):
-        entry = self.cache.get(pool.id)
-        if entry and time.monotonic() - entry[0] < (3 if force else 20):
-            return entry[1]
+    @staticmethod
+    def _unavailable(pool):
+        return dict(
+            id=pool.number,
+            name=pool.name,
+            publicSlug=pool.id,
+            unavailable=True,
+            ok=False,
+            statusText="数据不可用",
+        )
+
+    def _snapshot(self, pool):
         try:
             stack, public = collect(self.state, self.native[pool.id], self.keeper[pool.id])
         except Exception:
-            stack, public = (
-                dict(
-                    id=pool.number,
-                    name=pool.name,
-                    publicSlug=pool.id,
-                    unavailable=True,
-                    ok=False,
-                    statusText="数据不可用",
-                ),
-                None,
-            )
+            stack, public = self._unavailable(pool), None
         stamp = time.monotonic()
         self.cache[pool.id] = (stamp, stack, secrets.token_hex(12))
         if public:
@@ -330,25 +352,40 @@ class Service:
             revisions.append((pool.id, entry[2]))
         return version([self.salt, actor, owner, slug, revisions])[:32]
 
-    def read(self, actor, slug, route, params):
+    def _read_scope(self, actor, slug):
         owner, pools = self.authorized(actor)
-        if route == "access" and slug is None:
-            return self.identity(actor, owner, pools)
         if slug is not None:
             pools = [p for p in pools if p.id == slug]
             if not pools:
                 raise Problem("forbidden", 403)
         elif not owner:
             raise Problem("forbidden", 403)
-        if route == "status":
-            force = params.get("refresh") == "1"
-            jobs = [self.workers.submit(self.snapshot, p, force) for p in pools]
-            stacks = [
-                banked.for_admin(job.result(), self.reset_client(pool))
-                if pool.banked_reset
-                else job.result()
-                for pool, job in zip(pools, jobs)
-            ]
+        return owner, pools
+
+    def _confirm_scope(self, actor, owner, pools):
+        # Pool reads can outlive a role edit or a pause. Do not keep a DB
+        # transaction open while waiting for CPA, Billing or Keeper.
+        still_owner, active = self.state.role(actor)
+        if owner != still_owner or any(pool.id not in active for pool in pools):
+            raise Problem("forbidden", 403)
+
+    def start_status(self, actor, slug, params):
+        owner, pools = self._read_scope(actor, slug)
+        force = params.get("refresh") == "1"
+        jobs = [self._snapshot_job(p, force) for p in pools]
+
+        def finish():
+            stacks = []
+            for pool, job in zip(pools, jobs):
+                stack = job.result()
+                if stack is None:
+                    stack = self._unavailable(pool)
+                elif pool.banked_reset:
+                    # Collection may have waited. Confirm access before a
+                    # separate credential lookup, then again before returning.
+                    self._confirm_scope(actor, owner, (pool,))
+                    stack = banked.for_admin(stack, self.reset_client(pool))
+                stacks.append(stack)
             result = dict(
                 role="pool-admin" if slug else "full-admin",
                 generatedAt=int(time.time()),
@@ -363,21 +400,30 @@ class Service:
                     if not force and params.get("since") == tag:
                         del result["cliproxyStacks"]
                         result["unchanged"] = True
-        elif route == "operations":
+            self._confirm_scope(actor, owner, pools)
+            return result
+
+        return StatusRead(jobs, finish)
+
+    def read(self, actor, slug, route, params):
+        if route == "access" and slug is None:
+            return self.identity(actor, *self.authorized(actor))
+        if route == "status":
+            return self.start_status(actor, slug, params).finish()
+        owner, pools = self._read_scope(actor, slug)
+        if route == "operations":
             result = self.events(pools, owner, actor)
         elif route in ("keys", "keys/limits"):
             pool = self.select(pools, params.get("pool"))
             pools = [pool]
             result = self.directory(pool, route == "keys/limits")
         elif slug is None and owner and route in ("admins", "pools"):
-            return self.administration(route)
+            result = self.administration(actor, route)
+            # The site roster includes paused pools. Only ownership is required.
+            pools = ()
         else:
             raise Problem("missing", 404)
-        # Pool reads can outlive a role edit or a pause. Do not keep a DB
-        # transaction open while waiting for CPA, Billing or Keeper.
-        still_owner, active = self.state.role(actor)
-        if owner != still_owner or any(pool.id not in active for pool in pools):
-            raise Problem("forbidden", 403)
+        self._confirm_scope(actor, owner, pools)
         return result
 
     @staticmethod
@@ -446,8 +492,14 @@ class Service:
             publicUrl=self.links(p).get("Public", ""),
         )
 
-    def administration(self, route):
+    def _owner_roster(self, actor):
         roster = self.state.roster()
+        if roster["owner"] != actor:
+            raise Problem("forbidden", 403)
+        return roster
+
+    def administration(self, actor, route):
+        roster = self._owner_roster(actor)
         pools = [self.pool_view(p, roster) for p in self.config.pools.values()]
         result = dict(pools=pools, version=version(roster))
         if route == "admins":
@@ -468,7 +520,7 @@ class Service:
         return result
 
     def admin_write(self, actor, route, body):
-        roster = self.state.roster()
+        roster = self._owner_roster(actor)
         expect(body["version"], version(roster))
         cmd = dict(version=body["version"], request=secrets.token_hex(16))
         if route == "admins":
@@ -509,6 +561,7 @@ class Service:
                 and (enabled or sum(roster["enabled"].values()) > 1)
             )
             if body["phase"] == "preview":
+                self._confirm_scope(actor, True, ())
                 return dict(
                     version=cmd["version"],
                     pool=self.pool_view(p, roster),

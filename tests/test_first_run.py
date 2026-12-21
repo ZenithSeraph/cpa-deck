@@ -3,6 +3,7 @@
 from hashlib import sha256
 from pathlib import Path
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -74,6 +75,39 @@ class LauncherTests(unittest.TestCase):
             self.project.write_text('[project]\nversion="' + value + '"', encoding="utf8")
             with self.assertRaises(ValueError):
                 launch.version_of(self.src)
+
+    def test_preparation_advice_distinguishes_the_tree_from_a_demo_environment(self):
+        good = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o700)
+        shared = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o1777)
+        with (
+            patch.object(Path, "lstat", side_effect=[good, shared]),
+            self.assertRaisesRegex(launch.PreparationError, "parent permissions"),
+        ):
+            launch.safe(self.src)
+        venv = self.src / ".venv"
+        venv.mkdir()
+        (venv / "python").touch()
+
+        def reject_link(path):
+            if path.name == "python":
+                raise launch.PreparationError("links")
+
+        with (
+            patch.object(launch, "safe", side_effect=reject_link),
+            self.assertRaisesRegex(launch.PreparationError, "demo environment"),
+        ):
+            launch.check_tree(self.src)
+
+    def test_preparation_errors_do_not_repeat_local_data(self):
+        for error, expected in (
+            (FileNotFoundError("private-value"), "SHA256SUMS"),
+            (subprocess.CalledProcessError(1, ["private-value"]), "venv"),
+            (subprocess.TimeoutExpired("private-value", 60), "venv"),
+            (ValueError("private-value"), "trusted release"),
+        ):
+            hint = launch.preparation_hint(error)
+            self.assertIn(expected, hint)
+            self.assertNotIn("private-value", hint)
 
     def test_build_is_isolated_and_rejects_an_unexpected_wheel(self):
         files = {

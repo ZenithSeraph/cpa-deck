@@ -7,6 +7,7 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -135,6 +136,17 @@ def verify_wheel(files, filename, version):
         )
 
 
+def check_release_guidance(files, version):
+    policy = files["SECURITY.md"].decode()
+    current = version.rsplit(".", 1)[0]
+    # Check Deck's support statement without constraining dependency versions.
+    lines = re.findall(r"维护线为\s*(\d+\.\d+)\.x|\bthe (\d+\.\d+)\.x line\b", policy)
+    require(
+        all((zh or en) == current for zh, en in lines),
+        "review the supported release line in SECURITY.md",
+    )
+
+
 def main():
     require(
         not git("status", "--porcelain", "--untracked-files=normal"), "commit reviewed files first"
@@ -143,6 +155,7 @@ def main():
     files = snapshot("head")
     audit(files)
     version = tomllib.loads(files["pyproject.toml"].decode())["project"]["version"]
+    check_release_guidance(files, version)
     require(
         f'__version__ = "{version}"'.encode() in files["cpa_deck/__init__.py"], "version mismatch"
     )

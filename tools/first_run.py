@@ -12,16 +12,49 @@ from tempfile import TemporaryDirectory
 import tomllib
 
 
-def require(value):
+class PreparationError(ValueError):
+    """Fixed operator guidance, without filenames, commands or credentials."""
+
+
+def require(value, hint="Use a fresh, verified source archive and its matching release files."):
     if not value:
-        raise ValueError("Check the release, ownership, Python and terminal")
+        raise PreparationError(hint)
 
 
 def safe(path):
     for parent in (path, *path.parents):
         info = parent.lstat()
-        require(not info.st_uid and not info.st_mode & 0o022)
-        require(stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+        require(
+            stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+            "Use a fresh extraction without links or special files.",
+        )
+        require(
+            not info.st_uid and not info.st_mode & 0o022,
+            "Use a private root-owned directory outside shared folders. Check parent permissions.",
+        )
+
+
+def check_tree(src):
+    safe(src)
+    for path in src.rglob("*"):
+        try:
+            safe(path)
+        except PreparationError:
+            if path.relative_to(src).parts[0] == ".venv":
+                raise PreparationError(
+                    "Extract a clean archive separately from the demo environment."
+                ) from None
+            raise
+
+
+def preparation_hint(error):
+    if isinstance(error, PreparationError):
+        return str(error)
+    if isinstance(error, FileNotFoundError):
+        return "Check the source, wheel, SHA256SUMS and required programs for this install method."
+    if isinstance(error, (subprocess.SubprocessError, ImportError)):
+        return "Check Python, venv, dependency downloads and the release verification output."
+    return "Check the trusted release and dependencies. " + type(error).__name__
 
 
 def version_of(src):
@@ -143,9 +176,9 @@ def run():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--source", action="store_true", help="build from a trusted GitHub ZIP")
     options = parser.parse_args()
-    require(
-        sys.platform == "linux" and os.geteuid() == 0 and sys.stdin.isatty() and sys.flags.isolated
-    )
+    require(sys.platform == "linux" and os.geteuid() == 0, "Run setup as root on Linux.")
+    require(sys.stdin.isatty(), "Start setup from an interactive terminal.")
+    require(sys.flags.isolated, "Run the launcher with Python's -I option.")
     os.umask(0o077)
     os.environ.clear()
     os.environ.update(
@@ -155,9 +188,7 @@ def run():
         DOCKER_HOST="unix:///var/run/docker.sock",
     )
     src = Path(__file__).absolute().parents[1]
-    safe(src)
-    for path in src.rglob("*"):
-        safe(path)
+    check_tree(src)
     print(
         "Preparing an isolated setup session. Press Ctrl+C to cancel before installation.",
         flush=True,
@@ -210,7 +241,4 @@ if __name__ == "__main__":
     try:
         sys.exit(run())
     except Exception as error:
-        sys.exit(
-            "Installer preparation stopped. Check the trusted release and dependencies. "
-            + type(error).__name__
-        )
+        sys.exit("Installer preparation stopped. " + preparation_hint(error))

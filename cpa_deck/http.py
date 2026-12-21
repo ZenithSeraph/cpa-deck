@@ -1,5 +1,6 @@
 """Separate authority and path allowlists for the portal and opt-in public snapshots."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from functools import lru_cache
 import gzip
@@ -17,7 +18,7 @@ from .assets import asset_bytes
 from .auth import Access, parse
 from . import __version__, updates
 from .config import check
-from .service import Service
+from .service import Service, StatusRead
 from .state import Problem
 
 UI = "2.0.0-portal"
@@ -165,7 +166,7 @@ def public_page(path, service):
     raise Problem("missing", 404)
 
 
-def admin_read(path, service, actor, params):
+def admin_read(path, service, actor, params, *, defer_status=False):
     if path == "/ops-access":
         return answer(service.read(actor, None, "access", params))
     if path.startswith(("/ops-api/", "/ops-pool-api/")):
@@ -178,7 +179,11 @@ def admin_read(path, service, actor, params):
             "keys/limits": {"pool", "t"},
         }
         check(params.keys() <= allowed_params.get(route, set()))
-        # Service.read checks the current grant for each API route.
+        if defer_status and route == "status":
+            request = service.start_status(actor, slug, params)
+            return (
+                request if any(not job.done() for job in request.jobs) else answer(request.finish())
+            )
         return answer(service.read(actor, slug, route, params))
     owner, allowed = service.authorized(actor)
     language = params.get("lang")
@@ -258,7 +263,18 @@ def application(config):
         if req.method == "GET":
             params = dict(req.query_params)
             check(len(params) == len(req.query_params.multi_items()))
-            return await run_in_threadpool(admin_read, path, service, actor, params)
+            result = await run_in_threadpool(
+                admin_read, path, service, actor, params, defer_status=True
+            )
+            if isinstance(result, StatusRead):
+                # Leave HTTP workers free for other pools. A disconnect must
+                # not cancel another reader's job, even if it is still queued.
+                pending = [asyncio.wrap_future(job) for job in result.jobs if not job.done()]
+                if pending:
+                    await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
+                # finish() reads each original result and rechecks this caller's grant.
+                return await run_in_threadpool(lambda: answer(result.finish()))
+            return result
         slug, route = api_route(path)
         check(not req.url.query)
         command = await body(req, host)

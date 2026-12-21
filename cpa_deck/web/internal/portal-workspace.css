@@ -564,6 +564,20 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 }
 
 /* The account, its quota windows and a single action share a row. */
+.quota-account-filters {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0 12px;
+}
+.quota-account-filters :is(input, select) {
+  min-width:0; min-height:40px; border:1px solid var(--line); font-size:14px; padding:8px 10px;
+}
+.quota-account-filters input { flex:1 1 220px; max-width:360px; }
+.quota-account-filters select { max-width:100%; }
+.quota-account-filters output { color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums; }
+@media (max-width:640px) {
+  .quota-account-filters :is(input,select) { font-size:16px; min-height:44px; }
+  .quota-account-filters input { flex-basis:100%; max-width:100%; }
+  .quota-account-filters select { flex:1; }
+}
 .portal-console .quota-account-list { gap:0; margin-top:3px; container-type:inline-size; }
 .portal-console .quota-account-row {
   grid-template-columns:minmax(0,1.05fr) minmax(0,1.75fr) minmax(104px,auto);
@@ -572,6 +586,7 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .portal-console .quota-account-main { grid-column:auto; }
 .portal-console .quota-account-main strong { white-space:normal; overflow-wrap:anywhere; font-size:15px; }
 .portal-console .quota-account-windows { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(144px,100%),1fr)); gap:12px; min-width:0; }
+.portal-console .quota-account-windows:last-child { grid-column:2 / -1; }
 .portal-console .quota-account-row :is(span,strong) { font-family:inherit; }
 .portal-console .quota-account-row span { font-size:14px; }
 .portal-console .quota-account-row .quota-account-cache { color:var(--muted); }
@@ -581,7 +596,7 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .portal-console .quota-account-row .account-reset { margin:0; font-size:14px; white-space:normal; width:auto; max-width:100%; min-height:38px; }
 @container (max-width: 740px) {
   .portal-console .quota-account-row { grid-template-columns:minmax(0,1fr) auto; gap:12px; }
-  .portal-console .quota-account-windows { grid-column:1 / -1; grid-row:2; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .portal-console .quota-account-row .quota-account-windows { grid-column:1 / -1; grid-row:2; grid-template-columns:repeat(2,minmax(0,1fr)); }
   .portal-console .quota-account-windows:has(:only-child) { grid-template-columns:1fr; }
   .portal-console .quota-account-credit { grid-column:2; grid-row:1; }
 }
@@ -698,6 +713,9 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .guide-steps a { display:inline-block; color:var(--text); text-underline-offset:4px; padding:10px 0 6px; }
 .guide-steps :is(a,summary):focus-visible { outline:2px solid currentColor; outline-offset:2px; border-radius:5px; }
 .guide-handoff { padding:clamp(16px,2vw,24px); }
+.guide-preview a { color:var(--text); text-underline-offset:4px; }
+.guide-preview > a { display:flex; align-items:center; min-height:44px; width:fit-content; }
+.guide-preview > p + a { margin-top:8px; }
 .guide-address { display:grid; gap:4px; margin:16px 0; }
 .guide-address code { font:14px/1.55 var(--font-mono); user-select:all; }
 .guide-handoff .guide-privacy { border-top:1px solid var(--line); padding-top:14px; margin-top:18px; font-size:14px; }

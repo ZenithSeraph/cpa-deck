@@ -231,6 +231,19 @@ class OfflineReleaseTests(unittest.TestCase):
         self.assertNotIn(str(self.root), output.getvalue())
 
 
+class ReleaseGuidanceTests(unittest.TestCase):
+    def test_maintenance_line_must_match_the_release_in_both_languages(self):
+        for notice in (
+            "Latest stable release using Python 3.11.x",
+            "当前维护线为 1.2.x",
+            "Use the latest release on the 1.2.x line",
+        ):
+            release.check_release_guidance({"SECURITY.md": notice.encode()}, "1.2.4")
+        for notice in ("当前维护线为 1.1.x。", "Use the 1.1.x line.", "Stay on the 1.1.x line."):
+            with self.assertRaisesRegex(ValueError, "SECURITY.md"):
+                release.check_release_guidance({"SECURITY.md": notice.encode()}, "1.2.4")
+
+
 class WheelFormatTests(unittest.TestCase):
     version = "1.2.3"
     meta = "cpa_deck-1.2.3.dist-info/"

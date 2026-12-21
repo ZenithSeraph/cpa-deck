@@ -144,6 +144,62 @@ def inspect_navigation(page, width):
     fits(page)
 
 
+def inspect_account_filters(page):
+    details = page.locator(".quota-account-details:visible").first
+    rows = details.locator(".quota-account-row")
+    expect(page.locator(".quota-account-row")).to_have_count(0)
+    details.locator("summary").click()
+    expect(rows).to_have_count(12)
+    expect(details.locator(".quota-account-credit")).to_have_count(0)
+    query = details.locator("input[type=search]")
+    picker = details.locator("select")
+    query.fill("pLuS")
+    expect(rows).to_have_count(8)
+    picker.select_option("limited")
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("Demo 08")
+    expect(details.locator("output")).to_have_text("1 / 12")
+    query.fill("Demo 10")
+    expect(rows).to_have_count(0)
+    expect(details.locator(".quota-account-list")).to_contain_text("没有匹配的账号")
+    query.fill("demo")
+    fits(page)
+    check_controls(page)
+    page.evaluate("""async () => {
+      const q = document.activeElement;
+      q.setSelectionRange(1, 2);
+      const current = poolById(workspacePool);
+      current.name += ' changed';
+      await load(true);
+      if (document.activeElement !== q || q.selectionStart!==1 || q.selectionEnd!==2)
+        throw Error('lost account search focus');
+      const samples = poolById(workspacePool).quotaSummary.accounts;
+      samples[0].capacityStatus='stale';
+      samples[1].capacityStatus='unknown';
+      samples[1].primary=null;
+      samples[1].secondary=null;
+      samples[1].cached=false;
+      workspaceUpdate();
+    }""")
+    expect(rows).to_have_count(1)
+    picker.select_option("stale")
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("Demo 01")
+    picker.select_option("unknown")
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("额度未知")
+    page.evaluate("""() => workspaceNavigate('pools',lastPayload.cliproxyStacks[1].id,false)""")
+    expect(page.locator(".quota-account-row")).to_have_count(0)
+    expect(query).to_have_value("")
+    expect(picker).to_have_value("")
+    page.evaluate("""() => workspaceNavigate('pools',lastPayload.cliproxyStacks[0].id,false)""")
+    expect(query).to_have_value("demo")
+    expect(picker).to_have_value("unknown")
+    expect(rows).to_have_count(1)
+    details.locator("summary").click()
+    expect(rows).to_have_count(0)
+
+
 def inspect_large_directory(page):
     assert page.evaluate("""() => {
       const dir = memberKeyDirectory.values().next().value;
@@ -163,6 +219,156 @@ def inspect_large_directory(page):
     expect(page.locator(".member-person")).to_have_count(1)
     expect(row.locator("[data-member-key]")).to_be_visible()
     fits(page)
+
+
+def inspect_status_order(page):
+    """A delayed status must not reopen a completed operation."""
+    page.evaluate("""async () => {
+      await loadPromise;
+      await operationsPromise;
+      await directoryPromise;
+      const realFetch = fetchWithTimeout;
+      const stamp = Math.max(0,operationsPayload?.updatedAt || 0)+1;
+      const snapshot = status => ({ok:true,updatedAt:stamp,events:[],jobs:[
+        {id:'example',pool:lastPayload.cliproxyStacks[0].id,kind:'diagnostic',status}
+      ]});
+      let release;
+      try {
+        fetchWithTimeout = async (url,...args) => {
+          if (url.endsWith('/operations')) return {ok:true,data:snapshot('succeeded')};
+          if (!url.includes('/status?')) return realFetch(url,...args);
+          const data = {...lastPayload,operations:snapshot('running')};
+          await new Promise(resolve => {release = resolve;});
+          return {ok:true,data};
+        };
+        const early = load(true);
+        await loadOperations();
+        release();
+        await early;
+        if (operationsPayload.jobs[0]?.status !== 'succeeded' ||
+            !els.syncStatus.hidden) throw Error('late status applied');
+        renderOperations(snapshot('queued'),++operationsRead);
+        if (operationsPayload.jobs[0]?.status !== 'succeeded') throw Error('reopened job');
+        fetchWithTimeout = async () => ({ok:false,status:503});
+        await load(true);
+        if (els.syncStatus.hidden || !els.syncStatus.classList.contains('bad') ||
+            !document.getElementById('peerStatus').hidden || refreshSource() !== 'status')
+          throw Error('members hid status failure');
+      } finally {
+        fetchWithTimeout = realFetch;
+      }
+      els.refreshBtn.click();
+      await loadPromise;
+      if (!els.syncStatus.hidden || refreshSource() !== 'members' ||
+          document.getElementById('peerStatus').hidden) throw Error('status retry failed');
+    }""")
+
+
+def inspect_directory_order(page):
+    """Delay one pool, then let a newer status overtake one or both directory reads."""
+    page.evaluate("""async () => {
+      await directoryPromise;
+      const realFetch = fetchWithTimeout;
+      const check = (value, label) => { if (!value) throw Error(label); };
+      const [a,b] = lastPayload.cliproxyStacks;
+      lastPayload.cliproxyStacks = [a,b];
+      const choose = slug => document.getElementById('peerPoolFilter').value = slug;
+      const create = document.getElementById('createCpaKey');
+      const memberId = 'member-'+'a'.repeat(32);
+      const profile = version => ({memberId, alias:'Reader'+version, fullname:'Example',
+        version, canEditMember:true});
+      const key = version => ({...profile(version), memberVersion:version, id:'c'.repeat(18)});
+      const requests = [];
+      let unblock, slow, version=1, held=false;
+      fetchWithTimeout = async url => {
+        const pool = new URL(url, location.href).searchParams.get('pool');
+        requests.push(pool);
+        const value = pool === a.id ? version : 1;
+        const data = {ok:true, pool, members:[profile(value)], keys:pool===a.id?[key(value)]:[],
+          memberRevision:'v'+value, writePending:held, configVersion:'d'.repeat(64)};
+        if (slow === pool) {
+          slow = null;
+          await new Promise(resolve => {unblock=resolve;});
+        }
+        return {ok:true,data};
+      };
+      try {
+        deckOptions = {managed:true, features:{keys:true,members:true}};
+        clearKeyDirectory();
+        Object.assign(a, {keyDirectory:[key(1)],apiKeysAvailable:true,apiKeyCount:1});
+        Object.assign(b, {keyDirectory:[],apiKeysAvailable:true,apiKeyCount:0});
+        choose(a.publicSlug);
+        slow=b.id;
+        const initial=loadKeyDirectory();
+        await directoryReads.get(a.publicSlug);
+        renderMembers(false);
+        check(!create.disabled, 'healthy pool usable during other read');
+        a.apiKeysAvailable=false;
+        statusRevision++;
+        refreshMemberUsage();
+        check(create.disabled, 'offline while sibling in flight');
+        unblock();
+        await initial;
+        check(create.disabled && !memberInventory().get(memberId).canEditMember, 'offline after sibling');
+        a.apiKeysAvailable=true;
+        a.keyDirectory=[key(++version)];
+        statusRevision++;
+        await loadKeyDirectory(false,true);
+        choose('');
+        check(memberInventory().get(memberId).alias==='Reader2', 'older profile won');
+        lastPayload.cliproxyStacks.reverse();
+        check(memberInventory().get(memberId).alias==='Reader2', 'profile follows pool order');
+        check(requests.join() === [a.id,b.id,a.id].join(), 'unrelated read');
+        b.unavailable=true;
+        statusRevision++;
+        await loadKeyDirectory(false,true);
+        choose(a.publicSlug);
+        check(memberInventory().get(memberId).editPool===a.publicSlug, 'stale sibling blocks edit');
+        choose(b.publicSlug);
+        check(!memberInventory().get(memberId).canEditMember, 'borrowed edit grant');
+        b.unavailable=false;
+
+        deckOptions={standalone:true};
+        deckPool(a.id).writable=true;
+        choose(a.publicSlug);
+        Object.assign(a,{memberRevision:'v2',writePending:false});
+        Object.assign(b,{memberRevision:'v1',writePending:false});
+        await loadKeyDirectory(true);
+        check(memberInventory().size===2, 'same ID in independent pools');
+        requests.length=0;
+        slow=a.id;
+        const before=loadKeyDirectory(true,false,a.id);
+        a.writePending=held=true;
+        statusRevision++;
+        refreshMemberUsage();
+        unblock();
+        await before;
+        await directoryPromise;
+        check(requests.join()===[a.id,a.id].join(), 'missed or repeated reconciliation');
+        check(create.disabled && memberKeyDirectory.get(a.publicSlug).writePending, 'lost pending');
+        a.writePending=held=false;
+        statusRevision++;
+        await loadKeyDirectory(false,true);
+        check(!create.disabled, 'write hold not cleared');
+        requests.length=0;
+        openModal('Example', '', '<input value="local draft">');
+        a.writePending=held=true;
+        statusRevision++;
+        refreshMemberUsage();
+        check(!requests.length && els.modalBody.querySelector('input').value==='local draft', 'changed draft');
+        closeModal();
+        await directoryPromise;
+        check(create.disabled && memberKeyDirectory.get(a.publicSlug).writePending, 'missed update during edit');
+        check(requests.join()===a.id, 'unrelated read after closing editor');
+        requests.length=0;
+        openModal('Example', '', '');
+        closeModal();
+        await directoryPromise;
+        check(!requests.length, 'extra read on unchanged close');
+      } finally {
+        fetchWithTimeout=realFetch;
+      }
+    }""")
 
 
 def check_price_summary(health, page, *, english):
@@ -280,6 +486,81 @@ def inspect_deferred_rankings(page):
     }""")
 
 
+def inspect_demo_roles(page, address, lang):
+    """Only the local demo offers links between roles. Keep the same pool."""
+    page.goto(f"{address}/ops/?lang={lang}#guide")
+    guide = page.locator("#guideView")
+    preview = guide.locator(".guide-preview > a")
+    chooser = page.locator("#workspacePool")
+    expect(chooser.locator("option")).to_have_count(3)
+    if page.locator("#navToggle").is_visible():
+        page.locator("#navToggle").click()
+    chooser.select_option("ocean")
+    expect(preview.first).to_have_attribute("href", f"/ops/pools/ocean/?lang={lang}#members")
+    expect(preview.last).to_have_attribute("href", f"/ocean/?lang={lang}")
+    expect(guide.locator("[data-copy]")).to_have_count(0)
+    fits(page)
+    if lang == "en":
+        english_ui(page)
+    preview.first.click()
+    page.locator(".member-person:visible").first.wait_for()
+    expect(chooser).to_be_disabled()
+    expect(chooser.locator("option")).to_have_count(1)
+    expect(chooser).to_have_value("ocean")
+    expect(page.locator("#maintenance-link")).to_be_hidden()
+    expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
+    page.evaluate("location.hash = 'guide'")
+    expect(preview.first).to_have_attribute("href", f"/ops/?lang={lang}#pool-ocean")
+    expect(preview.last).to_have_attribute("href", f"/ocean/?lang={lang}")
+    fits(page)
+    if lang == "en":
+        english_ui(page)
+    # A remembered selection in the global view must not override this link.
+    page.evaluate("localStorage.setItem('opsPool', '8001')")
+    preview.first.click()
+    expect(chooser.locator("option")).to_have_count(3)
+    expect(chooser).to_have_value("ocean")
+    expect(chooser).to_be_enabled()
+
+
+def inspect_resume(page, address):
+    """Simulate a background tab returning just before the old polling tick."""
+    page.clock.install(time="2026-01-01T00:00:00Z")
+    page.clock.pause_at("2026-01-01T00:00:15Z")
+    page.goto(address + "/ops/")
+    page.locator(".pool-health:visible").first.wait_for()
+    page.evaluate("""async () => {
+      await loadPromise;
+      const send = window.fetch;
+      const gate = new Promise(resolve => { window.releaseAccess = resolve; });
+      window.statusReads = 0;
+      window.fetch = async (url, options) => {
+        if (url === '/ops-access') await gate;
+        if (String(url).includes('/status?')) ++window.statusReads;
+        return send(url, options);
+      };
+      Object.defineProperty(document, 'hidden', {configurable:true, value:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    page.clock.run_for(44_900)
+    assert page.evaluate("statusReads") == 0
+    page.evaluate("""() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    page.clock.run_for(200)
+    assert page.evaluate("statusReads") == 0
+    page.evaluate("""async () => {
+      releaseAccess();
+      await accessCheck.promise;
+      await loadPromise;
+    }""")
+    assert page.evaluate("statusReads") == 1
+    page.clock.run_for(15_000)
+    page.evaluate("() => loadPromise")
+    assert page.evaluate("statusReads") == 2
+
+
 def inspect_demo(browser, save):
     errors = []
     with local_server(demo, factory=True) as address:
@@ -308,14 +589,16 @@ def inspect_demo(browser, save):
             assert page.evaluate("""() => {
               const five={label:'5小时',key:'rate_limit.primary_window',windowSeconds:18000};
               const week={label:'周额度',key:'rate_limit.secondary_window',windowSeconds:604800};
-              const html=renderQuotaAccounts({id:'demo'}, {accounts:[
-                {plan:'pro-200',cached:true,primary:five,secondary:week}]});
+              const html=quotaAccountRows({id:'demo'}, [
+                {plan:'pro-200',cached:true,primary:five,secondary:week}]);
               return html.includes('周额度') && !html.includes('5小时') &&
                 showQuotaWindow(five,{plan:'plus'}) && !showQuotaWindow(five,{planLabel:'Pro 500'}) &&
                 showQuotaWindow({...five,key:'example-feature'}, {plan:'pro'});
             }""")
             fits(page)
             screenshot(page, "console", save)
+            if width in (320, 390, 1440):
+                inspect_account_filters(page)
             inspect_navigation(page, width)
             disclosure = health.locator("details")
             expect(disclosure).not_to_have_attribute("open", "")
@@ -382,7 +665,12 @@ def inspect_demo(browser, save):
                     )
                     fits(page)
                     screenshot(page, "members", save)
+                    inspect_status_order(page)
                     inspect_large_directory(page)
+                    inspect_directory_order(page)
+                    # The order tests replaced this tab's pools and access mode.
+                    page.reload()
+                    page.locator(".member-person:visible").first.wait_for()
             page.goto(address + "/ops/#maintenance")
             expect(page.locator(".maintenance-row")).to_have_count(5)
             expect(page.locator(".maintenance-summary")).to_contain_text("全部启用池")
@@ -421,6 +709,10 @@ def inspect_demo(browser, save):
                 check_usage_recovery(page.locator("#usageModel"))
                 expect(page.locator("#usageContent")).to_contain_text("30,318")
             fits(page)
+            if width in (320, 390, 1440):
+                inspect_demo_roles(page, address, "zh" if width == 390 else "en")
+            if width == 1440:
+                inspect_resume(page, address)
             page.close()
             assert not errors, errors
             print("Layout and filters OK", width, flush=True)
@@ -625,6 +917,7 @@ def inspect_quick_start(page, address, save, scoped):
         expect(guide.locator(".guide-address code")).to_have_text(
             "https://api.example.com/api/demo/v1"
         )
+        expect(guide.locator(".guide-preview")).to_have_count(0)
         expect(guide.locator('a[href="#admins"]')).to_have_count(0 if scoped else 1)
         expect(guide.locator('a[href="#maintenance"]')).to_have_count(0 if scoped else 1)
         if scoped:
@@ -1841,9 +2134,11 @@ def inspect_member_directory(browser):
         selected.select_option("ocean")
         expect(status).to_have_text("Could not load members")
         failed.clear()
+        reads.clear()
         retry.click()
         expect(status).to_have_text("1 member · 1 key")
         expect(retry).to_have_count(0)
+        assert reads == [server.b.number], reads
         selected.select_option("spruce")
         page.click("#createCpaKey")
         form = page.locator("#keyCreateForm")
