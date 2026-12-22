@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.12
+
+- Find the local demo, an existing CPA connection, a new host install and an in-place upgrade in the shorter English and Chinese READMEs.
+- Pool health now distinguishes history loading, catch-up, quiet periods and read failures. It shows how far Deck has checked and when repeated errors met the recovery criteria.
+- Sustained journal traffic can no longer keep restarting history at the rolling cutoff. Deck checks the newest records within the existing budget and marks gaps if it cannot verify continuity.
+- First-run setup checks the Docker bridge relay before writing installation files. Both setup paths show the Deck update mode separately from pool permissions.
+- Pools with a native Billing price schedule can show their own results with host monitoring off. External journal access still requires host monitoring for pool health.
+
 ## 0.6.11
 
 - Keep short bursts of CPA errors visible after the gateway's recent sample clears. Pool details show status counts, first and last errors, any nearby upstream wait hint and evidence of recovery. Gaps stay visible.

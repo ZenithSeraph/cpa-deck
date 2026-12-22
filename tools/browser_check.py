@@ -375,10 +375,10 @@ def check_price_summary(health, page, *, english):
     summary = health.locator(".billing-refresh")
     expect(summary).to_contain_text("Verified" if english else "已校验")
     expect(health.locator(".billing-refresh.warn, .billing-refresh.bad")).to_have_count(0)
-    expect(health.locator("details summary")).to_contain_text(
+    expect(health.locator(":scope > details > summary")).to_contain_text(
         "View details" if english else "查看运行明细"
     )
-    expect(health.locator("details summary")).to_contain_text(
+    expect(health.locator(":scope > details > summary")).to_contain_text(
         "1 incident in 24h" if english else "近 24 小时 1 起异常"
     )
     pending = "unpriced" if english else "待定价"
@@ -411,15 +411,42 @@ def check_service_history(health, page, *, english):
         const item = {status:'waiting',failures:6,requests:8,codes:{'502':6,'other':2},
           start:100,end:120,waitAt:105,retrySeconds:100};
         const render = (updates) => serviceEvidence({cases:[item],available:true,through:300,...updates}).note;
+        const pending = (coverage, updates={}) => serviceEvidence({coverage,available:false,...updates});
+        const backfill = pending('backfill', {processedAt:240});
+        const chasing = pending('catchup', {through:300,lagMinutes:4,lastSample:180});
+        const repeated = {...item,repeated:true,status:'recovered',streakAt:213,recoveredAt:423,historical:true};
+        const history = render({cases:[repeated,item]});
         return render({}).includes(deckT("等待期已过，恢复仍待验证。"))
           && render({limited:true}).includes(deckT("仅保留最近 24 起"))
           && render({cases:[{...item, status:'active', repeated:true, streakAt:230}]}).includes(deckT("反复异常"))
+          && backfill.note.includes(deckT("已处理到约 {0}",fmtShortTs(240)))
+          && chasing.summary === deckT("正在追赶最新记录")
+          && chasing.note.includes(deckT("落后约 {0} 分钟",fmtNumber(4)))
+          && chasing.note.includes(deckT("已核对至 {0}",fmtShortTs(300)))
+          && !chasing.note.includes(deckT("暂无可核实的近期样本"))
+          && pending('stale').summary === deckT("记录未更新")
+          && pending('failed').summary === deckT("记录读取失败")
+          && pending('empty').summary === deckT("未见模型请求样本")
+          && pending('pending').summary === deckT("等待读取记录")
+          && history.includes(deckT("{0} 已连续收到 3 次 2xx",fmtIncident(213)))
+          && history.includes(deckT("{0} 满足稳定条件",fmtIncident(423)))
+          && history.includes(deckT("历史补录，未补发告警"))
+          && history.includes(deckT("更早的 {0} 起异常",fmtNumber(1)))
+          && !pending('failed',{cases:[repeated]}).note.includes(fmtIncident(423))
+          && render({shortened:true}).includes(deckT("优先读取近期记录，较早时段有缺口"))
           && !render({}).includes('other')
           && !render({available:false}).includes(deckT("已恢复"))
           && render({catchingUp:true,available:false}).includes(deckT("正在补齐记录"))
           && render({partial:true}).includes(deckT("记录覆盖不完整"));
     }""")
+    criteria = history.locator("details[data-detail-id^=criteria-]")
+    expect(criteria.locator("p")).not_to_be_visible()
+    criteria.locator("summary").focus()
+    page.keyboard.press("Enter")
+    expect(criteria.locator("p")).to_be_visible()
     fits(page)
+    page.keyboard.press("Space")
+    expect(criteria.locator("p")).not_to_be_visible()
 
 
 def check_stream_timing(page, hours, *, english):
@@ -647,9 +674,9 @@ def inspect_demo(browser, save):
             if width in (320, 390, 1440):
                 inspect_account_filters(page)
             inspect_navigation(page, width)
-            disclosure = health.locator("details")
+            disclosure = health.locator(":scope > details")
             expect(disclosure).not_to_have_attribute("open", "")
-            disclosure.locator("summary").click()
+            disclosure.locator(":scope > summary").click()
             check_service_history(health, page, english=False)
             expect(health.get_by_text("Example Render", exact=False).first).to_be_visible()
             fits(page)
@@ -830,7 +857,7 @@ def inspect_language(browser, save):
             english_ui(page)
             if width == 1440:
                 screenshot(page, "console-en", save)
-            health.locator("details summary").click()
+            health.locator(":scope > details > summary").click()
             check_service_history(health, page, english=True)
             expect(health).to_contain_text("Example Render")
             english_ui(page)
@@ -3236,6 +3263,9 @@ def inspect_first_run(browser, screenshots=False):
                 "Installation complete" if lang == "en" else "安装完成"
             )
             expect(page.locator("body")).to_contain_text("18743" if mode == "new" else "8740")
+            expect(page.locator("body")).to_contain_text(
+                "Daily check only · 06:15" if lang == "en" else "每天只检查 · 06:15"
+            )
             if mode == "new":
                 expect(page.locator("ol li")).to_have_count(3)
                 expect(page.locator("ol li").first).to_contain_text("Codex")

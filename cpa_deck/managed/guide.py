@@ -164,6 +164,7 @@ class Guide(setup.Setup):
         self.price_time = ""
         self.codex_login = False
         self.invalid = False
+        self.port_unavailable = False
         self.deck_mode = "off"
         self.deck_time = update_setup.DEFAULT_TIME
         self.connections = frozenset()
@@ -179,6 +180,9 @@ class Guide(setup.Setup):
             "check": t("每天只检查", "Daily check only"),
             "upgrade": t("每天检查并安装", "Daily auto-update"),
         }
+        deck = modes[self.deck_mode]
+        if self.deck_mode in ("check", "upgrade"):
+            deck += " · " + self.deck_time + " " + self.timezone
         connections = " · ".join(
             label
             for key, label in (
@@ -235,8 +239,8 @@ class Guide(setup.Setup):
             "host": (
                 t("主机状态", "Host status"),
                 t(
-                    "仅总管理员可查看资源指标和告警。",
-                    "Only the owner can see host metrics and alerts.",
+                    "主机指标仅总管理员可见。读取 CPA 日志，向各池管理员展示本池异常汇总。",
+                    "Host metrics are owner-only. Deck reads CPA logs for pool admins to see incident summaries for their own pools.",
                 ),
             ),
         }
@@ -452,9 +456,6 @@ class Guide(setup.Setup):
                             self.price_time[:5],
                         )
                     )
-            deck = modes[self.deck_mode]
-            if self.deck_mode in ("check", "upgrade"):
-                deck += " · " + self.deck_time + " " + self.timezone
             rows.append((t("Deck 自身更新", "Deck updates"), deck))
             rows += [
                 (t("管理入口", "Admin endpoint"), "127.0.0.1:" + ("18743" if fresh else "8740")),
@@ -493,8 +494,8 @@ class Guide(setup.Setup):
                     )
                     if fresh and (self.plan[3] or self.options)
                     else t(
-                        "已按只读模式安装。写入、维护、公网 API 与证书需单独启用。",
-                        "Read-only setup. Enable writes, maintenance, public API and TLS separately.",
+                        "号池为只读。写入、组件维护、公网 API 与证书需单独启用。",
+                        "Read-only pool. Enable writes, component maintenance, public API and TLS separately.",
                     )
                     if fresh
                     else t(
@@ -517,7 +518,8 @@ class Guide(setup.Setup):
                 <p>{t("将管理域的 Tunnel 源站切换到", "Point the admin Tunnel at")}</p><strong>{dest}</strong>
                 <small>{t("保留整个管理域的 Access 保护与原 Host。隐私窗口应先要求登录。", "Keep Access on the entire admin hostname and preserve the Host header. A private window should require sign-in.")}</small>
                 <a class="open-guide" href="{path}" target="_blank" rel="noopener noreferrer">{t("切换后打开使用指南", "Open the guide after switching")} ↗</a>
-                </div><p>{next_step}</p>"""
+                </div><p>{next_step}</p>
+                <p><strong>{t("Deck 自身更新", "Deck updates")}</strong> · {escape(deck)}</p>"""
                 if fresh:
                     if "native_write" in self.options:
                         account = t(
@@ -556,7 +558,9 @@ class Guide(setup.Setup):
                     f"""<p>{t("停止阶段", "Stopped during")} · {t(*STATES[self.failed_at])}</p>"""
                 )
                 issue = self.storage_message(english)
-                if issue:
+                if self.port_unavailable:
+                    body += f"""<p role="alert">{t("回环或 Docker 网桥端口无法绑定。尚未写入安装文件，请检查端口和网络后重试。", "A loopback or Docker bridge port could not be bound. No installation files were written. Check ports and networking before retrying.")}</p>"""
+                elif issue:
                     body += f'<p role="alert">{escape(issue)}</p>'
                     if self.failed_at == "check":
                         body += f"<p>{t('尚未写入安装文件。请核对目标分区和临时目录，再重新打开引导。', 'No installation files were written. Check destination and temporary storage before restarting setup.')}</p>"
@@ -819,6 +823,7 @@ class Guide(setup.Setup):
         try:
             first_install.install(self, lambda: self.actor(token) == actor, self.progress)
         except Exception as exc:
+            self.port_unavailable = isinstance(exc, first_install.PortUnavailable)
             self.stopped(exc)
         else:
             self.state = "done"

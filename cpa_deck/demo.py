@@ -100,6 +100,7 @@ def fixtures(pool, n, now):
         httpHealth=dict(available=True, sampleSize=100, clientErrors=n, serverErrors=0),
         serviceHistory=dict(
             available=True,
+            coverage="current",
             start=now - 86000,
             through=now - 50,
             lastSample=now - 90,

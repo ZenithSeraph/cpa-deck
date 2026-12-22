@@ -281,6 +281,174 @@ class Observations(unittest.TestCase):
                 self.assertFalse(history["catchingUp"])
                 self.assertEqual(ops.snapshot()["events"], [])
 
+    def test_progress_survives_the_transition_between_frozen_and_live_reads(self):
+        t = self.now - 300
+        self.assertEqual(inc.snapshot(self.pool)["coverage"], "pending")
+        pages = [line(t - 1500 + i // 4, i, 503 if i < 3 else 200) for i in range(4097)]
+        for i in range(5):
+            start = i * 1024
+            clock = t + 60 * i
+            self.run_page(pages[max(0, start - 1) : start + 1026], clock)
+            with patch.object(inc.time, "time", return_value=clock):
+                value = inc.for_pool(inc.snapshot(self.pool))
+            self.assertTrue(value["catchingUp"])
+            self.assertFalse(value["available"])
+            self.assertEqual(inc.for_pool(value), value)
+            self.assertNotIn("cursor", json.dumps(value))
+            self.assertNotIn("recoveredAt", value["cases"][0])
+            if i < 4:
+                self.assertEqual(value["coverage"], "backfill")
+                self.assertEqual(value["processedAt"], (t - 1500 + start // 4 + 255) // 60 * 60)
+                self.assertNotIn("through", value)
+            else:
+                self.assertEqual(value["coverage"], "catchup")
+                self.assertEqual((value["through"], value["lagMinutes"]), (t, 4))
+                self.assertNotIn("processedAt", value)
+        self.run_page([pages[-1]], self.now)
+        history = inc.snapshot(self.pool)
+        self.assertEqual(history["coverage"], "current")
+        self.assertEqual(history["lastSample"], t - 476)
+        self.assertTrue(history["cases"][0]["historical"])
+        self.assertEqual(history["cases"][0]["status"], "recovered")
+        self.assertFalse(history["partial"])
+        self.assertEqual(ops.snapshot()["events"], [])
+
+    def test_idle_stale_and_failed_sources_do_not_imply_recovery(self):
+        t = self.now
+        self.run_page([], t - 10)
+        self.assertEqual(inc.snapshot(self.pool)["coverage"], "empty")
+        rows = [line(t - 5, i, 500) for i in range(3)]
+        self.run_page(rows)
+        with patch.object(inc.time, "time", return_value=t + 181):
+            old = inc.snapshot(self.pool)
+            self.assertEqual((old["coverage"], old["cases"][0]["status"]), ("stale", "unknown"))
+            self.assertFalse(old["catchingUp"])
+        with patch.object(inc, "journal", side_effect=TimeoutError):
+            inc.collect(self.pool, t, 0.2)
+        failed = inc.for_pool(inc.snapshot(self.pool))
+        self.assertEqual(failed["coverage"], "failed")
+        self.assertEqual(failed["cases"][0]["status"], "unknown")
+        self.assertFalse(failed["available"] or failed["catchingUp"])
+        self.assertEqual(inc.snapshot(self.other)["coverage"], "pending")
+        self.run_page([rows[-1]], t + 600)
+        with patch.object(inc.time, "time", return_value=t + 600):
+            quiet = inc.snapshot(self.pool)
+            self.assertEqual(quiet["coverage"], "current")
+            self.assertEqual(quiet["cases"][0]["status"], "waiting")
+            self.assertIsNone(quiet["confirmedAt"])
+        self.assertEqual([e["status"] for e in ops.snapshot()["events"]], ["active"])
+
+    def test_overload_seeks_recent_data_without_joining_the_two_segments(self):
+        t = self.now
+        for rate, batch in ((24, 1024), (2, 40)):
+            state = {}
+            base = t - 1000
+            start_indexes = []
+
+            def source(unit, cursor, since, until, timeout, *, newest=False):
+                self.assertEqual(unit, UNIT)
+                start = int(cursor.split("=")[-1]) if cursor else (since - base) * rate
+                start = max(0, start)
+                end = (min(until, t + 360) - base) * rate
+                if newest:
+                    start = max(start, end - batch)
+                start_indexes.append(start)
+                stop = min(start + batch + int(bool(cursor)), end)
+                rows = []
+                for idx in range(start, stop):
+                    code = 503 if idx < 3 else 429 if idx < (t - base) * rate else 200
+                    rows.append(line(base + idx // rate, idx, code))
+                return (rows[::-1] if newest else rows), stop < end
+
+            with patch.object(inc, "journal", side_effect=source) as read:
+                for minute in range(7):
+                    now = t + minute * 60
+                    inc.advance(self.pool, state, now, 0.4)
+                    self.assertEqual(read.call_count, minute + 1)
+                    self.assertEqual(bool(state.get("shortened")), minute == 6)
+                self.assertEqual(start_indexes[:6], [0, *[i * batch - 1 for i in range(1, 6)]])
+                self.assertEqual(start_indexes[-1], (t + 360 - base) * rate - batch)
+                inc.advance(self.pool, state, t + 420, 0.4)
+            value = inc.for_pool(inc.present(state, t + 420))
+            self.assertTrue(value["hasGap"] and value["partial"] and value["shortened"])
+            self.assertTrue(value["available"])
+            self.assertFalse(value["limited"])
+            self.assertEqual(value["cases"][0]["status"], "unknown")
+            self.assertNotIn("recoveredAt", value["cases"][0])
+            self.assertEqual(value["cases"][0]["requests"], 3)
+            inc._expire(state, t + 421)
+            self.assertNotIn("shortened", state)
+
+    def test_dense_rolling_cutoff_does_not_restart_from_the_first_line(self):
+        t = self.now
+        base = t - inc.DAY
+        state = {}
+        starts = []
+
+        def page(unit, cursor, since, until, timeout, *, newest=False):
+            start = int(cursor.split("=")[-1]) if cursor else (since - base) * 24
+            end = (until - base) * 24
+            if newest:
+                start = end - 1025
+            starts.append(start)
+            rows = [line(base + i // 24, i) for i in range(start, min(end, start + 1026))]
+            return (rows[::-1] if newest else rows), False
+
+        with patch.object(inc, "journal", side_effect=page):
+            for i in range(7):
+                inc.advance(self.pool, state, t + 60 * i, 0.4)
+        self.assertEqual(starts[:6], [0, 1023, 2047, 3071, 4095, 5119])
+        result = inc.present(state, t + 360)
+        self.assertTrue(result["shortened"])
+        self.assertEqual(result["coverage"], "current")
+        self.assertEqual(result["through"], t + 360)
+        self.assertEqual(result["start"], t + 317)
+
+    def test_slow_backfill_retains_the_quiet_tail_and_exact_cursor_overlap(self):
+        t = self.now
+        for last_at in (t - 5, t - 600):
+            with self.subTest(last_at=last_at):
+                state = {}
+                rows = [line(t - 600, i, message="startup") for i in range(6144)]
+                rows.extend(line(last_at, i, 503) for i in range(6144, 6147))
+
+                def read(cmd, end, limit):
+                    if "--reverse" in cmd:
+                        self.assertIn("--lines=1025", cmd)
+                        self.assertIn(f"--since=@{t - 600}", cmd)
+                        self.assertIn(f"--until=@{t + 360}", cmd)
+                        page = rows[:-1026:-1]
+                    else:
+                        self.assertIn("--lines=+1026", cmd)
+                        start = int(state["cursor"].split("=")[-1]) if "cursor" in state else 0
+                        page = rows[start : start + 1026]
+                    return page, False, sum(map(len, page))
+
+                with patch.object(inc, "_page", side_effect=read) as journal:
+                    for i in range(7):
+                        inc.advance(self.pool, state, t + 60 * i, 0.4)
+                    self.assertEqual(journal.call_count, 7)
+                summary = inc.for_pool(inc.present(state, t + 360))
+                self.assertEqual(summary["coverage"], "current")
+                self.assertFalse(summary["shortened"] or summary["hasGap"])
+                self.assertEqual(summary["cases"][0]["codes"], {"503": 3})
+                self.assertEqual(state["cursor"], "s=abc;i=6146")
+
+    def test_reverse_overflow_only_skips_an_identifiable_record(self):
+        t = self.now
+        meta = json.loads(line(t - 1, 999))
+        meta.pop("MESSAGE")
+        with patch.object(
+            inc, "_page", side_effect=[([], True, 65536), ([json.dumps(meta).encode()], False, 160)]
+        ) as read:
+            rows, truncated = inc.journal(UNIT, None, t - 60, t, 0.4, newest=True)
+        self.assertTrue(truncated)
+        self.assertEqual(inc._record(rows[0], UNIT), ("s=abc;i=999", (t - 1) * 1000000, None))
+        cmd = read.call_args.args[0]
+        self.assertIn("--reverse", cmd)
+        self.assertIn("--lines=1", cmd)
+        self.assertIn("--output-fields=_SYSTEMD_UNIT,_TRANSPORT", cmd)
+
     def test_busy_storage_does_not_consume_events(self):
         with ops.db() as db:
             db.execute("BEGIN EXCLUSIVE")
@@ -481,6 +649,43 @@ class Observations(unittest.TestCase):
             ["resolved"] * 2 + ["active"] * 2,
         )
 
+    def test_host_disabled_still_projects_bound_local_prices_without_reading_logs(self):
+        from dataclasses import replace
+        from cpa_deck.managed import price_jobs
+
+        cfg = self.pool
+        features = replace(
+            server.F, host=False, prices=True, maintenance=True, scheduled_updates=True
+        )
+        price = dict(stale=True, source="scheduled", available=7, covered=6, private="hidden")
+        for bound in (False, True):
+            site = replace(server.CONFIG.site, price_time="02:35:00" if bound else "")
+            with (
+                patch.object(
+                    server, "CONFIG", replace(server.CONFIG, site=site, features=features)
+                ),
+                patch.object(server, "F", features),
+                patch.object(server, "run_cmd") as external,
+                patch.object(inc, "snapshot") as history,
+                patch.object(server, "build_cliproxy_stack", return_value=self.stack()),
+                patch.object(price_jobs, "results", return_value={"spruce": price}) as read,
+            ):
+                stack, _, _ = server.get_pool_status(cfg, context=server.new_status_collection())
+                public = server.public_stack_status(stack)
+                local = server.pool_stack(stack, cfg)
+                self.assertNotIn("billingRefresh", public)
+                self.assertNotIn("serviceHistory", local)
+                self.assertEqual(read.call_count, int(bound))
+                if bound:
+                    self.assertEqual(
+                        local["billingRefresh"],
+                        dict(stale=True, source="scheduled", available=7, covered=6, pending=[]),
+                    )
+                else:
+                    self.assertNotIn("billingRefresh", local)
+                history.assert_not_called()
+                external.assert_not_called()
+
     def test_external_price_rows_must_match_generation_time_and_invocation(self):
         from cpa_deck.managed import price_jobs
 
@@ -593,6 +798,10 @@ class Observations(unittest.TestCase):
         )
         bad = {
             "private-data": True,
+            "cursor": "private-data",
+            "coverage": "private-data",
+            "processedAt": "private-data",
+            "lagMinutes": True,
             "cases": [
                 dict(
                     start=42,

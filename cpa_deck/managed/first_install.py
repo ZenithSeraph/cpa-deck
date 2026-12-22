@@ -76,9 +76,16 @@ def unused(path):
     trusted(path.parent, directory=True)
 
 
-def free(port_number):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", port_number))
+class PortUnavailable(RuntimeError):
+    """A required listener could not be bound before installation."""
+
+
+def free(port_number, host="127.0.0.1"):
+    try:
+        with socket.socket() as sock:
+            sock.bind((host, port_number))
+    except OSError:
+        raise PortUnavailable from None
 
 
 def stage_needs(bundle, cfg):
@@ -740,6 +747,10 @@ def install(app, approve, progress):
     require(approve(), "grant changed")
     progress("check")
     check_empty(fresh, bool(price_time), bundle=app.bundle, cfg=cfg if fresh else None)
+    if fresh:
+        # The relay listens on the Docker bridge, not on loopback. Check the
+        # allocated port before staging and recheck in pool_service at creation.
+        free(registry["pools"][0]["relayPort"], cfg.site.bridge)
     progress("deck")
     command(
         "bash",

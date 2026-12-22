@@ -4646,8 +4646,14 @@ def get_pool_status(
                 stack["serviceHistory"] = incidents.snapshot(cfg)
             with selected["billingLock"]:
                 if "billingRefresh" not in selected:
+                    from . import price_jobs
+
+                    # Native receipts live in Deck. Only the external source
+                    # needs permission to read the host journal.
                     selected["billingRefresh"] = (
-                        read_billing_refresh() if F.host and F.prices else {}
+                        read_billing_refresh()
+                        if F.prices and (F.host or price_jobs.configured(CONFIG))
+                        else {}
                     )
             refresh = selected["billingRefresh"].get(cfg["slug"])
             if refresh:

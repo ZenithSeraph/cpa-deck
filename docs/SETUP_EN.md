@@ -41,7 +41,7 @@ deck_managed setup spruce
 1. Within 15 minutes, visit `/ops/setup/?lang=en` on the admin host. Sign in as the global administrator you created. Pool admins and anonymous visitors cannot install components.
 2. Verify the host, pool, port and versions. Check the confirmation box and select **Download and install**. Refresh if the two-minute confirmation expires. The [installer pins](../cpa_deck/managed/seed.py) cover release hashes, exact archive members and the Keeper image digest.
 3. Leave the terminal running. Closing the page does not start another job. The page shows download, install and verification progress. Deck creates credentials, CPA and relay systemd units, the Billing database and a Keeper container. It checks the first key and service readiness before publishing the registry.
-4. After success wait for the temporary listener to exit, or press Ctrl+C once the job has finished. The installer leaves Nginx, certificate issuance, account import and paid requests to the operator. The regular server exposes no installer.
+4. The temporary listener exits after setup. This workflow leaves Nginx, certificates and account import to the operator and sends no paid requests.
 
 ## 3. Connect the production dashboard
 

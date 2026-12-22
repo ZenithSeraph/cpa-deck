@@ -142,6 +142,58 @@ class PortalTests(unittest.TestCase):
         self.assertIn("CPAMC", page)
         self.assertIn("127.0.0.1:18743", self.http()[1])
 
+    def test_relay_conflict_stops_before_staging_or_owner_creation(self):
+        self.use_guide()
+        self.app.bundle = (Path("demo"), Path("deck.whl"), Path("wheels"))
+        self.step("go=new")
+        form = self.step("go=review&slug=spruce&api=api.example.com")
+        self.assertIn("incident summaries", form)
+        with (
+            patch.object(settings, "_active", None),
+            patch.object(first_install, "check_empty"),
+            patch.object(first_install, "command", return_value="192.0.2.1") as command,
+            patch.object(first_install, "socket") as network,
+            patch.object(first_install, "put") as write,
+            patch.object(first_install.preflight, "initialize") as initialize,
+            patch.object(managed, "pool_service", create=True),
+            patch.object(seed, "requirements"),
+            patch.object(seed, "first_registry", return_value=self.registry),
+        ):
+            bind = network.socket.return_value.__enter__.return_value.bind
+            bind.side_effect = OSError(errno.EADDRINUSE, "private listener")
+            self.step("go=install&confirm=yes")
+            self.app.worker.join(5)
+            self.assertEqual(self.app.state, "failed")
+            bind.assert_called_once_with(("192.0.2.1", 18400))
+            self.assertEqual(command.call_count, 1)
+            self.assertEqual(command.call_args.args[0], "docker")
+            write.assert_not_called()
+            initialize.assert_not_called()
+            self.install.assert_not_called()
+        for lang, expected in (("en", "No installation files"), ("zh", "尚未写入安装文件")):
+            page = self.http(setup.ROUTE + "?lang=" + lang)[1]
+            self.assertIn(expected, page)
+            self.assertNotRegex(page, "192[.]0[.]2[.]1|18400|private listener")
+
+    def test_deck_updates_remain_visible_after_both_read_only_installations(self):
+        for mode, args in (("new", "&api=api.example.com"), ("existing", "")):
+            self.use_guide()
+            self.step("go=" + mode)
+            self.step(
+                "go=review&slug=spruce&deck_mode=upgrade&deck_time=04:25&timezone=Europe%2FParis"
+                + args
+            )
+            with patch.object(first_install, "install"):
+                review = self.step("go=install&confirm=yes")
+                self.app.worker.join(2)
+            self.assertEqual(self.app.state, "done")
+            en = self.http(setup.ROUTE + "?lang=en")[1]
+            for source in (review, en):
+                self.assertIn("Daily auto-update · 04:25 Europe/Paris", source)
+            self.assertIn("每天检查并安装 · 04:25 Europe/Paris", self.http()[1])
+            if mode == "new":
+                self.assertIn("Read-only pool", en)
+
     def test_new_host_confirmed_plan_reaches_the_installer_and_first_owner(self):
         self.use_guide()
         root = Path(self.cfg.paths.registry).parent
@@ -179,6 +231,7 @@ class PortalTests(unittest.TestCase):
             patch.object(settings, "_active", None),
             patch.object(first_install, "CONF", conf),
             patch.object(first_install, "check_empty"),
+            patch.object(first_install, "free") as relay,
             patch.object(first_install, "command", return_value="192.0.2.1") as command,
             patch.object(first_install, "managed", side_effect=render),
             patch.object(
@@ -197,6 +250,7 @@ class PortalTests(unittest.TestCase):
             self.app.worker.join(5)
             self.assertEqual(self.app.state, "done", self.app.failed_at)
             self.assertEqual(command.call_count, 2)
+            relay.assert_called_once_with(self.registry["pools"][0]["relayPort"], "192.0.2.1")
             self.assertIn("--managed", command.call_args.args)
             cfg = settings.current()
             self.assertEqual(cfg, readback(cfg.source))

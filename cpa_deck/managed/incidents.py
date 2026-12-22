@@ -13,6 +13,8 @@ from . import ops_runtime as ops
 
 DAY = 86_400
 WINDOW = 300
+FRESH = 180
+STAGES = {"pending", "backfill", "catchup", "failed", "stale", "empty", "current"}
 MAX_CASES = 24
 PAGE = 1024
 MAX_BYTES = 1024 * 1024
@@ -64,8 +66,8 @@ def parse(message):
     return None, retry_delay(message[match.end() :])
 
 
-def journal(unit, cursor, since, until, timeout):
-    """Read one forward page. The first cursor is an inclusive overlap check."""
+def journal(unit, cursor, since, until, timeout, *, newest=False):
+    """Read one bounded page. Only a sustained backlog needs newest-first order."""
     if not re.fullmatch(r"[a-z][a-z0-9]{1,19}\.service", unit) or (
         cursor and not _CURSOR.fullmatch(cursor)
     ):
@@ -76,7 +78,7 @@ def journal(unit, cursor, since, until, timeout):
         "--no-pager",
         "--output=json",
         "--output-fields=MESSAGE,_SYSTEMD_UNIT,_TRANSPORT",
-        f"--lines=+{PAGE + 2}",
+        *([f"--lines={PAGE + 1}", "--reverse"] if newest else [f"--lines=+{PAGE + 2}"]),
         f"--cursor={cursor}" if cursor else f"--since=@{since}",
         f"--until=@{until}",
         "_SYSTEMD_UNIT=" + unit,
@@ -92,7 +94,7 @@ def journal(unit, cursor, since, until, timeout):
     meta_cmd = [
         "--output-fields=_SYSTEMD_UNIT,_TRANSPORT"
         if arg.startswith("--output-fields=")
-        else "--lines=+2"
+        else ("--lines=1" if newest else "--lines=+2")
         if arg.startswith("--lines=")
         else arg
         for arg in cmd
@@ -100,6 +102,8 @@ def journal(unit, cursor, since, until, timeout):
     meta, cut, _ = _page(meta_cmd, end, reserve)
     if cut or not meta:
         raise ValueError
+    if newest:
+        return meta[:1], True
     if cursor and not lines:
         # Oversize anchor. Verify overlap and resume *at* its successor,
         # without sacrificing the first normal request after the gap.
@@ -253,7 +257,7 @@ def _sample(state, at, code, wait):
 def _expire(state, floor):
     state["cases"] = [r for r in state.get("cases", []) if r["end"] >= floor]
     state["good"] = [t for t in state.get("good", []) if t >= floor]
-    for key in ("gap", "limited", "lastSample", "confirmed"):
+    for key in ("gap", "shortened", "limited", "lastSample", "confirmed"):
         if state.get(key, 0) < floor:
             state.pop(key, None)
     if state.get("wait") and state["wait"][0] < floor:
@@ -280,6 +284,56 @@ def _record(raw, unit):
     )
 
 
+def _backlogged(state, now):
+    """Detect a sustained backlog without increasing the journal read budget."""
+    read = state.get("readAt")
+    pace = state.pop("pace", None)
+    if (
+        not state.get("until")
+        or not state.get("cursor")
+        or state.get("failed")
+        or read is None
+        or not 0 < now - read <= FRESH
+    ):
+        return False
+    position = state["position"] // 1_000_000
+    # Compare event time advanced to wall time between successful pages.
+    # A single dense page or a long pause between polls is not overload.
+    if pace:
+        start, first, intervals = pace
+        elapsed = read - start
+        covered = position - first
+        if 0 <= covered <= elapsed:
+            intervals += 1
+            if intervals >= 5 and elapsed >= WINDOW and read - position >= WINDOW:
+                return True
+            state["pace"] = [start, first, intervals]
+            return False
+    state["pace"] = [read, position, 0]
+    return False
+
+
+def _tail(unit, state, since, now, timeout):
+    """Prefer the newest complete rows. Retain continuity only on exact overlap."""
+    position = state["position"]
+    lines, _ = journal(unit, None, max(since, position // 1_000_000), now, timeout, newest=True)
+    retained = []
+    for raw in lines[: PAGE + 1]:
+        row = _record(raw, unit)
+        if row[0] == state["cursor"]:
+            return reversed(retained)
+        if len(retained) == PAGE:
+            break
+        retained.append(row)
+    # Missing anchor: avoid counting ambiguous ties or joining success
+    # streaks across a skipped interval. Known incidents remain visible.
+    _break(state, now)
+    state["shortened"] = now
+    for key in ("cursor", "position", "first", "lastSample"):
+        state.pop(key, None)
+    return (row for row in reversed(retained) if row[1] > position)
+
+
 def advance(cfg, state, now, timeout):
     """Advance in journal order, reduce in event time, pin the upper bound across pages."""
     unit = cfg["slug"] + ".service"
@@ -288,39 +342,59 @@ def advance(cfg, state, now, timeout):
         state.clear()
         _break(state, now)
     _expire(state, floor)
-    cursor = state.get("cursor")
-    if state.get("until", now) < floor or (
-        cursor and state.get("position", 0) // 1_000_000 < floor
-    ):
+    if state.get("until", now) < floor:
         _break(state, now)
-        cursor = None
+        state["since"] = floor
+        for key in ("cursor", "until", "pace", "through", "position", "first", "lastSample"):
+            state.pop(key, None)
+    # An idle pool can outlive its last cursor. A completed read already
+    # covers the quiet interval. A paged read still needs its exact anchor.
+    if state.get("cursor") and not state.get("until") and state["position"] // 1_000_000 < floor:
         state.pop("cursor", None)
-        state.pop("until", None)
+        state["since"] = max(state.get("since", 0), state.get("through", 0))
+    cursor = state.get("cursor")
     until = state.get("until", now)
     since = max(floor, state.get("since", 0))
     state.setdefault("installed", now)
+    recent = _backlogged(state, now)
     state.pop("failed", None)
     if since >= until:
         return
-    lines, more = journal(unit, cursor, since, until, timeout)
-    if cursor:
-        if not lines or _record(lines[0], unit)[0] != cursor:
-            # Vacuumed or replaced anchor. Never re-count the last partial second.
-            _break(state, now)
-            state["since"] = state["position"] // 1_000_000 + 1
-            state.pop("cursor")
-            state.pop("until", None)
-            state["readAt"] = now
-            return
-        lines = lines[1:]
+    if recent:
+        until, more = now, False
+        records = _tail(unit, state, since, now, timeout)
+    else:
+        lines, more = journal(unit, cursor, since, until, timeout)
+        if cursor:
+            if not lines or _record(lines[0], unit)[0] != cursor:
+                # Vacuumed or replaced anchor. Never re-count the last partial second.
+                _break(state, now)
+                state["since"] = state["position"] // 1_000_000 + 1
+                state.pop("cursor")
+                state.pop("until", None)
+                state.pop("through", None)
+                state["readAt"] = now
+                return
+            lines = lines[1:]
+        more = more or len(lines) > PAGE
+        records = (_record(raw, unit) for raw in lines[:PAGE])
     seen = {cursor}
     page = []
-    for raw in lines[:PAGE]:
-        mark, at, message = _record(raw, unit)
+    for mark, at, message in records:
         if mark in seen:
             continue
         seen.add(mark)
         state["cursor"] = mark
+        if (
+            cursor
+            and not page
+            and state.get("until")
+            and state.get("position", 0) <= at < floor * 1_000_000
+        ):
+            # A large batch can straddle the rolling cutoff. Retain progress
+            # across same-second records, without counting expired rows.
+            state["position"] = at
+            continue
         if not since * 1_000_000 <= at <= until * 1_000_000:
             _reduce(state, page, now)
             page.clear()
@@ -330,9 +404,10 @@ def advance(cfg, state, now, timeout):
             page.append((at, message))
     _reduce(state, page, now)
     state["readAt"] = now
-    if more or len(lines) > PAGE:
+    if more:
         state["until"] = until
     else:
+        state.pop("pace", None)
         state.pop("until", None)
         state["through"] = until
         if not state.get("cursor"):
@@ -355,16 +430,31 @@ def _reduce(state, page, now):
         _sample(state, sec, code, wait)
 
 
+def _coverage(state, now, failed):
+    """A completed page can still be minutes behind the current journal."""
+    if failed or state.get("failed"):
+        return "failed"
+    through = state.get("through")
+    read = state.get("readAt")
+    if read is None:
+        return "pending"
+    if not now - FRESH <= read <= now or (through is not None and through > read):
+        return "stale"
+    if state.get("until"):
+        return "catchup" if through is not None else "backfill"
+    if through is None:
+        return "pending"
+    if now - through > FRESH:
+        return "catchup"
+    sample = state.get("lastSample")
+    return "current" if sample is not None and now - DAY <= sample <= through else "empty"
+
+
 def present(state, now, *, failed=False):
-    """This is the only shape available to either administrator. No raw journal fields."""
+    """Only completed, recent coverage can confirm an incident's outcome."""
     floor = now - DAY
-    failed = failed or state.get("failed")
-    ready = bool(
-        not failed
-        and now - 180 <= state.get("through", 0) <= now
-        and not state.get("until")
-        and state.get("lastSample", 0) >= floor
-    )
+    stage = _coverage(state, now, failed)
+    ready = stage == "current"
     history = []
     for item in reversed(state.get("cases", [])):
         if item["end"] < floor:
@@ -382,6 +472,7 @@ def present(state, now, *, failed=False):
             failures=sum(n for k, n in codes.items() if k.startswith("5")),
             successes=item["successes"],
             repeated=bool(item.get("repeated")),
+            historical=item["end"] < state.get("installed", 0),
             crossesWindow=item["start"] < floor,
         )
         if item.get("streakAt"):
@@ -403,9 +494,12 @@ def present(state, now, *, failed=False):
         else:
             row["status"] = "active"
         history.append(row)
-    return dict(
+    result = dict(
         available=ready,
-        catchingUp=bool(state.get("until")) and not failed,
+        coverage=stage,
+        catchingUp=stage in ("backfill", "catchup"),
+        hasGap=bool(state.get("gap")),
+        shortened=bool(state.get("shortened")),
         partial=bool(
             state.get("gap") or state.get("limited") or any(c["crossesWindow"] for c in history)
         ),
@@ -416,6 +510,16 @@ def present(state, now, *, failed=False):
         lastSample=state.get("lastSample"),
         cases=history,
     )
+    # A position inside an unfinished page is only an approximate progress
+    # indicator. A request timestamp is never evidence of complete coverage.
+    through = state.get("through")
+    if stage in ("backfill", "catchup") and state.get("until"):
+        progress = state.get("position", 0) // 1_000_000
+        if max(floor, through or 0) < progress <= state["until"] <= now:
+            result["processedAt"] = progress // 60 * 60
+    if through and through < now - FRESH:
+        result["lagMinutes"] = (now - through + 30) // 60
+    return result
 
 
 def for_pool(history):
@@ -425,9 +529,15 @@ def for_pool(history):
         return {key: row[key] for key in keys if type(row.get(key)) is int and row[key] >= 0}
 
     result = {
-        key: history.get(key) is True for key in ("available", "catchingUp", "partial", "limited")
+        key: history.get(key) is True
+        for key in ("available", "catchingUp", "partial", "limited", "hasGap", "shortened")
     }
-    result.update(counters(history, ("start", "through", "lastSample")))
+    stage = history.get("coverage")
+    if isinstance(stage, str) and stage in STAGES:
+        result["coverage"] = stage
+    result.update(
+        counters(history, ("start", "through", "lastSample", "processedAt", "lagMinutes"))
+    )
     result["cases"] = []
     for row in (history.get("cases") or [])[:MAX_CASES]:
         if not isinstance(row, dict) or not isinstance(row.get("codes"), dict):
@@ -455,6 +565,7 @@ def for_pool(history):
         )
         item["crossesWindow"] = row.get("crossesWindow") is True
         item["repeated"] = row.get("repeated") is True
+        item["historical"] = row.get("historical") is True
         result["cases"].append(item)
     return result
 
@@ -492,7 +603,7 @@ def collect(cfg, now, timeout):
         ).fetchone()
         if (current[0] if current else None) != original:
             return
-        if not state.get("until") and not state.get("failed"):
+        if _coverage(state, now, False) == "current":
             for case in state["cases"]:
                 if case.get("partial") or case["end"] < state["installed"]:
                     continue
@@ -528,8 +639,8 @@ def snapshot(cfg):
         if row:
             return present(json.loads(row[0]), int(time.time()))
     except Exception:
-        pass
-    return dict(available=False, cases=[])
+        return dict(available=False, coverage="failed", cases=[])
+    return dict(available=False, coverage="pending", cases=[])
 
 
 def poll(pools):

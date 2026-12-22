@@ -189,10 +189,7 @@ def run():
     )
     src = Path(__file__).absolute().parents[1]
     check_tree(src)
-    print(
-        "Preparing an isolated setup session. Press Ctrl+C to cancel before installation.",
-        flush=True,
-    )
+    print("Preparing an isolated setup session.", flush=True)
     with TemporaryDirectory(dir="/var/lib") as temporary:
         base = Path(temporary)
         env = base / "runtime"

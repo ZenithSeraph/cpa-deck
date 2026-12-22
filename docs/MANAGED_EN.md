@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.6.11.tar.gz
-cd cpa-deck-0.6.11
+tar -xzf cpa-deck-0.6.12.tar.gz
+cd cpa-deck-0.6.12
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.6.11-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.6.11-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.6.11
+  --wheel ../cpa_deck-0.6.12-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.6.12-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.6.12
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.6.11`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.6.12`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -176,7 +176,9 @@ The probe starts a read-only bundle with `-I -S -B`. It uses only the standard l
 Open **Pool overview → View details**. With `host` and `monitor` enabled, the existing monitor reads the registered pool's CPA service journal even when the dashboard is closed. It recognizes final POST records for responses, compact responses, chat completions, completions and messages. It never sends a test request. Keep the current journal permissions. An unsupported format, missing access or an incomplete sample limits what Deck can verify.
 
 - Three 5xx responses in five minutes open an incident. Counts cover all recognized responses from the first to the last error, including intervening successes, 429s and 499s. Below a 10% error share the notice has lower severity. Three consecutive 2xx responses confirm recovery. A new burst within five minutes of the last error reopens the same incident. Its new success streak must extend at least five minutes past the last error. Silence or an expired wait cannot confirm recovery.
-- Up to 24 incidents with an error in the last day remain visible. An incident that started earlier includes its full counts and carries a label. Partial coverage and catch-up are marked. During backfill Deck does not send a new alert for an old incident.
+- Up to 24 incidents with an error in the last day remain visible. An incident that started earlier includes its full counts and carries a label. Backfill never sends alerts for old incidents.
+- “Processed up to” shows approximate progress through a batch. “Checked through” shows the upper time bound of a completed read and advances even without traffic. Recovery stays unconfirmed during backfill, catch-up or read failures.
+- If successive reads fall behind, Deck prioritizes the latest page. A missing overlap marks a gap. Deck never joins incidents or confirms recovery across a gap.
 - A nearby upstream retry delay is a timing clue only. The gateway sample (up to 100 recent POSTs), upstream attempts and CPA responses have different scopes. Do not add them together. A 200 response can still be interrupted during streaming.
 
 The monitor reads up to 1,024 rows and 1 MiB per pool per pass. It commits the journal cursor, counters and alert transitions together in the existing private operations database. It stores no request text, addresses, headers or account IDs from the journal. Keep this database private and retain it on rollback. Version 0.6.10 ignores the added `observations` table. The public usage page receives no incident or timing data.
@@ -191,7 +193,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.6.11",
+  "venv": "/opt/cpa-deck/managed-releases/0.6.12",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

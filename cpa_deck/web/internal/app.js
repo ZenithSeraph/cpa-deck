@@ -2933,45 +2933,76 @@ function priceHealth(price) {
       <p>${deckT("仅核对当时的模型目录和价格。实际调用还受上游、路由和额度限制。")}</p></div>`};
 }
 
-function serviceEvidence(history) {
+const incidentTime = new Intl.DateTimeFormat(deckLocale.tag, {
+  ...opsTimeOptions, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit',
+});
+
+function fmtIncident(start, end) {
+  const first = timestampDate(start), last = timestampDate(end);
+  if (!first) return '—';
+  if (!last || last <= first) return incidentTime.format(first);
+  return incidentTime.formatRange ? incidentTime.formatRange(first, last)
+    : incidentTime.format(first) + ' – ' + incidentTime.format(last);
+}
+
+function serviceEvidence(history, pool = '') {
   const cases = history.cases || [];
-  const pending = history.catchingUp ? deckT("正在补齐记录") :
-    !history.available ? deckT("暂无可核实的近期样本") : '';
+  const stage = history.coverage || (history.catchingUp ? 'backfill' : history.available ? 'current' : '');
+  const ready = history.available && stage === 'current';
+  const pending = ready ? '' : ({
+    backfill: deckT("正在补齐记录"), catchup: deckT("正在追赶最新记录"),
+    failed: deckT("记录读取失败"), stale: deckT("记录未更新"),
+    pending: deckT("等待读取记录"), empty: deckT("未见模型请求样本")
+  }[stage] || deckT("暂无可核实的近期样本"));
+  const gap = history.shortened ? deckT("优先读取近期记录，较早时段有缺口")
+    : history.hasGap || (history.partial && !history.limited && !cases.some(item => item.crossesWindow))
+      ? deckT("记录覆盖不完整") : '';
+  const details = [pending,
+    history.processedAt && deckT("已处理到约 {0}", fmtShortTs(history.processedAt)),
+    history.through && deckT("已核对至 {0}", fmtShortTs(history.through)),
+    history.lagMinutes && deckT("落后约 {0} 分钟", fmtNumber(history.lagMinutes)),
+    history.lastSample && deckT("最近请求 {0}", fmtShortTs(history.lastSample)),
+    gap, history.limited && deckT("仅保留最近 24 起")].filter(Boolean);
   const signals = cases.map(item => {
-    const status = (history.available && item.repeated && item.status === 'active' && deckT("反复异常")) || (history.available && {
+    const status = (ready && item.repeated && item.status === 'active' && deckT("反复异常")) || (ready && {
       active: deckT("请求异常"), waiting: deckT("待验证恢复"), recovered: deckT("已恢复")
     }[item.status]) || deckT("状态待核实");
     const codes = Object.entries(item.codes || {}).filter(([code]) => /^[2-5][0-9]{2}$/.test(code))
       .map(([code,n]) => `<li>${code} × ${fmtNumber(n)}</li>`).join('');
-    const observed = item.status === 'recovered' && item.recoveredAt && history.available
-      ? deckT("{0} 已连续收到 3 次 2xx", fmtTs(item.recoveredAt))
-      : item.repeated && item.streakAt && history.available
-        ? deckT("{0} 曾连续成功 3 次，仍待验证稳定性。", fmtTs(item.streakAt)) : '';
+    const observed = [];
+    if (ready && item.status !== 'unknown') {
+      const recovered = item.status === 'recovered' && item.recoveredAt;
+      const streak = item.streakAt || recovered;
+      if (streak) observed.push(deckT("{0} 已连续收到 3 次 2xx", fmtIncident(streak)));
+      if (item.repeated && recovered) observed.push(deckT("{0} 满足稳定条件", fmtIncident(recovered)));
+    }
     const hint = item.retrySeconds && item.waitAt
-      ? deckT("{0} 同期上游建议等待 {1} 秒，仅供对照。", fmtTs(item.waitAt), fmtNumber(item.retrySeconds)) : '';
-    const elapsed = hint && history.available && item.status === 'waiting' &&
+      ? deckT("{0} 同期上游建议等待 {1} 秒，仅供对照。", fmtIncident(item.waitAt), fmtNumber(item.retrySeconds)) : '';
+    const elapsed = hint && ready && item.status === 'waiting' &&
       history.through >= item.waitAt + item.retrySeconds ? deckT("等待期已过，恢复仍待验证。") : '';
     return `<div class="service-case">
       <b>${status} · ${deckT("5xx {0} / {1} 次请求", fmtNumber(item.failures), fmtNumber(item.requests))}</b>
-      <p>${deckT("首末异常 {0} 至 {1}", fmtTs(item.start), fmtTs(item.end))}${item.crossesWindow ? ' · ' + deckT("含窗口前记录") : ''}</p>
+      <p>${deckT("首末异常 {0}", fmtIncident(item.start, item.end))}${item.crossesWindow ? ' · ' + deckT("含窗口前记录") : ''}${item.historical ? ' · ' + deckT("历史补录，未补发告警") : ''}</p>
       <ul>${codes}</ul>
+      ${observed.length ? `<p>${observed.join(' · ')}</p>` : ''}
       ${hint ? `<p>${hint}${elapsed ? ' ' + elapsed : ''}</p>` : ''}
-      ${observed ? `<p>${observed}</p>` : ''}
     </div>`;
   });
-  const title = deckT("CPA 请求异常 · 近 24 小时");
-  const text = pending || (cases.length ? '' : deckT("现有样本未见集中异常"));
-  const details = [history.start && history.through && deckT("观测范围 {0} 至 {1}",fmtTs(history.start),fmtTs(history.through)),
-    history.lastSample && deckT("最近请求 {0}",fmtTs(history.lastSample)),
-    history.limited && deckT("仅保留最近 24 起"),
-    history.partial && deckT("记录覆盖不完整")].filter(Boolean);
-  const summary = !cases.length ? '' : history.available && cases[0].status === 'active'
-    ? (cases[0].repeated ? deckT("反复异常") : deckT("请求异常")) : deckT("近 24 小时 {0} 起异常", fmtNumber(cases.length));
-  const note = `<div class="service-history"><b>${title}</b>
-    ${text ? `<p>${text}</p>` : ''}
+  const latest = cases[0];
+  const summary = pending || (latest?.status === 'active' ? (latest.repeated ? deckT("反复异常") : deckT("请求异常"))
+    : latest?.status === 'waiting' ? deckT("待验证恢复")
+    : gap || history.limited ? deckT("记录覆盖不完整")
+    : latest ? deckT("近 24 小时 {0} 起异常", fmtNumber(cases.length)) : '');
+  const older = cases.length > 1 ? `<details class="deck-notes" data-detail-id="history-${escapeHtml(pool)}">
+    <summary>${deckT("更早的 {0} 起异常", fmtNumber(cases.length - 1))}${controlIcon('chevron-down')}</summary>
+    ${signals.slice(1).join('')}</details>` : '';
+  const note = `<div class="service-history"><b>${deckT("CPA 请求异常 · 近 24 小时")}</b>
     ${details.length ? `<p>${details.join(' · ')}</p>` : ''}
-    ${signals.join('')}
-    <p>${deckT("仅看 CPA 记录的模型请求。5 分钟内 3 次 5xx 记为一起，按首末异常之间的请求统计，连续 3 次 2xx 才确认恢复。")}${cases.some(item => item.repeated) ? ' ' + deckT("短期复发会合并，需在末次异常 5 分钟后仍观察到连续成功。") : ''}</p></div>`;
+    ${signals[0] || (ready ? `<p>${deckT("现有样本未见集中异常")}</p>` : '')}${older}
+    ${latest ? `<details class="deck-notes" data-detail-id="criteria-${escapeHtml(pool)}">
+      <summary>${deckT("异常与恢复判定")}${controlIcon('chevron-down')}</summary>
+      <p>${deckT("仅看 CPA 记录的模型请求。5 分钟内 3 次 5xx 记为一起，按首末异常之间的请求统计，连续 3 次 2xx 才确认恢复。")}${cases.some(item => item.repeated) ? ' ' + deckT("短期复发会合并，需在末次异常 5 分钟后仍观察到连续成功。") : ''}</p>
+    </details>` : ''}</div>`;
   return {summary, note};
 }
 
@@ -2979,7 +3010,7 @@ function renderHealth(stack) {
   const gateway = stack.httpHealth;
   const upstream = stack.recentHealth;
   const price = stack.billingRefresh;
-  const evidence = stack.serviceHistory && serviceEvidence(stack.serviceHistory);
+  const evidence = stack.serviceHistory && serviceEvidence(stack.serviceHistory, stack.id);
   if (!gateway && !upstream && !price && !evidence) return '';
   const cards = [], notes = [];
   function metric(group, label, value, caption, tone = '') {
