@@ -197,29 +197,80 @@ def report(row, when, previous=None, *, managed=True):
     )
 
 
-def results(cfg):
-    state = read(state_file(cfg))
-    return state.get("pools", {})
-
-
-def public_pool(slug, row, *, since=None):
+def public_pool(slug, row, *, since=None, latest=None):
+    """One freshness decision for both admin views. A skip never renews a catalog."""
     valid = row.get("ok") is True
     total = row.get("advertised")
     pending = len(row.get("pending") or [])
     stamp = row.get("refreshedAt")
     start = stamp or since
     stale = bool(start and time.time() - start > STALE)
+    latest = latest or {}
+    status = latest.get("status")
+    # Older records have only a batch timestamp. Do not infer which pools a
+    # partial run reached from their timestamps or the current registry order.
+    matched = bool(row.get("run") and row["run"] == latest.get("id"))
+    if matched:
+        attempt = "passed" if valid else "failed"
+    elif status in ("skipped", "running", "interrupted", "failed"):
+        attempt = "unchecked" if status == "failed" else status
+    elif row.get("checkedAt"):
+        attempt = "passed" if valid else "failed"
+    else:
+        attempt = "waiting" if since else "unknown"
+    origin = latest.get("scheduled")
     return dict(
         scope=slug,
         ok=valid,
         checkedAt=row.get("checkedAt"),
         refreshedAt=stamp,
         stale=stale,
+        attempt=attempt,
+        attemptAt=latest.get("updated"),
+        source="scheduled" if origin is True else "manual" if origin is False else "unknown",
+        sampledAt=row.get("sampledAt"),
         covered=total - pending if valid and type(total) is int and 0 <= pending <= total else None,
         available=total if type(total) is int and 0 <= total <= 512 else None,
         pending=pending if valid else None,
         reason=row.get("reason", "") if row.get("reason") in m.REASONS else "",
     )
+
+
+def health(row, summary):
+    """Only the selected pool's evidence, never a job, grant or sibling result."""
+    return {
+        **{k: v for k, v in summary.items() if k not in ("scope", "pending")},
+        **{k: row.get(k) for k in ("catalogOk", "protected", "currencyError")},
+        "pending": row.get("pending", []),
+    }
+
+
+def current_receipt(row, introduced):
+    """Ignore a previous incarnation of the same slug, including inherited dates."""
+    if introduced is None or not row:
+        return row
+    checked = row.get("checkedAt")
+    refreshed = row.get("refreshedAt")
+    if not introduced or type(checked) is not int or not introduced <= checked <= time.time() + 300:
+        return {}
+    if refreshed is not None and not (
+        type(refreshed) is int and introduced <= refreshed <= checked + 1
+    ):
+        return {} if row.get("ok") else dict(row, refreshedAt=None)
+    return row
+
+
+def results(cfg, pools=(), *, starts=None):
+    state = read(state_file(cfg))
+    rows = state.get("pools", {})
+    since = state.get("enabledAt") if state.get("grant") else None
+    zone, _ = schedules.managed_clock(cfg)
+    latest = last_receipt(cfg, state, zone)
+    output = {}
+    for slug in pools or rows:
+        row = current_receipt(rows.get(slug, {}), (starts or {}).get(slug))
+        output[slug] = health(row, public_pool(slug, row, since=since, latest=latest))
+    return output
 
 
 def legacy_scheduled(cfg, receipt):
@@ -300,7 +351,7 @@ def note_manual_claim(cfg, state, day, zone):
         persist(cfg, state)
 
 
-def view(cfg, pools, legacy=None):
+def view(cfg, pools, legacy=None, *, starts=None):
     result = dict(
         component="prices", scope="all", actions=[], automatic=False, reason="", bound=False
     )
@@ -347,8 +398,9 @@ def view(cfg, pools, legacy=None):
         pools=[
             public_pool(
                 k,
-                state.get("pools", {}).get(k, {}),
+                current_receipt(state.get("pools", {}).get(k, {}), (starts or {}).get(k)),
                 since=state.get("enabledAt") if grant else None,
+                latest=latest,
             )
             for k in pools
         ],
@@ -453,7 +505,10 @@ def refresh(cfg, state, rows, job):
         ensure(slug == rows[len(completed)][0], "changed")
         completed.append(slug)
         results = state.setdefault("pools", {})
-        results[slug] = report(item, int(time.time()), results.get(slug))
+        sampled = int(time.time())
+        results[slug] = dict(
+            report(item, sampled, results.get(slug)), sampledAt=sampled, run=job["id"]
+        )
         state["last"]["completed"] = len(completed)
         persist(cfg, state)
 
@@ -478,11 +533,9 @@ def refresh(cfg, state, rows, job):
             and [r["pool"] for r in record["pools"]] == [k for k, _ in rows],
             "price_failed",
         )
-        updated = int(time.time())
-        state["pools"] = {
-            raw["pool"]: report(raw, updated, state.get("pools", {}).get(raw["pool"]))
-            for raw in record["pools"]
-        }
+        ensure(completed == [k for k, _ in rows], "price_failed")
+        # Each callback ran after that pool's readback. Keep its actual time.
+        state["pools"] = {slug: state["pools"][slug] for slug in completed}
         ensure(
             record.get("status") == "passed" and all(row["ok"] for row in state["pools"].values()),
             "price_failed",

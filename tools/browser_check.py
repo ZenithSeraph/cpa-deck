@@ -373,10 +373,13 @@ def inspect_directory_order(page):
 
 def check_price_summary(health, page, *, english):
     summary = health.locator(".billing-refresh")
-    expect(summary).to_contain_text("Updated" if english else "已更新")
+    expect(summary).to_contain_text("Verified" if english else "已校验")
     expect(health.locator(".billing-refresh.warn, .billing-refresh.bad")).to_have_count(0)
-    expect(health.locator("details summary")).to_have_text(
+    expect(health.locator("details summary")).to_contain_text(
         "View details" if english else "查看运行明细"
+    )
+    expect(health.locator("details summary")).to_contain_text(
+        "1 incident in 24h" if english else "近 24 小时 1 起异常"
     )
     pending = "unpriced" if english else "待定价"
     expect(health.locator(".signal-details")).to_contain_text(pending)
@@ -389,9 +392,53 @@ def check_price_summary(health, page, *, english):
           return root.querySelector('.billing-refresh.bad strong')?.textContent;
         }
         return !signal({}) && !signal({pending:[],protected:false})
+          && !!signal({stale:true,refreshedAt:1})
+          && !signal({attempt:'waiting',ok:false,pending:[],catalogOk:null})
+          && !signal({attempt:'skipped',refreshedAt:999})
+          && !!signal({attempt:'unchecked',refreshedAt:999})
           && !!signal({protected:false}) && !!signal({catalogOk:false})
           && !!signal({currencyError:true}) && !!signal({ok:false,pending:[]});
     }""")
+
+
+def check_service_history(health, page, *, english):
+    history = health.locator(".service-history")
+    expect(history).to_contain_text("503 × 6")
+    expect(history).to_contain_text("429 × 1")
+    expect(history).to_contain_text("90 s" if english else "90 秒")
+    expect(history).to_contain_text("consecutive 2xx" if english else "连续收到 3 次 2xx")
+    assert page.evaluate("""() => {
+        const item = {status:'waiting',failures:6,requests:8,codes:{'502':6,'other':2},
+          start:100,end:120,waitAt:105,retrySeconds:100};
+        const render = (updates) => serviceEvidence({cases:[item],available:true,through:300,...updates}).note;
+        return render({}).includes(deckT("等待期已过，恢复仍待验证。"))
+          && render({limited:true}).includes(deckT("仅保留最近 24 起"))
+          && render({cases:[{...item, status:'active', repeated:true, streakAt:230}]}).includes(deckT("反复异常"))
+          && !render({}).includes('other')
+          && !render({available:false}).includes(deckT("已恢复"))
+          && render({catchingUp:true,available:false}).includes(deckT("正在补齐记录"))
+          && render({partial:true}).includes(deckT("记录覆盖不完整"));
+    }""")
+    fits(page)
+
+
+def check_stream_timing(page, hours, *, english):
+    control = page.locator("[data-latency]:visible").first
+    with page.expect_request("**/latency?*") as log:
+        control.click()
+    query = parse_qs(urlsplit(log.value.url).query)
+    assert query == dict(pool=[page.evaluate("workspacePool")], hours=[str(hours)])
+    panel = page.locator("[data-stream-timing]")
+    expect(panel).to_contain_text("P95")
+    expect(panel).to_contain_text("First token" if english else "首字")
+    assert panel.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    expect(panel.locator("tbody tr")).to_have_count(2)
+    if english:
+        english_ui(page)
+    fits(page)
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
+    expect(control).to_be_focused()
 
 
 def check_usage_recovery(picker):
@@ -603,6 +650,7 @@ def inspect_demo(browser, save):
             disclosure = health.locator("details")
             expect(disclosure).not_to_have_attribute("open", "")
             disclosure.locator("summary").click()
+            check_service_history(health, page, english=False)
             expect(health.get_by_text("Example Render", exact=False).first).to_be_visible()
             fits(page)
             if width in (1440, 390):
@@ -647,6 +695,8 @@ def inspect_demo(browser, save):
               }
             }""")
             page.locator('[data-usage-period="usage72h"]:visible').first.click()
+            if width in (320, 390, 1440):
+                check_stream_timing(page, 72, english=False)
             if width == 390:
                 check_usage_recovery(picker)
             fits(page)
@@ -781,6 +831,7 @@ def inspect_language(browser, save):
             if width == 1440:
                 screenshot(page, "console-en", save)
             health.locator("details summary").click()
+            check_service_history(health, page, english=True)
             expect(health).to_contain_text("Example Render")
             english_ui(page)
             assert page.evaluate("""() => {
@@ -820,6 +871,8 @@ def inspect_language(browser, save):
                 else:
                     assert all(total == height for height, total, _ in sizes), sizes
                 page.set_viewport_size(dict(width=width, height=1000 if width > 768 else 844))
+            if width in (320, 390, 1440):
+                check_stream_timing(page, 24, english=True)
             picker.select_option(index=1)
             selected = picker.input_value()
             period = page.locator('[data-usage-period="usage72h"]:visible').first

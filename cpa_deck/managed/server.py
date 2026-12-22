@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from .. import __version__, updates
+from .. import __version__, updates, timing
 from ..cpa_api import (
     BILLING as KEY_BILLING_BASE,
     BILLING_CONFIG,
@@ -46,6 +46,7 @@ from .upstream import gate
 from . import (
     billing_usage,
     codex_login,
+    incidents,
     keeper_native,
     keeper_scope,
     member_identity,
@@ -653,6 +654,17 @@ def operations_snapshot(meta=None, meta_error=None, pool=None):
         if cfg
         else ops_runtime.snapshot()
     )
+    # Check the private registry generation before projecting history. Neither
+    # the site nor pool dashboards need this storage key.
+    safe_events = []
+    for event in snapshot.get("events", []):
+        reference = event.pop("poolRef", None)
+        if reference:
+            current = stack_by_id(event.get("pool"))
+            if not current or reference != ops_runtime.pool_ref(current):
+                continue
+        safe_events.append(event)
+    snapshot["events"] = safe_events
     try:
         if meta_error is not None:
             raise meta_error
@@ -4288,16 +4300,36 @@ def build_infrastructure(listener_snapshot=None, unit_snapshot=None):
 def build_alerts(stacks, infrastructure):
     alerts = []
     for stack in stacks:
+        cfg = stack_by_id(stack["id"])
+        common = dict(
+            target=stack["id"],
+            scope=stack["name"],
+            poolRef=ops_runtime.pool_ref(cfg) if cfg else None,
+        )
+        evidence = stack.get("serviceHistory") or {}
+        cases = evidence.get("cases") or []
+        if evidence.get("available") and cases and cases[0].get("status") == "active":
+            sparse = cases[0].get("failures", 0) * 10 < cases[0].get("requests", 0)
+            alerts.append(
+                dict(
+                    **common,
+                    category="service",
+                    severity="warn" if sparse else "bad",
+                    title="CPA 请求异常",
+                    detail="本池短时间内出现多次 5xx，请查看运行明细。",
+                )
+            )
         for check in stack["checks"]:
             if check["ok"]:
                 continue
             alerts.append(
                 {
                     "severity": "bad" if check["required"] else "warn",
-                    "scope": stack["name"],
+                    **common,
+                    "category": "checks",
+                    "check": check.get("key"),
                     "title": f"{stack['name']}：{check['label']}异常",
                     "detail": check["detail"],
-                    "target": stack["id"],
                 }
             )
         quota = stack.get("quotaSummary") or {}
@@ -4306,10 +4338,11 @@ def build_alerts(stacks, infrastructure):
             alerts.append(
                 {
                     "severity": "warn",
-                    "scope": stack["name"],
+                    **common,
+                    "category": "upstream",
+                    "observedAt": (recent.get("lastError") or {}).get("at"),
                     "title": f"{stack['name']}：近期上游错误事件",
                     "detail": f"{recent.get('windowMinutes', 15)} 分钟内记录 {recent['errorEvents']} 条（含重试，非最终用户失败数）。",
-                    "target": stack["id"],
                 }
             )
         freshness = quota.get("freshness") or {}
@@ -4317,8 +4350,8 @@ def build_alerts(stacks, infrastructure):
             alerts.append(
                 {
                     "severity": "warn",
-                    "scope": stack["name"],
-                    "target": stack["id"],
+                    **common,
+                    "category": "guard",
                     "title": f"{stack['name']}：自动暂停或恢复未完成",
                     "detail": "请核对 Codex 账号状态，系统将在下次刷新时复查。",
                 }
@@ -4327,10 +4360,10 @@ def build_alerts(stacks, infrastructure):
             alerts.append(
                 {
                     "severity": "warn",
-                    "scope": stack["name"],
+                    **common,
+                    "category": "quota",
                     "title": f"{stack['name']}：额度数据需关注",
                     "detail": freshness.get("label") or "额度缓存状态未知",
-                    "target": stack["id"],
                 }
             )
     for item in infrastructure:
@@ -4347,6 +4380,38 @@ def build_alerts(stacks, infrastructure):
                 }
             )
     return alerts
+
+
+def alert_sources(stacks):
+    """Only positive observations close prior alerts. Missing data cannot."""
+    sources = {}
+    for stack in stacks:
+        cfg = stack_by_id(stack["id"])
+        if not cfg:
+            continue
+        recent = stack.get("recentHealth") or {}
+        history = stack.get("serviceHistory") or {}
+        quota = stack.get("quotaSummary") or {}
+        refresh = quota.get("refresh") or {}
+        checks = {r["key"] for r in stack["checks"] if r.get("ok")}
+        if not stack.get("unavailable"):
+            checks.add("collection")
+        sources[stack["id"]] = dict(
+            poolRef=ops_runtime.pool_ref(cfg),
+            checks=checks,
+            quota=(quota.get("freshness") or {}).get("status") == "fresh",
+            guard=bool(
+                refresh.get("lastFullRefreshAt")
+                and not refresh.get("lastError")
+                and not refresh.get("refreshing")
+            ),
+            upstream=history.get("confirmedAt")
+            if recent.get("available")
+            and not recent.get("errorEvents")
+            and not recent.get("truncated")
+            else None,
+        )
+    return sources
 
 
 def new_status_collection():
@@ -4406,15 +4471,23 @@ def get_pool_usage(cfg, context, *, key_state=None, key_meta=None):
         return usage
 
 
+def _price_starts():
+    return {
+        cfg["slug"]: parse_time_to_epoch(cfg.get("billingIntroducedAt")) or 0
+        for cfg in CLIPROXY_STACKS
+    }
+
+
 def read_billing_refresh():
     """Read the latest completed worker or systemd failure without starting a refresh."""
     from . import price_jobs
 
+    scopes = [cfg["slug"] for cfg in CLIPROXY_STACKS]
     if price_jobs.configured(CONFIG):
         try:
-            return price_jobs.results(CONFIG)
+            return price_jobs.results(CONFIG, scopes, starts=_price_starts())
         except Exception:
-            return {}
+            return {slug: {"attempt": "unknown", "source": "unknown"} for slug in scopes}
     unit_failed = "d9b373ed55a64feb8242e02dbe79a49c"
     ok, raw, _, _ = run_cmd(
         [
@@ -4459,37 +4532,63 @@ def read_billing_refresh():
     if systemd_failed and invocation:
         # The service exit normally follows a worker report. Use that report
         # only when it belongs to the same failed invocation.
-        job = next(
+        at, job = next(
             (
-                report
-                for _, run, failed, report in reports[1:]
+                (stamp, report)
+                for stamp, run, failed, report in reports[1:]
                 if run == invocation and not failed and report.get("status") == "incomplete"
             ),
-            {},
+            (at, {}),
         )
-    failed_pool = {
-        "ok": False,
-        "refreshedAt": None,
-        "checkedAt": at,
-        "protected": False,
-        "pending": [],
-        "catalogOk": False,
-        "currencyError": False,
-    }
-    result = (
-        {cfg["slug"]: failed_pool for cfg in CLIPROXY_STACKS}
-        if systemd_failed or job.get("status") == "incomplete"
-        else {}
-    )
-    if job.get("scope") != "daily-native-billing-reference-prices":
-        return result
-    try:
-        for row in job["pools"]:
-            result[row["pool"]] = price_jobs.report(
-                row, parse_time_to_epoch(job.get("finishedAt")) or at, managed=False
+
+    def receipt(slug, introduced, stamp, report):
+        if report.get("scope") != price_jobs.REPORT or stamp < introduced:
+            return None
+        try:
+            (entry,) = [row for row in report["pools"] if row["pool"] == slug]
+            finished = parse_time_to_epoch(report.get("finishedAt")) or stamp
+            if not introduced <= finished <= stamp + 1:
+                return None
+            detail = price_jobs.report(entry, finished, managed=False)
+            return price_jobs.current_receipt(detail, introduced) or None
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return None
+
+    result = {}
+    for cfg in CLIPROXY_STACKS:
+        slug = cfg["slug"]
+        introduced = parse_time_to_epoch(cfg.get("billingIntroducedAt"))
+        if not introduced or not introduced <= at <= time.time() + 300:
+            continue
+        latest = receipt(slug, introduced, at, job)
+        if not latest:
+            if not systemd_failed and job.get("status") != "incomplete":
+                continue
+            latest = dict(
+                ok=False,
+                refreshedAt=None,
+                checkedAt=at,
+                protected=False,
+                pending=[],
+                catalogOk=False,
+                currencyError=False,
             )
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        pass
+        # A previous invocation can document freshness, never the status,
+        # coverage or success of the latest attempt.
+        if not latest.get("refreshedAt"):
+            for stamp, run, failed, old in reports[1:]:
+                if failed or stamp >= at or (invocation and invocation == run):
+                    continue
+                previous = receipt(slug, introduced, stamp, old)
+                if previous and previous["ok"]:
+                    latest["refreshedAt"] = previous["refreshedAt"]
+                    break
+        result[slug] = latest
+    # The legacy worker records batch completion only. Do not present it as
+    # the time a particular pool was sampled or assume timer ownership.
+    for slug, row in result.items():
+        summary = price_jobs.public_pool(slug, row)
+        result[slug] = {**row, **price_jobs.health(row, summary), "source": "external"}
     return result
 
 
@@ -4543,6 +4642,8 @@ def get_pool_status(
             )
             if not isinstance(stack, dict) or stack.get("id") != cfg["id"]:
                 raise RuntimeError("pool status unavailable")
+            if F.monitor and F.host:
+                stack["serviceHistory"] = incidents.snapshot(cfg)
             with selected["billingLock"]:
                 if "billingRefresh" not in selected:
                     selected["billingRefresh"] = (
@@ -4814,7 +4915,9 @@ def collect_status_payload(context=None, *, _for_cache=False):
         ],
     }
 
-    ops_runtime.observe_alerts(alerts)
+    ops_runtime.observe_alerts(alerts, sources=alert_sources(stacks))
+    for alert in alerts:
+        alert.pop("poolRef", None)
     payload["operations"] = operations_snapshot(meta=key_meta, meta_error=meta_error)
     return payload
 
@@ -5710,6 +5813,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/status", "/ops-api/status"):
             self._send_status(parsed, build_status_payload)
             return
+        if parsed.path == "/ops-api/latency":
+            self._send_latency(parsed)
+            return
         if parsed.path == "/ops-api/keys/limits":
             values = parse_qs(parsed.query or "", keep_blank_values=True).get("pool", [])
             try:
@@ -5951,6 +6057,30 @@ def pool_operations_snapshot(cfg, snapshot=None):
     events = []
     for row in pool_rows(snapshot.get("events")):
         if belongs(row):
+            membership = row.get("kind") == "billing_membership" and row.get("status") in (
+                "failed",
+                "resolved",
+            )
+            if membership or (
+                row.get("kind") == "alert" and row.get("status") in ("active", "resolved")
+            ):
+                if row.get("poolRef") and row["poolRef"] != ops_runtime.pool_ref(cfg):
+                    continue
+                category = "membership" if membership else row.get("category")
+                if not isinstance(category, str) or category not in ops_runtime.ALERT_TITLES:
+                    category = "other"
+                events.append(
+                    dict(
+                        **pool_fields(row, ("id", "createdAt")),
+                        pool=cfg["id"],
+                        kind="alert",
+                        status="active" if row["status"] == "failed" else row["status"],
+                        category=category,
+                        title=ops_runtime.ALERT_TITLES.get(category, "本池状态提醒"),
+                        detail="",
+                    )
+                )
+                continue
             events.append(
                 {
                     **pool_fields(row, ("id", "createdAt")),
@@ -6025,12 +6155,28 @@ def pool_operations_snapshot(cfg, snapshot=None):
 
 def pool_stack(value, cfg):
     result = pool_business_stack(value, cfg)
+    if isinstance(value.get("serviceHistory"), dict):
+        result["serviceHistory"] = incidents.for_pool(value["serviceHistory"])
     refresh = value.get("billingRefresh")
     if isinstance(refresh, dict):
         result["billingRefresh"] = {
             **pool_fields(
                 refresh,
-                ("ok", "refreshedAt", "checkedAt", "protected", "catalogOk", "currencyError"),
+                (
+                    "ok",
+                    "refreshedAt",
+                    "checkedAt",
+                    "protected",
+                    "catalogOk",
+                    "currencyError",
+                    "stale",
+                    "sampledAt",
+                    "attempt",
+                    "attemptAt",
+                    "source",
+                    "covered",
+                    "available",
+                ),
             ),
             "pending": pool_strings(refresh.get("pending")),
         }
@@ -6095,6 +6241,8 @@ def pool_response_payload(payload, code, cfg):
         result["managementUrl"] = cfg["managementUrl"]
     if "pool" in payload:
         result.update(pool=cfg["id"], poolName=cfg["name"])
+    if code == 200 and payload.get("pool") == cfg["id"] and "latency" in payload:
+        result["latency"] = timing.project(payload["latency"])
     if "cliproxyStacks" in payload:
         result["cliproxyStacks"] = [
             pool_stack(row, cfg)
@@ -6113,7 +6261,7 @@ def pool_response_payload(payload, code, cfg):
                 else "warn",
                 "scope": cfg["name"],
                 "target": cfg["id"],
-                "title": "本池状态提醒",
+                "title": ops_runtime.ALERT_TITLES.get(row.get("category"), "本池状态提醒"),
                 "detail": "部分本池功能暂不可用，请联系管理员核对。",
             }
             for row in pool_rows(payload["alerts"])
@@ -6262,13 +6410,17 @@ def reconcile_billing_membership():
                     "failed",
                     {
                         "title": "Billing 名单待同步",
+                        "poolRef": ops_runtime.pool_ref(cfg),
                         "detail": "下轮自动重试，错误类型 " + type(exc).__name__,
                     },
                 )
         else:
             if last == ():
                 emit_event(
-                    "billing_membership", pool, "resolved", {"title": "Billing 名单已恢复同步"}
+                    "billing_membership",
+                    pool,
+                    "resolved",
+                    {"title": "Billing 名单已恢复同步", "poolRef": ops_runtime.pool_ref(cfg)},
                 )
 
 
@@ -6553,6 +6705,39 @@ class Handler(RequestBoundary, LegacyHandler):
             "externalPort": cfg["externalPort"],
             "managementUrl": cfg["managementUrl"],
         }
+
+    def _send_latency(self, parsed, scoped=None):
+        try:
+            query = parse_qs(
+                parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2
+            )
+        except ValueError:
+            query = {}
+        if (
+            set(query) != {"pool", "hours"}
+            or query["hours"] not in (["24"], ["72"])
+            or len(query["pool"]) != 1
+        ):
+            self._send(400, dict(ok=False))
+            return
+        number = query["pool"][0]
+        cfg = stack_by_id(number)
+        if (
+            not cfg
+            or cfg["id"] != number
+            or (scoped and scoped != cfg)
+            or not self._can_admin_pool(cfg["slug"])
+        ):
+            self._send(403, dict(ok=False))
+            return
+        # Reuse the existing statistics permission. No Billing management call.
+        value = timing.read(
+            cfg.get("billingDataFile"), int(query["hours"][0]), ops_runtime.pool_ref(cfg)
+        )
+        if cfg != stack_by_id(number) or not self._can_admin_pool(cfg["slug"]):
+            self._send(403, dict(ok=False))
+            return
+        self._send(200, dict(ok=True, pool=number, latency=value))
 
     def _send_status(self, parsed, build, *args):
         qs = parse_qs(parsed.query)
@@ -6905,7 +7090,7 @@ class Handler(RequestBoundary, LegacyHandler):
                             legacy = (
                                 None if price_jobs.configured(CONFIG) else read_billing_refresh()
                             )
-                            prices = price_jobs.view(CONFIG, pools, legacy)
+                            prices = price_jobs.view(CONFIG, pools, legacy, starts=_price_starts())
                         except Exception:
                             prices = dict(
                                 component="prices",
@@ -7440,6 +7625,8 @@ class Handler(RequestBoundary, LegacyHandler):
             try:
                 if suffix == "status":
                     self._send_status(parsed, build_pool_status_payload, cfg)
+                elif suffix == "latency":
+                    self._send_latency(parsed, cfg)
                 elif suffix == "operations":
                     self._send(200, pool_operations_snapshot(cfg))
                 elif suffix == "keys":
@@ -7788,5 +7975,9 @@ def serve():
         if F.quota_refresh:
             start_quota_scheduler()
         if F.monitor:
-            ops_runtime.start_monitor(build_status_payload, reconcile_billing_membership)
+            ops_runtime.start_monitor(
+                build_status_payload,
+                reconcile_billing_membership,
+                (lambda: incidents.poll(CLIPROXY_STACKS)) if F.host else None,
+            )
         httpd.serve_forever()

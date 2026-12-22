@@ -336,7 +336,10 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
       (view === 'maintenance' && !canMaintain) || (view === 'registry' && !canManagePools)) view = 'pools';
   const previousView = workspaceView, previousPool = workspacePool;
   if (pool) workspaceSelectPool(pool);
-  if (previousView === 'usage' && (view !== 'usage' || previousPool !== workspacePool)) releaseUsagePanel(previousPool);
+  if (previousView === 'usage' && (view !== 'usage' || previousPool !== workspacePool)) {
+    if (els.modalBody.querySelector('[data-stream-timing]')) closeModal();
+    releaseUsagePanel(previousPool);
+  }
   if (codexFlow && (view !== 'pools' || codexFlow.pool !== workspacePool)) closeModal();
   if (document.getElementById('quotaGuardForm') && (view !== previousView || previousPool !== workspacePool)) closeModal();
   pendingSection = section;

@@ -489,6 +489,70 @@ class PriceJobs(unittest.TestCase):
         self.now.return_value += 28 * 3600
         self.assertTrue(self.view()["pools"][0]["stale"])
 
+    def test_same_age_and_real_per_pool_sample_in_both_admin_views(self):
+        self.act("enable_prices")
+        self.assertEqual(jobs.results(self.cfg, self.pools)["spruce"]["attempt"], "waiting")
+        first = self.now.return_value
+        self.edits["ocean"] = lambda _: setattr(self.now, "return_value", first + 15)
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        for age, expired in [(7200, False), (jobs.STALE, False), (jobs.STALE + 1, True)]:
+            self.now.return_value = first + age
+            results = jobs.results(self.cfg)
+            for pool in self.view()["pools"]:
+                row = results[pool["scope"]]
+                self.assertEqual(row["stale"], pool["stale"])
+                self.assertEqual(row["source"], "scheduled")
+                self.assertEqual(row["attempt"], "passed")
+                self.assertEqual(row["checkedAt"], row["sampledAt"])
+                self.assertNotIn("run", row)
+            self.assertEqual(results["spruce"]["stale"], expired)
+            self.assertEqual(results["spruce"]["sampledAt"], first)
+            self.assertEqual(results["ocean"]["sampledAt"], first + 15)
+        self.worker.assert_called_once()
+
+    def test_both_views_ignore_a_previous_pool_with_the_same_slug(self):
+        self.act("enable_prices")
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        first = self.now.return_value
+        self.now.return_value += 30
+        starts = {"spruce": first + 1, "ocean": first - 1}
+        health = jobs.results(self.cfg, self.pools, starts=starts)
+        summary = {p["scope"]: p for p in jobs.view(self.cfg, self.pools, starts=starts)["pools"]}
+        for rows in (health, summary):
+            self.assertFalse(rows["spruce"]["ok"])
+            self.assertIsNone(rows["spruce"]["refreshedAt"])
+            self.assertIsNone(rows["spruce"]["covered"])
+            self.assertTrue(rows["ocean"]["ok"])
+        prior = dict(ok=False, checkedAt=first + 10, refreshedAt=first)
+        failed = jobs.current_receipt(prior, first + 1)
+        self.assertIsNone(failed["refreshedAt"])
+        self.assertEqual(failed["checkedAt"], first + 10)
+        self.assertEqual(prior["refreshedAt"], first)
+
+    def test_skip_or_interruption_cannot_renew_or_impersonate_pool_readback(self):
+        self.act("enable_prices")
+        self.assertEqual(jobs.scheduled(self.cfg), 0)
+        first = self.now.return_value
+        self.now.return_value += 29 * 3600
+        with patch.object(daily, "dispatch", side_effect=m.Rejected("busy")):
+            self.assertEqual(jobs.scheduled(self.cfg), 75)
+        previous = jobs.results(self.cfg)["spruce"]
+        self.assertTrue(previous["stale"])
+        self.assertEqual((previous["attempt"], previous["sampledAt"]), ("skipped", first))
+        self.now.return_value += 10
+
+        def stop(rows, authorize, on_row):
+            self.refresh(rows[:1], authorize, on_row)
+            raise m.Rejected("changed")
+
+        self.worker.side_effect = stop
+        self.assertEqual(jobs.scheduled(self.cfg), 1)
+        rows = jobs.results(self.cfg)
+        self.assertEqual(rows["spruce"]["attempt"], "passed")
+        self.assertFalse(rows["spruce"]["stale"])
+        self.assertEqual(rows["ocean"]["attempt"], "unchecked")
+        self.assertTrue(rows["ocean"]["stale"])
+
     def test_partial_failure_previous_stamp_guard_currency_then_recovery(self):
         self.act("enable_prices")
         self.assertEqual(jobs.scheduled(self.cfg), 0)

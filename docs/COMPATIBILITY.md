@@ -6,7 +6,7 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.zh-CN.md)
 
-## 0.6.10 的范围
+## 0.6.11 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
@@ -54,7 +54,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.6.10` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.6.11` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -62,6 +62,7 @@ python3 tools/export_ui.py --output ./exported \
 | `GET /ops-access` | `role`、`sessionActor`、`accessMode`、`pools[]`、`canManagePools`。池对象含字符串 `id`、`slug`、`name`、`role` |
 | `/ops-api/`、`/ops-pool-api/<slug>/` | 总管理员与按池授权的两个 API 前缀。每次访问都由后端检查当前权限和实际目标 |
 | `GET status?compact=2`、`GET operations` | 当前授权范围的 `cliproxyStacks`、采样时间和事件，单池响应同时返回 `scope.pool` |
+| `GET latency?pool=…&hours=24` | 仅按需查询一个已授权号池的 24 或 72 小时数据。`latency` 返回可用状态、计数与首字和完成耗时百分位，不含单条事件 |
 | `GET keys?pool=…`、`GET keys/limits?pool=…` | 受限的成员与原生 Key 标识、版本、预算和并发 |
 | `POST members/update`、`keys/create`、`keys/delete`、`keys/limits` | 变更使用请求编号和当前版本。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
 | `GET/POST admins`、`GET/POST pools` | 仅全局前缀。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
@@ -82,7 +83,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 验证边界
 
-0.6.10 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.6.11 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

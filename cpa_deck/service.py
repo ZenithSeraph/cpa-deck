@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from typing import NamedTuple
-from . import __version__, updates, banked
+from . import __version__, updates, banked, timing
 from .config import check, email, label, strict
 from .metrics import collect, Keeper
 from .cpa_api import plan_members
@@ -413,6 +413,15 @@ class Service:
         owner, pools = self._read_scope(actor, slug)
         if route == "operations":
             result = self.events(pools, owner, actor)
+        elif route == "latency":
+            pool = self.select(pools, params.get("pool"))
+            pools = [pool]
+            check(params.get("hours") in ("24", "72"))
+            result = dict(
+                ok=True,
+                pool=pool.number,
+                latency=timing.read(pool.ledger, int(params["hours"]), pool.id),
+            )
         elif route in ("keys", "keys/limits"):
             pool = self.select(pools, params.get("pool"))
             pools = [pool]

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.11
+
+- Keep short bursts of CPA errors visible after the gateway's recent sample clears. Pool details show status counts, first and last errors, any nearby upstream wait hint and evidence of recovery. Gaps stay visible.
+- Keep pool alerts and recoveries distinct from ordinary operations. A display name change no longer generates a new alert. Pool admins see fixed categories without private diagnostic text.
+- Use the same price freshness check in pool health and maintenance. Show when each pool was checked, when the last valid catalog arrived and whether the latest run skipped that pool.
+- Open **Usage → Stream timing** for server-side first-token and completion percentiles from existing Billing records. The report uses the selected pool, model and time range.
+- Upgrading from 0.6.10 preserves permissions, timers and billing data. See [managed observations](docs/MANAGED_EN.md#request-history) for data sources, limits and rollback.
+
 ## 0.6.10
 
 - Keep other pools responsive when several people wait for the same slow pool in standalone mode. Each response still uses the reader's current permissions.

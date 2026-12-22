@@ -98,6 +98,27 @@ def fixtures(pool, n, now):
         quotaSummary=dict(quota, accounts=accounts),
         keyUsage=usage,
         httpHealth=dict(available=True, sampleSize=100, clientErrors=n, serverErrors=0),
+        serviceHistory=dict(
+            available=True,
+            start=now - 86000,
+            through=now - 50,
+            lastSample=now - 90,
+            cases=[
+                dict(
+                    status="recovered",
+                    start=now - 4820,
+                    end=now - 4760,
+                    recoveredAt=now - 4700,
+                    requests=8,
+                    failures=6,
+                    codes={"200": 1, "429": 1, "503": 6},
+                    waitAt=now - 4822,
+                    retrySeconds=90,
+                )
+            ]
+            if n == 0
+            else [],
+        ),
         recentHealth=dict(
             available=True,
             errorEvents=n,
@@ -108,6 +129,12 @@ def fixtures(pool, n, now):
             ok=True,
             catalogOk=True,
             refreshedAt=now - 1500,
+            sampledAt=now - 1498,
+            checkedAt=now - 1498,
+            attempt="passed",
+            source="scheduled",
+            covered=3,
+            available=5 if n == 0 else 3,
             pending=["Example Render", "Example Studio"] if n == 0 else [],
             protected=True,
         ),
@@ -331,11 +358,46 @@ class Examples:
             )
         for i, p in chosen:
             if params.get("pool") == p.number:
-                _, _, directory, limits = fixtures(p, i, now)
+                stack, _, directory, limits = fixtures(p, i, now)
                 if route == "keys":
                     return directory
                 if route == "keys/limits":
                     return dict(pool=p.number, keys=limits, pluginHealth={"available": True})
+                if route == "latency" and params.get("hours") in ("24", "72"):
+                    hours = int(params["hours"])
+                    usage = stack["keyUsage"]
+
+                    def sample(row, n, groups=1):
+                        count = row[f"usage{hours}h"]["requests"]
+                        return dict(
+                            requests=count,
+                            streams=count - groups,
+                            failed=0,
+                            nonStream=groups,
+                            unknown=0,
+                            zero=groups,
+                            first=dict(n=count - 2 * groups, p50=340 + n * 46, p95=985 + n * 101),
+                            duration=dict(n=count - groups, p50=1940 + n * 240, p95=5312 + n * 364),
+                        )
+
+                    rows = [
+                        dict(model=row["model"], **sample(row, j))
+                        for j, row in enumerate(usage["modelUsage"])
+                    ]
+                    total = sample(usage, 1, len(rows))
+                    return dict(
+                        ok=True,
+                        pool=p.number,
+                        latency=dict(
+                            available=True,
+                            hours=hours,
+                            start=now - hours * 3600,
+                            end=now,
+                            total=total,
+                            models=rows,
+                            limited=False,
+                        ),
+                    )
         raise Problem("missing", 404)
 
 

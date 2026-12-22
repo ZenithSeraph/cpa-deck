@@ -677,10 +677,11 @@ function renderPriceRow(item,main,more,name,detail,controls,clock) {
   const problem=item.reason || item.last?.reason;
   const failed=pools.filter(p=>p.checkedAt && !p.ok);
   const stale=pools.some(p=>p.stale);
+  const expired=pools.some(p=>p.stale && p.refreshedAt) ? deckT("目录已过期") : deckT("暂无有效目录");
   const success=pools.length && pools.every(p=>p.ok);
   const skipped=item.last?.status==='skipped';
   const text=item.last?.status==='running' ? phases.running :
-    failed.length ? deckT("未通过 {0} 个池",failed.length) : stale ? deckT("目录已过期") :
+    failed.length ? deckT("未通过 {0} 个池",failed.length) : stale ? expired :
     skipped && !item.reason ? phases.skipped : problem ? deckT("待核对") : success ? deckT("已校验") :
     item.automatic ? deckT("等待首次刷新") : deckT("暂无记录");
   const bad=failed.length || stale || (problem && !['busy','window','day_changed'].includes(problem));
@@ -701,18 +702,21 @@ function renderPriceRow(item,main,more,name,detail,controls,clock) {
     const prior = item.lastScheduled;
     details.append(label([deckT("最近定时任务"),phases[prior.status],scheduledReason(prior.reason,prior.status),runTime(prior,item.timezone)].filter(Boolean).join(' · '),'p'));
   }
-  details.append(label(deckT("当前可用模型的价格覆盖"),'strong'));
+  details.append(label(deckT("校验时的模型价格覆盖"),'strong'));
   const members=label('','ul','maintenance-members');
   for (const pool of pools) {
     const line=label('','li');
     const value=pool.covered==null ? '—' : pool.covered+' / '+pool.available;
     const last=pool.refreshedAt ? deckT("最近有效目录 {0}",fmtShortTs(pool.refreshedAt)) : deckT("暂无有效目录");
-    line.append(label(poolName(pool.scope),'strong'),label(value),label([last,pool.pending && deckT("待定价 {0} 个 · 已拦截",pool.pending)].filter(Boolean).join(' · ')));
-    const issue=reasons[pool.reason] || (pool.checkedAt && !pool.ok ? reasons.price_failed : pool.stale && deckT("目录已过期"));
+    const check=pool.sampledAt ? deckT("本池校验 {0}",fmtShortTs(pool.sampledAt)) :
+      pool.checkedAt ? deckT("回执时间 {0}",fmtShortTs(pool.checkedAt)) : '';
+    const missing=pool.attempt==='unchecked' && deckT("本次未确认");
+    line.append(label(poolName(pool.scope),'strong'),label(value),label([check,last,missing,pool.pending && deckT("待定价 {0} 个 · 已拦截",pool.pending)].filter(Boolean).join(' · ')));
+    const issue=reasons[pool.reason] || (pool.checkedAt && !pool.ok ? reasons.price_failed : pool.stale && (pool.refreshedAt ? deckT("目录已过期") : deckT("暂无有效目录")));
     if (issue) line.append(label(issue,'span','maintenance-issue'));
     members.append(line);
   }
-  details.append(members,label(deckT("暂停上游可能缩小目录，恢复后按原计划核对。"),'p'));
+  details.append(members,label(deckT("暂停上游可能缩小目录。价格校验不测试实际调用，恢复后按原计划核对。"),'p'));
   more.append(details);
   if (!item.automatic && item.actions.includes('disable_prices')) {
     more.append(taskButton(item,'disable_prices'));

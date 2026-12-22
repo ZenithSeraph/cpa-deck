@@ -809,6 +809,7 @@ function usageModelFilter(stack, {available, unavailable, entries, selected, wai
       ${waiting ? `<option selected value="${escapeHtml(selected)}">${escapeHtml(label)}</option>` : ''}
       ${entries.map(item => `<option value="${escapeHtml(JSON.stringify(item.model))}"${JSON.stringify(item.model) === selected ? ' selected' : ''}>${escapeHtml(usageModelLabel(item))}</option>`).join('')}
     </select></label>
+    <button type="button" class="btn btn-ghost btn-sm" data-latency${!available || waiting ? ' disabled' : ''}>${deckT("流式耗时")}</button>
     <p class="usage-model-note"${note ? '' : ' hidden'}>${note}</p>
   </div>`;
 }
@@ -838,6 +839,8 @@ function patchUsageScope(scope, next, preserveControl = false, refreshOptions = 
     if (!preserveControl) select.disabled = nextSelect.disabled;
   }
   scope.className = next.className;
+  const timing = scope.querySelector('[data-latency]');
+  if (timing) timing.disabled = next.querySelector('[data-latency]')?.disabled !== false;
   const note = scope.querySelector('.usage-model-note');
   const nextNote = next.querySelector('.usage-model-note');
   if (note && nextNote) {
@@ -1844,6 +1847,61 @@ function renderKeyUsage(stack) {
   </div>`;
 }
 
+function streamTimingMarkup(report, selection) {
+  if (!report?.available) {
+    return report?.reason === 'busy' ? deckT("统计繁忙，请稍后重试。") :
+      report?.reason === 'schema' ? deckT("当前 Billing 账本不支持耗时统计。") : deckT("耗时数据暂不可用。");
+  }
+  const row = selection ? report.models.find(item => item.model === (selection.model ?? '')) : report.total;
+  const cap = report.limited ? deckT("仅统计最近 {0} 条记录，最早一条在 {1}。", fmtNumber(report.total.requests), fmtTs(report.earliest)) : '';
+  const stamp = deckT("按 Billing 入账时间，截至 {0}", fmtTs(report.end));
+  const coverage = `<p>${stamp}</p>${cap ? `<p class="data-unavailable">${cap}</p>` : ''}`;
+  if (!row?.requests) return `<strong>${deckT("样本内没有匹配的记录")}</strong>${coverage}`;
+  const metric = (label, group) => `<tr><th scope="row">${label}</th>
+    <td>${fmtNumber(group.n)} / ${fmtNumber(row.streams)}</td>
+    <td>${group.n ? fmtNumber(group.p50) : '—'}</td><td>${group.n ? fmtNumber(group.p95) : '—'}</td></tr>`;
+  const missing = row.streams - row.first.n - row.zero;
+  const excluded = [row.zero && deckT("首字为零 {0}", fmtNumber(row.zero)),
+    missing && deckT("首字缺失或无效 {0}", fmtNumber(missing)),
+    row.duration.n < row.streams && deckT("完成耗时缺失或无效 {0}", fmtNumber(row.streams - row.duration.n))
+  ].filter(Boolean);
+  return `<strong>${deckT("成功流式请求 {0} / {1}", fmtNumber(row.streams), fmtNumber(row.requests))}</strong>
+    <p>${deckT("成功非流式 {0} · 失败 {1} · 未知 {2}", fmtNumber(row.nonStream), fmtNumber(row.failed), fmtNumber(row.unknown))}</p>
+    ${row.streams ? `<table><thead><tr><th scope="col">${deckT("耗时 (ms)")}</th>
+      <th scope="col">${deckT("有效样本")}</th><th scope="col">P50</th><th scope="col">P95</th></tr></thead>
+      <tbody>${metric(deckT("首字"), row.first)}${metric(deckT("完成"), row.duration)}</tbody></table>
+      <p>${deckT("仅统计服务端正值。按从小到大排列，P50 和 P95 取第 50% 和 95% 位，序号向上取整。")}</p>
+      ${excluded.length ? `<p>${deckT("已排除 · {0}", excluded.join(' · '))}</p>` : ''}`
+      : `<p>${deckT("没有成功的流式请求")}</p>`}
+    ${coverage}`;
+}
+
+async function showStreamTiming(button) {
+  const pool = button.closest('[data-usage-scope]')?.dataset.usageScope;
+  const stack = poolById(pool);
+  if (!stack || pool !== workspacePool || workspaceView !== 'usage') return;
+  const filter = modelFilterState(stack);
+  if (filter.waiting || !filter.available) return;
+  const epoch = managementAccessEpoch;
+  const hours = usagePeriods.get(pool) === 'usage72h' ? 72 : 24;
+  const period = hours === 72 ? deckT("近 72 小时") : deckT("近 24 小时");
+  openModal(deckT("流式耗时"), [stack.name, filter.label, period].join(' · '),
+    `<div data-stream-timing role="status">${deckT("正在读取耗时…")}</div>`);
+  const panel = els.modalBody.querySelector('[data-stream-timing]');
+  if (!panel) return;
+  let markup;
+  try {
+    const {ok, data} = await fetchWithTimeout(`${apiBase}/latency?pool=${encodeURIComponent(pool)}&hours=${hours}`, {cache:'no-store'});
+    if (ok && data?.ok && String(data.pool) === pool && (!data.latency?.available || data.latency.hours === hours)) {
+      markup = streamTimingMarkup(data.latency, filter.model);
+    }
+  } catch { /* Never display a raw error from the source. */ }
+  if (panel.isConnected && epoch === managementAccessEpoch && !managementAccessBlocked &&
+      workspaceView === 'usage' && pool === workspacePool) {
+    panel.innerHTML = markup || deckT("耗时数据暂不可用。");
+  }
+}
+
 function openModal(title, subtitle, html) {
   if (managementAccessBlocked) return;
   endCodexLogin();
@@ -2842,11 +2900,87 @@ function renderOverview(data) {
   }).join(''));
 }
 
+function priceHealth(price) {
+  const models = Array.isArray(price.pending) ? price.pending : [];
+  const unprotected = models.length > 0 && price.protected !== true;
+  const failure = price.catalogOk === false || price.currencyError || unprotected ||
+    (price.ok === false && (price.checkedAt || !price.attempt || price.attempt === 'failed'));
+  const attempt = {
+    skipped: deckT("本次已跳过"), running: deckT("刷新中"), interrupted: deckT("刷新中断"),
+    unchecked: deckT("本次未确认"), unknown: deckT("暂无可靠记录"), waiting: deckT("等待首次刷新")
+  }[price.attempt];
+  const expired = price.refreshedAt ? deckT("目录已过期") : deckT("暂无有效目录");
+  const issue = price.catalogOk === false ? deckT("目录刷新失败") : price.currencyError ? deckT("币种异常") :
+    unprotected ? deckT("保护状态待核对") : deckT("价格校验失败");
+  const status = failure ? issue : price.stale ? expired : attempt ||
+    (price.ok && price.refreshedAt ? deckT("已校验") : deckT("暂无可靠记录"));
+  const source = {scheduled: deckT("定时刷新"), manual: deckT("手动刷新"), external: deckT("外部调度")}[price.source];
+  const last = price.refreshedAt ? deckT("最近有效目录 {0}", fmtShortTs(price.refreshedAt)) : '';
+  const check = price.sampledAt ? deckT("本池校验 {0}", fmtShortTs(price.sampledAt)) :
+    price.checkedAt ? deckT("回执时间 {0}", fmtShortTs(price.checkedAt)) : '';
+  const info = [price.attemptAt || price.checkedAt ? source || deckT("来源未知") : '',
+    attempt && attempt !== status ? attempt : '', check, last, price.stale && status !== expired ? expired : ''].filter(Boolean);
+  const coverage = Number.isInteger(price.covered) && Number.isInteger(price.available)
+    ? deckT("校验时的模型价格覆盖 {0} / {1}", fmtNumber(price.covered), fmtNumber(price.available)) : '';
+  const limit = price.protected ? deckT("已限制调用") : deckT("保护状态待核对");
+  const pending = models.length ? deckT("待定价 {0} 个", fmtNumber(models.length)) + ' · ' + limit : '';
+  return {status, bad: failure || price.stale || ['unchecked','interrupted'].includes(price.attempt),
+    stamp: fmtShortTs(attempt && price.attemptAt || price.checkedAt || price.refreshedAt),
+    note: `<div><b>${deckT("Billing 价格")} · ${escapeHtml(status)}</b>
+      ${info.length ? '<p>' + escapeHtml(info.join(' · ')) + '</p>' : ''}
+      ${coverage ? '<p>' + escapeHtml(coverage) + '</p>' : ''}
+      ${pending ? '<p>' + escapeHtml(pending) + '</p><ul>' + models.map(name => '<li>' + escapeHtml(name) + '</li>').join('') + '</ul>' : ''}
+      <p>${deckT("仅核对当时的模型目录和价格。实际调用还受上游、路由和额度限制。")}</p></div>`};
+}
+
+function serviceEvidence(history) {
+  const cases = history.cases || [];
+  const pending = history.catchingUp ? deckT("正在补齐记录") :
+    !history.available ? deckT("暂无可核实的近期样本") : '';
+  const signals = cases.map(item => {
+    const status = (history.available && item.repeated && item.status === 'active' && deckT("反复异常")) || (history.available && {
+      active: deckT("请求异常"), waiting: deckT("待验证恢复"), recovered: deckT("已恢复")
+    }[item.status]) || deckT("状态待核实");
+    const codes = Object.entries(item.codes || {}).filter(([code]) => /^[2-5][0-9]{2}$/.test(code))
+      .map(([code,n]) => `<li>${code} × ${fmtNumber(n)}</li>`).join('');
+    const observed = item.status === 'recovered' && item.recoveredAt && history.available
+      ? deckT("{0} 已连续收到 3 次 2xx", fmtTs(item.recoveredAt))
+      : item.repeated && item.streakAt && history.available
+        ? deckT("{0} 曾连续成功 3 次，仍待验证稳定性。", fmtTs(item.streakAt)) : '';
+    const hint = item.retrySeconds && item.waitAt
+      ? deckT("{0} 同期上游建议等待 {1} 秒，仅供对照。", fmtTs(item.waitAt), fmtNumber(item.retrySeconds)) : '';
+    const elapsed = hint && history.available && item.status === 'waiting' &&
+      history.through >= item.waitAt + item.retrySeconds ? deckT("等待期已过，恢复仍待验证。") : '';
+    return `<div class="service-case">
+      <b>${status} · ${deckT("5xx {0} / {1} 次请求", fmtNumber(item.failures), fmtNumber(item.requests))}</b>
+      <p>${deckT("首末异常 {0} 至 {1}", fmtTs(item.start), fmtTs(item.end))}${item.crossesWindow ? ' · ' + deckT("含窗口前记录") : ''}</p>
+      <ul>${codes}</ul>
+      ${hint ? `<p>${hint}${elapsed ? ' ' + elapsed : ''}</p>` : ''}
+      ${observed ? `<p>${observed}</p>` : ''}
+    </div>`;
+  });
+  const title = deckT("CPA 请求异常 · 近 24 小时");
+  const text = pending || (cases.length ? '' : deckT("现有样本未见集中异常"));
+  const details = [history.start && history.through && deckT("观测范围 {0} 至 {1}",fmtTs(history.start),fmtTs(history.through)),
+    history.lastSample && deckT("最近请求 {0}",fmtTs(history.lastSample)),
+    history.limited && deckT("仅保留最近 24 起"),
+    history.partial && deckT("记录覆盖不完整")].filter(Boolean);
+  const summary = !cases.length ? '' : history.available && cases[0].status === 'active'
+    ? (cases[0].repeated ? deckT("反复异常") : deckT("请求异常")) : deckT("近 24 小时 {0} 起异常", fmtNumber(cases.length));
+  const note = `<div class="service-history"><b>${title}</b>
+    ${text ? `<p>${text}</p>` : ''}
+    ${details.length ? `<p>${details.join(' · ')}</p>` : ''}
+    ${signals.join('')}
+    <p>${deckT("仅看 CPA 记录的模型请求。5 分钟内 3 次 5xx 记为一起，按首末异常之间的请求统计，连续 3 次 2xx 才确认恢复。")}${cases.some(item => item.repeated) ? ' ' + deckT("短期复发会合并，需在末次异常 5 分钟后仍观察到连续成功。") : ''}</p></div>`;
+  return {summary, note};
+}
+
 function renderHealth(stack) {
   const gateway = stack.httpHealth;
   const upstream = stack.recentHealth;
   const price = stack.billingRefresh;
-  if (!gateway && !upstream && !price) return '';
+  const evidence = stack.serviceHistory && serviceEvidence(stack.serviceHistory);
+  if (!gateway && !upstream && !price && !evidence) return '';
   const cards = [], notes = [];
   function metric(group, label, value, caption, tone = '') {
     cards.push(`<div class="signal ${group} ${tone}"><span>${escapeHtml(label)}</span>
@@ -2875,23 +3009,15 @@ function renderHealth(stack) {
       <p>${escapeHtml(upstream.note || deckT("事件可能包含重试，不能据此推算最终失败率。"))}</p></div>`);
   }
   if (price) {
-    const models = Array.isArray(price.pending) ? price.pending : [];
-    const unprotected = models.length > 0 && price.protected !== true;
-    const healthy = price.ok === true && price.catalogOk !== false && !price.currencyError && !unprotected;
-    const status = healthy ? deckT("已更新") : price.catalogOk === false ? deckT("目录刷新失败")
-      : price.currencyError ? deckT("币种异常") : unprotected ? deckT("保护状态待核对") : deckT("价格校验失败");
-    const stamp = fmtShortTs(price.catalogOk ? price.refreshedAt : price.checkedAt);
-    const pending = deckT("待定价 {0} 个", fmtNumber(models.length));
-    const limit = price.protected ? deckT("已限制调用") : deckT("保护状态待核对");
-    metric('billing-refresh', deckT("Billing 价格"), status, stamp, healthy ? '' : 'bad');
-    notes.push(`<div><b>${deckT("Billing 价格 · {0} · {1}", escapeHtml(status), escapeHtml(stamp))}</b>${models.length ?
-      '<p>' + escapeHtml(pending + ' · ' + limit) + '</p><ul>' +
-        models.map(name => '<li>' + escapeHtml(name) + '</li>').join('') + '</ul>' : ''}</div>`);
+    const health = priceHealth(price);
+    metric('billing-refresh', deckT("Billing 价格"), health.status, health.stamp, health.bad ? 'bad' : '');
+    notes.push(health.note);
   }
+  if (evidence) notes.unshift(evidence.note);
   return `<section class="pool-health" aria-label="${deckT("运行概况")}">
     <div class="signal-grid">${cards.join('')}</div>
     <details data-detail-id="health-${escapeHtml(stack.id)}" class="deck-notes">
-      <summary>${deckT("查看运行明细")}${controlIcon('chevron-down')}</summary>
+      <summary>${deckT("查看运行明细")}${evidence?.summary ? ' · ' + evidence.summary : ''}${controlIcon('chevron-down')}</summary>
       <div class="signal-details">${notes.join('')}</div>
     </details>
   </section>`;
@@ -3344,6 +3470,8 @@ document.addEventListener('click', event => {
     else void runKeyOperation(operation);
     return;
   }
+  const latency = event.target.closest('[data-latency]');
+  if (latency) { void showStreamTiming(latency); return; }
   const periodButton = event.target.closest('[data-usage-period]');
   if (periodButton) {
     if (periodButton.getAttribute('aria-pressed') === 'true') return;

@@ -322,6 +322,17 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .deck-notes p { margin:5px 0; max-width:64em; }
 .signal-details { display:grid; gap:16px; padding:14px 0 4px; }
 .signal-details b { font-size:15px; font-weight:550; color:var(--text); }
+.service-history { min-width:0; overflow-wrap:anywhere; }
+.service-case { padding:12px 0; border-top:1px solid var(--line); }
+.service-case ul { margin-bottom:8px; }
+.modal:has([data-stream-timing]) { width:min(600px, 100%); }
+[data-stream-timing] { font-size:14px; color:var(--muted); line-height:1.6; overflow-wrap:anywhere; }
+[data-stream-timing] p { margin:6px 0; }
+[data-stream-timing] strong { font-size:16px; color:var(--text); }
+[data-stream-timing] table { width:100%; margin:16px 0; border-collapse:collapse; color:var(--text); font-variant-numeric:tabular-nums; }
+[data-stream-timing] :is(th,td) { padding:9px 3px; text-align:end; border-block-end:1px solid var(--line); }
+[data-stream-timing] th { font-weight:550; }
+[data-stream-timing] th:first-child { text-align:start; padding-inline-start:0; }
 .signal-details ul { margin:10px 0 0; padding:0; list-style:none; display:flex; flex-wrap:wrap; gap:6px; }
 .signal-details li { max-width:100%; overflow-wrap:anywhere; border-radius:5px; padding:4px 9px; background:var(--panel-soft); }
 .portal-console .quota-source { margin:3px 0 10px; }

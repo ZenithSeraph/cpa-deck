@@ -25,6 +25,7 @@ python3 -m venv .venv
 Explore three read-only views with fictional data. The demo works offline after installation and skips identity verification. [Quick start](http://127.0.0.1:8741/ops/?lang=en#guide) lets you compare views for the same pool.
 
 1. In the [owner console](http://127.0.0.1:8741/ops/?lang=en), expand **Account quotas** and select **Limited**. Demo 08 has exhausted its five-hour allowance.
+   Open **View details** to see an earlier burst of errors after the latest 100 requests succeeded. In **Usage**, select a model and open **Stream timing** to compare first-token and completion times.
 2. Open the [pool admin's member list](http://127.0.0.1:8741/ops/pools/demo/?lang=en#members). Only one pool is visible. [Site maintenance](http://127.0.0.1:8741/ops/?lang=en#maintenance) stays with the owner.
 3. Check the [public report](http://127.0.0.1:8741/demo/?lang=en). Visitors can see usage without upstream account details or admin controls.
 

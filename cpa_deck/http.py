@@ -177,6 +177,7 @@ def admin_read(path, service, actor, params, *, defer_status=False):
             "status": {"compact", "t", "refresh", "since"},
             "keys": {"pool", "t"},
             "keys/limits": {"pool", "t"},
+            "latency": {"pool", "hours"},
         }
         check(params.keys() <= allowed_params.get(route, set()))
         if defer_status and route == "status":
@@ -214,7 +215,7 @@ def api_route(path):
     m = re.fullmatch(
         r"/(?:ops-api|ops-pool-api/("
         + NAME
-        + r"))/(status|keys(?:/limits|/create|/delete)?|members/update|operations|admins|pools|quota/reset|codex/connect)",
+        + r"))/(status|latency|keys(?:/limits|/create|/delete)?|members/update|operations|admins|pools|quota/reset|codex/connect)",
         path,
     )
     if not m:

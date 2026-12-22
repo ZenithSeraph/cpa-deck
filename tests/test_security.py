@@ -433,6 +433,41 @@ class PublicRefreshTests(unittest.TestCase):
 
 
 class ScopeTests(unittest.TestCase):
+    def test_timing_is_optional_scoped_and_rechecked_after_wait(self):
+        with (
+            site() as s,
+            patch("cpa_deck.service.timing.read", return_value={"available": False}) as query,
+        ):
+            s.grant([s.a.number, s.b.number])
+            base = "/ops-pool-api/spruce/latency?pool="
+            report = base + s.a.number + "&hours=24"
+            s.data("/ops-pool-api/spruce/status", MEMBER)
+            for url in (
+                base + s.b.number + "&hours=24",
+                report + "&hours=72",
+                report + "&model=x",
+                base + s.a.number + "&hours=1",
+                "/ops-public-api/spruce/latency?hours=24&pool=" + s.a.number,
+            ):
+                self.assertGreaterEqual(s.request(url, MEMBER).status_code, 400)
+            self.assertGreaterEqual(s.request(report, None).status_code, 400)
+            query.assert_not_called()
+            self.assertFalse(s.data(report, MEMBER)["latency"]["available"])
+            self.assertEqual(query.call_args.args[1:], (24, s.a.id))
+            self.assertEqual(
+                s.data("/ops-api/latency?hours=72&pool=" + s.b.number)["pool"], s.b.number
+            )
+
+            def revoke(*args):
+                s.grant([s.b.number])
+                return dict(available=False, reason="private-data")
+
+            query.side_effect = revoke
+            response = s.request(report, MEMBER)
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn("latency", response.json())
+            self.assertNotIn("private-data", response.text)
+
     def test_slow_status_releases_http_workers_and_survives_a_cancelled_reader(self):
         with site() as s:
             s.grant([s.a.number, s.b.number])

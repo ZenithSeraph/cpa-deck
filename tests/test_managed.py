@@ -1027,6 +1027,49 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(code, 403)
             self.assertNotIn("hidden", str(response))
 
+    def test_timing_requires_current_pool_on_both_sides_of_the_query(self):
+        cfg = server.stack_by_id("spruce")
+        other = server.stack_by_id("ocean")
+        base = "/ops-pool-api/spruce/latency?pool="
+        path = base + cfg["id"] + "&hours=24"
+        single = self.headers()
+        report = dict(
+            available=True,
+            total={"first": {"n": 1}, "duration": {"n": 1}, "scope": "private-data"},
+            models=[],
+            raw="private-data",
+        )
+        with patch.object(server.timing, "read", return_value=report) as read:
+            for bad, headers in (
+                (base + other["id"] + "&hours=24", self.headers("multi")),
+                (path, self.headers("viewer")),
+                (path + "&hours=72", single),
+                (base + cfg["id"] + "&hours=48", single),
+                (path.replace("/ops-pool-api/spruce", "/ops-api"), single),
+                (path.replace("/ops-pool-api/", "/ops-public-api/"), single),
+            ):
+                self.assertGreaterEqual(self.request(bad, headers)[0], 400)
+            read.assert_not_called()
+            code, data = self.request(path, single)
+            self.assertEqual(code, 200)
+            self.assertEqual(data["latency"]["total"]["first"]["n"], 1)
+            self.assertNotIn("private-data", str(data))
+            self.assertEqual(read.call_args.args[:2], (cfg["billingDataFile"], 24))
+            code, data = self.request(
+                "/ops-api/latency?pool=" + other["id"] + "&hours=72", self.headers("owner")
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(data["pool"], other["id"])
+
+            def revoke(*args):
+                self.accounts["single@example.com"]["poolRoles"] = {}
+                return report
+
+            read.side_effect = revoke
+            code, data = self.request(path, single)
+            self.assertEqual(code, 403)
+            self.assertNotIn("latency", data)
+
     def test_scope_cache_and_actor_isolation(self):
         multi = self.headers("multi")
         with patch.object(

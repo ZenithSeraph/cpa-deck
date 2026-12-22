@@ -20,6 +20,21 @@ _ready_path = None
 _monitor_started = False
 KEYS_CHANGED = threading.Event()
 MODEL = current().site.diagnostic_model
+ALERT_TITLES = {
+    "service": "CPA 请求异常",
+    "upstream": "近期上游错误事件",
+    "checks": "服务检查异常",
+    "guard": "账号自动启停异常",
+    "quota": "额度数据需关注",
+    "membership": "Billing 名单同步",
+}
+
+
+def pool_ref(cfg):
+    """Stable across display edits, distinct for a newly provisioned pool."""
+    return hashlib.sha256(
+        json.dumps([cfg["slug"], str(cfg["id"]), cfg.get("billingIntroducedAt")]).encode()
+    ).hexdigest()[:24]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -63,12 +78,12 @@ def safe_text(value, limit=500):
 
 
 @contextmanager
-def db():
+def db(*, timeout=5):
     global _ready_path
     with LOCK:
         if _ready_path != DB_PATH:
             os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn = sqlite3.connect(DB_PATH, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
             if _ready_path != DB_PATH:
@@ -78,6 +93,8 @@ def db():
                 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,
                   created INTEGER, payload TEXT);
                 CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, payload TEXT);
+                CREATE TABLE IF NOT EXISTS observations (
+                  scope TEXT PRIMARY KEY, updated INTEGER NOT NULL, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS codex_quota_policy (
                   pool TEXT NOT NULL, slug TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL,
                   PRIMARY KEY(pool,slug));
@@ -122,6 +139,12 @@ def _event(conn, kind, pool, status, detail, operation_id=None):
         "detail": safe_text(detail.get("detail") or detail.get("summary") or ""),
         "operationId": safe_text(operation_id, 80),
     }
+    if kind == "billing_membership" or (kind == "alert" and detail.get("category") in ALERT_TITLES):
+        item["category"] = "membership" if kind == "billing_membership" else detail["category"]
+        if detail.get("poolRef"):
+            item["poolRef"] = detail["poolRef"]
+        if type(detail.get("observedAt")) is int:
+            item["createdAt"] = detail["observedAt"]
     cur = conn.execute(
         "INSERT INTO events(created,payload) VALUES (?,?)", (item["createdAt"], json.dumps(item))
     )
@@ -137,9 +160,9 @@ def emit_event(kind, pool, status, detail, operation_id=None):
         return _event(conn, kind, pool, status, detail, operation_id)
 
 
-def observe_alerts(alerts):
+def observe_alerts(alerts, *, sources=None):
     try:
-        _observe_alerts(alerts)
+        _observe_alerts(alerts, sources=sources)
         return True
     except (OSError, sqlite3.Error, ValueError, TypeError):
         # Durable history is auxiliary; a storage failure must not prevent live
@@ -147,35 +170,86 @@ def observe_alerts(alerts):
         return False
 
 
-def _observe_alerts(alerts):
+def _observe_alerts(alerts, *, sources=None):
     current = {}
     for a in alerts:
-        key = hashlib.sha256(
-            json.dumps(
-                [a.get("target"), a.get("scope"), a.get("title")], ensure_ascii=False
-            ).encode()
-        ).hexdigest()[:24]
+        category = a.get("category")
+        if category == "service":
+            # Request transitions commit atomically with the journal cursor.
+            continue
+        identity = [a.get("target"), a.get("scope"), a.get("title")]
+        if category in ALERT_TITLES:
+            identity = [a.get("poolRef") or a["target"], category, a.get("check")]
+        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:24]
         current[key] = {
             "title": safe_text(a.get("title"), 160),
             "detail": safe_text(a.get("detail")),
             "pool": safe_text(a.get("target"), 40),
             "severity": safe_text(a.get("severity"), 20),
         }
+        if category in ALERT_TITLES:
+            current[key].update(category=category, poolRef=a.get("poolRef"), check=a.get("check"))
+            if category == "upstream":
+                current[key]["observedAt"] = a.get("observedAt")
     with db() as conn:
         old = {r["id"]: json.loads(r["payload"]) for r in conn.execute("SELECT * FROM alerts")}
         for key, a in current.items():
+            # Adopt one matching pre-upgrade alert without a second notification.
+            if key not in old and a.get("category"):
+                previous = next(
+                    (
+                        k
+                        for k, item in old.items()
+                        if not item.get("category")
+                        and item["pool"] == a["pool"]
+                        and item["title"] == a["title"]
+                    ),
+                    None,
+                )
+                if previous:
+                    old[key] = old.pop(previous)
+                    conn.execute("DELETE FROM alerts WHERE id=?", (previous,))
             if key not in old or old[key].get("severity") != a["severity"]:
                 _event(conn, "alert", a["pool"], "active", a)
             if old.get(key) != a:
                 conn.execute("INSERT OR REPLACE INTO alerts VALUES (?,?)", (key, json.dumps(a)))
         for key, a in old.items():
             if key not in current:
+                if sources is not None and a["pool"].isdecimal():
+                    proof = sources.get(a["pool"])
+                    # Old, unmatched records have no stable check identity.
+                    # Retire the active marker without inventing a recovery.
+                    if (
+                        not a.get("category")
+                        or not proof
+                        or (a.get("poolRef") and a["poolRef"] != proof["poolRef"])
+                    ):
+                        conn.execute("DELETE FROM alerts WHERE id=?", (key,))
+                        continue
+                    if a.get("category") == "upstream":
+                        if (
+                            not a.get("observedAt")
+                            or not proof.get("upstream")
+                            or proof["upstream"] <= a["observedAt"]
+                        ):
+                            continue
+                    elif a.get("category") == "checks" and a.get("check") not in proof["checks"]:
+                        continue
+                    elif a.get("category") not in ("checks", "upstream") and not proof.get(
+                        a["category"]
+                    ):
+                        continue
                 _event(
                     conn,
                     "alert",
                     a["pool"],
                     "resolved",
-                    {"title": a["title"], "detail": "本轮检查已恢复"},
+                    {
+                        "title": a["title"],
+                        "detail": "本轮检查已恢复",
+                        "category": a.get("category"),
+                        "poolRef": a.get("poolRef"),
+                    },
                 )
                 conn.execute("DELETE FROM alerts WHERE id=?", (key,))
 
@@ -611,7 +685,7 @@ def submit_diagnostic(cfg, request_id, read_api_keys):
     return answer
 
 
-def start_monitor(build_status, reconcile_keys):
+def start_monitor(build_status, reconcile_keys, collect_incidents=None):
     global _monitor_started
     with LOCK:
         if _monitor_started:
@@ -644,6 +718,8 @@ def start_monitor(build_status, reconcile_keys):
             KEYS_CHANGED.clear()
             check("Billing 名单核对", reconcile_keys)
             if time.monotonic() >= next_status:
+                if collect_incidents:
+                    check("请求记录采集", collect_incidents)
                 check("状态采集", build_status)
                 next_status = time.monotonic() + 60
             KEYS_CHANGED.wait(max(0, next_status - time.monotonic()))

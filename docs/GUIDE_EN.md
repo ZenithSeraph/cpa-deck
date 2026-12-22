@@ -24,8 +24,8 @@ Place the source tarball, wheel and `SHA256SUMS` from one release together. Veri
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.10.tar.gz &&
-cd cpa-deck-0.6.10 &&
+tar -xzf cpa-deck-0.6.11.tar.gz &&
+cd cpa-deck-0.6.11 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -85,6 +85,8 @@ Both paths offer **Deck updates**, off by default. Select **Manual only** for fu
 2. A new pool needs an upstream account. Choose **Pool overview → Add first Codex account**, check the pool, sign in with OpenAI and consent. Paste the entire local callback URL from your address bar into the original dialog, even if the local page cannot connect. Never share the URL. Wait for CPA to confirm readiness. You can also add upstream accounts in the native CPA panel. Existing accounts need no new sign-in.
 3. Issue a key in **Members & keys**. Set a budget and concurrency limit as needed. Configure the API hostname, TLS and routing before securely handing the pool Base URL and key to a user. After the first requests, review **Usage** for pools with a ledger.
 4. Check selected policies and times using [Daily maintenance](DAILY_EN.md). See [Managed mode](MANAGED_EN.md) before adding pools or changing public codes.
+
+**Investigate a slow or failed call.** In **Usage**, select a pool, model and 24 or 72 hours. Open **Stream timing** for the median (P50) and 95th percentile (P95) of time to first token and completion. Each metric uses its own valid positive timings among successful streams. A dash means no valid samples. The clock is Billing's recording time and the measurements are server-side. A request that failed before billing may be absent. On managed hosts, check [request history](MANAGED_EN.md#request-history) for errors.
 
 Closing the tab does not cancel a task. The wizard exits about five minutes after completion, or exit in the terminal once the task ends. On failure preserve the stopped phase, files and data. Verify ports, Access, components and services. Avoid repeated authentication attempts or removing files. A portal activation failure may leave an installed pool, staged release and inactive units. Inspect `/etc/cpa-deck`, `cpa-deck.service` or `cpa-deck-managed.service` and `cpa-deck-portal.service` before recovery. Never share credentials, databases, configuration, cookies or full logs.
 
