@@ -205,10 +205,10 @@ class Guide(setup.Setup):
                 ),
             ),
             "native_write": (
-                t("添加 Codex 账号与原生管理", "Add Codex accounts and manage providers"),
+                t("添加账号与修改官方面板配置", "Add accounts and edit panel settings"),
                 t(
-                    "可在 Deck 通过 OAuth 添加 Codex 账号，也允许在官方面板中修改账号。需同时开启成员、Key 与预算。",
-                    "Add Codex accounts through OAuth in Deck and edit accounts in native panels. Also enable members, keys and budgets.",
+                    "允许在 Deck 添加 Codex 账号，在 CPA、Keeper 和 Billing 中修改配置。需同时开启「成员、Key 与预算」。",
+                    "Allow Codex sign-in in Deck and changes in the CPA, Keeper and Billing panels. Also enable Members, keys and budgets.",
                 ),
             ),
             "administrators": (
@@ -369,8 +369,8 @@ class Guide(setup.Setup):
                 error = t("请从列表中选择时区。", "Choose a time zone from the list.")
             if self.invalid == "requires":
                 error = t(
-                    "原生写入需要成员、Key 与预算功能。账号自动启停需要自动刷新额度。",
-                    "Native writes require member, key and budget management. Auto-pause and resume requires automatic quota refresh.",
+                    "添加账号和修改面板配置需同时开启「成员、Key 与预算」。账号自动启停需要自动刷新额度。",
+                    "To add accounts or edit panel settings, enable Members, keys and budgets. Auto-pause and resume requires automatic quota refresh.",
                 )
             if self.invalid == "times":
                 error = t(
@@ -528,8 +528,8 @@ class Guide(setup.Setup):
                         )
                     else:
                         account = t(
-                            "空池还不能处理模型请求。请在 CPA 添加上游账号，或先在托管配置开启密钥、预算和原生管理写入，再到「号池概览」添加 Codex 账号。",
-                            "An empty pool cannot serve model requests. Add an account in CPA, or enable key, budget and native management writes in the managed settings to add Codex in Pool overview.",
+                            "空池还不能处理模型请求。请在 CPA 添加上游账号，或先启用「成员、Key 与预算」和「添加账号与修改官方面板配置」，再到「号池概览」添加 Codex 账号。",
+                            "An empty pool cannot serve model requests. Add an account in CPA, or enable “Members, keys and budgets” and “Add accounts and edit panel settings” first, then add Codex in Pool overview.",
                         )
                     keys = (
                         t(

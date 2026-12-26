@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.6.13.tar.gz &&
-cd cpa-deck-0.6.13 &&
+tar -xzf cpa-deck-0.7.0.tar.gz &&
+cd cpa-deck-0.7.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -74,9 +74,9 @@ Choose **Start on a new host**, enter a pool ID and a separate API hostname, the
 
 | Option | Effect |
 | --- | --- |
-| Member and key writes | Issue keys, sync Billing and set budgets. Enable native writes as well to add Codex accounts. |
+| Members, keys and budgets | Issue keys, sync Billing and set budgets. To connect Codex accounts or manage providers, also enable **Add accounts and edit panel settings**. |
 | Administration and host status | The owner assigns admins and sees host metrics. Enabling host status also reads CPA logs for [pool incident summaries](MANAGED_EN.md#request-history). |
-| Quotas | Auto-pause and resume requires Keeper auto-refresh. Banked Reset allows a pool admin to spend a reset credit after confirmation. |
+| Quotas | Auto-pause and resume requires Keeper auto-refresh. Banked Reset lets an authorized pool admin spend a reset credit after confirmation. |
 | [Maintenance](SCHEDULES_EN.md) | Choose backups and upgrades per component. Price refresh and Deck updates are independent. With upgrades alone, no candidate means no backup. |
 
 Optional policies default to off. Setup uses no reset credits or paid model calls. The existing gateway stays in place.
@@ -86,7 +86,7 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 ## 3. Verify and use Deck
 
 1. Verify the sole owner and the intended pool in `/ops/?lang=en#guide`. Anonymous requests must reach Access first.
-2. For an empty pool with sign-in enabled, use **Pool overview → Add first Codex account**. Sign in and paste the full local callback URL into the original dialog even if the callback page fails to load. Keep the URL private. Verify readiness in CPA. Use the native panel for other providers.
+2. For an empty pool with sign-in enabled, use **Pool overview → Add first Codex account**. Sign in and paste the full local callback URL into the original dialog even if the callback page fails to load. Keep the URL private. Verify readiness in CPA. Use the [native panel](MANAGED_EN.md#provider-keys) for other providers.
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
 4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 

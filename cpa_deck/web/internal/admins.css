@@ -26,6 +26,40 @@
 #pool-list { display: flex; flex-wrap: wrap; gap: 9px 14px; }
 #pool-list label { display: flex; align-items: center; min-height: 36px; cursor: pointer; overflow-wrap: anywhere; }
 #pool-list input { width: 17px; height: 17px; flex: none; margin: 0; }
+#admin-dialog:has(#permission-options:not([hidden])) { width: min(580px, calc(100% - 28px)); }
+#admin-dialog { scroll-padding-block: 16px 80px; }
+.permission-head, .permission-caption, #permission-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.permission-head { justify-content: space-between; margin-bottom: 6px; }
+#permission-presets .btn { min-height: 32px; padding: 4px 11px; font-size: 13px; }
+#permission-presets [aria-pressed="true"] { color: var(--bg); background: var(--text); }
+.permission-help { color: var(--muted); font-size: 13px; line-height: 1.55; }
+#permission-details { border: 0; padding: 5px; min-height: 32px; font: inherit; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; color: var(--muted); background: none; cursor: pointer; }
+#permission-details:hover, #permission-details:focus-visible { color: var(--text); }
+#permission-list fieldset > div { min-width: 0; }
+.permission-detail { display: none; }
+#permission-list.with-details .permission-detail { display: block; font-size: 13px; line-height: 1.5; color: var(--muted); padding: 0 0 12px; }
+#permission-list fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; padding: 4px 0; border: 0; border-top: 1px solid var(--line); margin: 14px 0 0; min-width: 0; }
+#permission-list legend { padding: 0 9px 0 0; font-size: 13px; color: var(--muted); font-weight: 600; }
+#permission-list fieldset label { display: flex; align-items: center; justify-content: space-between; min-height: 36px; cursor: pointer; font-size: 14px; }
+#permission-list input { appearance: none; flex: none; margin: 0; height: 20px; width: 34px; padding: 2px; border: 1px solid var(--line-strong); border-radius: 99px; background: var(--bg); color: var(--muted); cursor: pointer; }
+#permission-list input::before { content: ""; display: block; background: currentColor; width: 14px; height: 14px; border-radius: 50%; }
+#permission-list input:checked { background: var(--text); color: var(--bg); }
+#permission-list input:checked::before { transform: translateX(14px); }
+#permission-list input:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+#admin-form > .admin-actions { position: sticky; bottom: -22px; padding: 12px 0 18px; margin-bottom: -18px; border-top: 1px solid var(--line); background: var(--panel); }
+#form-message:empty { display: none; }
+@media (max-width: 640px) {
+  #admin-form > .admin-actions { bottom: -18px; }
+  #permission-list fieldset label { min-height: 44px; }
+}
+@media (max-width: 500px) {
+  #permission-list fieldset { grid-template-columns: minmax(0, 1fr); }
+  #permission-details, #permission-presets .btn { min-height: 38px; }
+}
+@media (forced-colors: active) {
+  #permission-list input { appearance: auto; }
+  #permission-list input::before { display: none; }
+}
 :is(#admin-form,#registry-form) .admin-actions { justify-content: flex-end; }
 @media (max-width: 640px) {
   #pool-list label { min-height: 44px; }

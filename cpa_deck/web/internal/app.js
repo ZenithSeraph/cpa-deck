@@ -102,6 +102,8 @@ const poolNameTails = new Map();
 let canManagePools = false;
 let canMaintain = false;
 let deckOptions = {};
+let operationGrants = null;
+const deckAllows = name => operationGrants === null || operationGrants.includes(name);
 // Missing capabilities identify an older portal. Managed features are explicitly granted.
 const deckFeature = name => !deckOptions.managed || deckOptions.features?.[name] === true;
 const deckHost = () => !deckOptions.standalone && deckFeature('host');
@@ -110,6 +112,7 @@ const aliasLabel = () => deckOptions.standalone || (deckOptions.managed && !deck
 const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
   deckOptions = data.capabilities || {};
+  operationGrants = data.permissions ?? null;
   document.getElementById('workspaceScope').textContent = scopedAdmin ? deckT("池管理员") : deckT("总管理员");
   canMaintain = !scopedAdmin && data.role === 'full-admin' && data.accessMode === 'https'
     && (!!deckOptions.version || deckOptions.deckUpdates === true || (deckOptions.managed === true && deckOptions.features?.maintenance === true));
@@ -382,6 +385,8 @@ function managementRequestUrl(value) {
 
 function freshAccessScope(data) {
   if (data?.ok !== true || !['full-admin', 'pool-admin'].includes(data.role) || !Array.isArray(data.pools)) return null;
+  if (data.permissions !== undefined && (!Array.isArray(data.permissions) ||
+      data.permissions.some(item => typeof item !== 'string'))) return null;
   const publicHttps = data.accessMode === 'https';
   if (httpsAccess && !publicHttps) return null;
   const entries = Object.create(null);
@@ -508,6 +513,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
 function clearManagementView(message) {
   if (!managementAccessBlocked) {
     managementAccessBlocked = true;
+    operationGrants = [];
     endCodexLogin(false);
     canManagePools = canMaintain = false;
     managementAccessEpoch += 1;
@@ -683,14 +689,17 @@ function verifyManagementAccess() {
       }
       const actor = typeof data.sessionActor === 'string' ? data.sessionActor : null;
       const actorChanged = sessionActor !== null && actor !== sessionActor;
-      const optionsChanged = httpsAccess && JSON.stringify(deckOptions) !== JSON.stringify(data.capabilities || {});
+      const optionsChanged = httpsAccess && (JSON.stringify(deckOptions) !== JSON.stringify(data.capabilities || {}) ||
+        JSON.stringify(operationGrants) !== JSON.stringify(data.permissions ?? null));
       const renewedGrantChanged = renewalPending && (
         !actor || !sessionActor || JSON.stringify(poolDefinitions) !== JSON.stringify(scope.entries));
       finishSessionRenewal();
       if (!scope.current || managementAccessBlocked || actorChanged || optionsChanged || renewedGrantChanged) {
         const target = scope.current && !managementAccessBlocked ? window.location.href : scope.route;
         clearManagementView(deckT("权限范围已变更，正在进入当前获准的管理页。"));
-        window.location.replace(target);
+        // Replacing a URL with its own fragment can leave the cleared view in place.
+        if (target === window.location.href) window.location.reload();
+        else window.location.replace(target);
         return false;
       }
       sessionActor = actor;
@@ -1189,7 +1198,7 @@ function mayAddCodex(stack) {
   const slug = poolSlugById[stack?.id];
   const enabled=deckOptions.standalone ? deckPool(stack?.id)?.codexLogin===true :
     deckOptions.managed && deckFeature('native') && deckFeature('native_write');
-  return httpsAccess && enabled && !!slug && (!scopedAdmin || slug === scopedPoolSlug);
+  return httpsAccess && deckAllows('oauth') && enabled && !!slug && (!scopedAdmin || slug === scopedPoolSlug);
 }
 
 function codexButton(stack, first = false) {
@@ -1262,7 +1271,7 @@ async function addCodex(pool) {
         return;
       }
       if (reply.loginStatus === 'connected') {
-        const canIssue=deckOptions.standalone ? deckPool(pool)?.writable : deckFeature('keys');
+        const canIssue=deckAllows('issue') && (deckOptions.standalone ? deckPool(pool)?.writable : deckFeature('keys'));
         message(canIssue ? deckT("账号已添加。可在「成员与密钥」发放 Key。") : deckT("账号已添加。"));
         if (canIssue) next(deckT("去发 Key"), () => { closeModal(); window.workspaceNavigate('members',pool); });
       } else message(reply.loginStatus === 'failed' ? deckT("授权未完成，请重新发起登录。") : unknown);
@@ -1344,7 +1353,7 @@ document.addEventListener('click', event => {
 });
 
 function mayReset(stack) {
-  return httpsAccess && (deckOptions.standalone ? deckPool(stack?.id)?.bankedReset === true :
+  return httpsAccess && deckAllows('reset') && (deckOptions.standalone ? deckPool(stack?.id)?.bankedReset === true :
     deckOptions.managed === true && deckOptions.features?.banked_reset === true);
 }
 
@@ -1541,7 +1550,7 @@ function showQuotaGuard(stack) {
 }
 
 function canSetQuotaGuard(stack) {
-  return showQuotaGuard(stack) && httpsAccess && typeof stack.quotaGuard?.enabled === 'boolean' &&
+  return showQuotaGuard(stack) && deckAllows('guard') && httpsAccess && typeof stack.quotaGuard?.enabled === 'boolean' &&
     Boolean(stack.quotaGuard.version) && stack.quotaSummary?.refresh?.enabled !== false;
 }
 
@@ -1709,7 +1718,7 @@ function renderQuotaSummary(stack) {
   if (stack.emptyPool && !stack.quotaSummary?.accounts?.length) {
     const add = codexButton(stack, true);
     const guide = add ? deckT("授权完成后可发放 Key、分配限额和查看用量。")
-      : deckOptions.managed ? deckT("添加账号需由总管理员启用原生管理写入。") : deckT("加入上游后显示额度与可用容量。");
+      : deckOptions.managed && deckAllows('oauth') ? deckT("请总管理员开启「添加账号与修改官方面板配置」。") : deckT("加入上游后显示额度与可用容量。");
     return `<div class="quota-summary empty-quota"><div class="quota-summary-head"><div class="quota-title-block">
       <div class="quota-heading"><strong>${deckT("暂无上游账号")}</strong>${renderQuotaGuard(stack)}</div>
       <span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div>
@@ -1763,7 +1772,7 @@ function renderQuotaSummary(stack) {
     <div class="quota-title-block">
       <div class="quota-heading"><strong>${title}</strong>${renderQuotaGuard(stack)}</div>
     </div>
-    <div class="quota-tools">${codexButton(stack)}<button ${deckOptions.standalone || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button></div>
+    <div class="quota-tools">${codexButton(stack)}<button ${deckOptions.standalone || !deckAllows('refresh') || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button></div>
   </div><details class="deck-notes quota-source" data-detail-id="source-${escapeHtml(stack.id)}">
     <summary><span class="quota-capacity ${(capacity.available && !capacity.readyAccounts) || freshness.ok === false ? 'warn' : 'ok'}">${escapeHtml(summary)}</span>${controlIcon('chevron-down')}</summary>
     <dl class="quota-facts">${facts.map(([label,value]) =>
@@ -2110,7 +2119,7 @@ function limitDirectoryIssue(pool) {
 }
 
 function canWriteLimits(pool) {
-  return deckFeature('billing') && (!deckOptions.standalone ||
+  return deckAllows('limits') && deckFeature('billing') && (!deckOptions.standalone ||
     (deckPool(pool)?.limits === true && !limitDirectoryIssue(pool)));
 }
 
@@ -2509,6 +2518,7 @@ function renderSetupResult(result) {
 }
 
 async function openKeyManager(poolId, selection = {}) {
+  if (!deckAllows('issue')) return;
   const stack = poolById(poolId);
   if (modalMutationPending || managementAccessBlocked || !stack ||
       (scopedAdmin && String(poolId) !== scopedPoolId)) return;
@@ -2569,7 +2579,7 @@ function beginKeyOperation(kind, payload, configVersion) {
 }
 
 async function createKey(form) {
-  if (!currentKeyPool || modalMutationPending) return;
+  if (!deckAllows('issue') || !currentKeyPool || modalMutationPending) return;
   const member = memberFormSelection(form);
   if (!member) return;
   const operation = beginKeyOperation('create', { pool: String(currentKeyPool), ...member }, form.configVersion);
@@ -2577,6 +2587,7 @@ async function createKey(form) {
 }
 
 async function deleteKey(key, directory) {
+  if (!deckAllows('revoke')) return;
   const stack = poolById(directory.pool);
   if (!stack || modalMutationPending || directory.keys.length <= 1) return;
   const alias = memberDisplayName(key) || deckT("未命名");
@@ -2586,6 +2597,7 @@ async function deleteKey(key, directory) {
 
 async function runKeyOperation(operation) {
   if (modalMutationPending || !operation) return;
+  if (!deckAllows(operation.kind === 'create' ? 'issue' : 'revoke')) return;
   if (!poolById(operation.payload.pool)) return;
   currentKeyPool = operation.payload.pool;
   modalMutationPending = true;
@@ -2869,6 +2881,7 @@ function renderCompatibility(stack) {
 }
 
 async function triggerDiagnostic(pool) {
+  if (!deckAllows('diagnostics')) return;
   if (!poolById(pool) || pendingDiagnostics.has(pool)) return;
   pendingDiagnostics.add(pool);
   if (!diagnosticRequestIds.has(pool)) diagnosticRequestIds.set(pool, newRequestId());
@@ -3083,7 +3096,7 @@ function renderPoolOperations(stacks) {
     if (stack.unavailable) return '';
     return `<article class="operation-stack-row ${stack.ok ? '' : 'is-bad'}" id="operations-pool-${encodeURIComponent(stack.id)}" data-operations-pool="${escapeHtml(stack.id)}">
       <div class="operation-stack-main">
-        ${deckOptions.standalone || !deckFeature('diagnostics') ? "" : renderCompatibility(stack)}
+        ${deckOptions.standalone || !deckFeature('diagnostics') || !deckAllows('diagnostics') ? "" : renderCompatibility(stack)}
         ${servicePanel(stack)}
       </div>
     </article>`;
@@ -3418,6 +3431,7 @@ function quotaRefreshable(quota) {
 }
 
 async function triggerQuotaRefresh(pool, button) {
+  if (!deckAllows('refresh')) return;
   if (!pool || !poolById(pool) || pendingQuotaRefresh.has(String(pool))) return;
   pendingQuotaRefresh.add(String(pool));
   if (button) {

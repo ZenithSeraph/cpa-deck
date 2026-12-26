@@ -4,7 +4,7 @@
 
 [简体中文](README.zh-CN.md) · [Demo](#try-it-on-linux) · [Install](docs/GUIDE_EN.md) · [Domains & access](docs/ACCESS_EN.md) · [Upgrade](docs/UPGRADE_EN.md) · [Releases](https://github.com/ZenithSeraph/cpa-deck/releases/latest)
 
-Share one pool with friends or give each research team its own CPA instance. One owner delegates pools to admins. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
+Share one pool with friends or give each research team its own CPA instance. One owner chooses each admin’s pools and which actions they can perform. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
 
 ![Pool overview with account quotas in the read-only demo](docs/images/console-en.png)
 

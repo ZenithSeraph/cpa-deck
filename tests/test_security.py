@@ -702,6 +702,78 @@ class ScopeTests(unittest.TestCase):
                 403,
             )
 
+    def test_personal_permissions_follow_assignments_and_never_create_legacy_grants(self):
+        from cpa_deck import permissions
+
+        with site(codex_login=True, banked_reset=True) as s:
+            endpoint = "/ops-api/admins"
+            roster = s.data(endpoint)
+            self.assertEqual(roster["permissionOptions"], list(permissions.STANDALONE))
+            command = {
+                "action": "Add",
+                "email": MEMBER,
+                "alias": "user",
+                "fullname": "Sample",
+                "global": False,
+                "pools": [s.a.number],
+                "permissions": [],
+                "version": roster["version"],
+            }
+            for bad in ("*", ["unknown"], ["issue", "issue"], [None], {}, None, ["providers"]):
+                self.assertEqual(
+                    s.request(endpoint, body=dict(command, permissions=bad)).status_code, 400
+                )
+            s.data(endpoint, body=command)
+            self.assertEqual(s.request(endpoint, body=command).status_code, 409)
+            token = {"Cf-Access-Jwt-Assertion": s.issuer.assertion(MEMBER)}
+            self.assertEqual(s.data("/ops-access", None, headers=token)["permissions"], [])
+            s.grant([s.a.number, s.b.number])  # previous clients omit the permission field
+            self.assertEqual(s.state.access(MEMBER), (False, {"spruce", "ocean"}, []))
+            for pool in (s.a, s.b):
+                for verb in ("keys/create", "keys/delete", "keys/limits", "members/update"):
+                    response = s.request(
+                        "/ops-pool-api/" + pool.id + "/" + verb,
+                        None,
+                        body={"pool": pool.number, "requestId": rid()},
+                        headers=token,
+                    )
+                    self.assertEqual(response.status_code, 403, (verb, pool.id))
+            for verb in ("quota/reset", "codex/connect"):
+                self.assertEqual(
+                    s.request(
+                        "/ops-pool-api/spruce/" + verb,
+                        MEMBER,
+                        body={"phase": "start", "pool": s.a.number},
+                    ).status_code,
+                    403,
+                )
+            self.assertFalse(s.cpa.trace or s.other.trace)
+            self.assertTrue(s.data("/ops-pool-api/spruce/keys?pool=" + s.a.number, MEMBER)["keys"])
+            command.update(action="Set", permissions=["issue"], version=s.data(endpoint)["version"])
+            s.data(endpoint, body=command)
+            self.assertEqual(s.data("/ops-access", None, headers=token)["permissions"], ["issue"])
+            self.assertEqual(s.request("/ops-pool-api/ocean/status", MEMBER).status_code, 403)
+            issued = s.data("/ops-pool-api/spruce/keys/create", MEMBER, body=s.create("new"))
+            self.assertTrue(issued["apiKey"])
+            self.assertNotIn(issued["apiKey"], json.dumps(s.directory()))
+            self.assertEqual(
+                s.request(
+                    "/ops-pool-api/spruce/keys/delete", MEMBER, body={"pool": s.a.number}
+                ).status_code,
+                403,
+            )
+            with s.state.db() as db:
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM grants WHERE email=?", (MEMBER,)).fetchone()
+                )
+                # v0.6.13 grant/revoke removes admin_names in the same transaction.
+                db.execute("DELETE FROM admin_names WHERE email=?", (MEMBER,))
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM delegations WHERE email=?", (MEMBER,)).fetchone()
+                )
+            self.assertEqual(s.request("/ops-access", None, headers=token).status_code, 403)
+            s.state.validate()
+
     def test_add_admin_cannot_replace_existing_grants(self):
         with site() as s:
             endpoint = "/ops-api/admins"

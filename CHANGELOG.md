@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- The owner can [choose actions for each pool admin](docs/ACCESS_EN.md#4-assign-and-check-a-pool). One selection applies to all pools assigned to that person. Existing assignments retain their previous level of access.
+- Authorize provider keys, model discovery and short credential tests separately in the official CPA panel. Supported OpenAI-compatible endpoints include DeepSeek. Tests can incur provider charges.
+- Preserve unchanged owner-managed providers when saving a group. Bind edits to the configuration version and reload open Deck views when permissions change.
+- Review [upgrade and rollback](docs/UPGRADE_EN.md) before switching. Restricted admins lose pool access on 0.6.13. Keep the current permission records and ledgers.
+
 ## 0.6.13
 
 - Fix Codex sign-in when copied callback URLs contain spaces in the scope list, an omitted HTTP prefix, escaped query separators or an empty trailing fragment.

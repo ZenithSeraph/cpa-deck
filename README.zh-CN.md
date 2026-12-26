@@ -4,7 +4,7 @@
 
 [English](README.md) · [本地演示](#在-linux-上试用) · [安装](docs/GUIDE.md) · [域名与权限](docs/ACCESS.md) · [升级](docs/UPGRADE.md) · [下载发行版](https://github.com/ZenithSeraph/cpa-deck/releases/latest)
 
-朋友合用一个号池，或给每个课题组单独分配一个 CPA 实例。全站只有一位总管理员，可按池授权。成员用自己的 API Key，通过原网关直接调用 CPA，重启 Deck 不影响模型请求。
+朋友合用一个号池，或给每个课题组单独分配一个 CPA 实例。唯一的总管理员为每个人分配号池和操作权限。成员用自己的 API Key，通过原网关直接调用 CPA，重启 Deck 不影响模型请求。
 
 ![演示环境的号池概览和账号额度](docs/images/console.png)
 

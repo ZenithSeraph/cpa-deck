@@ -166,8 +166,8 @@ function renderGuide() {
   }
   const stack = poolById(pool.id);
   const solo = deckOptions.standalone, demo = deckOptions.demo;
-  const issue = !demo && (solo ? pool.writable : deckFeature('keys'));
-  const limits = solo ? pool.limits : deckFeature('billing');
+  const issue = !demo && deckAllows('issue') && (solo ? pool.writable : deckFeature('keys'));
+  const limits = deckAllows('limits') && (solo ? pool.limits : deckFeature('billing'));
   const ledger = !solo || pool.ledger;
   const report = document.getElementById('publicConsole');
   const external = !report.hidden && report.getAttribute('href');
@@ -198,22 +198,25 @@ function renderGuide() {
     ], manual);
   }
   if (!demo) {
-    step(deckT("接入上游账号"), [mayAddCodex(pool)
-      ? deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。")
-      : deckT("已有可用上游可跳过。本池未开放在 Deck 添加账号，请由管理员在 CPA 中配置。")
-    ], jump('pools'));
+    const upstream = [];
+    if (mayAddCodex(pool)) upstream.push(deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。"));
+    if (deckOptions.managed && deckFeature('native') && deckFeature('native_write') && deckAllows('providers')) {
+      upstream.push(deckT("打开「快捷入口 → CPA 官方管理」，选择供应商并添加 Key。获取模型列表和测试供应商 Key 分别授权，测试可能收费。"));
+    }
+    if (!upstream.length) upstream.push(deckT("已有可用上游可跳过。需接入新账号时，请联系管理员。"));
+    step(deckT("接入上游账号"), upstream, jump('pools'));
     if (!scopedAdmin) {
       const assign = deckFeature('administrators');
       step(deckT("邀请池管理员"), assign ? [
-        deckT("在「管理员权限」新增池管理员，只勾选需要的池。再把同一邮箱加入 Access 允许名单。"),
+        deckT("在「管理员权限」分配号池，点「查看说明」核对每项操作。所选权限对这个人的所有授权池生效。将邮箱加入 Access 允许名单。"),
         deckT("请对方访问 /ops/pools/，验证只能进入授权池。撤权时移除 Deck 权限，再撤回 Access 授权和会话。")
       ] : [deckT("本机未开启管理员分配。需要邀请时，请先在托管配置开启此功能。")], assign ? jump('admins') : '');
     }
     step(issue ? deckT("发放个人 Key") : deckT("成员与密钥"), [
       issue ? deckT("确认池名后新建 CPA Key，为每位使用者选择或创建成员。新 Key 只显示一次，立即保存并单独发送。")
-        : deckT("本池暂未开放在 Deck 发放 Key。已有 Key 可继续使用。"),
+        : deckT("当前没有发放 Key 的权限。已有 Key 可继续使用。"),
       limits ? deckT("在 Key 的使用限制里设置预算和并发。若 Billing 尚未同步，请先核对再交付。")
-        : deckT("要在 Deck 设预算和并发，需接入 Key Billing 并启用限额写入。")
+        : deckT("设置预算和并发需要 Key Billing、限额写入和相应的个人权限。")
     ], jump('members'));
   }
   step(deckT("核对用量与公开范围"), [

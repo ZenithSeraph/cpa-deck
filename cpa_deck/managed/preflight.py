@@ -60,6 +60,7 @@ def check_database(path, *, startup=False):
 
 
 def validate_roster(registry):
+    from .. import permissions
     from . import portal_admin_roster as roster
     from . import portal_auth
 
@@ -73,11 +74,10 @@ def validate_roster(registry):
     for row in accounts.values():
         if "sub" in row:
             portal_auth._subject(row["sub"])
-        roles = row.get("poolRoles", {})
-        require(
-            isinstance(roles, dict) and all(v in ("user", "admin") for v in roles.values()),
-            "invalid pool role",
-        )
+        try:
+            roles = permissions.managed_roles(row)
+        except ValueError as exc:
+            raise ValidationError("invalid pool role or permissions") from exc
         if row.get("enabled", True):
             require(not (set(roles) - known), "orphaned active assignment")
             for key in ("identity", "alias", "fullname"):

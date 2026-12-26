@@ -14,6 +14,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from .. import permissions
+
 _ISSUER = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com")
 _AUDIENCE = re.compile(r"[0-9a-f]{64}")
 _MEMBER = re.compile(r"member-[0-9a-f]{32}")
@@ -207,13 +209,13 @@ class PortalAuth:
         if "sub" in account and _subject(account["sub"]) != subject:
             return None
         global_admin = account.get("globalAdmin", False)
-        roles = account.get("poolRoles", {})
-        if type(global_admin) is not bool or not isinstance(roles, dict):
+        try:
+            roles = permissions.managed_roles(account)
+        except ValueError:
             return None
-        if any(
-            not _POOL.fullmatch(pool) or role not in ("admin", "user")
-            for pool, role in roles.items()
-        ):
+        if type(global_admin) is not bool:
+            return None
+        if any(not isinstance(pool, str) or not _POOL.fullmatch(pool) for pool in roles):
             return None
         if not global_admin and "admin" not in roles.values():
             return None
@@ -226,6 +228,7 @@ class PortalAuth:
             "fullname": _display_name(account.get("fullname", identity)),
             "globalAdmin": global_admin,
             "poolRoles": roles,
+            "permissions": account.get("poolPermissions", list(permissions.MANAGED)),
             "enabled": True,
             "accessMode": "https",
         }

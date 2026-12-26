@@ -12,6 +12,7 @@ from pathlib import Path
 from . import portal_auth
 from .portal_auth import owner_member_id
 from .settings import current
+from .. import permissions
 
 ROSTER = Path(current().paths.roster)
 BACKUPS = Path(current().paths.backups)
@@ -48,10 +49,11 @@ def suspended_pools(account):
 
     if not account or not account.get("enabled", True) or account.get("globalAdmin"):
         return []
+    roles = permissions.managed_roles(account)
     return sorted(
         row["slug"]
         for row in peer_policy.REGISTRY["pools"]
-        if not row["enabled"] and account.get("poolRoles", {}).get(row["slug"]) == "admin"
+        if not row["enabled"] and roles.get(row["slug"]) == "admin"
     )
 
 
@@ -66,6 +68,8 @@ def propose(request, email, accounts, pool_names, owner_id):
     if request["action"] == "Set" and current is None:
         raise RosterConflict("管理员名单已有更新，请刷新后重试")
     if request["action"] == "Remove":
+        if "permissions" in request:
+            raise ValueError("Cannot change permissions while revoking an administrator")
         if current and current["memberId"] == owner_id:
             raise ValueError("不能撤销所有者的管理员权限")
         return {**current, "enabled": False} if current else None
@@ -103,7 +107,15 @@ def propose(request, email, accounts, pool_names, owner_id):
         raise ValueError("That member already has a portal administrator address")
     for field in ("identity", "alias", "fullname"):
         portal_auth._display_name(account[field])
-    roles = dict.fromkeys([*assigned, *suspended], "admin")
+    if is_global and "permissions" in request:
+        raise ValueError("The owner's permissions cannot be changed")
+    # Older clients can edit profile and membership without widening restrictions.
+    prior = account.pop("poolPermissions", list(permissions.MANAGED))
+    grants = permissions.normalize(request.get("permissions", prior))
+    restricted = not is_global and grants != list(permissions.MANAGED)
+    if restricted:
+        account["poolPermissions"] = grants
+    roles = dict.fromkeys([*assigned, *suspended], "user" if restricted else "admin")
     updated = {**account, "globalAdmin": is_global, "poolRoles": roles}
     if updated.get("enabled") is False:
         updated["enabled"] = True

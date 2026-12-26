@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.6.13.tar.gz
-cd cpa-deck-0.6.13
+tar -xzf cpa-deck-0.7.0.tar.gz
+cd cpa-deck-0.7.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.6.13-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.6.13-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.6.13
+  --wheel ../cpa_deck-0.7.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.7.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.7.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.6.13`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.7.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -149,9 +149,17 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 New pools get independent random CPA and Keeper management secrets. For native panels opened through Deck the server checks Access, pool grants and permitted operations before authenticating upstream on that pool. Keep management ports private. Standalone links require authentication on the target site.
 
-- In **Pool overview**, copy the base URL next to the pool name. The owner and admins of that pool can toggle **Auto-pause & resume** beside the quota heading. When turning it off, they can resume automatically paused accounts immediately. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
+- In **Pool overview**, copy the base URL next to the pool name. The owner and admins with that permission can toggle **Auto-pause & resume** beside the quota heading. When turning it off, they can resume automatically paused accounts immediately. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
 - **Add Codex account** requires `native`, `native_write` and their dependencies. Check the pool, authenticate with OpenAI, then paste the browser's local callback URL into the original dialog. The five-minute flow is bound to the initiating administrator and pool. Check CPA before starting over if you closed the dialog after approval. Keep sign-in links, callback URLs and credential files private.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
+
+### Provider keys
+
+Open the assigned pool's **CPA management** shortcut. For DeepSeek, add an OpenAI-compatible provider, enter `https://api.deepseek.com/v1` and your provider key, then select or enter a model. Save and reload the group to verify it. Never enter a Deck or CPA management credential.
+
+- Grant **Manage provider keys** to read and change supported provider groups. **Fetch model list** and **Test provider keys** are independent. Model discovery needs no generation. A short test can cost money. Save without testing if you prefer.
+- The two form checks use a supplied provider key and fixed requests to approved HTTPS destinations. They do not use stored credential references, redirects, proxy routes or automatic retries. Use the owner workflow for custom hosts, proxies or protected headers.
+- Keep protected rows unchanged and in place. If the configuration changed elsewhere, reload and compare before saving. YAML access requires **Edit CPA & Keeper settings**, **Manage provider keys** and **Reveal existing client keys**. Bulk client key replacement also requires permission to issue and revoke keys.
 
 ### Edit a pool
 
@@ -193,7 +201,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.6.13",
+  "venv": "/opt/cpa-deck/managed-releases/0.7.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

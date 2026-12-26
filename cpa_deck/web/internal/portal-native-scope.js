@@ -33,9 +33,54 @@
     return;
   }
 
+  // Older CPAMC builds omit If-Match on provider edits. Pin the first
+  // strong ETag on this page until a successful write or page reload.
+  // Background reads must not rebase an unsaved form onto newer data.
+  const config = location.origin + prefix + '/v8/management/config';
+  let revision, generation = 0;
+  function track(method, target) {
+    const url = new URL(target, document.baseURI).href;
+    const read = method.toUpperCase() === 'GET' && url === config;
+    const write = /^(PUT|PATCH|DELETE)$/i.test(method) &&
+      (url === config || url === config + '.yaml' || url.startsWith(config + '/'));
+    if (!read && !write) return;
+    const start = generation;
+    return {
+      condition: write && url.startsWith(config + '/api-keys/') && revision,
+      complete(status, etag) {
+        if (start !== generation || status < 200 || status >= 300) return;
+        if (write) {
+          generation++;
+          revision = undefined;
+        } else if (!revision && /^"[0-9a-f]{64}"$/.test(etag)) {
+          revision = etag;
+        }
+      },
+    };
+  }
   const originalOpen = XMLHttpRequest.prototype.open;
+  const originalHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const originalSend = XMLHttpRequest.prototype.send;
+  const pending = new WeakMap();
   XMLHttpRequest.prototype.open = function (method, url, ...args) {
-    return originalOpen.call(this, method, scopedUrl(url), ...args);
+    const target = scopedUrl(url);
+    const result = originalOpen.call(this, method, target, ...args);
+    const request = track(method, target);
+    pending.set(this, request);
+    if (request) this.addEventListener('load', () => {
+      if (pending.get(this) === request) request.complete(this.status, this.getResponseHeader('ETag'));
+    }, {once:true});
+    return result;
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    const request = pending.get(this);
+    if (request && name.toLowerCase() === 'if-match') request.condition = undefined;
+    return originalHeader.call(this, name, value);
+  };
+  XMLHttpRequest.prototype.send = function (...args) {
+    const condition = pending.get(this)?.condition;
+    if (condition) originalHeader.call(this, 'If-Match', condition);
+    return originalSend.apply(this, args);
   };
 
   const originalFetch = window.fetch;
@@ -60,12 +105,26 @@
           ...init,
         };
         if (options.body instanceof ReadableStream) options.duplex = 'half';
-        return originalFetch.call(this, url, options);
+        init = options;
+        input = url;
       }
     } else {
       input = scopedUrl(input);
     }
-    return originalFetch.call(this, input, init);
+    const url = input instanceof Request ? input.url : String(input);
+    const method = init?.method || input.method || 'GET';
+    const request = track(method, url);
+    if (request?.condition) {
+      const headers = new Headers(init?.headers || input.headers);
+      if (!headers.has('If-Match')) headers.set('If-Match', request.condition);
+      init = {...init, headers};
+    }
+    const response = originalFetch.call(this, input, init);
+    if (request) return response.then(value => {
+      request.complete(value.status, value.headers.get('ETag'));
+      return value;
+    });
+    return response;
   };
 
   // The original native pages used distinct port origins. Preserve their

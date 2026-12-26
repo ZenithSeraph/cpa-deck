@@ -2532,6 +2532,210 @@ def inspect_lost_replies(browser):
     print("Lost replies, fresh session history and no replay OK", flush=True)
 
 
+def inspect_native_revisions(browser):
+    """Carry the panel's observed config version across XHR and fetch writes."""
+    page = browser.new_page(service_workers="block")
+    config = "/pool-native/spruce/v8/management/config"
+    provider = config + "/api-keys/openai-compatibility"
+    first, second, explicit = ['"' + value * 64 + '"' for value in "abc"]
+    tags, writes = iter((first, second, second)), []
+
+    def serve(route):
+        request = route.request
+        path = urlsplit(request.url).path
+        assert request.url.startswith(ORIGIN + "/")
+        if path.endswith("/management.html"):
+            route.fulfill(content_type="text/html", body="<!doctype html><title>Fixture</title>")
+        elif request.method == "GET":
+            assert path == config
+            route.fulfill(headers={"ETag": next(tags)}, json={})
+        else:
+            tag = request.headers.get("if-match")
+            writes.append((path, tag))
+            route.fulfill(status=200 if tag == explicit else 412, json={})
+
+    page.route("**/*", serve)
+    page.goto(ORIGIN + "/pool-native/spruce/management.html")
+    page.add_script_tag(path=ROOT / "cpa_deck/web/internal/portal-native-scope.js")
+    page.evaluate("""async () => {
+      const root='/v8/management/config', scoped='/pool-native/spruce'+root;
+      const group='/api-keys/openai-compatibility';
+      function xhr(method,url,tag) {
+        return new Promise((resolve, reject) => {
+          const req = new XMLHttpRequest();
+          req.open(method,url);
+          if (tag) req.setRequestHeader('If-Match',tag);
+          req.onload=()=>resolve(req.status);
+          req.onerror=reject;
+          req.send();
+        });
+      }
+      await xhr('GET',new URL(scoped, location.origin));
+      await fetch(root);
+      await fetch(scoped+group,{method:'PUT'});
+      await xhr('DELETE',new URL(scoped+group,location.origin));
+      await fetch(scoped.replace('/spruce/','/ocean/')+group,{method:'PUT'});
+      await xhr('PUT',root+group,'"'+ 'c'.repeat(64) +'"');
+      await fetch(new Request(location.origin+root));
+      await xhr('PUT',scoped+group);
+    }""")
+    assert writes == [
+        (provider, first),
+        (provider, first),
+        (provider.replace("/spruce/", "/ocean/"), None),
+        (provider, explicit),
+        (provider, second),
+    ]
+    page.close()
+    print(
+        "Official panel version, stale reads, explicit headers and pool boundaries OK", flush=True
+    )
+
+
+def inspect_personal_permissions(browser, save=False):
+    """One personal policy across pools, including already open pages."""
+    from cpa_deck.permissions import MANAGED, STANDALONE
+
+    errors = []
+    with site(codex_login=True) as server:
+        server.grant([server.a.number, server.b.number])
+        owner = authenticated(browser, server, OWNER, 390, errors)
+        owner.goto(ORIGIN + "/ops/?lang=en#admins")
+        editor = owner.locator("#admin-dialog")
+        row = owner.locator("#admin-list article").filter(has_text=MEMBER)
+        tabs = []
+        for slug in ("spruce", "ocean"):
+            tab = authenticated(browser, server, MEMBER, 390, errors)
+            tab.goto(ORIGIN + f"/ops/pools/{slug}/?lang=en#members")
+            expect(tab.locator("#admin-dialog")).to_be_hidden()
+            tabs.append(tab)
+        first = tabs[0]
+        first.click("#createCpaKey")
+        expect(first.locator("#keyCreateForm")).to_be_visible()
+        for grants in ([], ["issue"]):
+            row.locator("button").first.click()
+            expect(editor.locator("#pool-list input:checked")).to_have_count(2)
+            expect(editor.locator("[role=switch]")).to_have_count(len(STANDALONE))
+            details = editor.locator("#permission-details")
+            expect(details).to_have_attribute("aria-expanded", "false")
+            details.press("Enter")
+            expect(editor.locator(".permission-detail:visible")).to_have_count(len(STANDALONE))
+            expect(editor.locator("#permission-list")).not_to_contain_text("Keeper")
+            expect(editor.locator("#explain-members")).to_contain_text("alias")
+            editor.locator("#permission-presets button").first.click()
+            if grants:
+                toggle = editor.locator("input[value=issue]")
+                toggle.focus()
+                toggle.press("Space")
+            expect(editor.locator("[role=switch]:checked")).to_have_count(len(grants))
+            fits(owner)
+            english_ui(owner)
+            owner.click("#save-admin")
+            expect(editor).to_be_hidden()
+            assert server.state.access(MEMBER) == (False, {"spruce", "ocean"}, grants)
+            for tab in tabs:
+                with tab.expect_navigation(wait_until="domcontentloaded"):
+                    tab.evaluate("void verifyManagementAccess()")
+                tab.wait_for_function(
+                    "expected => JSON.stringify(operationGrants) === JSON.stringify(expected)",
+                    arg=grants,
+                )
+                expect(tab.locator("#keyCreateForm")).to_be_hidden()
+                expect(tab.locator("[data-member-key-delete], [data-member-edit]")).to_have_count(0)
+                expect(tab.locator("[data-codex-pool]:visible")).to_have_count(0)
+                # The second connection remains site-level read-only.
+                if grants and tab is first:
+                    expect(tab.locator("#createCpaKey")).to_be_enabled()
+                    expect(tab.locator("#createCpaKey")).to_be_visible()
+                else:
+                    expect(tab.locator("#createCpaKey")).to_be_hidden()
+                fits(tab)
+        for page in (*tabs, owner):
+            page.close()
+
+        # Exercise the same editor with the managed operation set. No site writes.
+        current = server.data("/ops-api/admins")
+        current["permissionOptions"] = list(MANAGED)
+        for english in (False, True):
+
+            def reply(route):
+                assert route.request.method == "GET"
+                route.fulfill(json=current)
+
+            page = authenticated(browser, server, OWNER, 1200, errors)
+            page.route("**/ops-api/admins", reply)
+            page.goto(ORIGIN + "/ops/" + ("?lang=en" if english else "") + "#admins")
+            page.click("#add-admin")
+            for name, value in (
+                ("alias", "team"),
+                ("fullname", "Example User"),
+                ("email", "team@example.com"),
+            ):
+                page.fill(f'#admin-form [name="{name}"]', value)
+            page.check(f'#pool-list [value="{server.a.number}"]')
+            switches = page.locator("#permission-list input")
+            preset = page.locator("#permission-presets button")
+            expect(switches).to_have_count(len(MANAGED))
+            assert set(switches.evaluate_all("nodes=>nodes.map(el=>el.value)")) == set(MANAGED)
+            preset.last.click()
+            expect(page.locator("[role=switch]:checked")).to_have_count(len(MANAGED))
+            expect(page.locator("#permission-note")).to_be_visible()
+            details = page.locator("#permission-details")
+            expect(details).to_have_text("Show details" if english else "查看说明")
+            expect(page.locator(".permission-detail:visible")).to_have_count(0)
+            details.press("Space")
+            expect(details).to_have_attribute("aria-expanded", "true")
+            expect(details).to_have_text("Hide details" if english else "收起说明")
+            expect(page.locator(".permission-detail:visible")).to_have_count(len(MANAGED))
+            for key, en, zh in [
+                ("providers", "delete provider keys", "删除本池的供应商密钥"),
+                ("models", "No text is generated", "不生成内容"),
+                ("test", "Charges", "可能收费"),
+                ("settings", "routing", "请求路由"),
+                ("billing", "delete Billing events", "清理 Billing 事件"),
+                ("guard", "credits", "Credit"),
+                ("members", "Keeper", "Keeper"),
+                ("reset", "reset credit", "重置机会"),
+            ]:
+                description = "explain-" + key
+                expect(page.locator("#" + description)).to_contain_text(en if english else zh)
+                expect(page.locator(f"input[value={key}]")).to_have_attribute(
+                    "aria-describedby", description
+                )
+            expect(page.locator("[role=switch]:checked")).to_have_count(len(MANAGED))
+            if english:
+                english_ui(page)
+            for width in (320, 390, 520, 1100):
+                page.set_viewport_size({"width": width, "height": 740})
+                fits(page)
+                expect(page.locator("#save-admin")).to_be_in_viewport()
+                switches.last.focus()
+                expect(switches.last).to_be_in_viewport()
+                assert page.evaluate("""() => {
+                  const form=document.querySelector('#admin-dialog');
+                  return form.scrollWidth <= form.clientWidth + 1;
+                }""")
+            details.click()
+            expect(page.locator(".permission-detail:visible")).to_have_count(0)
+            expect(page.locator("[role=switch]:checked")).to_have_count(len(MANAGED))
+            preset.first.click()
+            expect(page.locator("#permission-note")).to_be_hidden()
+            preset.nth(1).click()
+            expect(page.locator("input[value=issue]")).to_be_checked()
+            expect(page.locator("input[value=test]")).not_to_be_checked()
+            expect(page.locator("input[value=keyView]")).not_to_be_checked()
+            if save:
+                page.set_viewport_size({"width": 1200, "height": 1250})
+                page.locator("#admin-dialog").evaluate("node => node.scrollTop = 0")
+                name = "pool-admin-en.png" if english else "pool-admin.png"
+                page.locator("#admin-dialog").screenshot(
+                    path=ROOT / "docs/images" / name, animations="disabled"
+                )
+            page.close()
+    assert not errors, errors
+    print("Personal permission presets, both scopes, live revocation and keyboard OK", flush=True)
+
+
 def inspect_edit_conflicts(browser):
     """Two actual tabs, one synthetic owner and independently versioned forms."""
     errors = []
@@ -2982,11 +3186,6 @@ def exercise(browser, english=False, save=False):
         inspect_renewal(page, page.locator("#admin-dialog"))
         expect(page.locator("#admin-form [name=email]")).to_have_value(MEMBER)
         check_form(page)
-        if save:
-            name = "pool-admin-en.png" if english else "pool-admin.png"
-            page.locator("#admin-dialog").screenshot(
-                path=ROOT / "docs/images" / name, animations="disabled"
-            )
         page.click("#save-admin")
         expect(page.locator("#admin-list")).to_contain_text(MEMBER)
         page.click("#add-admin")
@@ -3238,6 +3437,11 @@ def inspect_first_run(browser, screenshots=False):
                 )
                 expect(page.locator("input:checked")).to_have_count(0)
                 page.locator('[name="writes"]').check()
+                expect(page.locator('[name="native_write"]').locator("..")).to_contain_text(
+                    "Add accounts and edit panel settings"
+                    if lang == "en"
+                    else "添加账号与修改官方面板配置"
+                )
                 page.locator('[name="native_write"]').check()
                 page.select_option('[name="timezone"]', label="Europe/Paris")
                 page.locator('[name="maintenance"]').check()
@@ -3329,6 +3533,8 @@ def main():
             if args.only in (None, "existing"):
                 inspect_member_directory(browser)
                 inspect_edit_conflicts(browser)
+                inspect_native_revisions(browser)
+                inspect_personal_permissions(browser, args.screenshots)
                 inspect_limit_confirmation(browser)
                 inspect_budget_recovery(browser)
                 inspect_directory_recovery(browser)

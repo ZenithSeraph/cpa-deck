@@ -15,7 +15,7 @@ maintenance_adapter = "/usr/local/libexec/deck-components"
 
 ## Use a banked reset for one account
 
-Only `banked_reset` is required. The owner can select any active pool. Pool administrators can select only their own pools. Expand the account list on the overview, then select **Check resets** or **Use reset** beside one account. Review the pool, account, balance and expiry. Confirming spends at most one reset. A successful redemption cannot be undone. There is no bulk operation.
+Enable `banked_reset`. The owner can select any active pool. Pool admins need **Reset quota** and can select only assigned pools. Expand the account list on the overview, then select **Check resets** or **Use reset** beside one account. Review the pool, account, balance and expiry. Confirming spends at most one reset. A successful redemption cannot be undone. There is no bulk operation.
 
 Use a uniquely identifiable file-backed Codex OAuth account in CPA v8. Deck reads the CPA directory and uses `/v8/management/requests/api-call` for fixed Codex balance and consumption requests. Only a confirmed reset leads to `/v8/management/routing/cooldown/reset`, which clears local routing cooldown. Neither Keeper nor Billing is needed. Choose among live, available credits sorted by expiry. See [Codex reset rules](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex).
 
@@ -25,9 +25,9 @@ Before submitting, Deck records a unique digest, operator identifier and outcome
 
 ## Auto-pause & resume
 
-With managed `quota_refresh` and `quota_guard` enabled, the owner and pool admins can toggle **Auto-pause & resume** in Pool overview. Deck pauses each Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning it off, wait for recovery or confirm immediate restoration of automatically paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set changed.
+With managed `quota_refresh` and `quota_guard` enabled, the owner and authorized pool admins can toggle **Auto-pause & resume** in Pool overview. Deck pauses each Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning it off, wait for recovery or confirm immediate restoration of automatically paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set changed.
 
-Manual CPA status changes take precedence. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
+Manual CPA status changes take precedence. Pool admins need permission to manage existing accounts, plus **Auto-pause & resume** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
 
 ## Global administrator maintenance
 

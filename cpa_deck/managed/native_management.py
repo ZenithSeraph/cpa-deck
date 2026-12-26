@@ -17,7 +17,8 @@ from functools import partial
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ..cpa_api import API_CALL, BILLING, BILLING_CONFIG, PLUGINS
-from . import codex_quota_guard, peer_policy
+from .. import permissions
+from . import codex_quota_guard, peer_policy, provider_checks
 from . import native_panel_config as panel_config
 
 UPSTREAM_HOST = "127.0.0.1"
@@ -318,6 +319,96 @@ def _deny(message="This operation requires the full server administrator"):
     raise NativeError(403, message)
 
 
+def _grant(handler, *required):
+    context = handler._native_context()
+    if not context or not permissions.permits(context, *required):
+        _deny("This operation is not enabled for this administrator")
+    return context.get("permissions", permissions.MANAGED)
+
+
+def _required(kind, suffix, method):
+    if suffix in ("/api-key-usage", "/api-key-aliases", "/observability/usage/api-keys"):
+        return ("keyView",)
+    if kind == "panel-view":
+        return ("settings", "providers", "keyView")
+    if kind in ("oauth", "callback") or suffix in (
+        "/oauth/status",
+        "/oauth/session",
+        "/get-auth-status",
+        "/oauth-session",
+    ):
+        return ("oauth",)
+    if kind in ("download", "upload"):
+        return ("oauth", "accounts")
+    if suffix in ("/routing/cooldown/reset", "/reset-quota"):
+        return ("reset",)
+    if kind in ("status", "fields", "delete", "refresh"):
+        return ("accounts",)
+    if kind == "billing":
+        path = suffix[len(BILLING_BASE) :]
+        if path in ("/credentials/test", "/credentials/test-model") and method != "GET":
+            return ("test",)
+        if path == "/auth-files/quota/reset":
+            return ("reset",)
+        if method == "GET":
+            return ()
+        if path == "/keys/sync":
+            return ("issue", "revoke", "keyView")
+        if path == "/keys/label":
+            return ("members",)
+        if path.startswith("/plans") or path in (
+            "/keys/bind",
+            "/keys/unbind",
+            "/keys/reset",
+            "/keys/concurrency",
+        ):
+            return ("limits",)
+        if path == "/credentials/sync":
+            return ("providers",)
+        if path == "/ai-providers/balance":
+            return ("refresh",)
+        return ("billing",)
+    if kind in ("codex-quota", "billing-balance"):
+        return ("refresh",)
+    if kind == "provider":
+        if method != "GET":
+            # Complete v8 group writes run through portal_request. Index-only
+            # legacy edits cannot prove which prior credential is being replaced.
+            _deny("Reload the current provider list to edit this pool")
+        return ("providers",)
+    if kind == "keys":
+        return ("keyView",) if method == "GET" else ("keyView", "issue", "revoke")
+    if method != "GET":
+        return ("settings",)
+    return ()
+
+
+def _section_rights(section):
+    if section == "api-keys":
+        return ("providers",)
+    if section == "access":
+        # CPA replaces all client keys in one operation. Deck can delegate
+        # individual issuance/revocation without granting a bulk replacement.
+        return ("issue", "revoke", "keyView")
+    return ("settings",)
+
+
+def _config_for_grant(document, version, granted):
+    if not isinstance(document, dict):
+        raise NativeError(502, "Invalid pool configuration response")
+    if "providers" not in granted:
+        if version == "v8":
+            document.pop("api-keys", None)
+        else:
+            for family in _LEGACY_FAMILIES:
+                document.pop(family, None)
+    if "keyView" not in granted:
+        if version != "v8":
+            document.pop("api-keys", None)
+        document.pop("access", None)
+    return document
+
+
 def _require_role(handler):
     if handler.client_address[0] not in ("127.0.0.1", "::1"):
         _deny("Trusted loopback proxy required")
@@ -412,8 +503,8 @@ def _provider_url(value):
         ):
             _deny("Provider host requires a full administrator review")
         if (
-            parsed.username
-            or parsed.password
+            parsed.username is not None
+            or parsed.password is not None
             or parsed.query
             or parsed.fragment
             or "\\" in value
@@ -1404,13 +1495,76 @@ _POOL_CONFIG = {
 }
 
 
-def _check_pool_changes(patch):
+def _same_setting(a, b):
+    # Python equality alone equates False and 0, including inside a provider group.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
+        b, sort_keys=True, allow_nan=False
+    )
+
+
+def _check_provider_list(family, before, after):
+    # CPAMC replaces the whole family, including owner-managed neighbors. An
+    # exception for an unchanged row never grants permission to copy or move it.
+    before = [] if before is None else before
+    after = [] if after is None else after
+    if not isinstance(before, list) or not isinstance(after, list) or len(after) > 4096:
+        _deny("A provider family must be a list")
+    for i in range(max(len(before), len(after))):
+        old = before[i] if i < len(before) else None
+        new = after[i] if i < len(after) else None
+        if i < len(before) and i < len(after) and _same_setting(old, new):
+            continue
+        for row in before[i : i + 1] + after[i : i + 1]:
+            if not isinstance(row, dict):
+                _deny("Invalid provider group")
+            if family == "openai-compatibility" and "support-prompt-cache-key" in row:
+                if type(row["support-prompt-cache-key"]) is not bool:
+                    _deny("The prompt cache key option must be boolean")
+                row = row.copy()
+                del row["support-prompt-cache-key"]
+            _guard_values(row, provider=True)
+
+
+def _provider_snapshot(handler, forward):
+    status, headers, raw = forward("GET", "/v8/management/config", b"")
+    if status != 200:
+        raise NativeError(503, "Current pool configuration unavailable")
+    tag = next((v for k, v in headers.items() if k.lower() == "etag"), "")
+    supplied = handler.headers.get_all("If-Match", [])
+    if not re.fullmatch(r'"[0-9a-f]{64}"', tag or "") or supplied and supplied != [tag]:
+        raise NativeError(412, "配置已更新，请重新加载后再保存")
+    snapshot = _parse_json(raw)
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("api-keys", {}), dict):
+        raise NativeError(503, "Invalid pool provider configuration")
+    # Older panels omit If-Match. Bind the validated comparison to the same
+    # snapshot even then, so CPA refuses a concurrent change before writing.
+    return snapshot, {"If-Match": tag}
+
+
+def _check_pool_changes(
+    patch, before=None, *, granted=permissions.MANAGED, replace_groups=False, append_only=False
+):
     if not isinstance(patch, dict):
         _deny("本池配置必须按分组提交")
     for section, changes in patch.items():
+        if not set(_section_rights(section)).issubset(granted):
+            _deny("Configuration section not delegated")
         if section not in _POOL_CONFIG or not isinstance(changes, dict) or not changes:
             _deny("涉及主机文件、管理入口或插件的设置需要全局管理员")
         allowed = _POOL_CONFIG[section]
+        if section == "api-keys" and before is not None:
+            previous = before.get(section) or {}
+            if not isinstance(previous, dict):
+                _deny("Invalid provider configuration")
+            if replace_groups:
+                changes = {**dict.fromkeys(previous), **changes}
+            try:
+                existing = provider_checks.bindings(previous)
+                for token, targets in provider_checks.bindings(changes).items():
+                    if token in existing and not targets <= existing[token]:
+                        _deny("Cannot move an existing credential to another destination")
+            except (ValueError, TypeError):
+                _deny("Invalid provider configuration")
         for key, value in changes.items():
             if not re.fullmatch(r"[a-z][a-z0-9-]*", key) or (
                 allowed is not None and key not in allowed
@@ -1426,10 +1580,17 @@ def _check_pool_changes(patch):
                     "request-log-sample-rate",
                 }:
                     _deny("日志路径仅限全局管理员")
-            _guard_values(value, provider=section == "api-keys")
+            if section == "api-keys" and before is not None:
+                _check_provider_list(key, previous.get(key), value)
+                if append_only and previous.get(key):
+                    old = previous[key]
+                    if not isinstance(value, list) or not _same_setting(old, value[: len(old)]):
+                        raise NativeError(412, "配置已更新，请重新加载后再保存")
+            else:
+                _guard_values(value, provider=section == "api-keys")
 
 
-def _pool_source(raw, current):
+def _pool_source(raw, current, granted=permissions.MANAGED):
     # Parse a single, unambiguous document. Re-encode validated values so the
     # Go loader never receives aliases, merge keys, tags or duplicate mappings.
     import yaml
@@ -1451,13 +1612,8 @@ def _pool_source(raw, current):
         if not isinstance(before, dict) or not isinstance(after, dict):
             raise ValueError()
 
-        def same(a, b):
-            return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
-                b, sort_keys=True, allow_nan=False
-            )
-
         for group in before.keys() | after.keys():
-            if group in before and group in after and same(before[group], after[group]):
+            if group in before and group in after and _same_setting(before[group], after[group]):
                 continue
             a, b = before.get(group, {}), after.get(group, {})
             if not isinstance(a, dict) or not isinstance(b, dict):
@@ -1465,9 +1621,9 @@ def _pool_source(raw, current):
             delta = {
                 k: b.get(k)
                 for k in a.keys() | b.keys()
-                if k not in b or k not in a or not same(a[k], b[k])
+                if k not in b or k not in a or not _same_setting(a[k], b[k])
             }
-            _check_pool_changes({group: delta})
+            _check_pool_changes({group: delta}, before, granted=granted)
         return yaml.safe_dump(after, sort_keys=False, allow_unicode=True).encode()
     except (ValueError, TypeError, RecursionError, yaml.YAMLError):
         raise NativeError(400, "请检查 YAML 格式，不能使用重复键、引用或自定义标签") from None
@@ -1483,6 +1639,7 @@ def portal_request(handler, secret, cfg):
         _deny("Invalid native API path")
     method = handler.command.upper()
     full = handler._access_role() == "full-admin"
+    granted = _grant(handler)
     if not full:
         if version != "v8":
             return False
@@ -1528,6 +1685,24 @@ def portal_request(handler, secret, cfg):
             read = True
         if not (read or write):
             return False
+        if suffix == "/config/":
+            _deny("Use the canonical configuration path")
+        if suffix == "/config.yaml" or suffix.startswith("/observability/logs"):
+            _grant(handler, "settings", "providers", "keyView")
+        elif method == "GET" and suffix.startswith("/config/"):
+            section = suffix.split("/")[2]
+            if section == "access":
+                _grant(handler, "keyView")
+            elif section == "api-keys":
+                _grant(handler, "providers")
+            elif section not in ("routing", "oauth", "requests", "credentials", "observability"):
+                _grant(handler, "settings")
+        elif suffix == "/credentials/download":
+            _grant(handler, "accounts", "oauth")
+        elif suffix == "/models/refresh":
+            _grant(handler, "models")
+        elif suffix == "/observability/usage/api-keys":
+            _grant(handler, "keyView")
         if write and query:
             _deny("Configuration writes cannot override the target")
         for key in query:
@@ -1540,6 +1715,8 @@ def portal_request(handler, secret, cfg):
     if len(content_type) > 512 or any(c in content_type for c in "\r\n\x00"):
         _deny("Invalid media type")
 
+    request_headers = handler.headers
+
     def forward(verb, target, data):
         if (
             not handler._can_admin_pool(cfg["slug"])
@@ -1548,7 +1725,7 @@ def portal_request(handler, secret, cfg):
         ):
             _deny("Access revoked")
         return _forward(
-            verb, target, data, content_type, secret, handler.headers, upstream_port=cfg["port"]
+            verb, target, data, content_type, secret, request_headers, upstream_port=cfg["port"]
         )
 
     if not full and method != "GET":
@@ -1557,7 +1734,7 @@ def portal_request(handler, secret, cfg):
             etag = next((v for k, v in headers.items() if k.lower() == "etag"), None)
             if status != 200 or not etag or handler.headers.get_all("If-Match", []) != [etag]:
                 raise NativeError(412, "配置已更新，请重新加载后再保存")
-            body = _pool_source(body, current)
+            body = _pool_source(body, current, granted)
             content_type = "application/yaml"
         elif suffix == "/config" or suffix.startswith("/config/"):
             parsed = patch = None if method == "DELETE" else _parse_json(body)
@@ -1565,7 +1742,17 @@ def portal_request(handler, secret, cfg):
                 if not re.fullmatch("[a-z][a-z0-9-]*", part):
                     _deny("Invalid configuration path")
                 patch = {part: patch}
-            _check_pool_changes(patch)
+            before = None
+            if isinstance(patch, dict) and "api-keys" in patch:
+                _grant(handler, "providers")
+                before, request_headers = _provider_snapshot(handler, forward)
+            _check_pool_changes(
+                patch,
+                before,
+                granted=granted,
+                replace_groups=suffix == "/config/api-keys",
+                append_only=not handler.headers.get_all("If-Match", []),
+            )
             if method == "DELETE" and body:
                 _deny("DELETE cannot carry a body")
             if method != "DELETE":
@@ -1580,6 +1767,15 @@ def portal_request(handler, secret, cfg):
         raise NativeError(502, "Management redirects are not permitted")
     if secret.encode() in raw:
         raise NativeError(502, "上游响应包含管理凭据，已拦截")
+    if (
+        not full
+        and status == 200
+        and suffix == "/config"
+        and raw.strip()
+        and ("providers" not in granted or "keyView" not in granted)
+    ):
+        # The panel starts by fetching the shared document, even for OAuth.
+        raw = json.dumps(_config_for_grant(_parse_json(raw), version, granted)).encode()
     if method == "GET" and suffix == "/plugins" and status == 200:
         # CPAMC places the menu URL directly into an iframe, outside the fetch/XHR bridge.
         listing = _parse_json(raw)
@@ -1621,7 +1817,49 @@ def portal_request(handler, secret, cfg):
     return True
 
 
-def proxy_request(handler, upstream_secret, *, transport=None):
+def _provider_check(handler, secret, call, content_type, transport, preflight):
+    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+        _deny("Provider checks require JSON")
+    try:
+        kind, key, request = provider_checks.prepare(call, secret, _parse_json)
+    except (ValueError, TypeError):
+        _deny("Only the provider panel's model list or short test is allowed")
+    required = "models" if kind.endswith("models") else "test"
+    identity = _require_role(handler)
+
+    def authorize():
+        if identity != _require_role(handler):
+            _deny("Pool access changed")
+        _grant(handler, required)
+        if preflight:
+            preflight()
+
+    authorize()
+    _provider_url(request["url"])
+    status, _, raw = transport(
+        "GET", "/v8/management/config", b"", "application/json", secret, handler.headers
+    )
+    config = _parse_json(raw) if status == 200 else None
+    if not isinstance(config, dict):
+        raise NativeError(503, "Current pool configuration unavailable")
+    try:
+        provider_checks.check_origin(config, request["url"], key)
+    except (ValueError, TypeError):
+        _deny("Direct checks are unavailable for this credential, proxy or destination")
+    try:
+        envelope = provider_checks.exchange(request, authorize)
+    except BlockingIOError:
+        raise NativeError(429, "Provider checks busy") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise NativeError(502, "Provider check unavailable") from None
+    authorize()
+    try:
+        return provider_checks.result(kind, envelope, (key, secret), _parse_json)
+    except (ValueError, TypeError, NativeError):
+        raise NativeError(502, "Invalid provider check response") from None
+
+
+def proxy_request(handler, upstream_secret, *, transport=None, preflight=None):
     """Handle an exact native management prefix; raise NativeError on refusal.
 
     Root integration must route GET/POST/PUT/PATCH/DELETE through this function.
@@ -1654,6 +1892,12 @@ def proxy_request(handler, upstream_secret, *, transport=None):
         data = _parse_json(raw)
         if isinstance(data, dict) and "auth_index" in data:
             kind = "billing-balance"
+        elif isinstance(data, dict) and "authIndex" not in data:
+            result = _provider_check(
+                handler, upstream_secret, data, content_type, transport, preflight
+            )
+            return _send_result(handler, 200, {}, json.dumps(result).encode())
+    granted = _grant(handler, *_required(kind, suffix, method))
     if kind == "billing-balance":
         if len(raw) > 4096:
             raise NativeError(413, "Balance query too large")
@@ -1719,7 +1963,10 @@ def proxy_request(handler, upstream_secret, *, transport=None):
     if (
         # Both administrator roles may change status. _forward serializes a manual
         # status write with the guard and releases only the acknowledged target.
-        kind in ("fields", "upload", "delete", "refresh", "oauth")
+        (
+            kind in ("fields", "upload", "delete", "refresh", "oauth")
+            or (kind == "status" and "guard" not in granted)
+        )
         and suffix not in ("/routing/cooldown/reset", "/reset-quota")
         and handler._access_role() != "full-admin"
     ):
@@ -1733,6 +1980,8 @@ def proxy_request(handler, upstream_secret, *, transport=None):
             value = fields.get(key)
             if value:
                 targets.extend(value if isinstance(value, list) else [value])
+        if kind == "oauth" and targets:
+            _grant(handler, "accounts")
         if kind != "oauth" or targets:
             edit = codex_quota_guard.delegated_edit(
                 {"id": str(context["port"]), "slug": context["slug"]},
@@ -1742,11 +1991,13 @@ def proxy_request(handler, upstream_secret, *, transport=None):
             )
     try:
         with edit:
+            _grant(handler, *_required(kind, suffix, method))
             status, response_headers, response_body = transport(
                 method, target, body, content_type, upstream_secret, handler.headers
             )
     except codex_quota_guard.ProtectedAccount as exc:
         _deny(str(exc))
+    _grant(handler, *_required(kind, suffix, method))
     response_type = "application/json; charset=utf-8"
     panel_policy = None
     if not 200 <= status < 300:
@@ -1781,12 +2032,23 @@ def proxy_request(handler, upstream_secret, *, transport=None):
         result = (
             billing_plugin_list(result)
             if kind == "billing-list"
-            else _config_view(result, version)
+            else _config_for_grant(_config_view(result, version), version, granted)
             if kind == "config"
             else _sanitize(result)
         )
     if panel_policy is None:
         encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _send_result(handler, status, response_headers, encoded, response_type, panel_policy)
+
+
+def _send_result(
+    handler,
+    status,
+    response_headers,
+    encoded,
+    response_type="application/json; charset=utf-8",
+    panel_policy=None,
+):
     handler.send_response(status)
     handler.send_header("Content-Type", response_type)
     if panel_policy is not None:

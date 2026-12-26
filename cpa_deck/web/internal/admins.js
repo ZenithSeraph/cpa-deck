@@ -13,6 +13,114 @@ let current;
 let editorVersion;
 let saving = false;
 
+function permissionGroups(managed) {
+  return [
+    [deckT("上游接入"), {
+      providers: [deckT("管理供应商 Key"), deckT("查看、添加、修改或删除本池的供应商密钥。")],
+      models: [deckT("获取模型列表"), deckT("用填写的供应商 Key 查询可选模型，不生成内容。")],
+      test: [deckT("测试供应商 Key"), deckT("向供应商发短请求，确认密钥可用。可能收费。")],
+      oauth: [deckT("添加 OAuth 账号"), deckT("通过供应商登录授权，接入新账号。")],
+      accounts: [deckT("管理已接入账号"), deckT("修改、启停或删除已有账号。手动恢复自动暂停的账号还需「设置账号自动启停」。")],
+      settings: [deckT("修改 CPA 和 Keeper 设置"), deckT("调整 CPA 请求路由、流式响应和模型别名，也可删除 Keeper 额度历史。不能修改主机或网关。")],
+    }],
+    [deckT("成员与密钥"), {
+      issue: [deckT("发放下游 Key"), deckT("为新成员或已有成员创建调用模型的 Key，发放时显示一次。")],
+      revoke: [deckT("撤销下游 Key"), deckT("停止指定 Key 的使用，保留历史用量。")],
+      keyView: [deckT("查看下游 Key 明文"), deckT("在 CPA 官方管理页查看已有成员 Key 的完整内容。")],
+      members: managed
+        ? [deckT("编辑资料与重置统计"), deckT("修改成员简称、姓名和 Key 备注，也可在 Keeper 重置成员统计。")]
+        : [deckT("编辑成员资料"), deckT("修改成员的简称和姓名。")],
+    }],
+    [deckT("额度与计费"), {
+      guard: [deckT("设置账号自动启停"), deckT("控制 Codex 额度用尽时自动暂停、额度恢复后自动启用。关闭后可能消耗 Credit。")],
+      reset: [deckT("手动重置额度"), deckT("为单个账号重置额度，可能消耗一次重置机会。")],
+      refresh: [deckT("刷新账号额度"), deckT("查询最新额度或余额，不使用重置次数。")],
+      limits: [deckT("设置预算与并发上限"), deckT("限制每把下游 Key 的花费和同时处理的请求数。")],
+      billing: [deckT("管理价格与计费记录"), deckT("调整模型价格和计费路由、重算费用，也可清理 Billing 事件和日志。")],
+      diagnostics: [deckT("运行模型诊断"), deckT("用本池 Key 发起实际模型请求，检查生成和工具调用。可能收费。")],
+    }],
+  ];
+}
+
+const commonGrants = ['providers','models','oauth','accounts','issue','revoke','members','guard','refresh','limits'];
+const permissionOptions = document.getElementById('permission-options');
+const permissionList = document.getElementById('permission-list');
+
+function describeGrants(selected, total) {
+  if (!selected.length) return deckT("只读");
+  return selected.length === total ? deckT("全部操作") : deckT("已开 {0}/{1} 项", selected.length, total);
+}
+
+function editPermissions(account) {
+  const options = state.permissionOptions;
+  permissionOptions.hidden = Boolean(account?.owner) || !Array.isArray(options);
+  permissionList.replaceChildren();
+  if (permissionOptions.hidden) return;
+  const selected = !account ? commonGrants : account.enabled ? account.permissions : [];
+  const help = document.getElementById('permission-details');
+  function showDetails(open) {
+    help.setAttribute('aria-expanded', String(open));
+    help.textContent = open ? deckT("收起说明") : deckT("查看说明");
+    permissionList.classList.toggle('with-details', open);
+  }
+  help.onclick = () => showDetails(!permissionList.classList.contains('with-details'));
+  showDetails(false);
+  const inputs = [];
+  for (const [title, entries] of permissionGroups(options.includes('settings'))) {
+    const group = label('', 'fieldset');
+    group.append(label(title, 'legend'));
+    for (const [key, [text, description]] of Object.entries(entries)) {
+      if (!options.includes(key)) continue;
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.name = 'permission';
+      box.value = key;
+      box.checked = selected.includes(key);
+      box.setAttribute('role', 'switch');
+      const item = label(text, 'label');
+      const note = label(description, 'small', 'permission-detail');
+      note.id = 'explain-' + key;
+      box.setAttribute('aria-describedby', note.id);
+      item.append(box);
+      const row = document.createElement('div');
+      row.append(item, note);
+      group.append(row);
+      inputs.push(box);
+    }
+    if (group.childElementCount > 1) permissionList.append(group);
+  }
+  const presets = document.getElementById('permission-presets');
+  function refresh() {
+    const chosen = inputs.filter(item => item.checked).map(item => item.value);
+    const notes = [];
+    if (chosen.some(name => ['test', 'diagnostics'].includes(name))) notes.push(deckT("测试和诊断可能产生费用。"));
+    if (chosen.includes('providers')) notes.push(deckT("可查看已保存的供应商 Key。"));
+    if (chosen.includes('keyView')) notes.push(deckT("可在 CPA 官方管理页查看已有下游 Key。"));
+    if (chosen.includes('guard')) notes.push(deckT("可关闭自动启停，可能消耗 Credit。"));
+    if (chosen.includes('reset')) notes.push(deckT("可使用账号的重置次数。"));
+    if (chosen.includes('settings')) notes.push(deckT("可改路由、删除 Keeper 额度历史。"));
+    if (chosen.includes('billing')) notes.push(deckT("可清理 Billing 计费事件和日志。"));
+    const note = document.getElementById('permission-note');
+    note.textContent = chosen.length === options.length && options.includes('billing')
+      ? deckT("可查看供应商和成员 Key、发起收费测试、关闭自动启停、使用重置次数、改价和删除记录。")
+      : notes.join(' ');
+    note.hidden = !notes.length;
+    for (const btn of presets.children) {
+      btn.setAttribute('aria-pressed', String(inputs.every(box => box.checked === btn.grants.includes(box.value))));
+    }
+  }
+  presets.replaceChildren(...[[deckT("只读"), []], [deckT("常用"), commonGrants], [deckT("全部"), options]].map(([text, grants]) => {
+    const btn = button(text, () => {
+      if (saving) return;
+      for (const box of inputs) box.checked = grants.includes(box.value);
+      refresh();
+    });
+    btn.grants = grants;
+    return btn;
+  }));
+  permissionList.onchange = refresh;
+  refresh();
+}
 
 function message(target, text = '', error = false) {
   target.dataset.error = String(error);
@@ -70,6 +178,9 @@ function drawRoster() {
         ...(account.suspendedPools || []).map(slug => slug.toUpperCase() + deckT("（已停用）"))
       ].join(deckT("、"));
     const scope = label(account.enabled ? access : deckT("已撤销"), 'div', 'admin-access');
+    if (account.enabled && !account.owner && state.permissionOptions && account.permissions) {
+      scope.append(label(describeGrants(account.permissions, state.permissionOptions.length), 'small'));
+    }
     const actions = label('', 'div', 'admin-actions');
     if (editable && (!account.owner || state.canEditOwner)) {
       actions.append(button(account.owner ? deckT("编辑资料") : account.enabled ? deckT("编辑池管理员") : deckT("重新授权"),
@@ -110,12 +221,13 @@ function openEditor(account = null) {
   field.email.readOnly = Boolean(account);
   field.email.value = account?.email || '';
   document.querySelector('#pool-options').hidden = Boolean(account?.owner);
+  editPermissions(account);
   document.querySelector('#pool-list').replaceChildren(...state.pools.map(pool => {
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.name = 'pool';
     checkbox.value = pool.id;
-    checkbox.checked = Boolean(account?.pools.includes(pool.id));
+    checkbox.checked = Boolean(account?.enabled && account.pools.includes(pool.id));
     const option = label('', 'label');
     option.append(checkbox, document.createTextNode(pool.name));
     return option;
@@ -134,7 +246,7 @@ async function apply(data, status, notice, version = state.version) {
   saving = true;
   save.disabled = true;
   closeEditor.disabled = true;
-  const fields = [...form.querySelectorAll('input:enabled,select:enabled')];
+  const fields = [...form.querySelectorAll('input:enabled,select:enabled,#permission-presets button:enabled')];
   fields.forEach(input => { input.disabled = true; });
   try {
     await request({ ...data, version });
@@ -179,6 +291,13 @@ form.addEventListener('submit', event => {
     return;
   }
   const data = { action: current ? 'Set' : 'Add', email, global, pools };
+  if (!global && !permissionOptions.hidden) {
+    if (permissionList.querySelectorAll('input').length !== state.permissionOptions.length) {
+      message(formMessage, deckT("权限选项已更新，请刷新页面后重试。"), true);
+      return;
+    }
+    data.permissions = Array.from(permissionList.querySelectorAll('input:checked'), box => box.value);
+  }
   for (const name of ['alias', 'fullname']) {
     const value = field[name].value.trim();
     if (value !== current?.[name]) data[name] = value;

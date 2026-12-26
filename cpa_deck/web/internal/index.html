@@ -155,6 +155,18 @@
         <label>姓名<input name="fullname" maxlength="128" autocomplete="off" required></label>
       </div>
       <fieldset id="pool-options"><legend>可管理的池</legend><div id="pool-list"></div></fieldset>
+      <section id="permission-options" aria-labelledby="permission-title" hidden>
+        <div class="permission-head">
+          <div class="permission-caption">
+            <strong id="permission-title">操作权限</strong>
+            <button type="button" id="permission-details" aria-expanded="false" aria-controls="permission-list">查看说明</button>
+          </div>
+          <div id="permission-presets"></div>
+        </div>
+        <p class="permission-help">适用于此人获授权的所有池。站点已关闭的功能仍不可用。</p>
+        <div id="permission-list"></div>
+        <p id="permission-note" class="permission-help"></p>
+      </section>
       <p class="admin-message" id="form-message" role="status" aria-live="polite"></p>
       <div class="admin-actions">
         <button type="button" class="btn" id="close-editor">取消</button>

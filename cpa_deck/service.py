@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from typing import NamedTuple
-from . import __version__, updates, banked, timing
+from . import __version__, updates, banked, timing, permissions
 from .config import check, email, label, strict
 from .metrics import collect, Keeper
 from .cpa_api import plan_members
@@ -200,7 +200,7 @@ class Service:
 
         def allowed():
             try:
-                return verify_actor() == actor and pool in self.authorized(actor)[1]
+                return verify_actor() == actor and pool in self.authorized(actor, "oauth")[1]
             except Exception:
                 return False
 
@@ -238,7 +238,7 @@ class Service:
 
         def allowed():
             try:
-                return verify_actor() == actor and p in self.authorized(actor)[1]
+                return verify_actor() == actor and p in self.authorized(actor, "reset")[1]
             except Exception:
                 return False
 
@@ -266,8 +266,10 @@ class Service:
                 return cached[1]
         raise Problem("missing", 404)
 
-    def authorized(self, actor):
-        owner, allowed = self.state.role(actor)
+    def authorized(self, actor, permission=None):
+        owner, allowed = (
+            self.state.role(actor, permission) if permission else self.state.role(actor)
+        )
         return owner, [p for p in self.config.pools.values() if p.id in allowed]
 
     def links(self, p):
@@ -276,9 +278,10 @@ class Service:
             links["Public"] = f"https://{self.config.public_host}/{p.public_slug}/"
         return links
 
-    def identity(self, actor, owner, allowed):
+    def identity(self, actor, owner, allowed, rights=None):
         return dict(
             role="full-admin" if owner else "pool-admin",
+            permissions=list(permissions.STANDALONE) if rights is None else rights,
             accessMode="https",
             sessionActor=version([self.salt, actor]),
             canManagePools=owner,
@@ -406,7 +409,10 @@ class Service:
 
     def read(self, actor, slug, route, params):
         if route == "access" and slug is None:
-            return self.identity(actor, *self.authorized(actor))
+            owner, ids, rights = self.state.access(actor)
+            return self.identity(
+                actor, owner, [p for p in self.config.pools.values() if p.id in ids], rights
+            )
         if route == "status":
             return self.start_status(actor, slug, params).finish()
         owner, pools = self._read_scope(actor, slug)
@@ -511,6 +517,7 @@ class Service:
         pools = [self.pool_view(p, roster) for p in self.config.pools.values()]
         result = dict(pools=pools, version=version(roster))
         if route == "admins":
+            result["permissionOptions"] = list(permissions.STANDALONE)
             result["accounts"] = [
                 dict(email=roster["owner"], owner=True, enabled=True, fullname="总管理员", pools=[])
             ]
@@ -522,6 +529,7 @@ class Service:
                         alias=meta[0],
                         fullname=meta[1],
                         enabled=True,
+                        permissions=roster["permissions"].get(addr, list(permissions.STANDALONE)),
                         pools=[self.config.pools[pid].number for pid in ids],
                     )
                 )
@@ -538,7 +546,16 @@ class Service:
                 body,
                 {"action", "email", "version"}
                 if remove
-                else {"action", "email", "alias", "fullname", "version", "global", "pools"},
+                else {
+                    "action",
+                    "email",
+                    "alias",
+                    "fullname",
+                    "version",
+                    "global",
+                    "pools",
+                    "permissions",
+                },
             )
             addr = email(body["email"])
             if body["action"] == "Add" and (addr in roster["admins"] or addr == roster["owner"]):
@@ -546,6 +563,10 @@ class Service:
             previous = roster["names"].get(addr, ["", ""])
             if not remove:
                 check(body["global"] is False and type(body["pools"]) is list and body["pools"])
+                if "permissions" in body:
+                    cmd["permissions"] = permissions.normalize(
+                        body["permissions"], permissions.STANDALONE
+                    )
                 if addr not in roster["admins"]:
                     check("fullname" in body and "alias" in body)
                 cmd.update(
@@ -587,7 +608,7 @@ class Service:
 
     def write(self, actor, slug, route, body):
         with self.mutation:
-            owner, pools = self.authorized(actor)
+            owner, pools = self.authorized(actor, permissions.ROUTES.get(route))
             if slug is None and not owner:
                 raise Problem("forbidden", 403)
             if slug is None and owner and route in ("admins", "pools"):

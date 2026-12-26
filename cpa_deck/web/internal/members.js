@@ -29,6 +29,7 @@ function memberScope() {
 }
 
 function availableKeyPools() {
+  if (!deckAllows('issue')) return [];
   const scope = memberScope();
   if (!scope || directoryScope !== scope.context) return [];
   return scope.pools.filter(stack => {
@@ -47,7 +48,7 @@ function updateCreateKeyControl() {
   const button = document.getElementById('createCpaKey');
   const canCreate = !deckOptions.standalone || (slug ? poolDefinitions[slug]?.writable :
     Object.values(poolDefinitions).some(pool => pool.writable));
-  button.hidden = !deckFeature('keys') || !!deckOptions.demo || !canCreate;
+  button.hidden = !deckAllows('issue') || !deckFeature('keys') || !!deckOptions.demo || !canCreate;
   button.disabled = button.hidden || !availableKeyPools().some(stack => !slug || stack.publicSlug === slug);
 }
 
@@ -315,10 +316,11 @@ function memberKeyRows(member, keys) {
       (pool.writable && keyWritesReady(memberKeyDirectory.get(slug))));
     const lastKey = memberKeyDirectory.get(slug)?.keys.length === 1;
     const deleteLabel = lastKey ? deckT("不能删除该池最后一个 API key；请先创建替代 Key。") : deckT("删除 CPA Key");
-    const actions = limits || writable;
+    const remove = writable && deckAllows('revoke');
+    const actions = limits || remove;
     const columns = ['API Key', ...(usage ? [deckT("近 24h 用量"), deckT("近 72h 用量")] : []),
       ...(limits ? [deckT("使用限制")] : []), ...(actions ? [deckT("操作")] : [])];
-    const create = writable && member.selectable ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
+    const create = writable && deckAllows('issue') && member.selectable ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
       data-member-pool="${pool.id}" title="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}" aria-label="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}">${controlIcon('plus')}</button>` : '';
     return `<div class="member-key-pool" data-member-key-pool="${slug}">
       <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong><span>${deckT("{0} 把 Key", values.length)}</span>${create}</div>
@@ -332,7 +334,7 @@ function memberKeyRows(member, keys) {
         ${actions ? `<div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}">
           ${limits ? `<button class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
             ${stale ? 'disabled' : ''} title="${deckT("使用限制")}" aria-label="${deckT("使用限制")}">${controlIcon('sliders-horizontal')}</button>` : ''}
-          ${writable ? `<button class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+          ${remove ? `<button class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
             ${lastKey ? 'disabled' : ''} title="${deleteLabel}" aria-label="${deleteLabel}">${controlIcon('trash-2')}</button>` : ''}
         </div>` : ''}</div>`).join('')}</div></div>`;
   }).join('');
@@ -391,7 +393,7 @@ function renderMembers(updateWorkspace = true) {
   const deferDetails = shown.length > 40 || shown.some(row => row.keys.length > 40);
   const markup = shown.map(({identifier,member,keys}) => {
     const lazy = deferDetails && !expandedMembers.has(identifier);
-    const editable = deckFeature('members') && member.memberId && member.canEditMember === true;
+    const editable = deckAllows('members') && deckFeature('members') && member.memberId && member.canEditMember === true;
     const duplicate = duplicates.get(`${memberDisplayName(member)}\0${memberFullname(member)}`) > 1;
     return `<details class="member-person" data-member-row="${escapeHtml(identifier)}"${expandedMembers.has(identifier) ? ' open' : ''}>
       <summary class="member-person-head">
@@ -592,7 +594,7 @@ document.addEventListener('click', event => {
   if (editMember) {
     event.preventDefault();
     const member = memberInventory().get(editMember.dataset.memberEdit);
-    if (member?.memberId && member.canEditMember === true) void openHttpsMember(member);
+    if (deckAllows('members') && member?.memberId && member.canEditMember === true) void openHttpsMember(member);
   }
 });
 document.addEventListener('toggle', event => {

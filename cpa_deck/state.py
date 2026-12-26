@@ -10,6 +10,7 @@ import sqlite3
 import time
 
 from .config import ConfigError, check, email, label, strict
+from . import permissions
 
 
 class Problem(Exception):
@@ -125,7 +126,7 @@ class State:
             )
             check(db.execute("PRAGMA quick_check").fetchone()[0] == "ok", "state integrity error")
             owner_address(db)
-            existing = {r[0] for r in db.execute("SELECT DISTINCT pool FROM grants")}
+            existing = {p for pools in self._roster(db)["admins"].values() for p in pools}
             check(any(self._pool_states(db).values()), "all pools disabled")
             check(existing <= self.cfg.pools.keys(), "revoke pool grants before removing a pool")
 
@@ -162,20 +163,49 @@ class State:
         except ConfigError:
             raise Problem("forbidden", 403) from None
 
-    def role(self, actor):
-        """Read the role, grants and enabled pools in one short snapshot."""
+    @staticmethod
+    def _restricted(db, actor=None):
+        # Old installations have no extra table. No migration on startup or read.
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegations'"
+        ).fetchone():
+            return
+        query = "SELECT email,pools,permissions, EXISTS(SELECT 1 FROM admin_names n WHERE n.email=d.email) FROM delegations d"
+        rows = (
+            db.execute(query) if actor is None else db.execute(query + " WHERE email=?", (actor,))
+        )
+        for address, ids, raw, has_name in rows:
+            check(has_name, "orphaned administrator permissions")
+            pools = json.loads(ids)
+            check(type(pools) is list and pools and all(type(p) is str for p in pools))
+            check(len(set(pools)) == len(pools))
+            yield address, pools, permissions.normalize(json.loads(raw), permissions.STANDALONE)
+
+    def access(self, actor):
+        """Read the role, operation grants and enabled pools in one short snapshot."""
         with self.db() as db:
             db.execute("BEGIN")
             active = {pid for pid, enabled in self._pool_states(db).items() if enabled}
             if self._owner(db) == actor:
-                return True, active
+                return True, active, list(permissions.STANDALONE)
             allowed = {
                 row[0] for row in db.execute("SELECT pool FROM grants WHERE email=?", (actor,))
             }
+            rights = list(permissions.STANDALONE)
+            for _, ids, rights in self._restricted(db, actor):
+                if allowed:
+                    raise Problem("forbidden", 403)
+                allowed = set(ids)
             allowed &= active
             if not allowed:
                 raise Problem("unassigned", 403)
-            return False, allowed
+            return False, allowed, rights
+
+    def role(self, actor, permission=None):
+        owner, allowed, rights = self.access(actor)
+        if permission and permission not in rights:
+            raise Problem("forbidden", 403)
+        return owner, allowed
 
     def roster(self):
         with self.db() as db:
@@ -187,9 +217,15 @@ class State:
         admins = {}
         for row in db.execute("SELECT * FROM grants ORDER BY email,pool"):
             admins.setdefault(row["email"], []).append(row["pool"])
+        restricted = {}
+        for addr, pools, rights in self._restricted(db):
+            check(addr != owner and addr not in admins, "conflicting administrator grants")
+            admins[addr] = pools
+            restricted[addr] = rights
         return {
             "owner": owner,
             "admins": admins,
+            "permissions": restricted,
             "names": {row[0]: [row[1], row[2]] for row in db.execute("SELECT * FROM admin_names")},
             "enabled": self._pool_states(db),
         }
@@ -205,7 +241,7 @@ class State:
             common = {"action", "request", "version"}
             action = command["action"]
             if action == "grant":
-                strict(command, common | {"email", "pools", "alias", "fullname"})
+                strict(command, common | {"email", "pools", "alias", "fullname", "permissions"})
                 address = email(command["email"])
                 check(address != actor)
                 pools = command["pools"]
@@ -214,6 +250,10 @@ class State:
                     and len(pools) == len(set(pools))
                     and set(pools) <= self.cfg.pools.keys()
                 )
+                prior = roster["permissions"].get(address, list(permissions.STANDALONE))
+                rights = permissions.normalize(
+                    command.get("permissions", prior), permissions.STANDALONE
+                )
                 db.execute("DELETE FROM grants WHERE email=?", (address,))
                 db.execute("DELETE FROM admin_names WHERE email=?", (address,))
                 if pools:
@@ -221,7 +261,25 @@ class State:
                         "INSERT INTO admin_names VALUES(?,?,?)",
                         (address, command["alias"], command["fullname"]),
                     )
-                db.executemany("INSERT INTO grants VALUES(?,?)", [(address, p) for p in pools])
+                if pools and rights != list(permissions.STANDALONE):
+                    # On rollback old Deck sees no grant. Its existing grant/revoke
+                    # path always deletes the name first, retiring this assignment
+                    # too, so it cannot reappear after a second upgrade.
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS delegations("
+                        "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        "CREATE TRIGGER IF NOT EXISTS retire_delegation "
+                        "AFTER DELETE ON admin_names BEGIN "
+                        "DELETE FROM delegations WHERE email=OLD.email; END"
+                    )
+                    db.execute(
+                        "INSERT INTO delegations VALUES(?,?,?)",
+                        (address, json.dumps(sorted(pools)), json.dumps(rights)),
+                    )
+                else:
+                    db.executemany("INSERT INTO grants VALUES(?,?)", [(address, p) for p in pools])
                 self.event(
                     db,
                     command["request"],

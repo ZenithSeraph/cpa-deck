@@ -44,7 +44,7 @@ Follow the [launcher steps](GUIDE_EN.md#1-establish-a-trusted-entry) on the serv
 | Wizard path | Choose in the wizard | Replace the temporary admin origin with |
 | --- | --- | --- |
 | Existing local CPA v8 | Uncheck absent plugins. Keep read-only defaults until you verify the connection. Use `SKIP` at supported optional prompts. | `http://127.0.0.1:8740` |
-| New Linux x86-64 host | For the full key workflow, opt into member and key writes and native management writes. Enable administrator assignments if delegating. Automation is separate. | `http://127.0.0.1:18743` |
+| New Linux x86-64 host | To issue keys and connect accounts, enable **Members, keys and budgets** and **Add accounts and edit panel settings**. Enable administrator assignments if delegating. Automation is separate. | `http://127.0.0.1:18743` |
 
 **Edit the existing admin route** after setup succeeds. Preserve Access and the Host header. Leave backend port `18741` private. For a manually built portal use its configured port in the [managed guide](MANAGED_EN.md). Never run two portals on the same listener.
 
@@ -60,11 +60,25 @@ You can copy the address even if the local page fails to load. If parameters are
 
 ## 4. Assign and check a pool
 
-**Owner** — Under **Administrators → Add pool admin**, enter the operator's sign-in email and profile. Select only **Spruce** for this exercise, save and check the result. Add that same email to the Access application policy. In managed mode, the `administrators` feature must be enabled for this form.
+**Owner** — Under **Administrators → Add pool admin**, enter the operator's sign-in email and profile. Select **Spruce**, choose **Common** and open **Show details** to review each action before saving. Add that same email to the Access application policy. In managed mode, the `administrators` feature must be enabled for this form.
 
-<img src="images/pool-admin-en.png" width="460" alt="Assign Spruce and leave Ocean unchecked">
+<img src="images/pool-admin-en.png" width="520" alt="Owner assigning Spruce and a personal set of operations">
 
-**Pool admin** — Start a separate browser session at `https://deck.example.com/ops/pools/?lang=en`. Choose Spruce. Look for **Quick start** and check that Ocean and the site-wide controls are absent. Permission to manage every current pool still excludes new pools, role administration and host maintenance. Pool actions also depend on enabled features.
+The same actions apply to every pool assigned to this person, including pools added later. **Read-only** clears the switches. **All** enables the actions available to pool admins, subject to the site settings. Neither preset changes pool membership.
+
+| Task | Enable |
+| --- | --- |
+| Issue a client key | **Issue client keys**. Revealing existing keys, revocation and limits are separate. |
+| Edit a member’s name or alias | **Edit profiles & reset stats** also allows resetting member statistics in Keeper. Standalone offers **Edit member profiles**. |
+| Add a provider in [CPA’s panel](MANAGED_EN.md#provider-keys) | **Manage provider keys** reveals the keys. **Fetch model list** generates no content. **Test provider keys** may incur charges. |
+| Link an account | **Add OAuth accounts** connects new accounts. **Manage linked accounts** lets someone edit, pause, resume or delete them. |
+| Protect Codex credits | **Control auto-pause** manages pauses when quota runs out. **Refresh account quotas** only checks balances. **Reset account quota** may use a reset credit. |
+| Change routing, streaming or model aliases | **Edit CPA & Keeper settings** also allows deleting Keeper quota history. Host and gateway controls stay with the site operator. |
+| Change limits or prices | **Set budgets & concurrency** controls individual keys. **Manage billing & pricing** allows price changes, cost recalculation and deletion of Billing events and logs. |
+
+Standalone offers six actions covering OAuth, resets, key issuance and revocation, limits and member profiles. Links to separately hosted panels use those panels’ own permissions.
+
+**Pool admin** — Start a separate browser session at `https://deck.example.com/ops/pools/?lang=en`. Choose Spruce. Look for **Quick start** and check that Ocean and the site-wide controls are absent. Permission to manage every current pool still excludes new pools, role administration and host maintenance. Check an allowed action and a disabled action. Remove an action while the tab is open and verify the next request is denied.
 
 ![An assigned operator sees only the current pool and its handoff](images/pool-guide-en.png)
 

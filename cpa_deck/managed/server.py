@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from .. import __version__, updates, timing
+from .. import __version__, updates, timing, permissions
 from ..cpa_api import (
     BILLING as KEY_BILLING_BASE,
     BILLING_CONFIG,
@@ -6689,6 +6689,16 @@ class Handler(RequestBoundary, LegacyHandler):
             actor = principal["memberId"]
             if request_actor.get() not in (None, actor):
                 return None
+            # A slow read, pending write or callback may outlive a rights change
+            # without the email, member id or assigned pools changing.
+            grant = (
+                principal["globalAdmin"],
+                tuple(sorted(principal["poolRoles"].items())),
+                tuple(principal.get("permissions", permissions.MANAGED)),
+            )
+            if getattr(self, "_request_grant", None) not in (None, grant):
+                return None
+            self._request_grant = grant
             request_actor.set(actor)
         return principal
 
@@ -6711,6 +6721,7 @@ class Handler(RequestBoundary, LegacyHandler):
         principal_id = peer["memberId"] if peer.get("accessMode") == "https" else peer["peerId"]
         return {
             "peerId": principal_id,
+            "permissions": peer.get("permissions", permissions.MANAGED),
             "slug": cfg["slug"],
             "name": cfg["name"],
             "port": cfg["port"],
@@ -6803,6 +6814,7 @@ class Handler(RequestBoundary, LegacyHandler):
                 payload = {
                     "ok": True,
                     "role": "full-admin" if peer["globalAdmin"] else "pool-admin",
+                    "permissions": peer.get("permissions", permissions.MANAGED),
                     "pools": [
                         {key: item[key] for key in ("id", "slug", "name", "code") if key in item}
                         | {"role": "admin"}
@@ -6895,6 +6907,7 @@ class Handler(RequestBoundary, LegacyHandler):
 
     def _reset_scope(self):
         request_actor.set(None)
+        self._request_grant = None
         self._body_started = False
         self._proxy_proof_verified = None
         self._portal_proof_verified = None
@@ -7201,10 +7214,11 @@ class Handler(RequestBoundary, LegacyHandler):
                             "enabled": account.get("enabled", True),
                             "owner": account["memberId"] == owner_id,
                             "global": account["memberId"] == owner_id,
+                            "permissions": account.get("poolPermissions", permissions.MANAGED),
                             "suspendedPools": portal_admin_roster.suspended_pools(account),
                             "pools": sorted(
                                 slug
-                                for slug, role in account.get("poolRoles", {}).items()
+                                for slug, role in permissions.managed_roles(account).items()
                                 if role == "admin" and slug in peer_policy.POOLS
                             ),
                         }
@@ -7215,6 +7229,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         "ok": True,
                         "version": state["digest"],
                         "accounts": accounts,
+                        "permissionOptions": permissions.MANAGED,
                         "canEditOwner": actor_id == owner_id,
                         "pools": [
                             {"id": slug, "name": peer_policy.POOLS[slug]["name"]}
@@ -7234,7 +7249,17 @@ class Handler(RequestBoundary, LegacyHandler):
             if "memberId" in data:
                 raise ValueError(portal_admin_roster.MEMBER_BINDING_ERROR)
             if (
-                set(data) - {"action", "email", "pools", "global", "alias", "fullname", "version"}
+                set(data)
+                - {
+                    "action",
+                    "email",
+                    "pools",
+                    "global",
+                    "alias",
+                    "fullname",
+                    "version",
+                    "permissions",
+                }
                 or data.get("action") not in ("Add", "Set", "Remove")
                 or not isinstance(data.get("email"), str)
                 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data["email"])
@@ -7250,14 +7275,17 @@ class Handler(RequestBoundary, LegacyHandler):
                 or any(not isinstance(data.get(key, ""), str) for key in ("alias", "fullname"))
             ):
                 raise ValueError("请核对管理员身份和池权限")
-            portal_admin_roster.apply_change(
-                {
-                    **data,
-                    "phase": "Apply",
-                    "digest": data["version"],
-                },
-                actor_id,
-            )
+            with MUTATION_LOCK:
+                if self._access_role() != "full-admin":
+                    raise PermissionError()
+                portal_admin_roster.apply_change(
+                    {
+                        **data,
+                        "phase": "Apply",
+                        "digest": data["version"],
+                    },
+                    actor_id,
+                )
             self._send(200, {"ok": True})
         except portal_admin_roster.RosterConflict as error:
             self._send(409, {"ok": False, "error": str(error)})
@@ -7328,6 +7356,7 @@ class Handler(RequestBoundary, LegacyHandler):
                 and peer.get("accessMode") == "https"
                 and peer.get("memberId") == actor
                 and peer_policy.can_admin(peer, cfg["slug"])
+                and permissions.permits(peer, "oauth")
                 and stack_by_id(cfg["id"]) == cfg
             )
 
@@ -7457,7 +7486,15 @@ class Handler(RequestBoundary, LegacyHandler):
                     raise native_management.NativeError(403, "pool administrator access revoked")
                 return response
 
-            native_management.proxy_request(self, secret, transport=transport)
+            def check_pending():
+                if stack_by_id(cfg["id"]) != cfg or not self._can_admin_pool(cfg["slug"]):
+                    raise native_management.NativeError(403, "Pool access changed")
+                if pending_key_write(load_key_meta(strict=True), cfg["id"]):
+                    raise native_management.NativeError(409, "本池有待核对的写入，请先检查操作记录")
+
+            native_management.proxy_request(
+                self, secret, transport=transport, preflight=check_pending
+            )
         except native_management.NativeError as error:
             self._send(error.status, {"ok": False, "error": error.message})
         except Exception:
@@ -7495,6 +7532,10 @@ class Handler(RequestBoundary, LegacyHandler):
         if method == "PATCH" and path.startswith(("api/v1/credentials/", "api/v1/ai-providers/")):
             path = path.replace("%40", "@").replace("%2B", "+").replace("%2b", "+")
         route = path.removeprefix("api/v1/")
+        peer = self._principal()
+        if not permissions.permits(peer, *keeper_scope.required(method, route)):
+            self._send(403, {"ok": False, "error": "Keeper operation denied"})
+            return True
         body = None
         if method != "GET":
             if (
@@ -7531,7 +7572,11 @@ class Handler(RequestBoundary, LegacyHandler):
                 edit = (
                     quota_guard.pool_lock(cfg["id"])
                     if self._access_role() == "full-admin"
-                    or (method == "PATCH" and route.endswith("/status"))
+                    or (
+                        method == "PATCH"
+                        and route.endswith("/status")
+                        and permissions.permits(peer, "guard")
+                    )
                     else quota_guard.delegated_edit(cfg, targets)
                 )
             try:
@@ -7743,6 +7788,10 @@ class Handler(RequestBoundary, LegacyHandler):
             return
         if not self._authorize_pool(cfg, parsed.query):
             return
+        required = permissions.ROUTES.get(suffix)
+        if not required or not permissions.permits(self._principal(), required):
+            self._send(403, {"ok": False, "error": "pool operation denied"})
+            return
         if suffix == "members/update":
             data = self._read_json_body()
             if data is not None:
@@ -7768,6 +7817,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     and peer.get("memberId") == actor
                     and peer.get("accessMode") == "https"
                     and peer_policy.can_admin(peer, cfg["slug"])
+                    and permissions.permits(peer, "guard")
                     and stack_by_id(cfg["id"]) == cfg
                 )
 
@@ -7799,6 +7849,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     and peer.get("accessMode") == "https"
                     and peer.get("memberId") == actor
                     and peer_policy.can_admin(peer, cfg["slug"])
+                    and permissions.permits(peer, "reset")
                 )
 
             try:

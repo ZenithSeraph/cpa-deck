@@ -31,6 +31,31 @@ _READS = re.compile(
 RANKING_AVATAR = re.compile(r"ranking/avatars/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}")
 
 
+def required(method, route):
+    """Classify the already allowlisted Keeper operations by their effect."""
+    if route == "usage/api-keys/settings":
+        return ("keyView",)
+    if route == "pricing/sync/fetch":
+        return ("billing",)
+    if method == "GET" or route == "quota/cache":
+        return ()
+    if route == "quota/reset":
+        return ("reset",)
+    if route in ("quota/refresh", "quota/inspection"):
+        return ("refresh",)
+    if route == "quota/auto-refresh/settings":
+        return ("refresh", "settings")
+    if route.startswith("credentials"):
+        return ("accounts",)
+    if route.startswith("ai-providers/"):
+        return ("providers",)
+    if route.startswith("pricing/") or "/subscription-billing" in route:
+        return ("billing",)
+    if route.startswith("usage/"):
+        return ("members",)
+    return ("settings",)
+
+
 def empty_body(method, route):
     if method == "DELETE":
         return (

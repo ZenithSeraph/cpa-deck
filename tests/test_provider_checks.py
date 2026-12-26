@@ -1,0 +1,241 @@
+"""Offline checks for the two delegated provider-form actions."""
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from unittest.mock import Mock, patch
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from cpa_deck.managed import provider_checks as checks
+
+
+class ProviderFormTests(unittest.TestCase):
+    def test_provider_templates_are_exact_and_bounded(self):
+        key = "sample-value"
+        bearer = {"Authorization": "Bearer " + key}
+        chat = {
+            "model": "sample",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": False,
+            "max_tokens": 5,
+        }
+        inputs = [
+            ("chat", "api.deepseek.com/v1/chat/completions", bearer, chat),
+            ("chat", "api.deepseek.com/chat/completions", bearer, chat),
+            (
+                "responses",
+                "api.openai.com/v1/responses",
+                bearer,
+                {"model": "sample", "stream": False, "input": "Hi"},
+            ),
+            (
+                "claude",
+                "api.anthropic.com/v1/messages",
+                {"x-api-key": key, "anthropic-version": "2023-06-01"},
+                {"max_tokens": 8, "model": "sample", "messages": chat["messages"]},
+            ),
+            (
+                "gemini",
+                "generativelanguage.googleapis.com/v1beta/models/sample:generateContent",
+                {"x-goog-api-key": key},
+                {
+                    "contents": [{"parts": [{"text": "Hi"}]}],
+                    "generationConfig": {"maxOutputTokens": 8},
+                },
+            ),
+        ]
+        for kind, url, headers, data in inputs:
+            req = {
+                "method": "POST",
+                "url": "https://" + url,
+                "header": {**headers, "Content-Type": "application/json"},
+                "data": json.dumps(data),
+            }
+            mode, supplied, request = checks.prepare(req, "management-example", json.loads)
+            self.assertEqual((mode, supplied), (kind, key))
+            if mode == "responses":
+                data = dict(data, max_output_tokens=16, store=False)
+            self.assertEqual(json.loads(request["data"]), data)
+            for invalid in (
+                dict(req, url=req["url"] + "?alternate=1"),
+                dict(req, authIndex="unrelated"),
+                dict(req, header={**req["header"], "X-Extra": "x"}),
+                dict(req, data=json.dumps(dict(data, stream=True))),
+            ):
+                with self.assertRaises(ValueError):
+                    checks.prepare(invalid, "management-example", json.loads)
+        for host in ("api.deepseek.com", "api.openai.com", "api.x.ai", "api.moonshot.cn"):
+            req = {"url": "https://" + host + "/v1/models", "method": "GET", "header": bearer}
+            self.assertEqual(
+                checks.prepare(req, "management-example", json.loads), ("models", key, req)
+            )
+        self.assertRaises(ValueError, checks.prepare, req, key, json.loads)
+        self.assertRaises(
+            ValueError,
+            checks.prepare,
+            dict(req, header={"Authorization": "Bearer ops-portal-session"}),
+            key,
+            json.loads,
+        )
+
+    def test_minimal_response_and_address_checks(self):
+        for kind, field in (
+            ("chat", "choices"),
+            ("claude", "content"),
+            ("responses", "output"),
+            ("gemini", "candidates"),
+        ):
+            data = {"status_code": 200, "body": {field: [{"value": "synthetic text"}]}}
+            self.assertEqual(checks.result(kind, data, (), json.loads)["body"], {})
+            data["body"] = {field: []}
+            with self.assertRaises(ValueError):
+                checks.result(kind, data, (), json.loads)
+        data = {"status_code": 200, "body": {"data": [{"id": "model-a", "other": "not sent"}]}}
+        self.assertEqual(
+            checks.result("models", data, (), json.loads)["body"], {"data": [{"id": "model-a"}]}
+        )
+        with self.assertRaises(ValueError):
+            checks.result("models", data, ("model-a",), json.loads)
+        with patch.object(socket, "getaddrinfo") as addresses:
+            for ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "ff02::1", "192.0.2.1"):
+                addresses.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 443))]
+                with self.assertRaises(ValueError):
+                    checks._endpoint("api.example.com")
+
+    def test_slots_released_on_denial_or_interruption(self):
+        with patch.object(checks, "_request", side_effect=TimeoutError) as send:
+            with self.assertRaises(PermissionError):
+                checks.exchange({}, Mock(side_effect=PermissionError))
+            send.assert_not_called()
+            for _ in range(6):
+                with self.assertRaises(TimeoutError):
+                    checks.exchange({}, Mock())
+            self.assertEqual(send.call_count, 6)
+
+
+class LocalProviderTransport(unittest.TestCase):
+    """Real TLS and HTTP framing with a private test CA, no public DNS or external calls."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.name = "api.example.com"
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cls.name)])
+        now = datetime.now(timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(hours=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(cls.name)]), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        cls.server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        pem = serialization.Encoding.PEM
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "temporary.pem"
+            path.write_bytes(
+                cert.public_bytes(pem)
+                + key.private_bytes(
+                    pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+                )
+            )
+            cls.server.load_cert_chain(path)
+        cls.client.load_verify_locations(cadata=cert.public_bytes(pem).decode("ascii"))
+
+    def send(self, reply, method="GET", *, deny=False):
+        observed = []
+        with socket.socket() as listener:
+            listener.settimeout(4)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+
+            def serve():
+                with listener.accept()[0] as sock:
+                    sock.settimeout(3)
+                    try:
+                        stream = self.server.wrap_socket(sock, server_side=True)
+                    except (ConnectionError, ssl.SSLError):
+                        # A revoked caller closes as soon as TLS completes.
+                        if deny:
+                            return
+                        raise
+                    with stream as tls:
+                        data = b""
+                        while b"\r\n\r\n" not in data:
+                            try:
+                                part = tls.recv(4096)
+                            except ConnectionError:
+                                if deny:
+                                    return
+                                raise
+                            if not part:
+                                return
+                            data += part
+                        observed.append(data.split(b"\r\n", 1)[0])
+                        tls.sendall(b"HTTP/1.1 " + reply)
+
+            thread = Thread(target=serve, daemon=True)
+            thread.start()
+            authorize = Mock(side_effect=[None, PermissionError()] if deny else None)
+            req = {
+                "method": method,
+                "url": "https://" + self.name + "/v1/models",
+                "header": {"Authorization": "Bearer sample-value"},
+            }
+            with (
+                patch.object(
+                    checks,
+                    "_endpoint",
+                    return_value=(
+                        socket.AF_INET,
+                        socket.SOCK_STREAM,
+                        0,
+                        "",
+                        listener.getsockname(),
+                    ),
+                ),
+                patch.object(ssl, "create_default_context", return_value=self.client),
+                patch.dict(os.environ, HTTPS_PROXY="http://proxy.example.com"),
+            ):
+                try:
+                    return checks.exchange(req, authorize)
+                finally:
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(
+                        observed, [] if deny else [method.encode() + b" /v1/models HTTP/1.1"]
+                    )
+                    self.assertEqual(authorize.call_count, 2)
+
+    def test_https_reads_one_response_and_never_follows_a_redirect(self):
+        for frame in (
+            b"Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+            b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            b"Connection: close\r\n\r\n{}",
+        ):
+            self.assertEqual(self.send(b"200 OK\r\n" + frame), {"status_code": 200, "body": "{}"})
+        for code in (301, 302, 303, 307, 308, 429):
+            raw = str(code).encode() + b" Other\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+            self.assertEqual(self.send(raw), {"status_code": code})
+        with self.assertRaises(PermissionError):
+            self.send(b"", deny=True)
+        for size in (3, 131073):
+            with self.assertRaises(ValueError):
+                self.send(
+                    b"200 OK\r\nContent-Length: " + str(size).encode() + b"\r\n\r\n{}", "POST"
+                )

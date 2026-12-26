@@ -930,6 +930,115 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(set(changed["poolRoles"]), set(roster.pools()))
             self.assertNotIn("future", changed["poolRoles"])
 
+    def restrict(self, name, *rights):
+        row = self.accounts[name + "@example.com"]
+        row.update(poolRoles=dict.fromkeys(row["poolRoles"], "user"), poolPermissions=list(rights))
+
+    def test_operation_grants_belong_to_a_person_not_a_pool(self):
+        from cpa_deck import permissions
+        from cpa_deck.managed import portal_admin_roster as roster
+
+        for row in self.accounts.values():
+            row.update(alias=row["identity"], fullname=row["identity"])
+        path = "/ops-api/admins"
+        headers = self.headers("owner")
+        session = self.headers("multi")
+
+        def read():
+            return json.dumps(self.document).encode(), self.accounts
+
+        def get():
+            status, result = self.request(path, headers)
+            self.assertEqual(status, 200, result)
+            return result
+
+        with (
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster"),
+        ):
+            data = get()
+            self.assertEqual(data["permissionOptions"], list(permissions.MANAGED))
+            cmd = dict(
+                action="Set",
+                email="multi@example.com",
+                pools=["spruce", "ocean"],
+                version=data["version"],
+                permissions=[],
+                **{"global": False},
+            )
+            for bad in (
+                ["all"],
+                ["owner"],
+                ["test", "test"],
+                {"spruce": []},
+                True,
+                None,
+                [1],
+                [""],
+            ):
+                self.assertEqual(
+                    self.request(path, headers, "POST", dict(cmd, permissions=bad))[0], 400
+                )
+            self.assertEqual(self.request(path, session, "POST", cmd)[0], 403)
+            self.assertEqual(self.request(path, headers, "POST", cmd)[0], 200)
+            self.assertEqual(self.request(path, headers, "POST", cmd)[0], 409)
+            # Even assigning both current pools cannot grant global access.
+            actor = self.accounts[cmd["email"]]
+            self.assertEqual(actor["poolRoles"], {"spruce": "user", "ocean": "user"})
+            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], [])
+            self.assertEqual(
+                self.request("/ops-access", self.headers())[1]["permissions"],
+                list(permissions.MANAGED),
+            )
+            self.assertEqual(self.request("/ops-api/operations", session)[0], 403)
+            for slug in ("spruce", "ocean"):
+                for action in permissions.ROUTES:
+                    with self.subTest(slug=slug, action=action):
+                        code, _ = self.request(
+                            f"/ops-pool-api/{slug}/{action}", session, "POST", {}
+                        )
+                        self.assertEqual(code, 403)
+            current = get()
+            saved = next(item for item in current["accounts"] if item["email"] == cmd["email"])
+            self.assertEqual(saved["permissions"], [])
+            self.assertEqual(set(saved["pools"]), {"spruce", "ocean"})
+            old = dict(cmd, pools=["ocean"], version=current["version"])
+            del old["permissions"]
+            self.assertEqual(self.request(path, headers, "POST", old)[0], 200)
+            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], [])
+            self.assertEqual(self.request("/ops-pool-api/spruce/status", session)[0], 403)
+            self.assertEqual(
+                self.request("/ops-pool-api/ocean/quota/guard", session, "POST", {})[0], 403
+            )
+            cmd.update(permissions=["test", "models"], version=get()["version"])
+            self.assertEqual(self.request(path, headers, "POST", cmd)[0], 200)
+            self.assertEqual(
+                self.request("/ops-access", session)[1]["permissions"], ["models", "test"]
+            )
+            self.assertEqual(
+                self.request(
+                    path,
+                    headers,
+                    "POST",
+                    dict(action="Remove", email=cmd["email"], version=get()["version"]),
+                )[0],
+                200,
+            )
+            self.assertIn(self.request("/ops-access", session)[0], (401, 403))
+            self.assertEqual(
+                self.request(
+                    path,
+                    headers,
+                    "POST",
+                    dict(cmd, permissions=["issue"], pools=["spruce"], version=get()["version"]),
+                )[0],
+                200,
+            )
+            latest = self.request("/ops-access", session)[1]
+            self.assertEqual(latest["permissions"], ["issue"])
+            self.assertEqual([p["slug"] for p in latest["pools"]], ["spruce"])
+
     def test_preflight_does_not_adopt_another_operators_grants(self):
         from dataclasses import replace
         from cpa_deck.managed import daily, preflight, price_jobs
@@ -1589,6 +1698,344 @@ class AccessTests(unittest.TestCase):
                 self.assertEqual(self.request(path, h, "POST", command)[0], 403)
                 self.assertTrue(guard.policy(target)["enabled"])
 
+    def test_restricted_grants_apply_to_native_reads_writes_and_oauth_gets(self):
+        from cpa_deck.managed import native_management as native
+
+        self.restrict("single")
+        headers = {**self.headers(), "X-Ops-Pool": "spruce"}
+        path = "/pool-native/spruce/v8/management"
+        fake_config = {
+            "access": {"api-keys": ["client-example"]},
+            "api-keys": {"openai-compatibility": [{"keys": [{"api-key": "provider-example"}]}]},
+        }
+        with (
+            patch.object(server, "read_env_value", return_value="sample-management"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(
+                native, "_exchange", return_value=(200, {}, json.dumps(fake_config).encode())
+            ) as send,
+            patch.object(server.keeper_native, "fetch") as keeper,
+        ):
+            for rights in ((), ("keyView",), ("providers",), ("providers", "keyView")):
+                self.restrict("single", *rights)
+                code, reply = self.request(path + "/config", headers)
+                self.assertEqual(code, 200)
+                self.assertEqual("client-example" in json.dumps(reply), "keyView" in rights)
+                self.assertEqual("provider-example" in json.dumps(reply), "providers" in rights)
+            self.restrict("single")
+            send.reset_mock()
+            for method, suffix, body in (
+                ("GET", "/oauth/auth-url?provider=codex", None),
+                ("GET", "/oauth/callback?state=demo&code=sample&provider=codex", None),
+                ("GET", "/credentials/download?name=sample.json", None),
+                ("GET", "/config/access/api-keys", None),
+                ("GET", "/config/api-keys", None),
+                ("GET", "/config.yaml", None),
+                ("PATCH", "/credentials/status", dict(name="sample.json", disabled=True)),
+                ("DELETE", "/credentials?name=sample.json", None),
+                ("PATCH", "/config", fake_config),
+                ("PUT", "/config/access/api-keys", ["test"]),
+                ("PUT", "/config/api-keys/openai-compatibility", []),
+                ("POST", "/models/refresh", {}),
+                ("POST", native.BILLING_BASE + "/keys/sync", {}),
+                ("POST", native.BILLING_BASE + "/credentials/sync", {}),
+                ("POST", native.BILLING_BASE + "/credentials/test", {}),
+                ("POST", native.BILLING_BASE + "/keys/concurrency", {}),
+                ("POST", native.BILLING_BASE + "/auth-files/quota/reset?auth_index=test", {}),
+                ("POST", native.BILLING_BASE + "/prices/reference/refresh", {}),
+            ):
+                with self.subTest(suffix=suffix):
+                    self.assertEqual(self.request(path + suffix, headers, method, body)[0], 403)
+            for method, route in (
+                ("PATCH", "credentials/status"),
+                ("DELETE", "credentials"),
+                ("PATCH", "ai-providers/demo/status"),
+                ("POST", "quota/refresh"),
+                ("POST", "quota/reset"),
+                ("PUT", "pricing/models"),
+                ("GET", "usage/api-keys/settings"),
+            ):
+                with self.subTest(route=route):
+                    code, _ = self.request(
+                        "/ops-pool-api/spruce/keeper-native/api/v1/" + route,
+                        headers,
+                        method,
+                        {} if method != "GET" else None,
+                    )
+                    self.assertEqual(code, 403)
+            for action in ("issue", "revoke", "keyView"):
+                self.restrict("single", *({"issue", "revoke", "keyView", "settings"} - {action}))
+                for method, suffix, body in [
+                    ("PUT", "/config/access/api-keys", ["sample"]),
+                    ("PATCH", "/config", {"access": {"api-keys": ["sample"]}}),
+                    ("DELETE", "/config/access/api-keys", None),
+                ]:
+                    self.assertEqual(self.request(path + suffix, headers, method, body)[0], 403)
+            keeper.assert_not_called()
+            send.assert_not_called()
+
+    def test_discovery_test_and_save_are_independent_and_slow_reads_do_not_hold_write_lock(self):
+        from cpa_deck.managed import native_management as native
+        from cpa_deck.managed import provider_checks
+
+        root = "/pool-native/spruce/v8/management"
+        path = root + "/requests/api-call"
+        headers = {**self.headers(), "X-Ops-Pool": "spruce"}
+        base = "https://api.deepseek.com/v1"
+        auth = {"Authorization": "Bearer mock-example"}
+        models = dict(method="GET", url=base + "/models", header=auth)
+        check = dict(
+            method="POST",
+            url=base + "/chat/completions",
+            header={**auth, "Content-Type": "application/json"},
+            data=json.dumps(
+                dict(
+                    model="sample",
+                    messages=[dict(role="user", content="Hi")],
+                    stream=False,
+                    max_tokens=5,
+                )
+            ),
+        )
+        tag = '"' + 64 * "a" + '"'
+        cfg = {"api-keys": {}}
+        saved = []
+
+        def upstream(verb, target, raw, *args, **kwargs):
+            if verb == "GET":
+                self.assertEqual(target, "/v8/management/config")
+                return 200, {"ETag": tag}, json.dumps(cfg).encode()
+            self.assertEqual(
+                (verb, target), ("PUT", "/v8/management/config/api-keys/openai-compatibility")
+            )
+            saved.append(json.loads(raw))
+            return 200, {}, b'{"status":"ok"}'
+
+        def probe(request, authorize):
+            authorize()
+            if request["method"] == "GET":
+                return dict(status_code=200, body={"data": [{"id": "sample"}]})
+            return dict(status_code=200, body={"choices": [{"text": "not forwarded"}]})
+
+        with (
+            patch.object(server, "read_env_value", return_value="mock-management"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(native, "_exchange", side_effect=upstream),
+            patch.object(provider_checks, "_request", side_effect=probe) as send,
+        ):
+            for right in ("models", "test", "providers"):
+                self.restrict("single", right)
+                for name, body in [("models", models), ("test", check)]:
+                    code, doc = self.request(path, headers, "POST", body)
+                    self.assertEqual(code, 200 if right == name else 403, (right, doc))
+                    self.assertNotIn("not forwarded", json.dumps(doc))
+                code, _ = self.request(
+                    root + "/config/api-keys/openai-compatibility",
+                    headers,
+                    "PUT",
+                    [{"name": "example", "base-url": base, "keys": [{"api-key": "mock-example"}]}],
+                )
+                self.assertEqual(code, 200 if right == "providers" else 403)
+            self.assertEqual((send.call_count, len(saved)), (2, 1))
+            self.restrict("single", "models")
+            for row in (
+                {"requests": {"proxy-url": "https://proxy.example.com"}},
+                {"access": {"api-keys": ["mock-example"]}},
+                {
+                    "api-keys": {
+                        "openai-compatibility": [
+                            {
+                                "base-url": "https://api.openai.com/v1",
+                                "keys": [{"api-key": "mock-example"}],
+                            }
+                        ]
+                    }
+                },
+            ):
+                with patch.dict(cfg, row):
+                    self.assertEqual(self.request(path, headers, "POST", models)[0], 403)
+            self.assertEqual(send.call_count, 2)
+            waiting, release = Event(), Event()
+
+            def delayed(request, authorize):
+                waiting.set()
+                self.assertTrue(release.wait(3))
+                return dict(status_code=200, body={"data": [{"id": "private-model"}]})
+
+            send.side_effect = delayed
+            results = []
+            thread = Thread(
+                target=lambda: results.append(self.request(path, headers, "POST", models))
+            )
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.assertTrue(server.MUTATION_LOCK.acquire(timeout=0.3))
+                server.MUTATION_LOCK.release()
+                self.restrict("single")
+            finally:
+                release.set()
+                thread.join(4)
+            self.assertEqual(results[0][0], 403)
+            self.assertNotIn("private-model", json.dumps(results))
+
+    def test_bulk_writes_check_real_sections_including_deletions(self):
+        from cpa_deck.managed import native_management as native
+
+        base = "/pool-native/spruce/v8/management/config"
+        tag = '"' + "e" * 64 + '"'
+        headers = {**self.headers(), "X-Ops-Pool": "spruce", "If-Match": tag}
+        provider = {
+            "name": "Existing",
+            "base-url": "https://api.deepseek.com/v1",
+            "keys": [{"api-key": "provider-example"}],
+        }
+        api = {"openai-compatibility": [provider]}
+        clients = {"api-keys": ["old-client-example"]}
+        snapshot = {"api-keys": api, "access": clients, "routing": {"strategy": "round-robin"}}
+        mutations = []
+
+        def forward(method, target, raw, media, secret, wire, *, upstream_port):
+            self.assertEqual(upstream_port, 8317)
+            if method == "GET":
+                return 200, {"ETag": tag}, json.dumps(snapshot).encode()
+            mutations.append((method, target))
+            return 200, {}, b'{"status":"ok"}'
+
+        view = ("providers", "settings", "keyView")
+        with (
+            patch.object(server, "read_env_value", return_value="mock-management"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(native, "_exchange", side_effect=forward),
+        ):
+            for granted, action, suffix, data, expected in (
+                (view, "PUT", ".yaml", snapshot, 200),
+                (view, "PUT", ".yaml", {"api-keys": api, "routing": snapshot["routing"]}, 403),
+                (view, "PUT", ".yaml", dict(snapshot, access={"api-keys": ["new-example"]}), 403),
+                ((*view, "issue"), "PUT", ".yaml", dict(snapshot, access={"api-keys": []}), 403),
+                (
+                    (*view, "issue", "revoke"),
+                    "PUT",
+                    ".yaml",
+                    dict(snapshot, access={"api-keys": []}),
+                    200,
+                ),
+                (("settings", "providers"), "GET", ".yaml", None, 403),
+                (("settings", "keyView"), "GET", ".yaml", None, 403),
+                (("settings",), "PATCH", "", {"api-keys": api}, 403),
+                (("providers",), "PATCH", "", {"api-keys": api, "access": clients}, 403),
+                (("providers",), "PATCH", "", {"api-keys": api}, 200),
+                (("providers",), "DELETE", "/api-keys/openai-compatibility", None, 200),
+                (
+                    ("providers",),
+                    "PUT",
+                    "/api-keys/openai-compatibility",
+                    [dict(provider, **{"base-url": "https://api.openai.com/v1"})],
+                    403,
+                ),
+                (("providers",), "PUT", "/api-keys", {"openai-compatibility": []}, 200),
+                (("issue", "revoke"), "PUT", "/access/api-keys", [], 403),
+                (("issue", "revoke", "keyView"), "PUT", "/access/api-keys", [], 200),
+            ):
+                with self.subTest(granted=granted, method=action, path=suffix):
+                    self.restrict("single", *granted)
+                    mutations.clear()
+                    status, _ = self.request(base + suffix, headers, action, data)
+                    self.assertEqual(status, expected)
+                    self.assertEqual(len(mutations), int(expected == 200))
+            self.restrict("single", *view)
+            mutations.clear()
+            for path, method, body in (
+                (".yaml", "PUT", snapshot),
+                ("/api-keys/openai-compatibility", "PUT", []),
+                ("/api-keys/openai-compatibility", "DELETE", None),
+            ):
+                missing = {k: v for k, v in headers.items() if k != "If-Match"}
+                self.assertEqual(self.request(base + path, missing, method, body)[0], 412)
+            self.assertFalse(mutations)
+
+    def test_nonmember_grants_do_not_change_native_read_scope(self):
+        from cpa_deck.managed import native_management as native
+
+        headers = {**self.headers(), "X-Ops-Pool": "spruce"}
+        self.restrict("single", "settings")
+        with (
+            patch.object(server, "read_env_value", return_value="mock-management"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(native, "_exchange") as send,
+        ):
+            for path in (
+                "/v8/management/config/",
+                "/v8/management/observability/usage/api-keys",
+                "/v0/management/api-key-aliases",
+                "/v0/management/api-key-usage",
+            ):
+                self.assertEqual(self.request("/pool-native/spruce" + path, headers)[0], 403)
+            send.assert_not_called()
+
+    def test_provider_form_preserves_privileged_neighbors_and_checks_pool_version(self):
+        path = "/pool-native/spruce/v8/management/config/api-keys/openai-compatibility"
+        protected = {
+            "name": "Existing",
+            "base-url": "https://custom.example.com/v1",
+            "keys": [{"api-key": "existing-example"}],
+            "headers": {"X-Site-Option": "example"},
+            "disabled": False,
+        }
+        new = {
+            "name": "Example",
+            "base-url": "https://api.deepseek.com/v1",
+            "keys": [{"api-key": "new-example"}],
+            "models": [{"name": "example"}],
+            "support-prompt-cache-key": False,
+        }
+        tag = '"' + "d" * 64 + '"'
+        headers = {**self.headers(), "X-Ops-Pool": "spruce"}
+        current = {**headers, "If-Match": tag}
+        written = []
+        revoke = False
+
+        def local(method, target, raw, media, secret, wire, *, upstream_port):
+            self.assertEqual(upstream_port, 8317)
+            if method == "GET":
+                self.assertEqual(target, "/v8/management/config")
+                if revoke:
+                    self.accounts["single@example.com"]["poolRoles"].clear()
+                snapshot = {"api-keys": {"openai-compatibility": [protected]}}
+                return 200, {"ETag": tag}, json.dumps(snapshot).encode()
+            self.assertEqual((method, target), ("PUT", path.removeprefix("/pool-native/spruce")))
+            written.append((json.loads(raw), wire.get("If-Match")))
+            return 200, {}, b'{"status":"ok"}'
+
+        with (
+            patch.object(server, "read_env_value", return_value="synthetic-management"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(server.native_management, "_exchange", side_effect=local),
+        ):
+            for h, flag in ((headers, False), (current, True)):
+                body = [protected, {**new, "support-prompt-cache-key": flag}]
+                self.assertEqual(self.request(path, h, "PUT", body)[0], 200)
+                self.assertEqual(written.pop(), (body, tag))
+            for body in (
+                [new],
+                [new, protected],
+                [protected, protected],
+                [{**protected, "disabled": 0}, new],
+                [{**protected, "keys": new["keys"]}, new],
+                [protected, {**new, "proxy-url": "https://proxy.example.com"}],
+                [protected, {**new, "support-prompt-cache-key": "false"}],
+                [protected, {**new, "extra": True}],
+            ):
+                status, reply = self.request(path, current, "PUT", body)
+                self.assertEqual(status, 403)
+                self.assertNotIn("existing-example", json.dumps(reply))
+            for stale in ('"' + "0" * 64 + '"', "*", "W/" + tag):
+                h = {**headers, "If-Match": stale}
+                self.assertEqual(self.request(path, h, "PUT", [protected, new])[0], 412)
+            revoke = True
+            self.assertEqual(self.request(path, current, "PUT", [protected, new])[0], 403)
+            self.assertFalse(written)
+
     def test_pool_admin_sync_checks_the_selected_pool_again_after_reading_metadata(self):
         from cpa_deck.cpa_api import BILLING
 
@@ -1669,6 +2116,11 @@ class AccessTests(unittest.TestCase):
                 403,
             )
             native.assert_not_called()
+            self.restrict("single", "accounts")
+            self.assertEqual(self.request(path, headers, "PATCH", command)[0], 403)
+            self.assertIn(account["identity"], guard.pauses(target["id"]))
+            native.assert_not_called()
+            self.restrict("single", "accounts", "guard")
             code, out = self.request(path, headers, "PATCH", command)
             self.assertEqual(code, 200, out)
             self.assertEqual(native.call_args.kwargs["upstream_port"], target["port"])
@@ -2603,6 +3055,143 @@ class ManagementContractTests(unittest.TestCase):
         handler._access_role.return_value = "pool-admin"
         self.assertTrue(native.proxy_request(handler, "sample-management", transport=transport))
         return json.loads(handler.wfile.getvalue())
+
+    def test_native_panel_discovery_and_short_test_return_only_public_protocol_fields(self):
+        auth = {"Authorization": "Bearer synthetic-provider-key"}
+        hits = []
+
+        from cpa_deck.managed import provider_checks
+
+        def serve(method, path, raw, media, secret, headers):
+            self.assertEqual(
+                (method, path, media), ("GET", "/v8/management/config", "application/json")
+            )
+            return 200, {}, b'{"api-keys":{}}'
+
+        def send(request, authorize):
+            authorize()
+            hits.append(request)
+            response = (
+                {"data": [{"id": "model-one", "owner": "private"}, {"id": "model-two"}]}
+                if request["method"] == "GET"
+                else {"choices": [{"message": {"content": "private"}}]}
+            )
+            envelope = {
+                "status_code": 200,
+                "header": {"secret": ["private"]},
+                "body": json.dumps(response),
+            }
+            return envelope
+
+        self.enterContext(patch.object(provider_checks, "_request", side_effect=send))
+        for prefix in (
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/v1",
+            "https://api.openai.com/v1",
+        ):
+            get = {"method": "GET", "url": prefix + "/models", "header": auth}
+            reply = self.bridge(self.call, get, serve)
+            self.assertEqual(hits.pop(), get)
+            self.assertEqual(
+                reply,
+                {
+                    "status_code": 200,
+                    "header": {},
+                    "body": {"data": [{"id": "model-one"}, {"id": "model-two"}]},
+                },
+            )
+            for limit in ("max_tokens", "max_completion_tokens"):
+                payload = {
+                    "model": "model-one",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "stream": False,
+                    limit: 5,
+                }
+                check = {
+                    "method": "POST",
+                    "url": prefix + "/chat/completions",
+                    "header": {**auth, "Content-Type": "application/json"},
+                    "data": json.dumps(payload),
+                }
+                reply = self.bridge(self.call, check, serve)
+                self.assertEqual(reply, {"status_code": 200, "header": {}, "body": {}})
+                sent = hits.pop()
+                self.assertEqual(json.loads(sent.pop("data")), payload)
+                self.assertEqual(sent, {k: v for k, v in check.items() if k != "data"})
+        self.assertFalse(hits)
+
+    def test_delegated_checks_reject_overrides_and_arbitrary_generation_before_io(self):
+        from unittest.mock import Mock
+        from cpa_deck.managed import native_management as native
+
+        auth = {"Authorization": "Bearer synthetic-provider-key"}
+        base = "https://api.deepseek.com"
+        get = dict(method="GET", url=base + "/models", header=auth)
+        payload = dict(
+            model="demo", messages=[dict(role="user", content="Hi")], stream=False, max_tokens=5
+        )
+        check = dict(
+            method="POST",
+            url=base + "/chat/completions",
+            header={**auth, "Content-Type": "application/json"},
+            data=json.dumps(payload),
+        )
+        blocked = Mock()
+        invalid = [
+            dict(get, url=url)
+            for url in (
+                "http://api.deepseek.com/models",
+                "https://api.deepseek.com.example.com/models",
+                "https://localhost/models",
+                "https://@api.deepseek.com/models",
+                base + ":444/models",
+                base + "/models?",
+                base + "/models?limit=1",
+                base + "/models#fragment",
+                base + "/v1/%6dodels",
+                base + "/v1/../models",
+                base + "/user/balance",
+                "https://auth.openai.com/v1/models",
+            )
+        ]
+        invalid.extend(
+            (
+                dict(get, proxy_url="https://proxy.example.com"),
+                dict(get, authIndex="other"),
+                dict(get, auth_index="other"),
+                dict(get, pool="ocean"),
+                dict(get, header={}),
+                dict(get, header=dict(auth, Host="example.com")),
+                dict(get, header=dict(auth, Cookie="test")),
+                dict(get, header=dict(auth, authorization="Bearer other")),
+                dict(get, header={"Authorization": "Bearer $TOKEN$"}),
+                dict(get, header={"Authorization": "Bearer sample-management"}),
+                dict(get, header={"Authorization": "Bearer demo\r\nX-Test: bad"}),
+                dict(get, data="{}"),
+                dict(check, method="GET"),
+                dict(check, data=payload),
+                dict(check, data='{"model":"x","model":"y"}'),
+            )
+        )
+        for patch_data in (
+            {"stream": True},
+            {"stream": 0},
+            {"max_tokens": 500},
+            {"max_tokens": 5.0},
+            {"tools": []},
+            {"model": "$TOKEN$"},
+            {"messages": [{"role": "user", "content": "Other"}]},
+        ):
+            invalid.append(dict(check, data=json.dumps({**payload, **patch_data})))
+        for i, request in enumerate(invalid):
+            with self.subTest(index=i), self.assertRaises(native.NativeError):
+                self.bridge(self.call, request, blocked)
+        for path in (self.call + "?pool=ocean", "/v0/management/api-call"):
+            with self.assertRaises(native.NativeError):
+                self.bridge(path, get, blocked)
+        with self.assertRaises(native.NativeError):
+            self.bridge(self.call, get, blocked, authorized=False)
+        blocked.assert_not_called()
 
     def test_native_plugin_list_is_filtered_and_legacy_translation_is_exact(self):
         from cpa_deck.managed import native_management as native
