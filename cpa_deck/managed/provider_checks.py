@@ -182,6 +182,10 @@ def exchange(request, authorize):
         _CHECKS.release()
 
 
+class UnsupportedEndpoint(ValueError):
+    """The panel selected a route outside the fixed list of direct checks."""
+
+
 def _target(method, url):
     # Compare the entire URL. No normalization, query, redirect parameter,
     # alternate port, user info, path escaping or browser-selected hostname.
@@ -213,7 +217,7 @@ def _target(method, url):
         url,
     ):
         return "gemini"
-    raise ValueError
+    raise UnsupportedEndpoint
 
 
 def _sample(kind, data):

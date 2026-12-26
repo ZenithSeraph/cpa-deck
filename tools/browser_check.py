@@ -2615,10 +2615,23 @@ def inspect_personal_permissions(browser, save=False):
         for grants in ([], ["issue"]):
             row.locator("button").first.click()
             expect(editor.locator("#pool-list input:checked")).to_have_count(2)
+            tally = editor.locator("#permission-tally")
+            delta = editor.locator("#permission-delta")
+            expect(tally.locator("strong")).to_have_text(MEMBER)
+            expect(delta).to_be_hidden()
+            assigned = editor.locator("#pool-list input").last
+            assigned.uncheck()
+            expect(tally).to_contain_text("Pools 1")
+            delta.locator("summary").click()
+            expect(delta).to_contain_text("Removed pools")
+            assigned.check()
+            expect(delta).to_be_hidden()
             expect(editor.locator("[role=switch]")).to_have_count(len(STANDALONE))
-            details = editor.locator("#permission-details")
-            expect(details).to_have_attribute("aria-expanded", "false")
-            details.press("Enter")
+            groups = editor.locator("#permission-list details")
+            expect(groups).to_have_count(3)
+            expect(editor.locator(".permission-detail:visible")).to_have_count(0)
+            for group in groups.all():
+                group.locator("summary").press("Enter")
             expect(editor.locator(".permission-detail:visible")).to_have_count(len(STANDALONE))
             expect(editor.locator("#permission-list")).not_to_contain_text("Keeper")
             expect(editor.locator("#explain-members")).to_contain_text("alias")
@@ -2628,6 +2641,10 @@ def inspect_personal_permissions(browser, save=False):
                 toggle.focus()
                 toggle.press("Space")
             expect(editor.locator("[role=switch]:checked")).to_have_count(len(grants))
+            expect(tally).to_contain_text(f"Pools 2 · Actions {len(grants)}")
+            expect(delta).to_contain_text("Added actions" if grants else "Revoked actions")
+            expect(delta).to_contain_text("Issue client keys")
+            expect(delta).not_to_contain_text("Removed pools")
             fits(owner)
             english_ui(owner)
             owner.click("#save-admin")
@@ -2649,6 +2666,15 @@ def inspect_personal_permissions(browser, save=False):
                     expect(tab.locator("#createCpaKey")).to_be_visible()
                 else:
                     expect(tab.locator("#createCpaKey")).to_be_hidden()
+                tab.evaluate("workspaceNavigate('guide')")
+                guide = tab.locator("#guideView")
+                if tab is not first:
+                    expect(guide).to_contain_text("Key changes are disabled for this pool")
+                elif grants:
+                    expect(guide).to_contain_text("Issue a personal key")
+                else:
+                    expect(guide).to_contain_text("Creating keys requires")
+                tab.evaluate("workspaceNavigate('members')")
                 fits(tab)
         for page in (*tabs, owner):
             page.close()
@@ -2656,6 +2682,8 @@ def inspect_personal_permissions(browser, save=False):
         # Exercise the same editor with the managed operation set. No site writes.
         current = server.data("/ops-api/admins")
         current["permissionOptions"] = list(MANAGED)
+        member = next(row for row in current["accounts"] if row["email"] == MEMBER)
+        member["suspendedPools"] = ["brook"]
         for english in (False, True):
 
             def reply(route):
@@ -2675,34 +2703,65 @@ def inspect_personal_permissions(browser, save=False):
             page.check(f'#pool-list [value="{server.a.number}"]')
             switches = page.locator("#permission-list input")
             preset = page.locator("#permission-presets button")
+            tally = page.locator("#permission-tally")
+            expect(tally.locator("strong")).to_have_text("team@example.com")
+            expect(tally).to_contain_text("Pools 1 · Actions 6" if english else "1 个池 · 6 项操作")
+            expect(page.locator("#permission-delta")).to_be_hidden()
             expect(switches).to_have_count(len(MANAGED))
             assert set(switches.evaluate_all("nodes=>nodes.map(el=>el.value)")) == set(MANAGED)
-            more = page.locator("#permission-list details")
-            summary = more.locator("summary")
-            expect(summary).to_contain_text("0/16")
-            expect(more.locator("input:visible")).to_have_count(0)
+            groups = page.locator("#permission-list details")
+            expect(groups).to_have_count(6)
+            expect(page.locator("#permission-list input:visible")).to_have_count(0)
+            page.set_viewport_size({"width": 1366, "height": 768})
+            fits(page)
+            assert page.locator("#admin-dialog").evaluate("el=>el.scrollHeight<=el.clientHeight+1")
+            expect(page.locator("#permission-options")).to_contain_text(
+                "assigned pools" if english else "已分配池"
+            )
             expected = {"models", "oauth", "accounts", "issue", "members", "refresh"}
             selected = page.locator("#permission-list input:checked")
-            assert set(selected.evaluate_all("xs=>xs.map(x=>x.value)")) == expected
-            summary.press("Enter")
-            expect(more.locator("input:visible")).to_have_count(16)
-            for box in switches.all():
-                value = box.get_attribute("value")
-                box.press("Space")
-                chosen = set(selected.evaluate_all("xs=>xs.map(x=>x.value)"))
-                assert chosen == expected ^ {value}
-                box.press("Space")
-            summary.press("Enter")
+
+            def grants():
+                return set(selected.evaluate_all("xs=>xs.map(x=>x.value)"))
+
+            assert grants() == expected
+            for group in groups.all():
+                summary = group.locator("summary")
+                assert 1 <= group.locator("input").count() <= 6
+                summary.press("Enter")
+                expect(group.locator(".permission-detail:visible")).to_have_count(
+                    group.locator("input").count()
+                )
+                if english:
+                    english_ui(page)
+                for box in group.locator("input").all():
+                    value = box.get_attribute("value")
+                    title = page.locator("#action-" + value).inner_text()
+                    if value in expected:
+                        expect(summary).to_contain_text(title)
+                    else:
+                        expect(summary).not_to_contain_text(title)
+                    box.press("Space")
+                    assert grants() == expected ^ {value}
+                    box.press("Space")
+                summary.press("Space")
+                assert grants() == expected
             preset.last.click()
-            expect(summary).to_contain_text("16/16")
             expect(page.locator("[role=switch]:checked")).to_have_count(len(MANAGED))
-            expect(page.locator("#permission-note")).to_be_visible()
-            details = page.locator("#permission-details")
-            expect(details).to_have_text("Show details" if english else "查看说明")
+            note = page.locator("#permission-note")
+            expect(note).to_be_visible()
+            for risk in (
+                ("exporting credentials", "导出登录凭据"),
+                ("billable tests", "可能收费的测试"),
+                ("deleting records", "删除历史记录"),
+            ):
+                expect(note).to_contain_text(risk[0 if english else 1])
             expect(page.locator(".permission-detail:visible")).to_have_count(0)
-            details.press("Space")
-            expect(details).to_have_attribute("aria-expanded", "true")
-            expect(details).to_have_text("Hide details" if english else "收起说明")
+            for group in groups.all():
+                expect(group.locator("summary")).to_contain_text(
+                    "All actions" if english else "全部操作"
+                )
+                group.locator("summary").press("Enter")
             expect(page.locator(".permission-detail:visible")).to_have_count(len(MANAGED))
             for key, en, zh in [
                 ("providers", "delete provider keys", "删除本池的供应商密钥"),
@@ -2738,12 +2797,30 @@ def inspect_personal_permissions(browser, save=False):
                   const form=document.querySelector('#admin-dialog');
                   return form.scrollWidth <= form.clientWidth + 1;
                 }""")
-            details.click()
+            # A large custom selection stays compact without losing its scope.
+            accounts = groups.filter(has=page.locator("input[value=oauth]"))
+            accounts.locator("input[value=oauth]").uncheck()
+            expect(accounts.locator("summary")).to_contain_text(
+                "5 selected" if english else "已选 5 项"
+            )
+            expect(accounts.locator(".permission-summary")).to_have_attribute(
+                "title", re.compile("Export credentials" if english else "导出账号凭据")
+            )
+            expect(preset.last).to_have_attribute("aria-pressed", "false")
+            assert grants() == set(MANAGED) - {"oauth"}
+            preset.last.click()
+            for group in groups.all():
+                group.locator("summary").click()
             expect(page.locator(".permission-detail:visible")).to_have_count(0)
             expect(page.locator("[role=switch]:checked")).to_have_count(len(MANAGED))
-            expect(more.locator("input:visible")).to_have_count(0)
             preset.first.click()
             expect(page.locator("#permission-note")).to_be_hidden()
+            expect(selected).to_have_count(0)
+            for group in groups.all():
+                expect(group.locator("summary")).to_contain_text(
+                    "No extra actions" if english else "无额外操作"
+                )
+            summary = accounts.locator("summary")
             summary.click()
             page.locator("input[value=importAccounts]").check()
             expect(page.locator("#permission-note")).to_contain_text(
@@ -2751,10 +2828,11 @@ def inspect_personal_permissions(browser, save=False):
             )
             expect(selected).to_have_count(1)
             summary.click()
-            expect(summary).to_contain_text("1/16")
+            title = page.locator("#action-importAccounts").text_content()
+            expect(summary).to_contain_text(title)
             preset.nth(1).click()
-            expect(summary).to_contain_text("0/16")
-            assert set(selected.evaluate_all("xs=>xs.map(x=>x.value)")) == expected
+            expect(summary).not_to_contain_text(title)
+            assert grants() == expected
             expect(page.locator("input[value=issue]")).to_be_checked()
             expect(page.locator("input[value=test]")).not_to_be_checked()
             expect(page.locator("input[value=keyView]")).not_to_be_checked()
@@ -2765,6 +2843,30 @@ def inspect_personal_permissions(browser, save=False):
                 page.locator("#admin-dialog").screenshot(
                     path=ROOT / "docs/images" / name, animations="disabled"
                 )
+            page.click("#close-editor")
+            row = page.locator("#admin-list article").filter(has_text=MEMBER)
+            row.locator("button").first.click()
+            expect(tally).to_contain_text(
+                "Active 2 · Paused 1" if english else "启用 2 · 停用保留 1"
+            )
+            for pool in page.locator("#pool-list input").all():
+                pool.uncheck()
+            page.set_viewport_size({"width": 320, "height": 640})
+            expect(tally).to_contain_text(
+                "Active 0 · Paused 1" if english else "启用 0 · 停用保留 1"
+            )
+            expect(page.locator("#permission-note")).to_contain_text(
+                "Revoke access" if english else "撤销权限"
+            )
+            expect(page.locator("#pool-list")).to_contain_text("BROOK")
+            expect(page.locator("#save-admin")).to_be_in_viewport()
+            fits(page)
+            page.click("#close-editor")
+            page.click("#add-admin")
+            expect(tally).not_to_contain_text(MEMBER)
+            expect(page.locator("#permission-note")).to_be_hidden()
+            expect(page.locator("#permission-delta")).to_be_hidden()
+            expect(page.locator("#pool-list")).not_to_contain_text("BROOK")
             page.close()
     assert not errors, errors
     print("Personal permission presets, both scopes, live revocation and keyboard OK", flush=True)
@@ -2781,11 +2883,18 @@ def inspect_edit_conflicts(browser):
             row = page.locator("#admin-list article").filter(has_text=MEMBER)
             row.locator("button").first.click()
         first.check(f'#pool-list [value="{server.b.number}"]')
+        changes = first.locator("#permission-delta")
+        changes.locator("summary").click()
+        expect(changes).to_contain_text("New pools (same permissions)")
+        expect(changes).to_contain_text(server.b.name)
+        expect(changes).not_to_contain_text("Removed pools")
         first.click("#save-admin")
         expect(first.locator("#admin-dialog")).not_to_be_visible()
         second.fill('#admin-form [name="fullname"]', "Old form")
         second.click("#save-admin")
-        expect(second.locator("#page-message")).to_contain_text("Permissions changed")
+        expect(second.locator("#page-message")).to_contain_text(
+            "Not saved. Review the current admins"
+        )
         assert server.state.role(MEMBER) == (False, {"spruce", "ocean"})
         for page in (first, second):
             page.goto(ORIGIN + "/ops/?lang=en#members")
@@ -3293,6 +3402,9 @@ def exercise(browser, english=False, save=False):
         owner.goto(ORIGIN + "/ops/?lang=en#admins")
         row = owner.locator("#admin-list article").filter(has_text=MEMBER)
         row.locator("button").first.click()
+        owner.locator("#permission-list details").filter(
+            has=owner.locator("input[value=limits]")
+        ).locator("summary").click()
         for right in ("limits", "revoke"):
             toggle = owner.locator(f"#permission-list input[value={right}]")
             expect(toggle).not_to_be_checked()

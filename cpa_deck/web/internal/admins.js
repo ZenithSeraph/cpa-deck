@@ -15,52 +15,50 @@ let saving = false;
 
 function permissionGroups(managed) {
   return [
-    [deckT("上游接入"), {
+    [deckT("供应商 Key"), {
       providers: [deckT("管理供应商 Key"), deckT("查看、添加、修改或删除本池的供应商密钥。")],
       models: [deckT("获取模型列表"), deckT("用填写的供应商 Key 查询可选模型，不生成内容。")],
       test: [deckT("测试手填 Key"), deckT("用表单里填写的供应商 Key 发一次短请求，可能收费。")],
+    }],
+    [deckT("上游账号"), {
       oauth: [deckT("添加 OAuth 账号"), managed ? deckT("通过供应商登录接入新账号。指定已有账号重新授权还需「编辑和启停账号」。") : deckT("通过供应商登录授权，接入新账号。")],
       accounts: [deckT("编辑和启停账号"), deckT("编辑、刷新登录凭据或手动启停账号。恢复自动暂停的账号还需「设置账号自动启停」。")],
-      settings: [deckT("修改 CPA 请求设置"), deckT("调整请求路由、流式响应、模型别名和日志设置。不能修改主机或网关。")],
-    }],
-    [deckT("成员与密钥"), {
-      issue: [deckT("发放下游 Key"), deckT("为新成员或已有成员创建调用模型的 Key，发放时显示一次。")],
-      revoke: [deckT("撤销下游 Key"), deckT("停止指定 Key 的使用，保留历史用量。")],
-      keyView: [deckT("查看下游 Key 明文"), deckT("查看已发放的完整 Key。整组替换还需发放和撤销权限。")],
-      members: [deckT("编辑成员资料"), managed ? deckT("修改成员简称、姓名和 Key 备注，保留使用统计。") : deckT("修改成员的简称和姓名。")],
-    }],
-    [deckT("额度与计费"), {
-      guard: [deckT("设置账号自动启停"), deckT("控制 Codex 额度用尽时自动暂停、额度恢复后自动启用。关闭后可能消耗 Credit。")],
-      reset: [deckT("手动重置账号额度"), managed ? deckT("使用账号的重置机会恢复额度。成功后可按已有策略刷新。") : deckT("为单个账号重置额度，可能消耗一次重置机会。")],
-      refresh: [deckT("刷新账号额度"), deckT("查询并更新额度或余额。已有自动启停规则仍会生效，不消耗重置次数。")],
-      limits: [deckT("设置预算与并发上限"), deckT("设置或取消下游 Key 的预算和并发上限。")],
-      billing: [deckT("设置价格与计费路由"), deckT("编辑模型价格、同步参考价、调整计费路由。历史费用单独重算。")],
-      diagnostics: [deckT("运行模型诊断"), deckT("用池内已有下游 Key 测试生成、流式响应和工具调用，会占用该 Key 的预算。")],
-    }],
-    [deckT("账号与凭据"), {
+      testSaved: [deckT("测试已保存凭据"), deckT("在 Billing 使用本池已有凭据发起测试，可能收费。")],
       importAccounts: [deckT("导入账号凭据"), deckT("上传凭据文件可能替换原账号，还需「编辑和启停账号」。")],
       exportAccounts: [deckT("导出账号凭据"), deckT("下载完整账号文件，可能包含可用于登录的令牌。")],
       deleteAccounts: [deckT("删除已接入账号"), deckT("从当前池移除账号。仍受自动暂停保护的账号不能直接删除。")],
-      testSaved: [deckT("测试已保存凭据"), deckT("在 Billing 使用本池已有凭据发起测试，可能收费。")],
-    }, true],
-    [deckT("调度与访问"), {
-      clearCooldown: [deckT("清除请求冷却"), deckT("让 CPA 重新尝试已冷却的请求，不补充上游额度。")],
+    }],
+    [deckT("账号额度"), {
+      refresh: [deckT("刷新账号额度"), deckT("查询并更新额度或余额。已有自动启停规则仍会生效，不消耗重置次数。")],
       autoRefresh: [deckT("设置额度自动刷新"), deckT("修改 Keeper 定期查询额度的设置，账号自动启停策略不变。")],
-      sessions: [deckT("管理 Keeper 会话"), deckT("查看、修改或结束 Keeper 登录会话，不能管理 Deck 的管理员。")],
-      ranking: [deckT("发布用量排行"), deckT("在 Keeper 登记、同步或撤下排行，可能向站外发送排行数据。")],
-    }, true],
-    [deckT("订阅与用量"), {
-      subscriptions: [deckT("管理订阅计费"), deckT("在 Keeper 设置、续订、撤回或删除成员的订阅计费规则。")],
-      resetLimits: [deckT("重置预算用量"), deckT("重置下游 Key 或预算计划本期已用金额，不补充上游额度。")],
-      resetStats: [deckT("重置成员统计"), deckT("在 Keeper 重置指定成员的统计，保留成员资料和 Key。")],
-      recalculate: [deckT("重算历史费用"), deckT("在 Keeper 重新计算历史费用，可能改变以前的统计金额。")],
-    }, true],
-    [deckT("历史与日志"), {
+      guard: [deckT("设置账号自动启停"), deckT("控制 Codex 额度用尽时自动暂停、额度恢复后自动启用。关闭后可能消耗 Credit。")],
+      reset: [deckT("手动重置账号额度"), managed ? deckT("使用账号的重置机会恢复额度。成功后可按已有策略刷新。") : deckT("为单个账号重置额度，可能消耗一次重置机会。")],
       deleteQuotaHistory: [deckT("删除额度历史"), deckT("在 Keeper 删除指定账号的额度周期记录，不重置当前额度。")],
+    }],
+    [deckT("成员与密钥"), {
+      members: [deckT("编辑成员资料"), managed ? deckT("修改成员简称、姓名和 Key 备注，保留使用统计。") : deckT("修改成员的简称和姓名。")],
+      issue: [deckT("发放下游 Key"), deckT("为新成员或已有成员创建调用模型的 Key，发放时显示一次。")],
+      revoke: [deckT("撤销下游 Key"), deckT("停止指定 Key 的使用，保留历史用量。")],
+      keyView: [deckT("查看下游 Key 明文"), deckT("查看已发放的完整 Key。整组替换还需发放和撤销权限。")],
+      limits: [deckT("设置预算与并发上限"), deckT("设置或取消下游 Key 的预算和并发上限。")],
+      resetLimits: [deckT("重置预算用量"), deckT("重置下游 Key 或预算计划本期已用金额，不补充上游额度。")],
+    }],
+    [deckT("计费与用量"), {
+      subscriptions: [deckT("管理订阅计费"), deckT("在 Keeper 设置、续订、撤回或删除成员的订阅计费规则。")],
+      billing: [deckT("设置价格与计费路由"), deckT("编辑模型价格、同步参考价、调整计费路由。历史费用单独重算。")],
+      recalculate: [deckT("重算历史费用"), deckT("在 Keeper 重新计算历史费用，可能改变以前的统计金额。")],
+      resetStats: [deckT("重置成员统计"), deckT("在 Keeper 重置指定成员的统计，保留成员资料和 Key。")],
       deleteEvents: [deckT("删除计费记录"), deckT("清理 Billing 计费事件，可能影响历史用量和费用统计。")],
+      ranking: [deckT("发布用量排行"), deckT("在 Keeper 登记、同步或撤下排行，可能向站外发送排行数据。")],
+    }],
+    [deckT("运行与日志"), {
+      settings: [deckT("修改 CPA 请求设置"), deckT("调整请求路由、流式响应、模型别名和日志设置。不能修改主机或网关。")],
+      clearCooldown: [deckT("清除请求冷却"), deckT("让 CPA 重新尝试已冷却的请求，不补充上游额度。")],
+      diagnostics: [deckT("运行模型诊断"), deckT("用池内已有下游 Key 测试生成、流式响应和工具调用，会占用该 Key 的预算。")],
+      sessions: [deckT("管理 Keeper 会话"), deckT("查看、修改或结束 Keeper 登录会话，不能管理 Deck 的管理员。")],
       viewLogs: [deckT("查看运行日志"), deckT("查看 Billing 插件日志。CPA 原始日志可能含密钥，还需「管理供应商 Key」和「查看下游 Key 明文」。")],
       deleteLogs: [deckT("删除运行日志"), deckT("清理 CPA 请求日志或 Billing 插件日志，保留计费事件。")],
-    }, true],
+    }],
   ];
 }
 
@@ -68,35 +66,46 @@ const commonGrants = ['models','oauth','accounts','issue','members','refresh'];
 const permissionOptions = document.getElementById('permission-options');
 const permissionList = document.getElementById('permission-list');
 
-function describeGrants(selected, total) {
+function describeGrants(selected, options) {
   if (!selected.length) return deckT("只读");
-  return selected.length === total ? deckT("全部操作") : deckT("已开 {0}/{1} 项", selected.length, total);
+  if (selected.length === options.length) return deckT("全部操作");
+  return options.every(key => selected.includes(key) === commonGrants.includes(key))
+    ? deckT("常用") : deckT("自定义 · {0} 项", selected.length);
+}
+
+const tally = document.getElementById('permission-tally');
+const delta = document.getElementById('permission-delta');
+const poolList = document.getElementById('pool-list');
+const retainedPools = account => account?.enabled ? account.suspendedPools || [] : [];
+
+function clearPermissions() {
+  permissionList.onchange = poolList.onchange = field.email.oninput = null;
+  permissionList.replaceChildren();
+  document.getElementById('permission-presets').replaceChildren();
+  document.getElementById('permission-note').textContent = '';
+  tally.hidden = delta.hidden = true;
+  const person = tally.querySelector('strong');
+  person.textContent = person.title = '';
+  tally.querySelector('span').textContent = '';
+  delta.open = false;
+  delta.querySelector('summary').textContent = '';
+  delta.querySelector('div').replaceChildren();
 }
 
 function editPermissions(account) {
   const options = state.permissionOptions;
   permissionOptions.hidden = Boolean(account?.owner) || !Array.isArray(options);
-  permissionList.replaceChildren();
+  clearPermissions();
   if (permissionOptions.hidden) return;
   const selected = !account ? commonGrants : account.enabled ? account.permissions : [];
-  const help = document.getElementById('permission-details');
-  const more = document.createElement('details');
-  const summary = label('', 'summary');
-  more.append(summary);
-  let expandedBeforeHelp = false;
-  function showDetails(open) {
-    if (open) expandedBeforeHelp = more.open;
-    more.open = open || expandedBeforeHelp;
-    help.setAttribute('aria-expanded', String(open));
-    help.textContent = open ? deckT("收起说明") : deckT("查看说明");
-    permissionList.classList.toggle('with-details', open);
-  }
-  help.onclick = () => showDetails(!permissionList.classList.contains('with-details'));
-  showDetails(false);
-  const inputs = [];
-  for (const [title, entries, extra] of permissionGroups(options.includes('settings'))) {
-    const group = label('', 'fieldset');
-    group.append(label(title, 'legend'));
+  const groups = [];
+  for (const [title, entries] of permissionGroups(options.includes('settings'))) {
+    const group = document.createElement('details');
+    const summary = document.createElement('summary');
+    const enabled = label('', 'span', 'permission-summary');
+    summary.append(label(title, 'strong'), enabled);
+    group.append(summary);
+    const actions = [];
     for (const [key, [text, description]] of Object.entries(entries)) {
       if (!options.includes(key)) continue;
       const box = document.createElement('input');
@@ -105,39 +114,84 @@ function editPermissions(account) {
       box.value = key;
       box.checked = selected.includes(key);
       box.setAttribute('role', 'switch');
-      const item = label(text, 'label');
+      const item = label('', 'label');
+      const name = label(text);
+      name.id = 'action-' + key;
       const note = label(description, 'small', 'permission-detail');
       note.id = 'explain-' + key;
+      box.setAttribute('aria-labelledby', name.id);
       box.setAttribute('aria-describedby', note.id);
-      item.append(box);
-      const row = document.createElement('div');
-      row.append(item, note);
-      group.append(row);
-      inputs.push(box);
+      item.append(name, note, box);
+      group.append(item);
+      actions.push({box, text});
     }
-    if (group.childElementCount > 1) (extra ? more : permissionList).append(group);
+    if (actions.length) {
+      permissionList.append(group);
+      groups.push({enabled, actions});
+    }
   }
-  const extraInputs = [...more.querySelectorAll('input')];
-  if (extraInputs.length) permissionList.append(more);
   const presets = document.getElementById('permission-presets');
+  tally.hidden = false;
+  const person = tally.querySelector('strong');
+  function showPerson() {
+    person.textContent = person.title = field.email.value.trim();
+  }
+  field.email.oninput = showPerson;
+  showPerson();
+  const pools = [...poolList.querySelectorAll('input')];
+  const retained = retainedPools(account).length;
+  const actions = groups.flatMap(group => group.actions);
+  const inputs = actions.map(action => action.box);
   function refresh() {
     const chosen = inputs.filter(item => item.checked).map(item => item.value);
-    summary.textContent = deckT("更多权限 · 已开启 {0}/{1} 项", extraInputs.filter(box => box.checked).length, extraInputs.length);
-    const notes = [];
-    if (chosen.some(name => ['test', 'testSaved', 'diagnostics'].includes(name))) notes.push(deckT("测试和诊断可能产生费用。"));
-    if (chosen.includes('providers')) notes.push(deckT("可查看已保存的供应商 Key。"));
-    if (chosen.includes('keyView')) notes.push(deckT("可在 CPA 官方管理页查看已有下游 Key。"));
-    if (chosen.includes('guard')) notes.push(deckT("可关闭自动启停，可能消耗 Credit。"));
-    if (chosen.includes('reset')) notes.push(deckT("可使用账号的重置次数。"));
-    if (chosen.includes('exportAccounts')) notes.push(deckT("可导出含登录令牌的账号文件。"));
+    for (const {enabled, actions} of groups) {
+      const titles = actions.filter(item => item.box.checked).map(item => item.text);
+      const all = titles.length === actions.length && actions.length > 1;
+      const list = titles.join(deckT("、"));
+      enabled.textContent = all ? deckT("全部操作") : titles.length > 2
+        ? deckT("已选 {0} 项", titles.length) : list || deckT("无额外操作");
+      enabled.title = list;
+      enabled.classList.toggle('inactive', !titles.length);
+    }
+    const active = pools.filter(box => box.checked).length;
+    tally.querySelector('span').textContent = retained
+      ? deckT("启用 {0} · 停用保留 {1} · 操作 {2}", active, retained, chosen.length)
+      : deckT("{0} 个池 · {1} 项操作", active, chosen.length);
+    if (account?.enabled) {
+      const lines = [];
+      for (const add of [true, false]) {
+        const scope = pools.filter(box => box.checked === add && box.checked !== box.defaultChecked);
+        const changed = actions.filter(({box}) => box.checked === add && selected.includes(box.value) !== add);
+        if (scope.length) {
+          const names = scope.map(box => box.parentElement.textContent).join(deckT("、"));
+          lines.push(add ? deckT("新增号池（应用同一组权限） · {0}", names) : deckT("移除号池 · {0}", names));
+        }
+        if (changed.length) {
+          const names = changed.map(item => item.text).join(deckT("、"));
+          lines.push(add ? deckT("新增操作 · {0}", names) : deckT("收回操作 · {0}", names));
+        }
+      }
+      delta.hidden = !lines.length;
+      delta.querySelector('summary').textContent = deckT("核对权限变更");
+      delta.querySelector('div').replaceChildren(...lines.map(text => label(text, 'p')));
+    }
+    const risks = [];
+    if (chosen.includes('providers')) risks.push(deckT("查看供应商 Key"));
+    if (chosen.includes('keyView')) risks.push(deckT("查看已发 Key 明文"));
+    if (chosen.includes('exportAccounts')) risks.push(deckT("导出登录凭据"));
+    if (chosen.some(key => ['test','testSaved','diagnostics'].includes(key))) risks.push(deckT("可能收费的测试"));
+    if (chosen.includes('guard')) risks.push(deckT("关闭自动启停"));
+    if (chosen.includes('reset')) risks.push(deckT("消耗重置次数"));
+    if (chosen.includes('ranking')) risks.push(deckT("对外发布排行"));
+    if (chosen.includes('deleteAccounts')) risks.push(deckT("删除账号"));
+    if (chosen.some(key => ['deleteEvents','deleteQuotaHistory','deleteLogs'].includes(key))) risks.push(deckT("删除历史记录"));
+    if (chosen.some(key => ['resetLimits','resetStats','recalculate'].includes(key))) risks.push(deckT("重置或重算数据"));
+    const notes = risks.length ? [deckT("涉及{0}。", risks.join(deckT("、")))] : [];
+    if (!active && retained) notes.push(deckT("停用池恢复后仍会应用本次权限。如需完全撤权，请在管理员名单选择「撤销权限」。"));
     if (chosen.includes('importAccounts') && !chosen.includes('accounts')) notes.push(deckT("导入凭据还需开启「编辑和启停账号」。"));
     if (chosen.includes('viewLogs') && (!chosen.includes('providers') || !chosen.includes('keyView'))) notes.push(deckT("只可查看 Billing 日志。查看 CPA 原始日志还需两类密钥权限。"));
-    if (chosen.includes('ranking')) notes.push(deckT("可将排行数据发送至站外。"));
-    if (chosen.some(key => key.startsWith('delete') || ['recalculate','resetLimits','resetStats'].includes(key))) notes.push(deckT("请核对「更多权限」中已开启的删除、重置或重算操作。"));
     const note = document.getElementById('permission-note');
-    note.textContent = chosen.length === options.length && options.includes('billing')
-      ? deckT("全部权限包括查看密钥、导出账号、付费测试、关闭自动启停、发布排行和删除记录。")
-      : notes.join(' ');
+    note.textContent = notes.join(' ');
     note.hidden = !notes.length;
     for (const btn of presets.children) {
       btn.setAttribute('aria-pressed', String(inputs.every(box => box.checked === btn.grants.includes(box.value))));
@@ -152,7 +206,7 @@ function editPermissions(account) {
     btn.grants = grants;
     return btn;
   }));
-  permissionList.onchange = refresh;
+  permissionList.onchange = poolList.onchange = refresh;
   refresh();
 }
 
@@ -214,7 +268,7 @@ function drawRoster() {
     const scope = label(account.needsReview ? deckT("权限记录冲突，已停用。请重新授权。") :
       account.enabled ? access : deckT("已撤销"), 'div', 'admin-access');
     if (account.enabled && !account.owner && state.permissionOptions && account.permissions) {
-      scope.append(label(describeGrants(account.permissions, state.permissionOptions.length), 'small'));
+      scope.append(label(describeGrants(account.permissions, state.permissionOptions), 'small'));
     }
     const actions = label('', 'div', 'admin-actions');
     if (editable && (!account.owner || state.canEditOwner)) {
@@ -256,23 +310,25 @@ function openEditor(account = null) {
   field.email.readOnly = Boolean(account);
   field.email.value = account?.email || '';
   document.querySelector('#pool-options').hidden = Boolean(account?.owner);
-  editPermissions(account);
-  document.querySelector('#pool-list').replaceChildren(...state.pools.map(pool => {
+  poolList.replaceChildren(...state.pools.map(pool => {
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.name = 'pool';
     checkbox.value = pool.id;
-    checkbox.checked = Boolean(account?.enabled && account.pools.includes(pool.id));
+    checkbox.defaultChecked = Boolean(account?.enabled && account.pools.includes(pool.id));
     const option = label('', 'label');
     option.append(checkbox, document.createTextNode(pool.name));
     return option;
   }));
-  if (account?.enabled && account.suspendedPools?.length) {
-    const paused = account.suspendedPools.map(slug => slug.toUpperCase()).join(deckT("、"));
-    document.getElementById('pool-list').append(label(paused + ` ${deckT("已停用。恢复时将继续保留此人的权限。")}`, 'small'));
+  const retained = retainedPools(account);
+  if (retained.length) {
+    const paused = retained.map(slug => slug.toUpperCase()).join(deckT("、"));
+    poolList.append(label(deckT("{0} 已停用。恢复后应用本次保存的权限。", paused), 'small'));
   }
+  editPermissions(account);
   message(formMessage);
   editor.showModal();
+  editor.scrollTop = 0;
   (account ? field.fullname : field.email).focus();
 }
 
@@ -290,7 +346,10 @@ async function apply(data, status, notice, version = state.version) {
   } catch (error) {
     if (error.status === 409) {
       if (editor.open) editor.close();
-      if (await load()) message(pageMessage, deckT("管理员权限已更新。请查看最新名单后重新操作。"), true);
+      state = current = editorVersion = null;
+      list.replaceChildren();
+      add.disabled = true;
+      if (await load()) message(pageMessage, deckT("未保存。请核对最新的管理员名单和号池状态后重试。"), true);
     } else {
       message(status, error.message, true);
     }
@@ -321,7 +380,7 @@ form.addEventListener('submit', event => {
   }
   const global = current?.owner === true;
   const pools = global ? [] : Array.from(form.querySelectorAll('input[name="pool"]:checked'), option => option.value);
-  if (!global && !pools.length && !(current?.enabled && current.suspendedPools?.length)) {
+  if (!global && !pools.length && !retainedPools(current).length) {
     message(formMessage, deckT("请选择至少一个号池。"), true);
     return;
   }
@@ -611,7 +670,9 @@ window.clearAdminView = () => {
   message(pageMessage, deckT("正在读取管理员名单…"));
   state = current = editorVersion = null;
   list.replaceChildren();
-  document.querySelector('#pool-list').replaceChildren();
+  poolList.replaceChildren();
+  clearPermissions();
+  message(formMessage);
   add.disabled = true;
 };
 

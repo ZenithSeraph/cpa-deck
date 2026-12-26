@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.7.1 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.7.2 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.7.1.tar.gz
-cd cpa-deck-0.7.1
+tar -xzf cpa-deck-0.7.2.tar.gz
+cd cpa-deck-0.7.2
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.7.1-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.7.1-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.7.1
+  --wheel ../cpa_deck-0.7.2-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.7.2-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.7.2
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.7.1`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.7.2`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -159,6 +159,24 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 从当前池的快捷入口进入 **CPA 官方管理**。以 DeepSeek 为例，新增 OpenAI 兼容供应商，填写 `https://api.deepseek.com/v1` 和上游 Key，选择或手填模型后保存。重新载入核对结果。不要填 Deck 或 CPA 的管理凭据。
 
+<details>
+<summary>池管理员可以添加哪些供应商？</summary>
+
+以下为 CPA v8 搭配官方管理页 1.29.8 的结果。三项操作分别授权。测试用的是模拟上游响应，保存成功不代表模型可用。
+
+| 官方管理页入口 | 保存 | 获取模型 | 短测 |
+| --- | --- | --- | --- |
+| OpenAI 兼容 · DeepSeek、OpenAI、Moonshot、Kimi、xAI | 可以 | 可以 | Chat Completions |
+| Codex · 服务地址填 `https://api.openai.com/v1` | 可以 | 可以 | Responses |
+| Gemini、Claude、xAI | 可以 | 可以 | 可以 |
+| Interactions API | 可以 | 可以 | 不支持 |
+| Vertex | 可以 | 无按钮 | 无按钮 |
+| Muse (Meta) 默认地址 | 需总管理员审核 | 不支持 | 不支持 |
+
+通过「OpenAI 兼容」保存后，面板会把 `api.moonshot.cn` 和 `api.moonshot.ai` 归到「Kimi」。使用 `api.kimi.com` 时仍在「OpenAI 兼容」查看。不同面板版本的归类可能有差异。
+
+</details>
+
 - 「管理供应商 Key」可查看和修改供应商密钥。「获取模型列表」和「测试手填 Key」分别授权。拉取列表不生成内容，短测可能收费，也可直接保存。
 - 两项表单检查仅使用明确填写的供应商 Key，按固定格式直连批准的 HTTPS 目标，不代取账号凭据、不跟随跳转、不走代理、不自动重试。自定义主机、代理或受保护请求头由总管理员处理。
 - 原样保留受保护条目和顺序。遇到版本冲突请重新载入，核对后再改。读写 YAML 需要「修改 CPA 请求设置」「管理供应商 Key」和「查看下游 Key 明文」。整体替换下游密钥还需要发放与撤销权。
@@ -203,7 +221,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.7.1",
+  "venv": "/opt/cpa-deck/managed-releases/0.7.2",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

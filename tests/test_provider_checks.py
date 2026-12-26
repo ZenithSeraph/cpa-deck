@@ -32,12 +32,15 @@ class ProviderFormTests(unittest.TestCase):
         inputs = [
             ("chat", "api.deepseek.com/v1/chat/completions", bearer, chat),
             ("chat", "api.deepseek.com/chat/completions", bearer, chat),
-            (
-                "responses",
-                "api.openai.com/v1/responses",
-                bearer,
-                {"model": "sample", "stream": False, "input": "Hi"},
-            ),
+            *[
+                (
+                    "responses",
+                    host + "/v1/responses",
+                    bearer,
+                    {"model": "sample", "stream": False, "input": "Hi"},
+                )
+                for host in ("api.openai.com", "api.x.ai")
+            ],
             (
                 "claude",
                 "api.anthropic.com/v1/messages",
@@ -87,6 +90,31 @@ class ProviderFormTests(unittest.TestCase):
             key,
             json.loads,
         )
+
+    def test_native_model_lists_use_their_own_headers_and_routes(self):
+        for kind, url, headers in [
+            (
+                "claude-models",
+                "https://api.anthropic.com/v1/models",
+                {"x-api-key": "demo", "anthropic-version": "2023-06-01"},
+            ),
+            (
+                "gemini-models",
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                {"x-goog-api-key": "demo"},
+            ),
+        ]:
+            with self.subTest(kind):
+                call = {"method": "GET", "url": url, "header": headers}
+                self.assertEqual(
+                    checks.prepare(call, "management", json.loads), (kind, "demo", call)
+                )
+                for wrong in (
+                    dict(call, header={"Authorization": "Bearer demo"}),
+                    dict(call, url=url + "?alternate=1"),
+                ):
+                    with self.assertRaises(ValueError):
+                        checks.prepare(wrong, "management", json.loads)
 
     def test_minimal_response_and_address_checks(self):
         for kind, field in (

@@ -29,13 +29,12 @@ function memberScope() {
 }
 
 function availableKeyPools() {
-  if (!deckAllows('issue')) return [];
   const scope = memberScope();
   if (!scope || directoryScope !== scope.context) return [];
   return scope.pools.filter(stack => {
     const data = memberKeyDirectory.get(stack.publicSlug);
-    return data && !directoryReads.has(stack.publicSlug) && !data.error && !data.stale && data.pool === String(stack.id) && deckFeature('keys') &&
-      (!deckOptions.standalone || (deckPool(stack.id)?.writable && keyWritesReady(data)));
+    return data && !directoryReads.has(stack.publicSlug) && !data.error && !data.stale && data.pool === String(stack.id) && mayIssueKey(stack.id) &&
+      (!deckOptions.standalone || keyWritesReady(data));
   });
 }
 

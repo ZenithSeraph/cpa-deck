@@ -811,6 +811,160 @@ class AccessTests(unittest.TestCase):
             response = self.request("/ops-api/admins", self.headers("owner"), "POST", command)
             self.assertEqual(response[0], 200)
 
+    def test_admin_edits_bind_the_same_pool_directory_as_the_form(self):
+        from cpa_deck.managed import (
+            peer_policy,
+            pool_registry as reg,
+            portal_admin_roster as roster,
+        )
+
+        path = "/ops-api/admins"
+        headers = self.headers("owner")
+        email = "multi@example.com"
+        for account in self.accounts.values():
+            account.update(alias=account["identity"], fullname=account["identity"])
+        original = deepcopy(self.document)
+        active = deepcopy(peer_policy.REGISTRY)
+        paused = deepcopy(active)
+        paused["pools"][1]["enabled"] = False
+
+        def read():
+            return json.dumps(self.document).encode(), self.accounts
+
+        def directory(data, *, reload=True):
+            tmp = file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(file)
+            if reload:
+                peer_policy.REGISTRY = reg.runtime_registry()
+                peer_policy.POOLS = peer_policy.active_directory(peer_policy.REGISTRY)
+
+        def form():
+            code, body = self.request(path, headers)
+            self.assertEqual(code, 200, body)
+            self.assertNotIn("registry", body)
+            self.assertRegex(body["version"], r"^[0-9a-f]{64}$")
+            return body["version"]
+
+        def save(version, **changes):
+            body = {
+                "version": version,
+                "email": email,
+                "action": "Set",
+                "global": False,
+                "pools": ["spruce"],
+                "fullname": "New name",
+                "permissions": ["issue"],
+            }
+            return self.request(path, headers, "POST", {**body, **changes})[0]
+
+        with (
+            TemporaryDirectory() as root,
+            patch.object(reg, "REGISTRY_PATH", Path(root) / "pools.json") as file,
+            patch.object(peer_policy, "REGISTRY", active),
+            patch.object(peer_policy, "POOLS", peer_policy.POOLS),
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster") as write,
+        ):
+            directory(active)
+            old = form()
+            self.assertEqual(form(), old)
+            self.assertEqual(save(sha256(read()[0]).hexdigest()), 409)
+            self.assertEqual(save(None), 400)
+            directory(paused, reload=False)
+            self.assertEqual(self.request(path, headers)[0], 409)
+            self.assertEqual(save(old), 409)
+            directory(paused)
+            self.assertEqual(save(old), 409)
+            self.assertEqual(save(old, pools=["spruce", "ocean"]), 409)
+            suspended = form()
+            directory(active)
+            self.assertEqual(save(suspended), 409)
+            self.assertEqual(save(old), 409)  # Re-enabled while the original form was open.
+            for rows in (
+                [active["pools"][0]],
+                [*active["pools"], registry_row("birch", 8403)],
+                [active["pools"][0], dict(active["pools"][1], displayName="New name")],
+            ):
+                directory(active)
+                stale = form()
+                directory(dict(active, pools=rows))
+                self.assertEqual(save(stale), 409)
+            self.assertEqual(self.document, original)
+            write.assert_not_called()
+            directory(paused)
+            self.assertEqual(save(form()), 200)
+            self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user", "ocean": "user"})
+            self.assertEqual(self.accounts[email]["poolActions"], ["issue"])
+            directory(active)
+            self.assertEqual(save(form()), 200)
+            self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user"})
+            self.assertEqual(write.call_count, 2)
+
+    @unittest.skipUnless(__import__("os").name == "posix", "Linux lifecycle locks")
+    def test_pool_switch_excludes_admin_writes_without_waiting_for_reload(self):
+        from cpa_deck.managed import lifecycle as life, portal_admin_roster as roster
+
+        with (
+            TemporaryDirectory() as root,
+            patch.object(life, "JOB", Path(root) / "job.json") as job,
+            patch.object(life, "LOCKS", []),
+            patch.object(life, "ROSTER", Path(root) / "admins.json"),
+            patch.object(roster, "ROSTER", life.ROSTER),
+            patch.object(roster, "execute", return_value=True) as execute,
+            patch.object(life, "change") as change,
+        ):
+
+            def switching(_):
+                with self.assertRaises(roster.RosterConflict):
+                    roster.apply_change({"phase": "Apply"})
+                execute.assert_not_called()
+
+            change.side_effect = switching
+            job.write_bytes(life.encode(dict(id="edit", status="queued", request={})))
+            self.assertEqual(life.worker("edit"), 0)
+            change.assert_called_once()
+            self.assertTrue(roster.apply_change({"phase": "Apply"}))
+            execute.assert_called_once()
+
+    def test_paused_pool_keeps_saved_actions_but_revocation_removes_access(self):
+        from cpa_deck.managed import peer_policy, portal_admin_roster as roster
+
+        email = "multi@example.com"
+        owner = self.document["ownerMemberId"]
+        self.accounts[email].update(alias="alex", fullname="Example Admin")
+        active = {"spruce": {"id": "8317"}}
+        paused = {"slug": "ocean", "enabled": False}
+        with (
+            patch.object(peer_policy, "REGISTRY", {"pools": [paused]}),
+            patch.object(peer_policy, "POOLS", active),
+        ):
+            change = {"action": "Set", "global": False, "pools": [], "permissions": ["issue"]}
+            saved = roster.propose(change, email, self.accounts, active, owner)
+            self.assertEqual(roster.suspended_pools(saved), ["ocean"])
+            peer = server.PORTAL_AUTH._account_principal(saved, "sample")
+            self.assertEqual(peer["permissions"], ["issue"])
+            self.assertEqual(peer_policy.admin_pools(peer), [])
+            paused["enabled"] = True
+            active["ocean"] = {"id": "8318"}
+            self.assertTrue(peer_policy.can_admin(peer, "ocean"))
+            self.assertFalse(peer_policy.can_admin(peer, "spruce"))
+            self.assertEqual(roster.suspended_pools(saved), [])
+
+            paused["enabled"] = False
+            del active["ocean"]
+            self.accounts[email] = saved
+            revoked = roster.propose({"action": "Remove"}, email, self.accounts, active, owner)
+            self.assertEqual(roster.suspended_pools(revoked), [])
+            self.assertIsNone(server.PORTAL_AUTH._account_principal(revoked, "sample"))
+            self.accounts[email] = revoked
+            change["pools"] = ["spruce"]
+            del change["permissions"]
+            again = roster.propose(change, email, self.accounts, active, owner)
+            self.assertEqual(again["poolActions"], [])
+            self.assertEqual(again["poolRoles"], {"spruce": "user"})
+
     def test_one_owner_for_sessions_tasks_and_legacy_rosters(self):
         from cpa_deck.managed import maintenance, portal_admin_roster, preflight
 
@@ -867,7 +1021,7 @@ class AccessTests(unittest.TestCase):
         def read():
             return json.dumps(self.document).encode(), self.accounts
 
-        digest = sha256(read()[0]).hexdigest()
+        digest = roster.roster_version(read()[0], server.peer_policy.REGISTRY)
         other = "single@example.com"
         owner = "owner@example.com"
         data = dict(
@@ -908,7 +1062,10 @@ class AccessTests(unittest.TestCase):
                         "/ops-api/admins",
                         self.headers("owner"),
                         "POST",
-                        dict(data, version=sha256(read()[0]).hexdigest()),
+                        dict(
+                            data,
+                            version=roster.roster_version(read()[0], server.peer_policy.REGISTRY),
+                        ),
                     )[0],
                     400,
                 )
@@ -3232,7 +3389,7 @@ class ManagementContractTests(unittest.TestCase):
                 prices.price_request(8317, "GET", path, "example")
         blocked.assert_not_called()
 
-    def bridge(self, path, body, transport, authorized=True):
+    def bridge(self, path, body, transport, authorized=True, grants=None):
         from email.message import Message
         from io import BytesIO
         from unittest.mock import Mock
@@ -3256,6 +3413,8 @@ class ManagementContractTests(unittest.TestCase):
         handler._native_context.return_value = dict(
             peerId="demo", slug="spruce", managementUrl="https://deck.example.com/"
         )
+        if grants is not None:
+            handler._native_context.return_value["permissions"] = grants
         handler._can_admin_pool.side_effect = lambda slug: authorized and slug == "spruce"
         handler._access_role.return_value = "pool-admin"
         self.assertTrue(native.proxy_request(handler, "sample-management", transport=transport))
@@ -3293,6 +3452,10 @@ class ManagementContractTests(unittest.TestCase):
             "https://api.deepseek.com",
             "https://api.deepseek.com/v1",
             "https://api.openai.com/v1",
+            "https://api.moonshot.cn/v1",
+            "https://api.moonshot.ai/v1",
+            "https://api.kimi.com/v1",
+            "https://api.x.ai/v1",
         ):
             get = {"method": "GET", "url": prefix + "/models", "header": auth}
             reply = self.bridge(self.call, get, serve)
@@ -3324,6 +3487,40 @@ class ManagementContractTests(unittest.TestCase):
                 self.assertEqual(json.loads(sent.pop("data")), payload)
                 self.assertEqual(sent, {k: v for k, v in check.items() if k != "data"})
         self.assertFalse(hits)
+
+    def test_panel_explains_permission_and_endpoint_failures_before_io(self):
+        from unittest.mock import Mock
+        from cpa_deck.managed import native_management as native
+
+        blocked = Mock()
+        auth = {"Authorization": "Bearer synthetic-provider-key"}
+        base = "https://api.deepseek.com/v1"
+        get = dict(method="GET", url=base + "/models", header=auth)
+        post = dict(
+            method="POST",
+            url=base + "/chat/completions",
+            header={**auth, "Content-Type": "application/json"},
+            data=json.dumps(
+                dict(
+                    model="demo",
+                    messages=[dict(role="user", content="Hi")],
+                    stream=False,
+                    max_tokens=5,
+                )
+            ),
+        )
+        for request, granted, reason in (
+            (get, ["test", "providers"], "Fetch model list"),
+            (post, ["models", "providers"], "Test an entered key"),
+            (dict(get, url=base + "/unknown"), ["models"], "endpoint"),
+            (dict(post, data="{}"), ["test"], "standard check"),
+        ):
+            with self.assertRaisesRegex(native.NativeError, reason) as error:
+                self.bridge(self.call, request, blocked, grants=granted)
+            self.assertEqual(error.exception.status, 403)
+            self.assertNotIn("synthetic-provider-key", error.exception.message)
+            self.assertNotIn(base, error.exception.message)
+        blocked.assert_not_called()
 
     def test_delegated_checks_reject_overrides_and_arbitrary_generation_before_io(self):
         from unittest.mock import Mock

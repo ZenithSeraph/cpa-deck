@@ -1194,6 +1194,14 @@ function quotaWindowText(window, cached) {
   return `<strong>${deckT("剩余 {0}", escapeHtml(remaining))}</strong><span>${deckT("恢复 {0}", escapeHtml(reset))}</span>`;
 }
 
+function keyIssuingEnabled(pool) {
+  return !deckOptions.demo && (deckOptions.standalone ? deckPool(pool)?.writable === true : deckFeature('keys'));
+}
+
+function mayIssueKey(pool) {
+  return deckAllows('issue') && keyIssuingEnabled(pool);
+}
+
 function mayAddCodex(stack) {
   const slug = poolSlugById[stack?.id];
   const enabled=deckOptions.standalone ? deckPool(stack?.id)?.codexLogin===true :
@@ -1271,7 +1279,7 @@ async function addCodex(pool) {
         return;
       }
       if (reply.loginStatus === 'connected') {
-        const canIssue=deckAllows('issue') && (deckOptions.standalone ? deckPool(pool)?.writable : deckFeature('keys'));
+        const canIssue = mayIssueKey(pool);
         message(canIssue ? deckT("账号已添加。可在「成员与密钥」发放 Key。") : deckT("账号已添加。"));
         if (canIssue) next(deckT("去发 Key"), () => { closeModal(); window.workspaceNavigate('members',pool); });
       } else message(reply.loginStatus === 'failed' ? deckT("授权未完成，请重新发起登录。") : unknown);
@@ -1717,8 +1725,10 @@ function renderQuotaSummary(stack) {
   if (deckOptions.standalone && deckPool(stack.id)?.keeper === false) return '';
   if (stack.emptyPool && !stack.quotaSummary?.accounts?.length) {
     const add = codexButton(stack, true);
-    const guide = add ? deckT("授权完成后可发放 Key、分配限额和查看用量。")
-      : deckOptions.managed && deckAllows('oauth') ? deckT("请总管理员开启「添加账号与修改官方面板配置」。") : deckT("加入上游后显示额度与可用容量。");
+    const guide = add ? deckT("授权完成后，请核对账号状态和可用额度。")
+      : deckOptions.managed && (!deckFeature('native') || !deckFeature('native_write'))
+        ? deckT("请总管理员开启「添加账号与修改官方面板配置」。")
+        : deckT("添加 Codex 账号需要「添加 OAuth 账号」权限。");
     return `<div class="quota-summary empty-quota"><div class="quota-summary-head"><div class="quota-title-block">
       <div class="quota-heading"><strong>${deckT("暂无上游账号")}</strong>${renderQuotaGuard(stack)}</div>
       <span>${stack.userNetworkReady === false ? deckT("用户网络待接入") : deckT("空池待配置")}</span></div>

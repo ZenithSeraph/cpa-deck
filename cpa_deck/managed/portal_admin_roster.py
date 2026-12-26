@@ -38,21 +38,23 @@ def read_roster():
     return data, accounts
 
 
-def pools():
+def pools(registry=None):
     from . import peer_policy
 
-    return sorted(peer_policy.POOLS)
+    directory = peer_policy.REGISTRY if registry is None else registry
+    return sorted(row["slug"] for row in directory["pools"] if row["enabled"])
 
 
-def suspended_pools(account):
+def suspended_pools(account, registry=None):
     from . import peer_policy
 
     if not account or not account.get("enabled", True) or account.get("globalAdmin"):
         return []
     roles = permissions.managed_roles(account)
+    directory = peer_policy.REGISTRY if registry is None else registry
     return sorted(
         row["slug"]
-        for row in peer_policy.REGISTRY["pools"]
+        for row in directory["pools"]
         if not row["enabled"] and roles.get(row["slug"]) == "admin"
     )
 
@@ -154,22 +156,47 @@ def write_roster(previous, accounts):
         Path(name).unlink(missing_ok=True)
 
 
+def roster_version(data, registry):
+    """Bind the form to both documents, including a replaced and restored directory."""
+    from . import peer_policy, pool_registry
+
+    def stamp():
+        info = pool_registry.REGISTRY_PATH.stat()
+        return info.st_dev, info.st_ino, info.st_mtime_ns
+
+    generation = stamp()
+    if (
+        pool_registry.runtime_registry() != registry
+        or generation != stamp()
+        or peer_policy.active_directory(registry) != peer_policy.POOLS
+    ):
+        raise RosterConflict("号池列表正在更新，请稍后刷新。")
+    scope = pool_registry.registry_version(registry)
+    return hashlib.sha256(data + b"\0" + json.dumps([scope, generation]).encode()).hexdigest()
+
+
 def execute(request, actor_member_id=None):
+    from . import peer_policy
+
     data, accounts = read_roster()
     owner_id = owner_member_id(json.loads(data))
     if actor_member_id is not None and actor_member_id != owner_id:
         raise PermissionError("需要总管理员权限")
-    digest = hashlib.sha256(data).hexdigest()
-    pool_names = pools()
+    registry = peer_policy.REGISTRY
+    digest = roster_version(data, registry)
+    pool_names = pools(registry)
     if request["phase"] == "Read":
         return {
             "accounts": accounts,
+            "registry": registry,
             "pools": pool_names,
             "digest": digest,
             "ownerMemberId": owner_id,
         }
-    if request["phase"] == "Apply" and request["digest"] != digest:
-        raise RosterConflict("管理员名单已有更新，请刷新后重试")
+    if request["phase"] == "Apply" and request.get("digest") != digest:
+        raise RosterConflict("管理员名单或号池已变化，请刷新后重试。")
+    if request["action"] in ("Add", "Set") and len(request["pools"]) > len(pool_names):
+        raise ValueError("请核对可管理的号池。")
     from .portal_auth import canonical_email
 
     email = canonical_email(request.get("email"))
@@ -187,5 +214,10 @@ def apply_change(request, actor_member_id=None):
     import fcntl
 
     with (ROSTER.parent / ".portal-admin.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        # The lifecycle worker may be waiting for reload_pool_directory, which
+        # needs the caller's mutation lock. Never wait for it while saving.
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RosterConflict("管理员名单或号池正在更新，请稍后重试。") from None
         return execute(request, actor_member_id)

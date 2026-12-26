@@ -321,7 +321,17 @@ def _deny(message="This operation requires the full server administrator"):
 
 def _grant(handler, *required):
     context = handler._native_context()
-    if not context or not permissions.permits(context, *required):
+    if not context:
+        _deny("Pool access changed")
+    if not permissions.permits(context, *required):
+        permission = {
+            ("providers",): "Manage provider keys",
+            ("models",): "Fetch model list",
+            ("test",): "Test an entered key",
+            ("oauth",): "Add OAuth accounts",
+        }.get(required)
+        if permission:
+            _deny(f'Ask the owner to enable "{permission}" for this administrator')
         _deny("This operation is not enabled for this administrator")
     return context.get("permissions", permissions.MANAGED)
 
@@ -1839,8 +1849,10 @@ def _provider_check(handler, secret, call, content_type, transport, preflight):
         _deny("Provider checks require JSON")
     try:
         kind, key, request = provider_checks.prepare(call, secret, _parse_json)
+    except provider_checks.UnsupportedEndpoint:
+        _deny("Deck does not support this provider check endpoint. No request was sent.")
     except (ValueError, TypeError):
-        _deny("Only the provider panel's model list or short test is allowed")
+        _deny("Use an entered provider key and the panel's standard check. No request was sent.")
     required = "models" if kind.endswith("models") else "test"
     identity = _require_role(handler)
 

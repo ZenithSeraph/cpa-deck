@@ -157,18 +157,23 @@
       <fieldset id="pool-options"><legend>可管理的池</legend><div id="pool-list"></div></fieldset>
       <section id="permission-options" aria-labelledby="permission-title" hidden>
         <div class="permission-head">
-          <div class="permission-caption">
-            <strong id="permission-title">操作权限</strong>
-            <button type="button" id="permission-details" aria-expanded="false" aria-controls="permission-list">查看说明</button>
-          </div>
+          <strong id="permission-title">操作权限</strong>
           <div id="permission-presets"></div>
         </div>
-        <p class="permission-help">适用于此人获授权的所有池。站点已关闭的功能仍不可用。</p>
+        <p class="permission-help">默认可查看概览、成员和用量。所有已分配池共用以下权限。</p>
         <div id="permission-list"></div>
-        <p id="permission-note" class="permission-help"></p>
+        <p id="permission-note" class="permission-help" role="status"></p>
+        <details id="permission-delta" hidden>
+          <summary></summary>
+          <div></div>
+        </details>
       </section>
       <p class="admin-message" id="form-message" role="status" aria-live="polite"></p>
       <div class="admin-actions">
+        <div id="permission-tally" hidden>
+          <strong></strong>
+          <span aria-live="polite"></span>
+        </div>
         <button type="button" class="btn" id="close-editor">取消</button>
         <button type="submit" class="btn btn-primary" id="save-admin">保存权限</button>
       </div>

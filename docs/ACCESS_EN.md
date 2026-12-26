@@ -60,58 +60,60 @@ You can copy the address even if the local page fails to load. If parameters are
 
 ## 4. Assign and check a pool
 
-**Owner** — Under **Administrators → Add pool admin**, enter the operator's sign-in email and profile. Select **Spruce**, choose **Common** and open **Show details** to review each action before saving. Add that same email to the Access application policy. In managed mode, the `administrators` feature must be enabled for this form.
+**Owner** — In **Administrators → Add pool admin**, enter the person's sign-in email and profile. Assign **Spruce**, review the selected actions and save. Add the same email to your Access policy. Managed sites must enable the `administrators` feature first.
 
 <img src="images/pool-admin-en.png" width="520" alt="Owner assigning Spruce and a personal set of operations">
 
-Choose the pools, then the actions. The same actions apply to every pool assigned to this person, including later assignments. **Read-only** clears all actions. **Common** selects a starting set. **All** selects every pool action. Presets replace the current selection. Site limits still apply.
+Admins can already view their assigned pools, members and usage where available. Choose **Read-only** for this access alone, **Common** for daily work or **All** for every pool action. Each preset replaces the current selection. Open a group to adjust individual actions. Choices apply to all pools assigned to this person, now and later. Site limits still apply.
+
+Check the email, pool count and action count next to **Save permissions**. When editing an existing assignment, open **Review changes** to see the pools and actions being added or removed. Collapsing a group keeps its selections. Paused pools are counted separately and retain the saved permissions when they resume. To remove all access, choose **Revoke access** in the admin list.
 
 | Task | Suggested access |
 | --- | --- |
 | Issue a client key | **Issue client keys** shows the new key once. Revealing existing keys, revoking them and setting limits are separate actions. |
-| Add DeepSeek or another provider in [CPA’s panel](MANAGED_EN.md#provider-keys) | **Manage provider keys** allows reading and changing the pool’s provider keys. Add **Fetch model list** or **Test an entered key** as needed. Saving requires neither. Testing can incur charges. |
+| Add a provider in [CPA’s panel](MANAGED_EN.md#provider-keys) | **Manage provider keys** allows reading and changing the pool’s provider keys. Add **Fetch model list** or **Test an entered key** as needed. Saving requires neither. Testing can incur charges. |
 | Link a new OAuth account | **Add OAuth accounts**. Editing or pausing, exporting and deleting existing accounts have their own controls. |
 | Protect Codex credits | **Control auto-pause** determines what happens when quota runs out. Refreshes follow the existing policy. A manual reset may consume a reset credit. |
 
 <details>
-<summary>All 32 managed actions and the Common preset</summary>
+<summary>Managed mode · action reference by task</summary>
 
-The first 16 appear in the editor. Expand **More permissions** for the other 16. Selecting an action never switches on another one.
+The six groups summarize allowed actions. Expanding a group leaves permissions unchanged. Each switch controls one action.
 
 | Group | Action | Common | Effect |
 | --- | --- | :---: | --- |
-| Upstream access | Manage provider keys | – | View, add, edit or delete provider keys in this pool. |
-| Upstream access | Fetch model list | ✓ | List available models with the entered key. No text is generated. |
-| Upstream access | Test an entered key | – | Send a short request with the provider key entered on the form. Charges may apply. |
-| Upstream access | Add OAuth accounts | ✓ | Sign in to add an account. Reauthorizing a specific account also requires Edit and pause accounts. |
-| Upstream access | Edit and pause accounts | ✓ | Edit accounts, refresh sign-ins, pause or resume accounts. Overriding an automatic pause also requires Control auto-pause. |
-| Upstream access | Edit CPA request settings | – | Change CPA routing, streaming, model aliases and logging settings. Host and gateway settings stay protected. |
+| Provider keys | Manage provider keys | – | View, add, edit or delete provider keys in this pool. |
+| Provider keys | Fetch model list | ✓ | List available models with the entered key. No text is generated. |
+| Provider keys | Test an entered key | – | Send a short request with the provider key entered on the form. Charges may apply. |
+| Accounts | Add OAuth accounts | ✓ | Sign in to add an account. Reauthorizing a specific account also requires Edit and pause accounts. |
+| Accounts | Edit and pause accounts | ✓ | Edit accounts, refresh sign-ins, pause or resume accounts. Overriding an automatic pause also requires Control auto-pause. |
+| Accounts | Test saved credentials | – | Run a Billing test with credentials already in this pool. Charges may apply. |
+| Accounts | Import credentials | – | Upload credential files. Imports may replace accounts and also require Edit and pause accounts. |
+| Accounts | Export credentials | – | Download full credential files. They may contain reusable sign-in tokens. |
+| Accounts | Delete linked accounts | – | Remove an account from the pool. Accounts under automatic pause protection remain protected. |
+| Account quotas | Refresh account quotas | ✓ | Check quotas or balances and update stored readings. Existing auto-pause rules still apply. No reset credits are used. |
+| Account quotas | Schedule quota checks | – | Configure periodic Keeper quota checks. Auto-pause rules stay unchanged. |
+| Account quotas | Control auto-pause | – | Control whether Codex accounts pause when quota runs out and resume when it returns. Turning this off may spend credits. |
+| Account quotas | Reset account quota | – | Spend a reset credit to renew account quota. Existing refresh rules may run afterwards. |
+| Account quotas | Delete quota history | – | Delete an account’s quota cycle history in Keeper. Current quota stays unchanged. |
+| Members & keys | Edit member profiles | ✓ | Edit member names, aliases and key labels. Statistics stay intact. |
 | Members & keys | Issue client keys | ✓ | Create a key for a new or existing member. Deck shows it once when issued. |
 | Members & keys | Revoke client keys | – | Stop a key from being used. Its usage history is retained. |
 | Members & keys | Reveal existing client keys | – | Read existing client keys in full. Replacing the entire list also requires permission to issue and revoke keys. |
-| Members & keys | Edit member profiles | ✓ | Edit member names, aliases and key labels. Statistics stay intact. |
-| Quota & billing | Control auto-pause | – | Control whether Codex accounts pause when quota runs out and resume when it returns. Turning this off may spend credits. |
-| Quota & billing | Reset account quota | – | Spend a reset credit to renew account quota. Existing refresh rules may run afterwards. |
-| Quota & billing | Refresh account quotas | ✓ | Check quotas or balances and update stored readings. Existing auto-pause rules still apply. No reset credits are used. |
-| Quota & billing | Set budgets & concurrency | – | Set or remove spending and concurrency limits for client keys. |
-| Quota & billing | Edit prices and routes | – | Edit model prices, sync reference prices and change billing routes. Recalculating past charges is separate. |
-| Quota & billing | Run model checks | – | Check generation, streaming and tool calls with an existing client key. Requests count against its budget. |
-| Accounts and credentials | Import credentials | – | Upload credential files. Imports may replace accounts and also require Edit and pause accounts. |
-| Accounts and credentials | Export credentials | – | Download full credential files. They may contain reusable sign-in tokens. |
-| Accounts and credentials | Delete linked accounts | – | Remove an account from the pool. Accounts under automatic pause protection remain protected. |
-| Accounts and credentials | Test saved credentials | – | Run a Billing test with credentials already in this pool. Charges may apply. |
-| Scheduling and access | Clear request cooldown | – | Allow CPA to retry after a cooldown. This does not replenish upstream quota. |
-| Scheduling and access | Schedule quota checks | – | Configure periodic Keeper quota checks. Auto-pause rules stay unchanged. |
-| Scheduling and access | Manage Keeper sessions | – | Review, edit or end Keeper sessions. Deck administrator access stays unchanged. |
-| Scheduling and access | Publish usage rankings | – | Register, sync or withdraw Keeper rankings. Ranking data may leave this site. |
-| Subscriptions and usage | Manage subscriptions | – | Set up, renew, undo or remove member subscriptions in Keeper. |
-| Subscriptions and usage | Reset budget usage | – | Reset the amount spent in the current client key or plan period. Upstream quota is unchanged. |
-| Subscriptions and usage | Reset member statistics | – | Reset one member’s Keeper statistics. The profile and keys stay in place. |
-| Subscriptions and usage | Recalculate past charges | – | Recalculate past charges in Keeper. Previously reported costs may change. |
-| History and logs | Delete quota history | – | Delete an account’s quota cycle history in Keeper. Current quota stays unchanged. |
-| History and logs | Delete billing records | – | Delete Billing events. Past usage and cost reports may change. |
-| History and logs | View service logs | – | View Billing logs. Raw CPA logs may contain secrets, so they also require provider key management and access to full client keys. |
-| History and logs | Delete service logs | – | Clear CPA request logs or Billing plugin logs. Billing events stay intact. |
+| Members & keys | Set budgets & concurrency | – | Set or remove spending and concurrency limits for client keys. |
+| Members & keys | Reset budget usage | – | Reset the amount spent in the current client key or plan period. Upstream quota is unchanged. |
+| Billing & usage | Manage subscriptions | – | Set up, renew, undo or remove member subscriptions in Keeper. |
+| Billing & usage | Edit prices and routes | – | Edit model prices, sync reference prices and change billing routes. Recalculating past charges is separate. |
+| Billing & usage | Recalculate past charges | – | Recalculate past charges in Keeper. Previously reported costs may change. |
+| Billing & usage | Reset member statistics | – | Reset one member’s Keeper statistics. The profile and keys stay in place. |
+| Billing & usage | Delete billing records | – | Delete Billing events. Past usage and cost reports may change. |
+| Billing & usage | Publish usage rankings | – | Register, sync or withdraw Keeper rankings. Ranking data may leave this site. |
+| Operations & logs | Edit CPA request settings | – | Change CPA routing, streaming, model aliases and logging settings. Host and gateway settings stay protected. |
+| Operations & logs | Clear request cooldown | – | Allow CPA to retry after a cooldown. This does not replenish upstream quota. |
+| Operations & logs | Run model checks | – | Check generation, streaming and tool calls with an existing client key. Requests count against its budget. |
+| Operations & logs | Manage Keeper sessions | – | Review, edit or end Keeper sessions. Deck administrator access stays unchanged. |
+| Operations & logs | View service logs | – | View Billing logs. Raw CPA logs may contain secrets, so they also require provider key management and access to full client keys. |
+| Operations & logs | Delete service logs | – | Clear CPA request logs or Billing plugin logs. Billing events stay intact. |
 
 Operations that touch multiple kinds of data require all relevant permissions. For example, raw CPA configuration can expose both kinds of keys. Opening YAML requires **Edit CPA request settings**, **Manage provider keys** and **Reveal existing client keys**. Replacing or syncing the full client key list also requires issuance and revocation.
 

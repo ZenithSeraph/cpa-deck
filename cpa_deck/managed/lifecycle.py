@@ -274,6 +274,8 @@ def worker(job_id):
         with ExitStack() as stack:
             for path in LOCKS:
                 lock(stack, path)
+            # Keep administrator changes out of a pool switch and its rollback.
+            lock(stack, ROSTER.parent / ".portal-admin.lock")
             change(job["request"])
     except Exception as exc:
         message = (

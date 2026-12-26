@@ -7202,6 +7202,7 @@ class Handler(RequestBoundary, LegacyHandler):
             if self.command == "GET":
                 self._response_scope = "global"
                 state = portal_admin_roster.execute({"phase": "Read"}, actor_id)
+                directory = peer_policy.active_directory(state["registry"])
                 owner_id = state["ownerMemberId"]
                 accounts = []
                 for email, account in sorted(state["accounts"].items()):
@@ -7217,11 +7218,13 @@ class Handler(RequestBoundary, LegacyHandler):
                             "owner": account["memberId"] == owner_id,
                             "global": account["memberId"] == owner_id,
                             "permissions": permissions.managed_grants(account),
-                            "suspendedPools": portal_admin_roster.suspended_pools(account),
+                            "suspendedPools": portal_admin_roster.suspended_pools(
+                                account, state["registry"]
+                            ),
                             "pools": sorted(
                                 slug
                                 for slug, role in permissions.managed_roles(account).items()
-                                if role == "admin" and slug in peer_policy.POOLS
+                                if role == "admin" and slug in directory
                             ),
                         }
                     )
@@ -7234,8 +7237,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         "permissionOptions": permissions.MANAGED,
                         "canEditOwner": actor_id == owner_id,
                         "pools": [
-                            {"id": slug, "name": peer_policy.POOLS[slug]["name"]}
-                            for slug in state["pools"]
+                            {"id": slug, "name": directory[slug]["name"]} for slug in state["pools"]
                         ],
                     },
                 )
@@ -7272,7 +7274,6 @@ class Handler(RequestBoundary, LegacyHandler):
             if data["action"] in ("Add", "Set") and (
                 type(data.get("global")) is not bool
                 or not isinstance(data.get("pools"), list)
-                or len(data["pools"]) > len(peer_policy.POOLS)
                 or any(not isinstance(pool, str) for pool in data["pools"])
                 or any(not isinstance(data.get(key, ""), str) for key in ("alias", "fullname"))
             ):

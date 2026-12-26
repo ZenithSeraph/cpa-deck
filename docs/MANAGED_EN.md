@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.7.1.tar.gz
-cd cpa-deck-0.7.1
+tar -xzf cpa-deck-0.7.2.tar.gz
+cd cpa-deck-0.7.2
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.7.1-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.7.1-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.7.1
+  --wheel ../cpa_deck-0.7.2-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.7.2-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.7.2
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.7.1`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.7.2`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -157,6 +157,24 @@ New pools get independent random CPA and Keeper management secrets. For native p
 
 Open the assigned pool's **CPA management** shortcut. For DeepSeek, add an OpenAI-compatible provider, enter `https://api.deepseek.com/v1` and your provider key, then select or enter a model. Save and reload the group to verify it. Never enter a Deck or CPA management credential.
 
+<details>
+<summary>Which providers can a pool admin add?</summary>
+
+The table covers CPA v8 with management panel 1.29.8. The three actions require separate grants. Checks used simulated provider responses. Saving a key does not verify model access.
+
+| Panel entry | Save | List models | Short test |
+| --- | --- | --- | --- |
+| OpenAI-compatible · DeepSeek, OpenAI, Moonshot, Kimi, xAI | Yes | Yes | Chat Completions |
+| Codex · enter `https://api.openai.com/v1` | Yes | Yes | Responses |
+| Gemini / Claude / xAI | Yes | Yes | Yes |
+| Interactions API | Yes | Yes | No |
+| Vertex | Yes | No button | No button |
+| Muse (Meta) · default address | Owner review required | No | No |
+
+After saving an OpenAI-compatible connection, the panel groups `api.moonshot.cn` and `api.moonshot.ai` under **Kimi**. For `api.kimi.com`, check **OpenAI compatible**. Panel versions can differ.
+
+</details>
+
 - Grant **Manage provider keys** to read and change supported provider groups. **Fetch model list** and **Test an entered key** are independent. Model discovery needs no generation. A short test can cost money. Save without testing if you prefer.
 - The two form checks use a supplied provider key and fixed requests to approved HTTPS destinations. They do not use stored credential references, redirects, proxy routes or automatic retries. Use the owner workflow for custom hosts, proxies or protected headers.
 - Keep protected rows unchanged and in place. If the configuration changed elsewhere, reload and compare before saving. YAML access requires **Edit CPA request settings**, **Manage provider keys** and **Reveal existing client keys**. Bulk client key replacement also requires permission to issue and revoke keys.
@@ -201,7 +219,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.7.1",
+  "venv": "/opt/cpa-deck/managed-releases/0.7.2",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

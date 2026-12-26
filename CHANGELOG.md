@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2
+
+- Group pool permissions by task. Show basic viewing access once, summarize active actions and let the owner review changes before saving. Existing grants and pool assignments stay unchanged.
+- Reject stale administrator edits when a managed pool changes. Reload the list so the owner can review active and paused assignments before trying again.
+- Show pool admins which provider checks they can run in CPA management. Distinguish disabled pool features, missing permissions and unsupported checks.
+- [Check panel compatibility](docs/MANAGED_EN.md#provider-keys) before using a provider key. [Upgrade and roll back](docs/UPGRADE_EN.md) with matching application and dashboard files.
+
 ## 0.7.1
 
 - Separate routine delegation from credential transfers, account deletion, tests that use saved credentials, quota and spending resets, historical recalculation and record cleanup. [See the action list](docs/ACCESS_EN.md#4-assign-and-check-a-pool).

@@ -1,3 +1,3 @@
 """CPA Deck, a third-party console for existing CLIProxyAPI installations."""
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
