@@ -90,6 +90,8 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
 4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 
+**What counts.** Deck reads requests with a client key identifier from the Billing ledger. Internal checks without one do not count toward usage, timing or rankings. Past usage from revoked keys stays in pool and model totals. Public rankings include only active keys linked to known members. Multiple keys from one member count once toward the minimum. Deck leaves the original ledger intact.
+
 **Latency and errors.** In **Usage**, select a pool, model and 24 or 72 hours, then open **Stream timing**. P50 and P95 use valid positive server measurements from successful streams. The time window follows Billing’s recording time. Responses can precede ledger commits. For errors before billing, see [CPA request history](MANAGED_EN.md#request-history).
 
 ## If setup stops

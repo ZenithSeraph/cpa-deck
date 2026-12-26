@@ -180,7 +180,7 @@ Tell clients before changing a code. Once confirmed, the previous `/api/<old-cod
 
 Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The latter also publishes future enabled pools. `models` exposes model names and usage, `weekly` exposes weekly quotas and `ranking` enables rankings. `aliases` can reveal personal information. Enable it only after reviewing the names and obtaining consent.
 
-`minimum` defaults to 3. It applies independently to the two ranking periods, each model and each plan's weekly samples. It does not suppress totals, pool names or enabled model summaries. Small populations can reveal individual behavior.
+`minimum` defaults to 3. Ranks show active keys with usage and a confirmed member link. The threshold counts distinct members separately for each period and model. Weekly quota samples are counted per plan. It does not suppress totals, pool names or enabled model summaries. Small populations can reveal individual behavior.
 
 ### Re-enabling a pool
 
@@ -200,7 +200,7 @@ Open **Pool overview → View details**. With `host` and `monitor` enabled, the 
 
 The monitor reads up to 1,024 rows and 1 MiB per pool per pass. It commits the journal cursor, counters and alert transitions together in the existing private operations database. It stores no request text, addresses, headers or account IDs from the journal. Keep this database private and retain it on rollback. Version 0.6.10 ignores the added `observations` table. The public usage page receives no incident or timing data.
 
-**Stream timing** reads the latest 50,000 Billing events at most, only when opened. The report flags a truncated sample. Both modes use indexed, read-only queries and can reuse a result for 20 seconds within a pool and period. Old or unindexed ledgers may lack timings. Each percentile uses the nearest rank among valid samples. See [the usage guide](GUIDE_EN.md#3-verify-and-use-deck).
+**Stream timing** reads at most the latest 50,000 Billing events with a client key identifier, only when opened. The report flags a truncated sample. Both modes use indexed, read-only queries and can reuse a result for 20 seconds within a pool and period. Old or unindexed ledgers may lack timings. Each percentile uses the nearest rank among valid samples. See [the usage guide](GUIDE_EN.md#3-verify-and-use-deck).
 
 **Price coverage** reflects the pool's model list at the last check. A paused upstream may shrink it. A protected unpriced model is listed separately. The last valid catalog is stale after 27 hours. Skips and failures do not extend its lifetime. An earlier release may have recorded only the batch time. Price checks do not test inference.
 

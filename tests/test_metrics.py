@@ -82,6 +82,37 @@ class LedgerTests(TestCase):
     def read(self, *keys):
         return ledger(self.pool, keys, NOW)
 
+    def test_unscoped_activity_is_not_a_client_or_history_group(self):
+        self.add("one", 1)
+        self.add("revoked", 27 * HOUR)
+        before = self.db.execute("SELECT count(*) FROM request_events").fetchone()[0]
+        invalid = (None, "", " ", "\t\r\n", "\u00a0", "\u3000")
+        for index, value in enumerate(invalid):
+            self.add("unassigned", 2, model=f"unassigned-{index}", amount=99, tokens=100)
+            self.db.execute(
+                "UPDATE request_events SET scope=? WHERE scope=?", (value, scope("unassigned"))
+            )
+            self.db.commit()
+        with patch("cpa_deck.ledger.MAX_GROUPS", 2):
+            data = self.read("one")
+        self.assertTrue(data["available"])
+        self.assertEqual(data["diagnostics"]["groups"], 2)
+        self.assertEqual(len(data["historicalKeys"]), 1)
+        self.assertEqual(set(data["modelStats"]), {"example-lite"})
+        for view in (
+            management_usage(data, {}),
+            publication(self.pool, data, {}, STAMP, {})["stacks"][0]["usageSummary"],
+        ):
+            for hours, n in ((24, 1), (72, 2)):
+                usage = view[f"usage{hours}h"]
+                self.assertEqual(usage["requests"], n)
+                self.assertEqual(usage["totalTokens"], 10 * n)
+                self.assertEqual(usage["money"]["amountUsd"], n)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM request_events").fetchone()[0],
+            before + len(invalid),
+        )
+
     def test_exact_windows_and_coverage(self):
         for ago in (0, 1, 24 * HOUR, 24 * HOUR + 1, 72 * HOUR, 72 * HOUR + 1, -1):
             self.add("key", ago, 0.1, fail=int(ago == 1))
@@ -255,6 +286,10 @@ class LedgerTests(TestCase):
         raw = json.dumps(stack)
         for token in ("private-", "8317", "memberId", "keyId", "scope", scope("deleted"), *people):
             self.assertNotIn(token, raw)
+        for changes in ({"memberId": ""}, {"memberId": None}, {"generatedName": True}):
+            with patch.dict(people[key_id("old")], changes):
+                self.assertFalse(publish()["keyUsage72h"])
+                self.assertFalse(publish()["modelUsage"][0]["keyUsage72h"])
         disabled = publish(replace(self.pool, public_ranking=False, public_models=()))
         self.assertFalse(disabled["keyUsage72h"])
         self.assertFalse(disabled["modelUsage"])

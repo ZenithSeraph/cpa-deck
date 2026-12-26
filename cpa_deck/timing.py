@@ -7,12 +7,15 @@ import sqlite3
 import threading
 import time
 
+from .ledger import CLIENT_SCOPE_SQL
+
 ROWS = 50_000
 MODELS = 512
 SECONDS = 1.5
-_QUERY = """
+_QUERY = f"""
     SELECT at, coalesce(nullif(billing_model,''),upstream_model),failed,stream,ttft_ms,latency_ms
-    FROM request_events WHERE at >= ? AND at < ? ORDER BY at DESC,id DESC LIMIT ?
+    FROM request_events WHERE at >= ? AND at < ? AND {CLIENT_SCOPE_SQL}
+    ORDER BY at DESC,id DESC LIMIT ?
 """
 _lock = threading.Lock()
 _active = set()

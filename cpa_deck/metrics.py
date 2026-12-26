@@ -122,8 +122,12 @@ def publication(pool, data, quota, generated, directory):
             period = f"usage{hours}h"
             by_member = defaultdict(list)
             for kid, stat in stats.items():
-                if kid in directory and stat[f"requests_{hours}h"] > 0:
-                    by_member[directory[kid]["memberId"]].append(stat)
+                person = directory.get(kid)
+                if not person or person.get("generatedName") or stat[f"requests_{hours}h"] <= 0:
+                    continue
+                mid = person.get("memberId")
+                if isinstance(mid, str) and mid.strip():
+                    by_member[mid.strip()].append(stat)
             if len(by_member) < 3:
                 return []
             rows = [{period: aggregate(group, hours)} for group in by_member.values()]

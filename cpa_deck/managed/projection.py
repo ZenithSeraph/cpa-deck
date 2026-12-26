@@ -35,9 +35,15 @@ def rankings(value, available, policy, project):
             usage = project(row.get(field), hours)
             if not usage.get("requests"):
                 continue
-            identity = row.get("memberId") or row.get("keyId")
-            if identity:
-                members.add(identity)
+            identity = row.get("memberId")
+            if (
+                row.get("active") is not True
+                or row.get("deleted")
+                or not isinstance(identity, str)
+                or not identity.strip()
+            ):
+                continue
+            members.add(identity.strip())
             name = row.get("alias")
             label = f"#{len(output) + 1}"
             if policy.aliases and publishable_label(name, 48):

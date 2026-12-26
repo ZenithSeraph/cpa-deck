@@ -4483,11 +4483,41 @@ class MixedSubscriptions(unittest.TestCase):
             server.post_json_with_cookies(request, "http://127.0.0.1/")
         read.assert_called_once_with(8 * 1024 * 1024 + 1)
 
+    def test_public_ranking_requires_live_links_in_this_pool(self):
+        from cpa_deck.managed import member_identity as identity
+
+        meta = {"8317": {}, "8402": {}}
+        keys = ["first", "second", "third", "copy", "other", "revoked", "missing", "deleted"]
+        for key in keys:
+            if key == "copy":
+                meta["8317"][server.key_id(key)] = meta["8317"][server.key_id("first")].copy()
+                continue
+            member = identity.selection(meta, mode="new", alias_value=key, fullname_value="Example")
+            if key != "missing":
+                identity.install(meta, member)
+            note = identity.key_fields(member)
+            if key == "deleted":
+                note["deletedAt"] = 1
+            meta["8402" if key == "other" else "8317"][server.key_id(key)] = note
+        stats = {k: {"requests_24h": 1, "requests_72h": 1} for k in keys}
+        stats["third"]["requests_24h"] = 0
+        snapshot = deepcopy(meta)
+        for active in (None, set(keys) - {"revoked"}):
+            group = server.summarize_key_usage_stats(
+                {}, stats, active, "8317", meta, {24: "a", 72: "b"}
+            )
+            result = server.public_usage_rankings(group, "spruce", True)
+            self.assertEqual(result["keyUsage24h"], [])
+            self.assertEqual(len(result["keyUsage72h"]), 4 if active else 0)
+            self.assertEqual(group["usage72h"]["requests"], len(keys))
+        self.assertEqual(meta, snapshot)
+
     def test_public_rankings_do_not_carry_hidden_periods_or_aliases(self):
         value = dict(
             items=[
                 dict(
-                    memberId=f"fake-{n}",
+                    active=True,
+                    memberId=f"member-{n:032x}",
                     alias=f"hidden-{n}",
                     usage24h={"requests": int(n < 2), "totalTokens": 10},
                     usage72h={"requests": n + 1, "totalTokens": 100},
@@ -4499,7 +4529,7 @@ class MixedSubscriptions(unittest.TestCase):
         self.assertEqual(result["keyUsage24h"], [])
         self.assertEqual(len(result["keyUsage72h"]), 3)
         self.assertNotIn("hidden", str(result))
-        self.assertNotIn("fake", str(result))
+        self.assertNotIn("member-", str(result))
         self.assertNotIn("usage24h", str(result["keyUsage72h"]))
         server.compact_status_rankings(dict(public=True, stacks=[result]))
         self.assertIn("keyUsage72h", result)

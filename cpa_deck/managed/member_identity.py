@@ -118,12 +118,17 @@ def key_fields(member):
     }
 
 
-def current_note(meta, note):
-    """Use the current profile for a live link, including notes from older versions."""
-    if not note or note.get("deletedAt"):
-        return note
-    member_id = note.get("memberId")
-    member = meta.get("_members", {}).get(member_id) if member_id else None
-    if not member or member.get("memberId") != member_id:
-        return note
+def linked_note(meta, note):
+    """Only a live key link to a current member can establish participation."""
+    if not note or note.get("deletedAt") or not valid_id(note.get("memberId")):
+        return None
+    member_id = note["memberId"]
+    member = meta.get("_members", {}).get(member_id)
+    if not member or member.get("memberId") != member_id or member.get("deletedAt"):
+        return None
     return {**note, **key_fields(member), "memberVersion": member["version"]}
+
+
+def current_note(meta, note):
+    """Keep the stored label for old notes without a live profile."""
+    return linked_note(meta, note) or note

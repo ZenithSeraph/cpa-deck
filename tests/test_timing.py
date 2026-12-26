@@ -71,6 +71,22 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(timing._read(self.path, 72, self.end)["total"]["requests"], 32)
         self.assertEqual(self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
 
+    def test_unscoped_rows_do_not_displace_client_samples(self):
+        self.add([("client", "", 0, 1, 5, 10)] * 2)
+        for value in (None, "", " ", "\t", "\u00a0", "\u3000"):
+            self.add([("internal", "", 1, 0, 0, 2)])
+            self.db.execute(
+                "UPDATE request_events SET scope=? WHERE id=last_insert_rowid()", (value,)
+            )
+            self.db.commit()
+        with patch.object(timing, "ROWS", 2):
+            for hours in (24, 72):
+                data = timing._read(self.path, hours, self.end)
+                self.assertTrue(data["available"])
+                self.assertFalse(data["limited"])
+                self.assertEqual(data["total"]["streams"], 2)
+                self.assertEqual([m["model"] for m in data["models"]], ["client"])
+
     def test_bounded_latest_set_and_read_only_cache_isolation(self):
         self.add([("a", "", 0, 1, n, n + 1) for n in range(8)])
         with (

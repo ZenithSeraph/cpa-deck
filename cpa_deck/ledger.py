@@ -14,6 +14,10 @@ from types import SimpleNamespace
 BASIS = "billing-recorded-cost"
 QUERY_BUDGET_SECONDS = 2
 MAX_GROUPS = 50000
+# Native caller scopes are ASCII hashes. Require a visible ASCII character before
+# grouping or sampling, including for legacy identifiers. Internal calls can have
+# no client scope, even when Billing has recorded tokens or a cost.
+CLIENT_SCOPE_SQL = "scope GLOB '*[!-~]*'"
 MAX_AMOUNT = Decimal("1e30")
 _MAX_USD = float(MAX_AMOUNT)
 # Share the fixed column names across all key/model groups in both windows.
@@ -221,7 +225,7 @@ def _read_query(cutoff24):
     return (
         "SELECT " + ",".join(fields) + " FROM request_events r"
         # A source column named model takes precedence over our expression's alias in GROUP BY.
-        " WHERE r.at>=? AND r.at<? GROUP BY 1,2 ORDER BY 1,2 LIMIT ?"
+        f" WHERE r.at>=? AND r.at<? AND {CLIENT_SCOPE_SQL} GROUP BY 1,2 ORDER BY 1,2 LIMIT ?"
     )
 
 
