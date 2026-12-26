@@ -1,0 +1,39 @@
+/* The common dashboard stays small. Only an open pool tool loads these rules. */
+.modal:has(.pool-tool) { width:min(740px,100%); }
+.modal:has(.pool-tool .tool-review, .pool-tool input[readonly]) { width:min(520px,100%); }
+.pool-tool { min-width:0; color:var(--text); font-size:14px; line-height:1.55; overflow-wrap:anywhere; }
+.pool-tool :is(p,small) { margin:0; }
+.pool-tool :is(small,.tool-hint) { color:var(--muted); font-size:13px; }
+.pool-tool .tool-feedback { color:var(--caution); }
+.pool-tool .tool-feedback:not(:empty) { margin-block:12px; }
+.tool-form,.tool-review,.tool-record,.tool-models,.tool-form label { display:grid; gap:12px; min-width:0; }
+.tool-form > strong,.tool-review > strong { font-size:16px; font-weight:600; }
+.tool-form label { gap:6px; font-weight:500; }
+.tool-form label[hidden],.tool-form > :empty:not(input),.pool-tool .tool-line:empty { display:none; }
+.pool-tool .tool-line,.tool-options { display:flex; align-items:center; flex-wrap:wrap; gap:8px; min-width:0; }
+.pool-tool .btn { margin:0; max-width:100%; min-height:34px; white-space:normal; overflow-wrap:anywhere; }
+.pool-tool .tool-line .btn-primary,.pool-tool .tool-review .tool-danger { margin-inline-start:auto; }
+.pool-tool .tool-line .tool-danger { background:var(--error); color:var(--bg); }
+.pool-tool :is(input,select,textarea) {
+  min-width:0; width:100%; font:inherit; font-weight:400; color:var(--text);
+  background:var(--bg); border:1px solid var(--line-strong); border-radius:8px; padding:9px 10px;
+}
+.pool-tool :is(input,select,textarea):focus-visible { outline:2px solid var(--text); outline-offset:1px; }
+.pool-tool :is(input[type=password], input[readonly], textarea, code) { font-family:var(--font-mono); }
+.pool-tool :is(textarea) { resize:vertical; min-height:84px; max-height:40vh; }
+.pool-tool .tool-line > input { flex:1 1 130px; width:130px; }
+.tool-record { gap:10px; padding-block:15px; border-block-end:1px solid var(--line); }
+.tool-record:last-child { border:0; padding-bottom:0; }
+.tool-record strong { font-size:15px; font-weight:550; }
+.tool-record .tool-line { gap:6px; }
+.tool-record .btn { min-height:32px; padding:5px 10px; font-size:13px; }
+.tool-record [data-tool-action$="-delete"] { color:var(--error); }
+.tool-options { max-height:min(250px,36vh); overflow:auto; align-items:stretch; overscroll-behavior:contain; }
+.tool-options :is(.btn,code) { font-size:13px; padding:6px 8px; text-align:start; }
+.tool-options code { border-radius:6px; color:var(--text); background:var(--panel-soft); }
+.tool-review .tool-line { margin-top:8px; }
+@media (max-width:560px) {
+  .pool-tool .tool-line > input { flex-basis:100%; }
+  .pool-tool .btn { min-height:42px; }
+  .pool-tool :is(input,select,textarea) { font-size:16px; }
+}

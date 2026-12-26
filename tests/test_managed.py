@@ -2,6 +2,7 @@ from copy import deepcopy
 from hashlib import sha256
 import http.client
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -756,6 +757,11 @@ class AccessTests(unittest.TestCase):
             ownerMemberId=self.accounts["owner@example.com"]["memberId"], accounts=self.accounts
         )
 
+        # The mocked document still has a real filesystem generation.
+        path = Path(cfg.paths.roster)
+        path.write_bytes(json.dumps(self.document).encode())
+        self.addCleanup(path.unlink, missing_ok=True)
+
         def proof(addr, headers, *, header_name="X-Ops-Proxy-Proof", **kw):
             return addr == "127.0.0.1" and headers.get_all(header_name, []) == [
                 self.proofs[header_name]
@@ -763,7 +769,9 @@ class AccessTests(unittest.TestCase):
 
         for mocker in [
             patch.object(server, "trusted_ops_proxy", side_effect=proof),
-            patch.object(server.PORTAL_AUTH, "_read_document", return_value=self.document),
+            patch.object(
+                server.PORTAL_AUTH, "_roster_bytes", new=lambda: json.dumps(self.document).encode()
+            ),
             patch.object(server.PORTAL_AUTH, "_key_for", return_value=self.key.public_key()),
         ]:
             mocker.start()
@@ -812,7 +820,7 @@ class AccessTests(unittest.TestCase):
         for user, prefix in [
             ("owner", "/ops/"),
             ("multi", "/ops/pools/"),
-            ("single", "/ops/pools/spruce/"),
+            ("single", "/ops/pools/"),
         ]:
             for query in [
                 "lang=en",
@@ -826,7 +834,9 @@ class AccessTests(unittest.TestCase):
                 self.assertEqual(status, 302)
                 self.assertEqual(
                     headers["Location"],
-                    prefix + ("?" + query if query in ("lang=en", "lang=zh") else ""),
+                    prefix
+                    + ("?" + query if query in ("lang=en", "lang=zh") else "")
+                    + ("#enter" if user == "single" else ""),
                 )
         viewer = self.headers("viewer")
         self.assertEqual(self.request("/portal-entry", viewer)[0], 401)
@@ -843,7 +853,7 @@ class AccessTests(unittest.TestCase):
             self.assertEqual([x["slug"] for x in out["pools"]], grants)
             self.assertTrue(out["capabilities"]["managed"])
         h = self.headers()
-        self.assertEqual(self.request("/portal-entry", h)[1]["Location"], "/ops/pools/spruce/")
+        self.assertEqual(self.request("/portal-entry", h)[1]["Location"], "/ops/pools/#enter")
         self.assertEqual(self.request("/ops-access", self.headers("viewer"))[0], 403)
         self.accounts["single@example.com"]["enabled"] = False
         self.assertEqual(self.request("/ops-access", h)[0], 403)
@@ -939,6 +949,12 @@ class AccessTests(unittest.TestCase):
             directory(active)
             old = form()
             self.assertEqual(form(), old)
+            snapshot = roster.ROSTER.read_bytes()
+            candidate = roster.ROSTER.with_suffix(".new")
+            candidate.write_bytes(snapshot)
+            candidate.replace(roster.ROSTER)
+            self.assertEqual(save(old), 409)
+            old = form()
             self.assertEqual(save(sha256(read()[0]).hexdigest()), 409)
             self.assertEqual(save(None), 400)
             directory(paused, reload=False)
@@ -965,7 +981,7 @@ class AccessTests(unittest.TestCase):
             directory(paused)
             self.assertEqual(save(form()), 200)
             self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user", "ocean": "user"})
-            self.assertEqual(self.accounts[email]["poolActions"], ["issue"])
+            self.assertEqual(self.accounts[email]["deckActions"], ["issue"])
             directory(active)
             self.assertEqual(save(form()), 200)
             self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user"})
@@ -1031,8 +1047,51 @@ class AccessTests(unittest.TestCase):
             change["pools"] = ["spruce"]
             del change["permissions"]
             again = roster.propose(change, email, self.accounts, active, owner)
-            self.assertEqual(again["poolActions"], [])
+            self.assertEqual(again["deckActions"], [])
             self.assertEqual(again["poolRoles"], {"spruce": "user"})
+
+    def test_repeated_checks_reread_the_roster_and_only_reuse_an_unchanged_row(self):
+        from cpa_deck.managed import portal_auth
+
+        auth = server.PORTAL_AUTH
+        reader = portal_auth.RequestRoster()
+        token = self.headers()["Cf-Access-Jwt-Assertion"]
+        second = self.headers("multi")["Cf-Access-Jwt-Assertion"]
+        principal = self.accounts["single@example.com"]
+        with (
+            patch.object(auth, "_roster_bytes", wraps=auth._roster_bytes) as read,
+            patch.object(
+                portal_auth, "owner_member_id", wraps=portal_auth.owner_member_id
+            ) as parse,
+            patch.object(auth, "_key_for", wraps=auth._key_for) as key,
+        ):
+            first = auth.principal(token, roster=reader)
+            first["poolRoles"].clear()
+            first["permissions"].clear()
+            again = auth.principal(token, roster=reader)
+            self.assertEqual(again["poolRoles"], {"spruce": "admin"})
+            self.assertIn("issue", again["permissions"])
+            self.assertEqual((read.call_count, parse.call_count, key.call_count), (2, 1, 2))
+            # Another request never depends on the previous request's row.
+            self.assertEqual(auth.principal(token), again)
+            self.assertEqual(parse.call_count, 2)
+            other = auth.principal(second, roster=reader)
+            self.assertNotEqual(other["memberId"], again["memberId"])
+            self.assertEqual(set(other["poolRoles"]), {"spruce", "ocean"})
+            principal.update(
+                poolRoles={"spruce": "user"}, deckPools=["spruce"], deckActions=["issue"]
+            )
+            self.assertEqual(auth.principal(token, roster=reader)["permissions"], ["issue"])
+            principal["deckActions"] = ["guard"]  # Same length, different grant.
+            self.assertEqual(auth.principal(token, roster=reader)["permissions"], ["guard"])
+            principal["enabled"] = False
+            self.assertIsNone(auth.principal(token, roster=reader))
+            principal["enabled"] = True
+            self.assertEqual(auth.principal(token, roster=reader)["permissions"], ["guard"])
+            self.accounts["owner@example.com"]["enabled"] = False
+            self.assertIsNone(auth.principal(token, roster=reader))
+            with patch.object(auth, "_roster_bytes", side_effect=OSError):
+                self.assertIsNone(auth.principal(token, roster=reader))
 
     def test_one_owner_for_sessions_tasks_and_legacy_rosters(self):
         from cpa_deck.managed import maintenance, portal_admin_roster, preflight
@@ -1160,6 +1219,372 @@ class AccessTests(unittest.TestCase):
         row = self.accounts[name + "@example.com"]
         row.update(poolRoles=dict.fromkeys(row["poolRoles"], "user"), poolActions=list(rights))
 
+    def test_daily_preset_is_an_explicit_owner_operation_and_does_not_revive_assignments(self):
+        from cpa_deck import permissions as grants
+        from cpa_deck.managed.owner_grants import plan
+
+        active = registry_row("spruce", 8317)
+        paused = dict(registry_row("ocean", 8402), enabled=False)
+        registry = dict(pools=[active, paused])
+        self.restrict("multi", "guard", "deleteAccounts", "keyView")
+        self.restrict("single")
+        self.accounts.update(
+            old=dict(memberId="old", poolRoles={"spruce": "user"}, poolPermissions=["oauth"]),
+            gone=dict(memberId="gone", poolRoles={"spruce": "admin"}, enabled=False),
+            quiet=dict(memberId="quiet", poolRoles={"ocean": "admin"}),
+            new=dict(
+                memberId="new",
+                poolRoles={"spruce": "user"},
+                deckPools=["spruce"],
+                deckActions=list(grants.DAILY),
+            ),
+            full=dict(memberId="full", poolRoles={"spruce": "admin"}),
+            legacy=dict(
+                memberId="legacy", poolRoles={"spruce": "user"}, poolActions=list(grants.DAILY)
+            ),
+            ordinary=dict(memberId="ordinary", poolRoles={"spruce": "user"}),
+            review=dict(
+                memberId="review", poolRoles={"spruce": "user"}, poolActions=[], deckActions=[]
+            ),
+            mixed=dict(
+                memberId="mixed", poolRoles={"spruce": "admin", "ocean": "user"}, deckActions=[]
+            ),
+        )
+        before = deepcopy(self.document)
+        result, summary = plan(self.accounts, self.document["ownerMemberId"], registry)
+        self.assertEqual(self.document, before)
+        self.assertEqual(len(summary["daily"]), 13)
+        self.assertEqual(set(grants.DELEGATED) - set(summary["daily"]), {"guard", "deleteAccounts"})
+        self.assertEqual(
+            summary["skipped"],
+            dict(owner=1, revoked=1, inactive=1, review=2, unassigned=2, unchanged=1),
+        )
+        self.assertNotIn("@", json.dumps(summary))
+        self.assertEqual(
+            summary["beforeRollback"],
+            dict(
+                converted=1,
+                legacy=5,
+                suspendedConverted=0,
+                suspendedLegacy=1,
+                unresolved=2,
+                coverage="incomplete",
+            ),
+        )
+        self.assertEqual(
+            set(result), {"single@example.com", "multi@example.com", "old", "full", "legacy"}
+        )
+        self.assertEqual(sum(row["retained"] for row in summary["changes"]), 1)
+        for email, row in result.items():
+            self.assertEqual(grants.managed_roles(row), grants.managed_roles(self.accounts[email]))
+            self.assertEqual(set(row["poolRoles"].values()), {"user"})
+            self.assertEqual(row["deckActions"], list(grants.DAILY))
+            for key in ("poolPermissions", "poolActions"):
+                self.assertNotIn(key, row)
+            for field in set(self.accounts[email]) - {
+                "poolPermissions",
+                "poolActions",
+                "poolRoles",
+            }:
+                self.assertEqual(self.accounts[email][field], row[field])
+        self.assertEqual(
+            plan({**self.accounts, **result}, self.document["ownerMemberId"], registry)[0], {}
+        )
+        self.assertEqual(set(grants.managed_roles(self.accounts["mixed"]).values()), {"user"})
+
+    def test_rollback_scope_marks_conflicting_roles_and_unknown_pools_incomplete(self):
+        from cpa_deck.managed.owner_grants import plan
+
+        registry = dict(
+            pools=[registry_row("spruce", 8317), dict(registry_row("ocean", 8402), enabled=False)]
+        )
+        rows = {}
+        for i, (slug, role, extra) in enumerate(
+            (
+                ("spruce", "user", dict(poolPermissions=[])),
+                ("spruce", "user", dict(poolActions=["issue"])),
+                ("spruce", "admin", {}),
+                ("ocean", "admin", {}),
+                ("missing", "user", {}),
+            )
+        ):
+            address = f"person{i}@example.com"
+            rows[address] = dict(
+                memberId=f"person{i}",
+                poolRoles={slug: role},
+                deckPools=[slug],
+                deckActions=["issue"],
+                **extra,
+            )
+        before = deepcopy(rows)
+        changes, review = plan(rows, "owner", registry)
+        self.assertEqual(rows, before)
+        self.assertFalse(changes)
+        self.assertNotIn("@", json.dumps(review))
+        self.assertEqual(review["skipped"]["review"], 5)
+        self.assertEqual(
+            review["beforeRollback"],
+            dict(
+                converted=0,
+                legacy=0,
+                suspendedConverted=0,
+                suspendedLegacy=0,
+                unresolved=5,
+                coverage="incomplete",
+            ),
+        )
+        safe = plan({}, "owner", registry)[1]["beforeRollback"]
+        self.assertEqual((safe["unresolved"], safe["coverage"]), (0, "classified"))
+
+    def test_daily_mixed_legacy_roles_never_promote_plain_users(self):
+        from cpa_deck import permissions as grants
+        from cpa_deck.managed import owner_grants, portal_admin_roster as roster
+
+        registry = dict(pools=[registry_row("spruce", 8317), registry_row("ocean", 8402)])
+        row = dict(memberId="person", poolRoles={"spruce": "admin", "ocean": "user"})
+        changes, review = owner_grants.plan({"person": row}, "owner", registry)
+        self.assertEqual(review["changes"][0]["active"], 1)
+        converted = changes["person"]
+        self.assertEqual(converted["deckPools"], ["spruce"])
+        self.assertEqual(grants.managed_roles(converted), row["poolRoles"])
+        self.assertEqual(set(converted["poolRoles"].values()), {"user"})
+        self.assertEqual(
+            grants.managed_roles(roster.with_grants(converted, ["spruce"], [])), row["poolRoles"]
+        )
+        for fields in (
+            {"deckPools": []},
+            {"deckPools": ["spruce", "spruce"]},
+            {"deckPools": ["unknown"]},
+            {"deckPools": [False]},
+            {"poolRoles": row["poolRoles"]},
+            {"poolActions": ["issue"]},
+        ):
+            conflict = dict(converted, **fields)
+            self.assertTrue(grants.needs_review(conflict))
+            self.assertNotIn("admin", grants.managed_roles(conflict).values())
+            self.assertEqual(grants.pool_grants(conflict), [])
+        for missing in ("deckPools", "deckActions"):
+            conflict = {k: v for k, v in converted.items() if k != missing}
+            self.assertTrue(grants.needs_review(conflict))
+            self.assertNotIn("admin", grants.managed_roles(conflict).values())
+
+    @unittest.skipUnless(os.name == "posix", "Uses the Linux roster lock")
+    def test_local_daily_preset_requires_fresh_confirmation_for_exact_roster(self):
+        from contextlib import nullcontext
+        from cpa_deck.managed import (
+            owner_grants as daily_grants,
+            maintenance,
+            peer_policy,
+            portal_admin_roster as roster,
+            pool_registry as registry,
+        )
+        from cpa_deck import permissions as grants
+
+        owner = self.document["ownerMemberId"]
+        payload = {"ownerMemberId": owner, "schema": 1}
+        original = json.dumps(self.document).encode()
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(daily_grants.os, "geteuid", return_value=0),
+            patch.object(daily_grants.os, "getuid", return_value=0),
+            patch.object(daily_grants.daily, "exclusive", return_value=nullcontext()),
+            patch.object(settings, "load", return_value=cfg),
+            patch.object(settings, "trusted"),
+            patch("cpa_deck.managed.preflight.trusted"),
+            patch.object(roster, "ROSTER", Path(tmp) / "roster") as file,
+            patch.object(roster, "BACKUPS", Path(tmp) / "backups") as copies,
+            patch.object(
+                roster,
+                "read_roster",
+                side_effect=lambda: (file.read_bytes(), json.loads(file.read_bytes())["accounts"]),
+            ),
+            patch.object(registry, "REGISTRY_PATH", Path(tmp) / "registry") as catalog,
+            patch.object(daily_grants.time, "time", return_value=1000) as clock,
+        ):
+            catalog.write_text(json.dumps(peer_policy.REGISTRY))
+            file.write_bytes(original)
+            file.chmod(0o600)
+
+            def preview():
+                result = daily_grants.run(cfg, "preview", payload)
+                self.assertEqual(len(result["changes"]), 2)
+                return {**payload, "issuedAt": result["issuedAt"], "digest": result["digest"]}
+
+            def apply(fields):
+                return daily_grants.run(cfg, "apply", fields)
+
+            command = preview()
+            for invalid in (
+                payload,
+                dict(command, digest="0" * 64),
+                dict(command, schema=True),
+                dict(command, ownerMemberId="other"),
+                dict(command, emails=[]),
+            ):
+                with self.assertRaises(maintenance.Rejected):
+                    apply(invalid)
+            clock.return_value += 301
+            with self.assertRaises(maintenance.Rejected):
+                apply(command)
+            command = preview()
+            alt = file.with_suffix(".tmp")
+            alt.write_bytes(catalog.read_bytes())
+            alt.replace(catalog)
+            with self.assertRaises(maintenance.Rejected):
+                apply(command)
+            command = preview()
+            alt.write_bytes(original)
+            alt.replace(file)
+            with self.assertRaises(maintenance.Rejected):
+                apply(command)
+            self.assertEqual(file.read_bytes(), original)
+            self.assertFalse(copies.exists())
+            command = preview()
+            self.assertEqual(apply(command)["written"], 2)
+            with self.assertRaises(maintenance.Rejected):
+                apply(command)
+            (backup,) = copies.iterdir()
+            self.assertEqual(backup.read_bytes(), original)
+            saved = json.loads(file.read_bytes())["accounts"]
+            self.assertEqual(saved["single@example.com"]["deckActions"], list(grants.DAILY))
+            self.assertEqual(saved["owner@example.com"], self.accounts["owner@example.com"])
+            self.assertEqual(daily_grants.run(cfg, "preview", payload)["changes"], [])
+
+    def test_deck_legacy_identity_only_profiles_and_unassigned_users(self):
+        from cpa_deck import permissions as grants
+        from cpa_deck.managed import portal_admin_roster as roster
+
+        path, headers = "/ops-api/admins", self.headers("owner")
+        viewer = "viewer@example.com"
+        self.accounts[viewer]["poolRoles"] = {"spruce": "user"}
+        self.accounts["multi@example.com"]["enabled"] = False
+        original = deepcopy(self.document)
+
+        def read():
+            return json.dumps(self.document).encode(), deepcopy(self.accounts)
+
+        with (
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster") as write,
+        ):
+            status, body = self.request(path, headers)
+            self.assertEqual(status, 200)
+            rows = {row["email"]: row for row in body["accounts"]}
+            self.assertEqual(rows[viewer]["alias"], "viewer")
+            self.assertEqual(rows[viewer]["fullname"], "viewer")
+            self.assertEqual(rows[viewer]["permissions"], [])
+            self.assertEqual(rows["multi@example.com"]["permissions"], [])
+            self.assertEqual(rows["single@example.com"]["permissions"], list(grants.DELEGATED))
+            cmd = {
+                "action": "Batch",
+                "version": body["version"],
+                "emails": [viewer],
+                "add": ["issue"],
+                "remove": [],
+            }
+            self.assertEqual(self.request(path, headers, "POST", cmd)[0], 400)
+            write.assert_not_called()
+            # Simulate loss of readback after a replacement. This isn't a rejected write.
+            cmd = {
+                "action": "Set",
+                "version": body["version"],
+                "email": viewer,
+                "global": False,
+                "pools": ["ocean"],
+            }
+            self.assertEqual(self.request(path, headers, "POST", cmd)[0], 503)
+            write.assert_called_once()
+            intended = write.call_args.args[1][viewer]
+            self.assertEqual(intended["deckActions"], [])
+            self.assertEqual(grants.managed_roles(intended), {"spruce": "user", "ocean": "admin"})
+            self.assertEqual(self.document, original)
+
+    def test_batch_preserves_each_profile_and_grants_without_partial_writes(self):
+        from cpa_deck.managed import portal_admin_roster as roster
+
+        path = "/ops-api/admins"
+        headers = self.headers("owner")
+        first, second = "multi@example.com", "single@example.com"
+        for item in self.accounts.values():
+            item.update(alias=item["identity"], fullname=item["identity"])
+        self.restrict("multi", "oauth", "issue")
+        self.restrict("single", "refresh")
+        before = deepcopy(self.document)
+
+        def read():
+            return json.dumps(self.document).encode(), self.accounts
+
+        def form():
+            code, data = self.request(path, headers)
+            self.assertEqual(code, 200)
+            self.assertTrue(data["batchPermissions"])
+            return data["version"]
+
+        def submit(**fields):
+            return self.request(path, headers, "POST", {**cmd, **fields})[0]
+
+        with (
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster") as write,
+        ):
+            cmd = dict(
+                action="Batch",
+                emails=[first, second],
+                add=["limits", "members"],
+                remove=["issue"],
+                version=form(),
+            )
+            self.assertEqual(self.request(path, self.headers("multi"), "POST", cmd)[0], 403)
+            for invalid in (
+                dict(emails=[first, "missing@example.com"]),
+                dict(emails=[first, "owner@example.com"]),
+                dict(emails=[first, "viewer@example.com"]),
+                dict(emails=[first, first]),
+                dict(emails=[first, first.upper()]),
+                dict(emails=[first, {}]),
+                dict(emails=[]),
+                dict(add=["issue"]),
+                dict(add=["notAnAction"]),
+                dict(add=["oauth", "oauth"]),
+                dict(add=[], remove=[]),
+                dict(pools=["ocean"]),
+                dict(alias="No"),
+                dict(permissions=[]),
+            ):
+                self.assertEqual(submit(**invalid), 400, invalid)
+            self.assertEqual(self.document, before)
+            write.assert_not_called()
+            self.assertEqual(submit(), 200)
+            write.assert_called_once()
+            self.assertEqual(submit(), 409)
+            for address, rights in (
+                (first, ["oauth", "limits", "members"]),
+                (second, ["refresh", "limits", "members"]),
+            ):
+                self.assertEqual(
+                    self.accounts[address],
+                    {
+                        **{
+                            k: v
+                            for k, v in before["accounts"][address].items()
+                            if k != "poolActions"
+                        },
+                        "deckActions": rights,
+                        "deckPools": sorted(before["accounts"][address]["poolRoles"]),
+                    },
+                )
+            # An idempotent selection must not rewrite anyone.
+            self.assertEqual(submit(version=form()), 200)
+            write.assert_called_once()
+            self.accounts[second]["enabled"] = False
+            self.assertEqual(submit(version=form(), add=["test"]), 400)
+            self.accounts[second].update(enabled=True, poolPermissions=["issue"])
+            self.assertEqual(submit(version=form(), add=["test"]), 400)
+            self.assertNotIn("test", self.accounts[first]["deckActions"])
+            write.assert_called_once()
+
     def test_operation_grants_belong_to_a_person_not_a_pool(self):
         from cpa_deck import permissions
         from cpa_deck.managed import portal_admin_roster as roster
@@ -1184,7 +1609,7 @@ class AccessTests(unittest.TestCase):
             patch.object(roster, "write_roster"),
         ):
             data = get()
-            self.assertEqual(data["permissionOptions"], list(permissions.MANAGED))
+            self.assertEqual(data["permissionOptions"], list(permissions.DELEGATED))
             cmd = dict(
                 action="Set",
                 email="multi@example.com",
@@ -1215,7 +1640,7 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(self.request("/ops-access", session)[1]["permissions"], [])
             self.assertEqual(
                 self.request("/ops-access", self.headers())[1]["permissions"],
-                list(permissions.MANAGED),
+                list(permissions.DELEGATED),
             )
             self.assertEqual(self.request("/ops-api/operations", session)[0], 403)
             for slug in ("spruce", "ocean"):
@@ -1309,10 +1734,10 @@ class AccessTests(unittest.TestCase):
             patch.object(roster, "write_roster"),
         ):
             actual = self.request("/ops-access", scope)[1]["permissions"]
-            self.assertEqual(set(actual), set(old))
+            self.assertEqual(set(actual), set(old).intersection(permissions.DELEGATED))
             self.assertEqual(assign(), 200)
             self.assertNotIn("poolPermissions", self.accounts[email])
-            self.assertEqual(set(self.accounts[email]["poolActions"]), set(old))
+            self.assertEqual(set(self.accounts[email]["deckActions"]), set(actual))
             self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
             # A different selection made in 0.7.0 after rollback must not combine
             # with the newer list. The owner can repair just this account.
@@ -1330,9 +1755,11 @@ class AccessTests(unittest.TestCase):
             self.accounts[email]["enabled"] = False
             self.assertEqual(assign(), 200)
             self.assertEqual(self.request("/ops-access", scope)[1]["permissions"], [])
-            self.assertEqual(assign(permissions=list(permissions.MANAGED)), 200)
+            self.assertEqual(assign(permissions=list(permissions.MANAGED)), 400)
+            self.assertEqual(assign(permissions=list(permissions.DELEGATED)), 200)
             self.assertNotIn("poolActions", self.accounts[email])
-            self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "admin"})
+            self.assertEqual(self.accounts[email]["deckActions"], list(permissions.DELEGATED))
+            self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
         for field, value in (
             ("poolActions", None),
             ("poolActions", ["all"]),
@@ -1341,7 +1768,504 @@ class AccessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 permissions.managed_roles({"poolRoles": {"spruce": "user"}, field: value})
 
-    def test_sensitive_operations_have_their_own_grants_across_the_official_panels(self):
+    def deck_command(self, command, *, user="single", path="upstream", slug="spruce", headers=None):
+        return self.request(
+            f"/ops-pool-api/{slug}/{path}",
+            {**self.headers(user), "X-Ops-Pool": slug, **(headers or {})},
+            "POST",
+            {"pool": "8317", **command},
+        )
+
+    def test_deck_workspace_is_bound_to_the_active_assignment(self):
+        from cpa_deck.managed import workspace
+        import gzip
+
+        def asset(name, role="single", pool="spruce"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.app.server_port, timeout=4)
+            headers = {**self.headers(role), "X-Ops-Pool": pool, "Accept-Encoding": "gzip"}
+            try:
+                conn.request("GET", "/ops-pool-api/spruce/workspace/" + name, headers=headers)
+                response = conn.getresponse()
+                raw = response.read()
+                if response.getheader("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                return response.status, dict(response.getheaders()), raw
+            finally:
+                conn.close()
+
+        for role in ("owner", "single", "multi"):
+            status, headers, page = asset("?lang=en", role)
+            self.assertEqual(status, 200)
+            self.assertIn("private, no-store", headers["Cache-Control"])
+            self.assertIn(workspace._preload(), headers["Content-Security-Policy"])
+            self.assertIn(b"app.js", page)
+        for filename in workspace._FILES:
+            status, headers, raw = asset(filename + "?v=0.9.0")
+            self.assertEqual(status, 200)
+            self.assertGreater(len(raw), 100)
+            self.assertEqual(headers["Vary"], "Accept-Encoding")
+            self.assertNotIn("@example.com", raw.decode())
+        for name in ("admins.js", "app.js?token=demo", "?pool=ocean", "other", "index.html"):
+            self.assertIn(asset(name)[0], {400, 403, 404})
+        self.assertEqual(asset("app.js", "viewer")[0], 403)
+        self.assertEqual(asset("upstream.js", pool="ocean")[0], 403)
+        self.accounts["single@example.com"]["enabled"] = False
+        self.assertEqual(asset("upstream.js")[0], 403)
+
+    def test_deck_actions_are_personal_and_projection_excludes_client_secrets(self):
+        from tests.pool_tools import PoolTools
+        from cpa_deck.managed import deck_upstream
+
+        with PoolTools().running(server) as tools:
+            for command in ("accounts", "providers"):
+                for user in ("single", "owner", "multi"):
+                    status, result = self.deck_command(dict(action=command), user=user)
+                    self.assertEqual(status, 200, result)
+                    self.assertGreaterEqual(len(result["result"][command]), 1)
+                    self.assertNotIn(tools.client, json.dumps(result))
+                    self.assertNotIn(tools.provider, json.dumps(result))
+                    self.assertNotIn("auth_index", json.dumps(result))
+                self.assertEqual(self.deck_command(dict(action=command), user="viewer")[0], 403)
+            self.restrict("single")
+            prior = len(tools.native)
+            for action in deck_upstream._ACTIONS:
+                status, result = self.deck_command(dict(action=action))
+                self.assertEqual(status, 403, (action, result))
+                self.assertNotIn("secret", json.dumps(result))
+            self.assertEqual(len(tools.native), prior)
+            self.restrict("single", "models")
+            for args in ({"pool": "8402"}, {"url": "https://example.com/"}, {"headers": {}}):
+                self.assertIn(self.deck_command(dict(action="providers", **args))[0], (400, 403))
+            for header in ({"X-Ops-Pool": "ocean"}, {"Origin": "https://example.com"}):
+                self.assertEqual(
+                    self.deck_command(dict(action="providers"), headers=header)[0], 403
+                )
+            self.assertEqual(self.deck_command(dict(action="providers"), slug="ocean")[0], 403)
+            self.assertEqual(len(tools.native), prior)
+            listed = self.deck_command(dict(action="providers"))[1]["result"]
+            self.assertEqual(listed["skipped"], 1)
+            self.assertNotIn("suffix", listed["providers"][0])
+            self.assertNotIn("custom-example", json.dumps(listed))
+            ref = listed["providers"][0]["ref"]
+            self.assertEqual(self.deck_command(dict(action="providerReveal", ref=ref))[0], 403)
+            self.assertEqual(
+                self.deck_command(dict(action="savedModels", ref=ref), user="multi")[0], 409
+            )
+            self.assertEqual(tools.probes, [])
+            self.assertNotIn(tools.private, json.dumps(self.deck_command(dict(action="accounts"))))
+            tools.after_read = lambda: self.restrict("single")
+            status, result = self.deck_command(dict(action="providers"))
+            self.assertEqual(status, 403)
+            self.assertNotIn("result", result)
+
+    def test_existing_client_key_requires_a_current_directory_link(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            fields = dict(keyId=tools.key, memberId=tools.member, memberVersion=1)
+            path = "keys/reveal"
+            for rights in [[], ["issue"], ["revoke", "limits", "providers"]]:
+                self.restrict("single", *rights)
+                self.assertEqual(self.deck_command(fields, path=path)[0], 403)
+            self.restrict("single", "keyView")
+            code, body = self.deck_command(fields, path=path)
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body["result"], dict(secret=tools.client))
+            for change in ({"keyId": "0" * 18}, {"memberVersion": True}, {"memberId": None}):
+                self.assertEqual(self.deck_command({**fields, **change}, path=path)[0], 409)
+            tools.meta["_members"][tools.member]["version"] += 1
+            self.assertEqual(self.deck_command(fields, path=path)[0], 409)
+            tools.meta.clear()
+            unlinked = dict(keyId=tools.key, memberId=None, memberVersion=None)
+            self.assertEqual(
+                self.deck_command(unlinked, path=path)[1]["result"]["secret"], tools.client
+            )
+            with patch.object(
+                server,
+                "read_api_keys",
+                side_effect=lambda *_: (self.restrict("single"), [tools.client])[1],
+            ):
+                status, result = self.deck_command(unlinked, path=path)
+                self.assertEqual(status, 403)
+                self.assertNotIn(tools.client, json.dumps(result))
+            self.assertFalse(tools.native or tools.probes)
+
+    def test_deck_provider_saved_hand_and_model_permissions_do_not_imply_one_another(self):
+        from cpa_deck.managed import deck_providers, deck_upstream
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            raw = dict(type="deepseek", key="sample-entered", model=tools.model)
+            self.restrict("single", "test")
+            self.assertEqual(self.deck_command(dict(action="providers"))[0], 403)
+            self.assertEqual(
+                self.deck_command(dict(action="models", type="deepseek", key=raw["key"]))[0], 403
+            )
+            for wrong in (raw["key"], "test-" + raw["key"]):
+                status, reply = self.deck_command(dict(raw, action="test", model=wrong))
+                self.assertEqual(status, 400)
+                self.assertNotIn(raw["key"], str(reply))
+            self.assertFalse(tools.probes)
+            for kind in deck_providers.TYPES:
+                command = dict(action="test", **{**raw, "type": kind})
+                before = len(tools.probes)
+                code, reply = self.deck_command(command)
+                self.assertEqual(code, 200, (kind, reply))
+                self.assertEqual(len(tools.probes), before)
+                command.update(reply["result"])
+                self.assertEqual(self.deck_command(dict(command, model="example-2"))[0], 409)
+                code, reply = self.deck_command(command)
+                self.assertEqual(code, 200, (kind, reply))
+                self.assertEqual(reply["result"], {"model": tools.model, "tested": True})
+                self.assertEqual(self.deck_command(command)[0], 409)
+                self.assertEqual(len(tools.probes), before + 1)
+            self.restrict("single", "testSaved")
+            item = self.deck_command(dict(action="providers"))[1]["result"]["providers"][0]
+            self.assertNotIn("models", item)
+            self.assertNotIn("suffix", item)
+            self.assertEqual(self.deck_command(dict(action="test", **raw))[0], 403)
+            self.assertEqual(self.deck_command(dict(action="savedModels", ref=item["ref"]))[0], 403)
+            args = dict(action="savedTest", ref=item["ref"], model=tools.model)
+            received = self.deck_command(args)[1]["result"]
+            before = len(tools.probes)
+            tools.reject_upstream = True
+            args["ticket"] = received["ticket"]
+            status, error = self.deck_command(args)
+            self.assertEqual(status, 502)
+            self.assertNotIn(tools.private, json.dumps(error))
+            self.assertEqual(self.deck_command(args)[0], 409)
+            self.assertEqual(len(tools.probes), before + 1)
+            tools.reject_upstream = False
+            self.restrict("single", "models")
+            for kind in deck_providers.TYPES:
+                code, reply = self.deck_command(dict(action="models", type=kind, key=raw["key"]))
+                self.assertEqual(code, 200, (kind, reply))
+                self.assertTrue(reply["result"]["models"])
+            before = len(tools.probes)
+            for key in (tools.client, "sample", "sample with spaces", tools.provider):
+                status, result = self.deck_command(dict(action="models", type="gemini", key=key))
+                self.assertIn(status, (400, 403))
+            tools.before_transfer = lambda: setattr(tools, "generation", tools.generation + 1)
+            self.assertEqual(
+                self.deck_command(dict(action="models", type="deepseek", key=raw["key"]))[0], 409
+            )
+            tools.before_transfer = lambda: self.restrict("single")
+            self.assertEqual(
+                self.deck_command(dict(action="models", type="deepseek", key=raw["key"]))[0], 403
+            )
+            self.assertEqual(len(tools.probes), before)
+            self.restrict("single", "test")
+            command = dict(action="test", **raw)
+            ticket = self.deck_command(command)[1]["result"]["ticket"]
+            with patch.object(deck_upstream, "time") as timer:
+                timer.monotonic.return_value = time.monotonic() + 100
+                self.assertEqual(self.deck_command(dict(command, ticket=ticket))[0], 409)
+            self.assertEqual(len(tools.probes), before)
+            self.assertFalse(tools.saved or [row for row in tools.native if row[0] != "GET"])
+
+    def test_same_named_provider_groups_are_distinct_for_testers_without_keys(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            groups = tools.groups[tools.family]
+            group = groups[0]
+            other = deepcopy(group)
+            other["keys"] = [{"api-key": "sample-second-credential"}]
+            groups.append(other)
+            # A legacy name can hold the value of a key in that group.
+            groups.append(
+                dict(
+                    group,
+                    name="incorrect-sample-paste",
+                    keys=[{"api-key": "sample-paste"}, {"api-key": "another-key"}],
+                )
+            )
+            self.restrict("single", "testSaved")
+            result = self.deck_command(dict(action="providers"))[1]["result"]
+            self.assertEqual(len(result["providers"]), 2)
+            one, two = result["providers"]
+            self.assertEqual([one["groupNumber"], two["groupNumber"]], [1, 2])
+            self.assertNotEqual(one["ref"], two["ref"])
+            for key in (tools.provider, other["keys"][0]["api-key"], "sample-paste", "suffix"):
+                self.assertNotIn(key, json.dumps(result))
+            preview = dict(action="savedTest", ref=two["ref"], model=tools.model)
+            ticket = self.deck_command(preview)[1]["result"]["ticket"]
+            wrong = {**preview, "ref": one["ref"], "ticket": ticket}
+            self.assertEqual(self.deck_command(wrong)[0], 409)
+            self.assertEqual(tools.probes, [])
+            self.assertEqual(self.deck_command(dict(preview, ticket=ticket))[0], 200)
+            self.assertEqual(len(tools.probes), 1)
+            self.restrict("single", "providers")
+            provider_view = self.deck_command(dict(action="providers"))[1]["result"]
+            self.assertEqual([r["groupNumber"] for r in provider_view["providers"]], [1, 2])
+            ref = provider_view["providers"][0]["ref"]
+            for name in (group["name"], tools.model):
+                for action in ("providerAppend", "providerEdit"):
+                    change = dict(action=action, ref=ref, key=name)
+                    if action == "providerEdit":
+                        change["models"] = None
+                    self.assertEqual(self.deck_command(change)[0], 400)
+            self.assertFalse(tools.saved)
+
+    def test_shared_provider_model_list_is_sent_once_and_rotation_preserves_it(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            group = tools.groups[tools.family][0]
+            group["keys"] = [{"api-key": f"example-credential-{n}"} for n in range(24)]
+            group["models"] = [{"name": f"example-model-{n}"} for n in range(300)]
+            original = deepcopy(group)
+            self.restrict("single", "providers")
+            code, reply = self.deck_command(dict(action="providers"))
+            self.assertEqual(code, 200)
+            data = reply["result"]
+            rows = data["providers"]
+            self.assertEqual(len(rows), 24)
+            self.assertEqual(data["modelGroups"], [[item["name"] for item in group["models"]]])
+            self.assertEqual({item["modelGroup"] for item in rows}, {0})
+            self.assertEqual(json.dumps(data).count("example-model-299"), 1)
+            self.assertNotIn("example-credential", json.dumps(data))
+            change = dict(action="providerEdit", ref=rows[1]["ref"], models=None)
+            for key in ("", "example-credential-1", "example-model-299"):
+                self.assertEqual(self.deck_command(dict(change, key=key))[0], 400)
+            self.assertFalse(any(method != "GET" for method, _ in tools.native))
+            self.assertEqual(self.deck_command(dict(change, key="example-replaced"))[0], 200)
+            original["keys"][1] = {"api-key": "example-replaced"}
+            self.assertEqual(tools.groups[tools.family][0], original)
+            self.assertEqual([m for m, _ in tools.native if m != "GET"], ["PUT"])
+            self.restrict("single", "testSaved")
+            limited = self.deck_command(dict(action="providers"))[1]["result"]
+            self.assertNotIn("modelGroups", limited)
+            self.assertFalse(
+                any("modelGroup" in row or "models" in row for row in limited["providers"])
+            )
+
+    def test_deck_provider_preserves_custom_neighbors_and_rejects_stale_rows(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.restrict("single", "providers")
+            neighbor = deepcopy(tools.groups[tools.family][1])
+
+            def listing():
+                return self.deck_command(dict(action="providers"))[1]["result"]
+
+            initial = listing()
+            ref = initial["providers"][0]["ref"]
+            self.assertEqual(
+                self.deck_command(dict(action="providerReveal", ref=ref))[1]["result"],
+                dict(secret=tools.provider),
+            )
+            cmd = dict(
+                action="providerAdd",
+                type="deepseek",
+                key="sample-new",
+                name="Day",
+                models=[tools.model],
+                version=initial["version"],
+            )
+            for changes in (
+                {"url": "https://example.com/"},
+                {"headers": {}},
+                {"name": "Example"},
+                {"name": "Day-" + cmd["key"]},
+                {"models": [cmd["key"]]},
+                {"type": "custom"},
+                {"key": tools.client},
+                {"key": tools.provider},
+            ):
+                self.assertIn(self.deck_command({**cmd, **changes})[0], (400, 403, 409))
+                self.assertEqual(tools.generation, 0)
+            self.assertEqual(self.deck_command(cmd)[0], 200)
+            self.assertEqual(self.deck_command(cmd)[0], 409)
+            self.assertEqual(self.deck_command(dict(action="providerDelete", ref=ref))[0], 409)
+            self.assertEqual(tools.generation, 1)
+
+            def last():
+                return listing()["providers"][-1]["ref"]
+
+            updated = dict(
+                action="providerEdit", key="sample-edited", ref=last(), models=["example-2"]
+            )
+            self.assertEqual(self.deck_command(updated)[0], 200)
+            self.assertEqual(
+                self.deck_command(dict(action="providerAppend", ref=last(), key="sample-extra"))[0],
+                200,
+            )
+            self.assertEqual(
+                self.deck_command(dict(updated, key="", ref=last(), models=["example-3"]))[0], 403
+            )
+            self.assertEqual(self.deck_command(dict(action="providerDelete", ref=last()))[0], 200)
+            self.assertEqual(tools.groups[tools.family][-1]["keys"], [{"api-key": "sample-edited"}])
+            self.assertEqual(self.deck_command(dict(action="providerDelete", ref=last()))[0], 200)
+            self.assertEqual(tools.groups[tools.family][1], neighbor)
+            self.assertEqual(tools.generation, 5)
+            self.assertFalse(tools.probes)
+            self.restrict("single", "models")
+            self.assertEqual(self.deck_command(dict(action="savedModels", ref=last()))[0], 200)
+            self.assertEqual(len(tools.probes), 1)
+            tools.groups[tools.family][0]["proxy-url"] = "https://example.com/"
+            self.assertEqual(listing()["providers"], [])
+
+    def test_saved_test_rejects_contradictory_billing_evidence_without_retry(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.restrict("single", "testSaved")
+            account = self.deck_command({"action": "accounts"})[1]["result"]["accounts"][0]
+            args = dict(action="accountTest", ref=account["ref"])
+            live = tools.exchange
+            model = tools.model
+            view = {"model": model, "models": [model, "backup"]}
+            result = {"model": model, "latency_ms": 0}
+
+            def exchange(method, path, *a, **kw):
+                reply = live(method, path, *a, **kw)
+                if "/credentials/test" not in path:
+                    return reply
+                return 200, {}, json.dumps(view if method == "GET" else result).encode()
+
+            with patch.object(server.native_management, "_exchange", exchange):
+                preview = self.deck_command(args)[1]["result"]
+                confirmation = dict(args, ticket=preview["ticket"])
+                for invalid in (None, False, 0, [], {}):
+                    view["model"] = invalid
+                    with self.subTest(model=invalid):
+                        self.assertEqual(self.deck_command(confirmation)[0], 409)
+                        self.assertEqual(tools.saved, [])
+                del view["model"]
+                self.assertEqual(self.deck_command(args)[1]["result"]["model"], model)
+                view["model"] = ""
+                self.assertEqual(self.deck_command(confirmation)[0], 200)
+                self.assertEqual(len(tools.saved), 1)
+                for field, value in (
+                    ("status", "failed"),
+                    ("success", False),
+                    ("ok", 0),
+                    ("auth_index", "another"),
+                    ("authIndex", "another"),
+                    ("latency_ms", False),
+                    ("model", "backup"),
+                ):
+                    with self.subTest(field=field):
+                        ticket = self.deck_command(args)[1]["result"]["ticket"]
+                        saved = len(tools.saved)
+                        with patch.dict(result, {field: value}):
+                            command = dict(args, ticket=ticket)
+                            status, body = self.deck_command(command)
+                            self.assertEqual(status, 502)
+                            self.assertEqual(body["result"], {"reason": "unconfirmed"})
+                            self.assertEqual(self.deck_command(command)[0], 409)
+                        self.assertEqual(len(tools.saved), saved + 1)
+                for field, value in (("status", "failed"), ("ok", 0), ("auth_index", "another")):
+                    with patch.dict(view, {field: value}):
+                        self.assertEqual(self.deck_command(args)[0], 502)
+
+    def test_deck_account_list_and_billable_check_select_one_current_credential(self):
+        from tests.pool_tools import PoolTools
+        from cpa_deck.managed import codex_quota_guard as guard
+
+        with PoolTools().running(server) as tools:
+
+            def first():
+                return self.deck_command(dict(action="accounts"))[1]["result"]["accounts"][0]
+
+            self.restrict("single", "models")
+            ref = first()["ref"]
+            self.assertEqual(
+                self.deck_command(dict(action="accountModels", ref=ref))[1]["result"],
+                {"models": [tools.model, "example-2"]},
+            )
+            self.assertEqual(self.deck_command(dict(action="accountTest", ref=ref))[0], 403)
+            self.restrict("single", "testSaved")
+            self.assertEqual(self.deck_command(dict(action="accountTest", ref=ref))[0], 409)
+            account = first()
+            self.assertNotIn("priority", account)
+            args = dict(action="accountTest", ref=account["ref"])
+            ticket = self.deck_command(args)[1]["result"]["ticket"]
+            self.assertEqual(tools.saved, [])
+            changed = dict(args, ticket=ticket)
+            tools.files[0]["modtime"] = "2025-01-01T10:00:01Z"
+            self.assertEqual(self.deck_command(changed)[0], 409)
+            args["ref"] = first()["ref"]
+            preview = self.deck_command(args)[1]["result"]
+            args["ticket"] = preview["ticket"]
+            tools.model = "example-changed"
+            self.assertEqual(self.deck_command(args)[0], 409)
+            tools.model = preview["model"]
+            with patch.object(
+                guard, "pauses", return_value={"old": {"name_hash": guard._digest(account["name"])}}
+            ):
+                self.assertEqual(self.deck_command(args)[0], 403)
+            self.assertEqual(tools.saved, [])
+            status, result = self.deck_command(args)
+            self.assertEqual(status, 200)
+            self.assertEqual(result["result"], {"tested": True, "model": tools.model})
+            self.assertEqual(self.deck_command(args)[0], 409)
+            self.assertEqual(tools.saved, [tools.files[0]["auth_index"]])
+            self.assertEqual(len([p for m, p in tools.native if m == "POST"]), 1)
+            self.assertFalse(tools.probes)
+
+    def test_deck_account_edits_distinguish_manual_and_protected_pauses(self):
+        from tests.pool_tools import PoolTools
+        from cpa_deck.managed import codex_quota_guard as guard
+
+        with PoolTools().running(server) as tools:
+            cfg = tools.target
+            first = tools.files[0]
+            other = deepcopy(tools.files[1])
+
+            def inventory():
+                return self.deck_command(dict(action="accounts"))[1]["result"]
+
+            self.restrict("single", "accounts")
+            ref = inventory()["accounts"][0]["ref"]
+            edit = dict(action="accountEdit", ref=ref, note="Training", priority=3)
+            self.assertEqual(self.deck_command(dict(edit, headers={}))[0], 400)
+            self.assertEqual(self.deck_command(dict(edit, priority=True))[0], 400)
+            self.assertEqual(self.deck_command(edit)[0], 200)
+            self.assertEqual(self.deck_command(edit)[0], 409)
+            self.assertEqual((first["note"], first["priority"]), ("Training", 3))
+            ref = inventory()["accounts"][0]["ref"]
+            self.assertEqual(self.deck_command(dict(action="accountDelete", ref=ref))[0], 403)
+            self.assertEqual(
+                self.deck_command(dict(action="accountStatus", ref=ref, disabled=True))[0], 200
+            )
+            self.assertTrue(first["disabled"])
+            identity = dict(
+                identity=first["auth_index"], file_name=first["name"], account_id="example"
+            )
+            guard._record(cfg, identity, [604800], int(time.time()))
+            self.addCleanup(guard._forget, cfg["id"], first["auth_index"])
+            for rights in (["accounts"], ["deleteAccounts", "guard"], ["accounts", "guard"]):
+                self.restrict("single", *rights)
+                item = inventory()["accounts"][0]
+                self.assertTrue(item["protected"])
+                self.assertEqual(
+                    self.deck_command(dict(action="accountDelete", ref=item["ref"]))[0], 403
+                )
+                command = dict(action="accountStatus", ref=item["ref"], disabled=False)
+                if rights != ["accounts", "guard"]:
+                    self.assertEqual(self.deck_command(command)[0], 403)
+            tools.mismatch = True
+            status, result = self.deck_command(command)
+            self.assertEqual(status, 502)
+            self.assertEqual(result["result"]["reason"], "unconfirmed")
+            self.assertIn(first["auth_index"], guard.pauses(cfg["id"]))
+            first["disabled"] = True
+            tools.mismatch = False
+            self.assertEqual(self.deck_command(command)[0], 200)
+            self.assertNotIn(first["auth_index"], guard.pauses(cfg["id"]))
+            self.restrict("single", "deleteAccounts")
+            ref = inventory()["accounts"][0]["ref"]
+            tools.files.append(dict(other, id=first["name"], name="competing.json"))
+            self.assertGreater(inventory()["skipped"], 0)
+            self.assertEqual(self.deck_command(dict(action="accountDelete", ref=ref))[0], 409)
+            tools.files.pop()
+            self.assertEqual(self.deck_command(dict(action="accountDelete", ref=ref))[0], 200)
+            self.assertEqual(tools.files, [other])
+
+    def test_even_explicit_legacy_permissions_do_not_open_any_official_panel(self):
         from cpa_deck import permissions
         from cpa_deck.managed import native_management as native
 
@@ -1392,62 +2316,28 @@ class AccessTests(unittest.TestCase):
         ):
             for action, method, path, body in cases:
                 with self.subTest(action=action, path=path):
-                    forward = fetch if path.startswith(keeper) else send
-                    forward.reset_mock()
-                    self.restrict("single", *(p for p in permissions.MANAGED if p != action))
-                    status, _ = self.request(path, h, method, body)
-                    self.assertEqual(status, 403)
-                    forward.assert_not_called()
-                    self.restrict("single", action)
-                    status, reply = self.request(path, h, method, body)
-                    self.assertEqual(status, 200, reply)
-                    forward.assert_called_once()
-            for route, rights in [
-                (api + "/observability/logs", {"viewLogs", "providers", "keyView"}),
-                (api + "/config.yaml", {"settings", "providers", "keyView"}),
-            ]:
-                for right in rights:
-                    self.restrict("single", *(rights - {right}))
-                    send.reset_mock()
-                    self.assertEqual(self.request(route, h)[0], 403)
-                    send.assert_not_called()
-                self.restrict("single", *rights)
-                self.assertEqual(self.request(route, h)[0], 200)
-            self.restrict("single", "oauth", "accounts")
-            send.reset_mock()
-            for method, path, body in [
-                ("POST", api + "/credentials?name=example.json", {"type": "example"}),
-                ("GET", api + "/credentials/download?name=example.json", None),
-                ("DELETE", api + "/credentials?name=example.json", None),
-            ]:
-                self.assertEqual(self.request(path, h, method, body)[0], 403)
+                    for rights in (
+                        [action],
+                        list(permissions.MANAGED),
+                        list(permissions.DAILY),
+                        [],
+                    ):
+                        self.restrict("single", *rights)
+                        result, _ = self.request(path, h, method, body)
+                        self.assertEqual(result, 403)
             send.assert_not_called()
+            fetch.assert_not_called()
+            h = {**self.headers("owner"), "X-Ops-Pool": "spruce"}
+            for path in (api + "/config", billing + "/credentials"):
+                self.assertEqual(self.request(path, h)[0], 200)
+            self.assertEqual(self.request(keeper + "pricing/models", h)[0], 200)
+            fetch.assert_called_once()
 
-            upload = api + "/credentials?name=example.json"
-            for rights in [["importAccounts"], ["accounts"], ["importAccounts", "accounts"]]:
-                with self.subTest(rights=rights):
-                    self.restrict("single", *rights)
-                    send.reset_mock()
-                    status, _ = self.request(upload, h, "POST", {"type": "example"})
-                    self.assertEqual(status, 200 if len(rights) == 2 else 403)
-                    self.assertEqual(send.call_count, int(len(rights) == 2))
-
-            fetch.return_value = ("application/json", b'{"names":["example.json"],"affected":1}')
-            for right in ("accounts", "deleteAccounts"):
-                self.restrict("single", right)
-                fetch.reset_mock()
-                status, _ = self.request(
-                    keeper + "credentials", h, "DELETE", {"names": ["example.json"]}
-                )
-                self.assertEqual(status, 200 if right == "deleteAccounts" else 403)
-                self.assertEqual(fetch.call_count, int(right == "deleteAccounts"))
-
-            def revoke_export(*args, **kwargs):
-                self.restrict("single", "accounts")
+            def revoke_owner(*args, **kwargs):
+                self.accounts["owner@example.com"]["globalAdmin"] = False
                 return 200, {}, b'{"private":"withheld"}'
 
-            self.restrict("single", "exportAccounts")
-            send.side_effect = revoke_export
+            send.side_effect = revoke_owner
             status, reply = self.request(api + "/credentials/download?name=example.json", h)
             self.assertEqual(status, 403)
             self.assertNotIn("withheld", json.dumps(reply))
@@ -1463,7 +2353,8 @@ class AccessTests(unittest.TestCase):
                     grants = permissions.managed_grants({"poolActions": grants})
                 peer = {"permissions": grants}
                 self.assertEqual(
-                    [op for op in permissions.MANAGED if permissions.permits(peer, op)], [option]
+                    [op for op in permissions.MANAGED if permissions.permits(peer, op)],
+                    [option] if option in permissions.DELEGATED else [],
                 )
         # Import can replace an existing credential, but never grants export.
         self.assertFalse(permissions.permits({"permissions": ["importAccounts"]}, "accounts"))
@@ -1545,7 +2436,7 @@ class AccessTests(unittest.TestCase):
         for scope, code in [
             ("global", 403),
             ("pool:ocean", 403),
-            ("pool:spruce", 204),
+            ("pool:spruce", 403),
             ("any", 204),
         ]:
             self.assertEqual(
@@ -1734,6 +2625,47 @@ class AccessTests(unittest.TestCase):
             client.assert_not_called()
             self.assertEqual(account["resetCredits"], 4)
             self.assertEqual(len(quota["accounts"]), 2)
+
+    def test_pool_history_omits_owner_diagnostics_on_every_read(self):
+        from dataclasses import replace
+        from cpa_deck.permissions import DELEGATED
+
+        base = "/ops-pool-api/spruce/"
+        job = dict(pool="8317", id="owner-probe", kind="diagnostic", status="succeeded")
+        notice = dict(pool="8317", id="quota", kind="quota_refresh", status="succeeded")
+        timeline = dict(ok=True, jobs=[job], events=[job, notice], updatedAt=100)
+        status = dict(
+            ok=True, cached=True, operations=timeline, snapshotId="spruce", generatedAt=100
+        )
+        with (
+            patch.object(server, "F", replace(server.F, diagnostics=True)),
+            patch.object(server, "operations_snapshot", return_value=timeline),
+            patch.object(server, "build_pool_status_payload", return_value=status),
+        ):
+            for owner in (False, True):
+                headers = self.headers("owner" if owner else "single")
+                if not owner:
+                    self.restrict("single", *DELEGATED)
+                for route in (
+                    "operations",
+                    "status",
+                    "status?compact=1",
+                    "status?compact=2",
+                    "status?compact=2&since=spruce",
+                ):
+                    with self.subTest(owner=owner, route=route):
+                        code, payload = self.request(base + route, headers)
+                        self.assertEqual(code, 200)
+                        history = payload if route == "operations" else payload["operations"]
+                        self.assertEqual(
+                            [j["id"] for j in history["jobs"]], ["owner-probe"] if owner else []
+                        )
+                        self.assertEqual(
+                            [e["id"] for e in history["events"]],
+                            ["owner-probe", "quota"] if owner else ["quota"],
+                        )
+            self.assertEqual(timeline["jobs"], [job])
+            self.assertEqual(timeline["events"], [job, notice])
 
     def test_status_grant_hint_is_per_request_even_if_pool_data_is_unchanged(self):
         data = dict(ok=True, cached=True, snapshotId="spruce", operations={}, generatedAt=20)
@@ -2368,9 +3300,9 @@ class AccessTests(unittest.TestCase):
             for rights in ((), ("keyView",), ("providers",), ("providers", "keyView")):
                 self.restrict("single", *rights)
                 code, reply = self.request(path + "/config", headers)
-                self.assertEqual(code, 200)
-                self.assertEqual("client-example" in json.dumps(reply), "keyView" in rights)
-                self.assertEqual("provider-example" in json.dumps(reply), "providers" in rights)
+                self.assertEqual(code, 403)
+                self.assertNotIn("client-example", json.dumps(reply))
+                self.assertNotIn("provider-example", json.dumps(reply))
             self.restrict("single")
             send.reset_mock()
             for method, suffix, body in (
@@ -2427,25 +3359,11 @@ class AccessTests(unittest.TestCase):
         from cpa_deck.managed import native_management as native
         from cpa_deck.managed import provider_checks
 
-        root = "/pool-native/spruce/v8/management"
-        path = root + "/requests/api-call"
+        path = "/ops-pool-api/spruce/upstream"
         headers = {**self.headers(), "X-Ops-Pool": "spruce"}
-        base = "https://api.deepseek.com/v1"
-        auth = {"Authorization": "Bearer mock-example"}
-        models = dict(method="GET", url=base + "/models", header=auth)
-        check = dict(
-            method="POST",
-            url=base + "/chat/completions",
-            header={**auth, "Content-Type": "application/json"},
-            data=json.dumps(
-                dict(
-                    model="sample",
-                    messages=[dict(role="user", content="Hi")],
-                    stream=False,
-                    max_tokens=5,
-                )
-            ),
-        )
+        fields = dict(pool="8317", type="deepseek", key="mock-example")
+        models = dict(action="models", **fields)
+        check = dict(action="test", model="sample", **fields)
         tag = '"' + 64 * "a" + '"'
         cfg = {"api-keys": {}}
         saved = []
@@ -2458,6 +3376,7 @@ class AccessTests(unittest.TestCase):
                 (verb, target), ("PUT", "/v8/management/config/api-keys/openai-compatibility")
             )
             saved.append(json.loads(raw))
+            cfg["api-keys"]["openai-compatibility"] = saved[-1]
             return 200, {}, b'{"status":"ok"}'
 
         def probe(request, authorize):
@@ -2472,19 +3391,27 @@ class AccessTests(unittest.TestCase):
             patch.object(native, "_exchange", side_effect=upstream),
             patch.object(provider_checks, "_request", side_effect=probe) as send,
         ):
-            for right in ("models", "test", "providers"):
+            for right in ("providers", "models", "test"):
                 self.restrict("single", right)
                 for name, body in [("models", models), ("test", check)]:
                     code, doc = self.request(path, headers, "POST", body)
                     self.assertEqual(code, 200 if right == name else 403, (right, doc))
+                    if code == 200 and name == "test":
+                        request = dict(body, ticket=doc["result"]["ticket"])
+                        code, doc = self.request(path, headers, "POST", request)
+                        self.assertEqual(code, 200, doc)
+                        self.assertEqual(self.request(path, headers, "POST", request)[0], 409)
                     self.assertNotIn("not forwarded", json.dumps(doc))
-                code, _ = self.request(
-                    root + "/config/api-keys/openai-compatibility",
-                    headers,
-                    "PUT",
-                    [{"name": "example", "base-url": base, "keys": [{"api-key": "mock-example"}]}],
+                result = self.request(path, headers, "POST", dict(action="providers", pool="8317"))[
+                    1
+                ]
+                token = result.get("result", {}).get("version", "0" * 64)
+                command = dict(
+                    fields, action="providerAdd", name="Example", version=token, models=["sample"]
                 )
-                self.assertEqual(code, 200 if right == "providers" else 403)
+                code, reply = self.request(path, headers, "POST", command)
+                self.assertEqual(code, 200 if right == "providers" else 403, reply)
+                cfg["api-keys"] = {}
             self.assertEqual((send.call_count, len(saved)), (2, 1))
             self.restrict("single", "models")
             for row in (
@@ -2557,7 +3484,7 @@ class AccessTests(unittest.TestCase):
             patch.object(server, "load_key_meta", return_value={}),
             patch.object(native, "_exchange", side_effect=forward),
         ):
-            for granted, action, suffix, data, expected in (
+            for granted, action, suffix, data, _legacy in (
                 (view, "PUT", ".yaml", snapshot, 200),
                 (view, "PUT", ".yaml", {"api-keys": api, "routing": snapshot["routing"]}, 403),
                 (view, "PUT", ".yaml", dict(snapshot, access={"api-keys": ["new-example"]}), 403),
@@ -2590,8 +3517,8 @@ class AccessTests(unittest.TestCase):
                     self.restrict("single", *granted)
                     mutations.clear()
                     status, _ = self.request(base + suffix, headers, action, data)
-                    self.assertEqual(status, expected)
-                    self.assertEqual(len(mutations), int(expected == 200))
+                    self.assertEqual(status, 403)
+                    self.assertFalse(mutations)
             self.restrict("single", *view)
             mutations.clear()
             for path, method, body in (
@@ -2600,7 +3527,7 @@ class AccessTests(unittest.TestCase):
                 ("/api-keys/openai-compatibility", "DELETE", None),
             ):
                 missing = {k: v for k, v in headers.items() if k != "If-Match"}
-                self.assertEqual(self.request(base + path, missing, method, body)[0], 412)
+                self.assertEqual(self.request(base + path, missing, method, body)[0], 403)
             self.assertFalse(mutations)
 
     def test_nonmember_grants_do_not_change_native_read_scope(self):
@@ -2623,7 +3550,6 @@ class AccessTests(unittest.TestCase):
             send.assert_not_called()
 
     def test_provider_form_preserves_privileged_neighbors_and_checks_pool_version(self):
-        path = "/pool-native/spruce/v8/management/config/api-keys/openai-compatibility"
         protected = {
             "name": "Existing",
             "base-url": "https://custom.example.com/v1",
@@ -2638,52 +3564,26 @@ class AccessTests(unittest.TestCase):
             "models": [{"name": "example"}],
             "support-prompt-cache-key": False,
         }
-        tag = '"' + "d" * 64 + '"'
-        headers = {**self.headers(), "X-Ops-Pool": "spruce"}
-        current = {**headers, "If-Match": tag}
-        written = []
-        revoke = False
+        from cpa_deck.managed import native_management as native
 
-        def local(method, target, raw, media, secret, wire, *, upstream_port):
-            self.assertEqual(upstream_port, 8317)
-            if method == "GET":
-                self.assertEqual(target, "/v8/management/config")
-                if revoke:
-                    self.accounts["single@example.com"]["poolRoles"].clear()
-                snapshot = {"api-keys": {"openai-compatibility": [protected]}}
-                return 200, {"ETag": tag}, json.dumps(snapshot).encode()
-            self.assertEqual((method, target), ("PUT", path.removeprefix("/pool-native/spruce")))
-            written.append((json.loads(raw), wire.get("If-Match")))
-            return 200, {}, b'{"status":"ok"}'
-
-        with (
-            patch.object(server, "read_env_value", return_value="synthetic-management"),
-            patch.object(server, "load_key_meta", return_value={}),
-            patch.object(server.native_management, "_exchange", side_effect=local),
+        for flag in (False, True):
+            native._check_provider_list(
+                "openai-compatibility",
+                [protected],
+                [protected, {**new, "support-prompt-cache-key": flag}],
+            )
+        for body in (
+            [new],
+            [new, protected],
+            [protected, protected],
+            [{**protected, "disabled": 0}, new],
+            [{**protected, "keys": new["keys"]}, new],
+            [protected, {**new, "proxy-url": "https://proxy.example.com"}],
+            [protected, {**new, "support-prompt-cache-key": "false"}],
+            [protected, {**new, "extra": True}],
         ):
-            for h, flag in ((headers, False), (current, True)):
-                body = [protected, {**new, "support-prompt-cache-key": flag}]
-                self.assertEqual(self.request(path, h, "PUT", body)[0], 200)
-                self.assertEqual(written.pop(), (body, tag))
-            for body in (
-                [new],
-                [new, protected],
-                [protected, protected],
-                [{**protected, "disabled": 0}, new],
-                [{**protected, "keys": new["keys"]}, new],
-                [protected, {**new, "proxy-url": "https://proxy.example.com"}],
-                [protected, {**new, "support-prompt-cache-key": "false"}],
-                [protected, {**new, "extra": True}],
-            ):
-                status, reply = self.request(path, current, "PUT", body)
-                self.assertEqual(status, 403)
-                self.assertNotIn("existing-example", json.dumps(reply))
-            for stale in ('"' + "0" * 64 + '"', "*", "W/" + tag):
-                h = {**headers, "If-Match": stale}
-                self.assertEqual(self.request(path, h, "PUT", [protected, new])[0], 412)
-            revoke = True
-            self.assertEqual(self.request(path, current, "PUT", [protected, new])[0], 403)
-            self.assertFalse(written)
+            with self.assertRaises(native.NativeError):
+                native._check_provider_list("openai-compatibility", [protected], body)
 
     def test_pool_admin_sync_checks_the_selected_pool_again_after_reading_metadata(self):
         from cpa_deck.cpa_api import BILLING
@@ -2722,19 +3622,8 @@ class AccessTests(unittest.TestCase):
                 self.request(path.replace("spruce", "ocean"), other, "POST", body)[0], 403
             )
             self.assertFalse(calls)
-            code, response = self.request(path, headers, "POST", body)
-            self.assertEqual(code, 200, response)
-            (row,) = response["credentials"]
-            self.assertEqual(row["config_ref"], ref)
-            self.assertNotIn("ref", row)
-            self.assertNotIn("mask", json.dumps(row))
-            port = server.stack_by_id("spruce")["port"]
-            read = ("GET", "/v8/management/config/api-keys", port)
-            self.assertEqual(calls, [read, ("POST", route, port)])
-            calls.clear()
-            revoke = True
             self.assertEqual(self.request(path, headers, "POST", body)[0], 403)
-            self.assertEqual(calls, [read])
+            self.assertFalse(calls)
 
     def test_pool_admin_manual_status_overrides_only_its_own_pause(self):
         from cpa_deck.managed import codex_quota_guard as guard
@@ -2770,6 +3659,9 @@ class AccessTests(unittest.TestCase):
             self.assertIn(account["identity"], guard.pauses(target["id"]))
             native.assert_not_called()
             self.restrict("single", "accounts", "guard")
+            self.assertEqual(self.request(path, headers, "PATCH", command)[0], 403)
+            native.assert_not_called()
+            headers = {**self.headers("owner"), "X-Ops-Pool": "spruce"}
             code, out = self.request(path, headers, "PATCH", command)
             self.assertEqual(code, 200, out)
             self.assertEqual(native.call_args.kwargs["upstream_port"], target["port"])
@@ -3002,7 +3894,16 @@ class MixedSubscriptions(unittest.TestCase):
             self.assertEqual(state["retryMode"], "authentication")
             self.assertEqual(state["nextRefreshAt"] - state["lastFinishedAt"], state["intervalSec"])
             self.assertNotIn("private fixture detail", str((state, event.call_args)))
-            self.assertNotIn("lastError", server.snapshot_quota_refresh_state("a", public=True))
+            public = server.snapshot_quota_refresh_state("a", public=True)
+            self.assertNotIn("lastError", public)
+            self.assertNotIn("lastTrigger", public)
+            pool = {"id": "a", "name": "Demo"}
+            for kind in ("auto", "manual", "quota-header", "scheduler"):
+                view = server.pool_quota_refresh(dict(state, lastTrigger=kind), pool)
+                self.assertEqual(view["lastTrigger"], kind)
+                self.assertNotIn("private fixture detail", str(view))
+            view = server.pool_quota_refresh(dict(state, lastTrigger="unknown detail"), pool)
+            self.assertNotIn("lastTrigger", view)
 
     def test_refresh_receipt_cannot_confirm_another_account(self):
         done = dict(status="completed")
@@ -4251,8 +5152,11 @@ class ManagementContractTests(unittest.TestCase):
         handler._native_context.return_value = dict(
             peerId="demo", slug="spruce", managementUrl="https://deck.example.com/"
         )
-        if grants is not None:
-            handler._native_context.return_value["permissions"] = grants
+        from cpa_deck.permissions import DELEGATED
+
+        handler._native_context.return_value["permissions"] = (
+            DELEGATED if grants is None else grants
+        )
         handler._can_admin_pool.side_effect = lambda slug: authorized and slug == "spruce"
         handler._access_role.return_value = "pool-admin"
         self.assertTrue(native.proxy_request(handler, "sample-management", transport=transport))

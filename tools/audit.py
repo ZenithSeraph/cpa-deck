@@ -136,9 +136,20 @@ def audit(files):
         "examples/deck.toml" in files and ".github/workflows/ci.yml" in files,
         "missing examples or CI",
     )
-    require(
-        sum(name.startswith("cpa_deck/web/") for name in files) == 17, "unexpected UI asset count"
+    # Only the original 17 static assets are exported. Authenticated pool
+    # tools ship in the package and are served by the workspace handler.
+    internal = (
+        "admins.css admins.html admins.js app.js fullname-forms.css index.html members.js "
+        "pool-select.html pool-select.js portal-native-scope.js portal-workspace.css "
+        "styles.css workspace.css workspace.js"
+    ).split()
+    exported = {f"cpa_deck/web/internal/{name}" for name in internal}
+    exported.update(
+        f"cpa_deck/web/public/{name}" for name in ("index.html", "app.js", "styles.css")
     )
+    private = {"cpa_deck/web/internal/upstream.js", "cpa_deck/web/internal/upstream.css"}
+    web = {name for name in files if name.startswith("cpa_deck/web/")}
+    require(len(exported) == 17 and web == exported | private, "unexpected UI assets")
     for path, data in files.items():
         require(path in TOP or PATHS.fullmatch(path), "unexpected path: " + path)
         if path.endswith(".png"):

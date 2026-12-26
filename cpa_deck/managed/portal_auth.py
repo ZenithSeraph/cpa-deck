@@ -3,6 +3,7 @@
 import base64
 import binascii
 import http.client
+from hashlib import sha256
 import json
 import os
 import re
@@ -120,6 +121,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class RequestRoster:
+    """Reuse the decoded row only within one request and only for identical bytes."""
+
+    def __init__(self):
+        self._source = None
+        self._account = None
+
+    def lookup(self, raw, email):
+        source = email, sha256(raw).digest()
+        if self._source != source:
+            document = _decode_object(raw)
+            owner_member_id(document)
+            self._account = document["accounts"].get(email)
+            self._source = source
+        return self._account
+
+
 class PortalAuth:
     """Verify Access tokens and resolve current, locally assigned Ops grants."""
 
@@ -181,7 +199,7 @@ class PortalAuth:
         query.update(redirect_url=["/"], passkey_management=["true"])
         return self._issuer + location.path + "?" + urlencode(query, doseq=True)
 
-    def _read_document(self):
+    def _roster_bytes(self):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(self._roster_path, flags)
         with os.fdopen(fd, "rb") as file:
@@ -193,12 +211,7 @@ class PortalAuth:
             raw = file.read(_MAX_JSON_BYTES + 1)
         if len(raw) > _MAX_JSON_BYTES:
             raise ValueError("Oversized roster")
-        return _decode_object(raw)
-
-    def _read_roster(self):
-        document = self._read_document()
-        owner_member_id(document)
-        return document["accounts"]
+        return raw
 
     def _account_principal(self, account, subject):
         if not isinstance(account, dict) or account.get("enabled", True) is not True:
@@ -210,7 +223,7 @@ class PortalAuth:
             return None
         global_admin = account.get("globalAdmin", False)
         try:
-            roles = permissions.managed_roles(account)
+            roles, actions = permissions.managed_access(account)
         except ValueError:
             return None
         if type(global_admin) is not bool:
@@ -227,8 +240,8 @@ class PortalAuth:
             "alias": _display_name(account.get("alias", identity)),
             "fullname": _display_name(account.get("fullname", identity)),
             "globalAdmin": global_admin,
-            "poolRoles": roles,
-            "permissions": permissions.managed_grants(account),
+            "poolRoles": dict(roles),
+            "permissions": list(permissions.MANAGED) if global_admin else actions,
             "enabled": True,
             "accessMode": "https",
         }
@@ -287,7 +300,7 @@ class PortalAuth:
             self._retry_after = refreshed + 15
             return keys.get(kid)
 
-    def principal(self, token):
+    def principal(self, token, *, roster=None):
         if not isinstance(token, str) or not 1 <= len(token) <= _MAX_TOKEN_CHARS:
             return None
         try:
@@ -317,7 +330,12 @@ class PortalAuth:
                 return None
             email = canonical_email(claims.get("email"))
             subject = _subject(claims.get("sub"))
-            principal = self._account_principal(self._read_roster().get(email), subject)
+            # Reopen the protected file, check the grant and verify the assertion
+            # on every call, including after a wait. Only decoding is reusable.
+            if roster is None:
+                roster = RequestRoster()
+            account = roster.lookup(self._roster_bytes(), email)
+            principal = self._account_principal(account, subject)
             if principal is None:
                 return None
             key = self._key_for(kid)

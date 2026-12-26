@@ -70,6 +70,7 @@ function safeMember(value) {
 function safeMemberKey(value) {
   if (!/^[a-f0-9]{18}$/.test(value?.id || '')) return null;
   return {id:value.id, memberId:/^member-[a-f0-9]{32}$/.test(value.memberId || '') ? value.memberId : '',
+    memberVersion:Number.isInteger(value.memberVersion) ? value.memberVersion : null,
     alias:typeof value.alias === 'string' ? value.alias : '',
     fullname:typeof value.fullname === 'string' ? value.fullname : '',
     label:typeof value.label === 'string' ? value.label : '',
@@ -320,7 +321,9 @@ function memberKeyRows(member, keys) {
     const lastKey = memberKeyDirectory.get(slug)?.keys.length === 1;
     const deleteLabel = lastKey ? deckT("不能删除该池最后一个 API key；请先创建替代 Key。") : deckT("删除 CPA Key");
     const remove = writable && deckAllows('revoke');
-    const actions = limits || remove;
+    const editLimits = limits && deckAllows('limits') && (deckOptions.standalone ? pool.limits : deckFeature('billing'));
+    const actions = editLimits || remove;
+    const reveal = !stale && mayOpenPoolTool(pool.id, 'key');
     const columns = ['API Key', ...(usage ? [deckT("近 24h 用量"), deckT("近 72h 用量")] : []),
       ...(limits ? [deckT("使用限制")] : []), ...(actions ? [deckT("操作")] : [])];
     const create = writable && deckAllows('issue') && member.selectable ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
@@ -330,12 +333,13 @@ function memberKeyRows(member, keys) {
       <div class="member-key-rows${usage ? '' : ' no-usage'}${limits ? '' : ' no-limits'}${actions ? '' : ' no-actions'}" role="table" aria-label="${escapeHtml(pool.name)} CPA Key">
       <div class="member-key-column-head" role="row">${columns.map(title=>`<span role="columnheader">${title}</span>`).join('')}</div>
       ${values.map(key => `<div class="member-key-row" role="row" data-member-key="${escapeHtml(key.id)}" data-member-key-scope="${slug}">
-        <div class="member-key-value" role="cell" data-field-label="API Key"><code>${escapeHtml(key.maskedKey)}</code></div>
+        <div class="member-key-value" role="cell" data-field-label="API Key"><code>${escapeHtml(key.maskedKey)}</code>${reveal ?
+          `<button class="key-reveal" type="button" data-member-key-reveal="${escapeHtml(key.id)}" data-member-pool="${pool.id}">${deckT("查看完整 Key")}</button>` : ''}</div>
         ${usage ? `<div class="member-key-usage usage-24h" role="cell" data-field-label="${deckT("近 24h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage24h', 24)))}</div>
         <div class="member-key-usage usage-72h" role="cell" data-field-label="${deckT("近 72h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage72h', 72)))}</div>` : ''}
         ${limits ? `<div class="member-key-budget" role="cell" data-field-label="${deckT("使用限制")}" data-key-limit-pool="${pool.id}" data-key-limit-cell="${escapeHtml(key.id)}">${renderKeyLimitCell(pool.id,key.id)}</div>` : ''}
         ${actions ? `<div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}">
-          ${limits ? `<button class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+          ${editLimits ? `<button class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
             ${stale ? 'disabled' : ''} title="${deckT("使用限制")}" aria-label="${deckT("使用限制")}">${controlIcon('sliders-horizontal')}</button>` : ''}
           ${remove ? `<button class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
             ${lastKey ? 'disabled' : ''} title="${deleteLabel}" aria-label="${deleteLabel}">${controlIcon('trash-2')}</button>` : ''}
@@ -571,7 +575,7 @@ document.addEventListener('click', event => {
     void refreshSelectedDirectory(true);
     return;
   }
-  const keyAction = event.target.closest('[data-member-key-create],[data-member-key-budget],[data-member-key-delete]');
+  const keyAction = event.target.closest('[data-member-key-create],[data-member-key-budget],[data-member-key-delete],[data-member-key-reveal]');
   if (keyAction) {
     event.preventDefault();
     if (modalMutationPending || !memberScope()) return;
@@ -583,10 +587,14 @@ document.addEventListener('click', event => {
       if (member?.selectable) void openMemberKeyCreate(slug,member.memberId);
       return;
     }
-    const keyId = keyAction.dataset.memberKeyBudget || keyAction.dataset.memberKeyDelete;
+    const keyId = keyAction.dataset.memberKeyBudget || keyAction.dataset.memberKeyDelete || keyAction.dataset.memberKeyReveal;
     const directory = memberKeyDirectory.get(slug);
     const key = directory?.keys.find(value => value.id === keyId);
     if (!key || directory.pool !== String(pool.id) || directory.stale || directoryReads.has(slug)) return;
+    if (keyAction.hasAttribute('data-member-key-reveal')) {
+      void openPoolTool(pool.id, 'key', key);
+      return;
+    }
     currentKeyPool = pool.id;
     if (keyAction.hasAttribute('data-member-key-budget')) void openBudgetEditor(pool.id,keyId);
     else void deleteKey(key, directory);

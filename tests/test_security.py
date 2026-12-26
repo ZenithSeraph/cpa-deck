@@ -753,7 +753,8 @@ class ScopeTests(unittest.TestCase):
             s.grant()
             access = s.data("/ops-access", MEMBER)
             self.assertEqual([p["slug"] for p in access["pools"]], ["spruce"])
-            self.assertEqual(access["pools"][0]["links"]["Billing"], BILLING_LINK)
+            self.assertNotIn("Billing", access["pools"][0]["links"])
+            self.assertEqual(s.data("/ops-access")["pools"][0]["links"]["Billing"], BILLING_LINK)
             self.assertNotIn("metrics.example.com", json.dumps(access))
             scoped = s.data("/ops-pool-api/spruce/status", MEMBER)
             self.assertEqual(scoped["role"], "pool-admin")
@@ -791,6 +792,78 @@ class ScopeTests(unittest.TestCase):
                 ).status_code,
                 403,
             )
+
+    def test_batch_updates_only_existing_people_in_one_transaction(self):
+        path = "/ops-api/admins"
+        other = "another@example.com"
+        with site() as s:
+            s.grant([s.a.number, s.b.number])
+            s.data(
+                path,
+                body={
+                    "action": "Add",
+                    "alias": "another",
+                    "fullname": "Sample",
+                    "email": other,
+                    "global": False,
+                    "pools": [s.a.number],
+                    "version": s.data(path)["version"],
+                    "permissions": [],
+                },
+            )
+            form = s.data(path)
+            self.assertTrue(form["batchPermissions"])
+            initial = s.state.roster()
+            body = dict(
+                action="Batch",
+                emails=[MEMBER, other],
+                add=["issue"],
+                remove=["revoke"],
+                version=form["version"],
+            )
+            self.assertEqual(s.request(path, MEMBER, body).status_code, 403)
+            for invalid in (
+                dict(add=["providers"]),
+                dict(remove=["issue"]),
+                dict(add=["issue", "issue"]),
+                dict(add=[], remove=[]),
+                dict(add=[None]),
+                dict(emails=[]),
+                dict(emails=[MEMBER, MEMBER]),
+                dict(emails=[MEMBER, OWNER]),
+                dict(emails=[MEMBER, "unknown@example.com"]),
+                dict(emails=[MEMBER, None]),
+                dict(pools=[s.a.number]),
+            ):
+                self.assertEqual(s.request(path, body={**body, **invalid}).status_code, 400)
+            self.assertEqual(s.state.roster(), initial)
+            # A failure after the first change must roll back the entire batch.
+            with patch.object(State, "event", side_effect=Problem("changed")):
+                self.assertEqual(s.request(path, body=body).status_code, 409)
+            self.assertEqual(s.state.roster(), initial)
+            s.data(path, body=body)
+            self.assertEqual(s.request(path, body=body).status_code, 409)
+            after = s.state.roster()
+            self.assertEqual(after["admins"], initial["admins"])
+            self.assertEqual(after["names"], initial["names"])
+            self.assertEqual(after["permissions"][other], ["issue"])
+            self.assertNotIn("revoke", after["permissions"][MEMBER])
+            self.assertEqual(len(after["permissions"][MEMBER]), 5)
+            s.data(
+                path,
+                body=dict(body, version=s.data(path)["version"], add=["revoke"], remove=["issue"]),
+            )
+            self.assertEqual(s.state.roster()["permissions"][other], ["revoke"])
+            self.assertEqual(s.state.access(MEMBER)[1], {"spruce", "ocean"})
+            self.assertEqual(s.state.access(other)[1], {"spruce"})
+            current = s.data(path)["version"]
+            s.data(path, body=dict(action="Remove", email=other, version=current))
+            self.assertEqual(s.request(path, body=dict(body, version=current)).status_code, 409)
+            self.assertEqual(
+                s.request(path, body=dict(body, version=s.data(path)["version"])).status_code, 400
+            )
+            self.assertNotIn(other, s.state.roster()["admins"])
+            self.assertNotIn("issue", s.state.access(MEMBER)[2])
 
     def test_personal_permissions_follow_assignments_and_never_create_legacy_grants(self):
         from cpa_deck import permissions

@@ -29,7 +29,7 @@ With managed `quota_refresh` and `quota_guard` enabled, the owner and pool admin
 
 Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts.
 
-Manual CPA status changes take precedence. Pool admins need **Edit and pause accounts**, plus **Manage credit protection** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
+Manual CPA status changes take precedence. In Deck’s **Upstream accounts**, pool admins need **Edit and pause accounts**, plus **Manage credit protection** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
 
 ## Global administrator maintenance
 

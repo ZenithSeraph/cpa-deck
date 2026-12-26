@@ -48,7 +48,12 @@ async function loadAccess() {
     for (const pool of pools) {
       const heading = document.createElement('h2'); heading.textContent = pool.name;
       const link = document.createElement('a'); link.className = 'pool-choice-link';
-      link.href = deckLocale.link(`/ops/pools/${pool.slug}/`);
+      const scoped = data.capabilities?.deckWorkspace === true && data.role === 'pool-admin';
+      link.href = deckLocale.link(scoped ? '/ops-pool-api/' + pool.slug + '/workspace/' : '/ops/pools/' + pool.slug + '/');
+      if (scoped && pools.length === 1 && location.hash === '#enter') {
+        location.replace(link.href);
+        return;
+      }
       const action = document.createElement('span'); action.textContent = deckT("进入管理 →");
       link.append(heading, action); list.append(link);
     }

@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.8.0.tar.gz &&
-cd cpa-deck-0.8.0 &&
+tar -xzf cpa-deck-0.9.0.tar.gz &&
+cd cpa-deck-0.9.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -86,7 +86,7 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 ## 3. Verify and use Deck
 
 1. Verify the sole owner and the intended pool in `/ops/?lang=en#guide`. Anonymous requests must reach Access first.
-2. For an empty pool with sign-in enabled, use **Pool overview → Add first Codex account**. Sign in and paste the full local callback URL into the original dialog even if the callback page fails to load. Keep the URL private. Verify readiness in CPA. Use the [native panel](MANAGED_EN.md#provider-keys) for other providers.
+2. For an empty pool with sign-in enabled, use **Pool overview → Add first Codex account**. Sign in and paste the full local callback URL into the original dialog even if the callback page fails to load. Keep the URL private. Verify readiness in CPA. On a managed site you can also add [provider keys](MANAGED_EN.md#provider-keys).
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
 4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 

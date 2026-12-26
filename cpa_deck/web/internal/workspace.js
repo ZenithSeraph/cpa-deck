@@ -94,7 +94,6 @@ function refreshPoolLinks() {
     tools.querySelectorAll('a').forEach(link => link.removeAttribute('href'));
     return;
   }
-  if (poolSelect.dataset.linkedPool === slug && poolSelect.value === slug) return;
   tools.hidden = false;
   poolSelect.dataset.linkedPool = slug;
   if (deckOptions.standalone) {
@@ -105,7 +104,7 @@ function refreshPoolLinks() {
       const node = document.getElementById(id);
       node.removeAttribute('href');
       node.hidden = true;
-      if (!links[name]) continue;
+      if (!links[name] || (name !== 'Public' && !isPortalOwner)) continue;
       const url = new URL(links[name],location.origin);
       if (url.username || url.password || url.search ||
           (url.protocol !== 'https:' && !(deckOptions.demo && name === 'Public' && url.origin === location.origin))) continue;
@@ -115,7 +114,7 @@ function refreshPoolLinks() {
     }
     document.getElementById('officialTools').hidden = !count;
   } else {
-    const native = deckFeature('native');
+    const native = isPortalOwner && deckFeature('native');
     const panel = `/pool-native/${slug}/management.html`;
     const origin = document.querySelector('meta[name="deck-public"]')?.content;
     const showPublic = origin && (!deckOptions.managed || deckOptions.publicPools?.includes(slug));
@@ -198,20 +197,13 @@ function renderGuide() {
     const upstream = [];
     if (mayAddCodex(pool)) upstream.push(deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。"));
     if (deckOptions.managed && deckFeature('native') && deckFeature('native_write')) {
-      const panel = [];
-      if (deckAllows('providers')) panel.push(deckT("管理供应商 Key"));
-      if (deckAllows('models')) panel.push(deckT("获取模型列表"));
-      if (deckAllows('test')) panel.push(deckT("测试手填 Key（可能收费）"));
-      if (panel.length) upstream.push(deckT("快捷入口 → CPA 官方管理。你已获授权的操作为{0}。", panel.join(deckT("、"))));
-      if (!deckAllows('providers')) upstream.push(deckT("添加或修改供应商 Key 需要「管理供应商 Key」权限。"));
-      if (!deckAllows('oauth')) upstream.push(deckT("添加 Codex 账号需要「添加 OAuth 账号」权限。"));
-    } else if (!solo && deckOptions.managed) {
-      upstream.push(deckT("本站未开启官方面板写入。需要添加账号或供应商 Key 时，请联系总管理员。"));
-    } else if (!upstream.length) {
-      upstream.push(solo && pool.codexLogin ? deckT("添加 Codex 账号需要「添加 OAuth 账号」权限。")
-        : deckT("已有可用上游可跳过。需接入新账号时，请联系管理员。"));
+      if (deckAllows('providers')) upstream.push(deckT("在「号池概览」打开「供应商 Key」，可以添加供应商或在同组添加一把 Key。"));
+      if (deckAllows('accounts')) upstream.push(deckT("在「上游账号」编辑备注和优先级，或启停指定账号。"));
+      if (deckAllows('deleteAccounts')) upstream.push(deckT("在「上游账号」删除账号会移除该池的登录凭据。"));
+      if (deckAllows('models')) upstream.push(deckT("从「供应商 Key」获取模型，或在「上游账号」查看 CPA 登记的模型。"));
+      if (deckAllows('test') || deckAllows('testSaved')) upstream.push(deckT("短测会实际调用选定的模型，可能收费。"));
     }
-    step(deckT("接入上游账号"), upstream, jump('pools'));
+    if (upstream.length) step(deckT("接入上游账号"), upstream, jump('pools'));
     if (!scopedAdmin) {
       const assign = deckFeature('administrators');
       step(deckT("邀请池管理员"), assign ? [
@@ -219,14 +211,10 @@ function renderGuide() {
         deckT("请对方访问 /ops/pools/，验证只能进入授权池。撤权时移除 Deck 权限，再撤回 Access 授权和会话。")
       ] : [deckT("本机未开启管理员分配。需要邀请时，请先在托管配置开启此功能。")], assign ? jump('admins') : '');
     }
-    step(issue ? deckT("发放个人 Key") : deckT("成员与密钥"), [
-      issue ? deckT("确认池名后新建 CPA Key，为每位使用者选择或创建成员。新 Key 只显示一次，立即保存并单独发送。")
-        : !keyIssuingEnabled(pool.id) ? deckT("当前池未开启 Key 写入。已有 Key 可继续使用。")
-          : deckT("新建 Key 需要「发放下游 Key」权限。已有 Key 可继续使用。"),
-      !limitsEnabled ? deckT("当前池未开启 Billing 限额写入。")
-        : deckAllows('limits') ? deckT("在 Key 的使用限制里设置预算和并发。若 Billing 尚未同步，请先核对再交付。")
-          : deckT("修改使用限制需要「设置预算与并发上限」权限。")
-    ], jump('members'));
+    const keyHelp = [];
+    if (issue) keyHelp.push(deckT("确认池名后新建 CPA Key，为每位使用者选择或创建成员。请妥善保存密钥并单独发送。"));
+    if (limitsEnabled && deckAllows('limits')) keyHelp.push(deckT("在 Key 的使用限制里设置预算和并发。若 Billing 尚未同步，请先核对再交付。"));
+    if (keyHelp.length) step(issue ? deckT("发放个人 Key") : deckT("成员与密钥"), keyHelp, jump('members'));
   }
   step(deckT("核对用量与公开范围"), [
     ledger ? deckT("首笔请求后，在内页按成员、Key 或模型核对用量和费用。仅查看模型列表不会产生推理用量。")
@@ -359,6 +347,7 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
     releaseUsagePanel(previousPool);
   }
   if (codexFlow && (view !== 'pools' || codexFlow.pool !== workspacePool)) closeModal();
+  if (els.modalBody.querySelector('.pool-tool') && (view !== previousView || previousPool !== workspacePool)) closeModal();
   if (document.getElementById('quotaGuardForm') && (view !== previousView || previousPool !== workspacePool)) closeModal();
   pendingSection = section;
   if (window.isAdminView() && workspaceView !== view) {
@@ -408,7 +397,7 @@ poolSelect.addEventListener('change', () => {
   const slug = poolSelect.value;
   if (!Object.hasOwn(poolDefinitions,slug) || modalMutationPending) return refreshPoolLinks();
   if (scopedAdmin && slug !== scopedPoolSlug) {
-    location.assign(deckLocale.link(`/ops/pools/${slug}/#${workspaceView}`));
+    location.assign(deckLocale.link(poolPage(slug) + '#' + workspaceView));
     return;
   }
   window.workspaceNavigate(workspaceView === 'host' || window.isAdminView() ? 'pools' : workspaceView, slug);

@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response, RedirectResponse
 from starlette.routing import Route
 
-from .assets import asset_bytes
+from .assets import accepts_gzip, asset_bytes
 from .auth import Access, parse
 from . import __version__, updates
 from .config import check
@@ -88,17 +88,10 @@ class StaticPage(Response):
         if len(self.body) < 1024:
             return
         self.headers["Vary"] = "Accept-Encoding"
-        accepts = request.headers.getlist("accept-encoding")
-        choices = [value.strip().lower() for h in accepts for value in h.split(",")]
-        for option in choices:
-            match = re.fullmatch(
-                r"gzip(?:\s*;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", option, re.ASCII
-            )
-            if match and float(match[1] or "1") > 0:
-                self.body = compressed(self.body)
-                self.headers["Content-Encoding"] = "gzip"
-                self.headers["Content-Length"] = str(len(self.body))
-                return
+        if accepts_gzip(request.headers.getlist("accept-encoding")):
+            self.body = compressed(self.body)
+            self.headers["Content-Encoding"] = "gzip"
+            self.headers["Content-Length"] = str(len(self.body))
 
 
 def page(kind, name):

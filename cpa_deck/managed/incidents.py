@@ -493,6 +493,8 @@ def present(state, now, *, failed=False):
             row["status"] = "waiting"
         else:
             row["status"] = "active"
+        if row["repeated"] and row["status"] in ("active", "waiting"):
+            row["verifyFrom"] = item["end"] + WINDOW
         history.append(row)
     result = dict(
         available=ready,
@@ -553,6 +555,7 @@ def for_pool(history):
                 "waitAt",
                 "retrySeconds",
                 "streakAt",
+                "verifyFrom",
                 "recoveredAt",
             ),
         )

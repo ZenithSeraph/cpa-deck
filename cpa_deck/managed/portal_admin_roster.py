@@ -108,30 +108,45 @@ def propose(request, email, accounts, pool_names, owner_id):
     ):
         raise ValueError("That member already has a portal administrator address")
     for field in ("identity", "alias", "fullname"):
-        portal_auth._display_name(account[field])
+        portal_auth._display_name(account.get(field, account["identity"]))
     if is_global and "permissions" in request:
         raise ValueError("The owner's permissions cannot be changed")
     # Older clients can edit profile and membership without widening restrictions.
     if permissions.needs_review(account) and "permissions" not in request:
         raise ValueError("请重新选择可管理的号池和操作权限。")
-    prior = permissions.managed_grants(account)
+    prior = permissions.pool_grants(account) if current else list(permissions.DAILY)
     if account.get("enabled") is False and not is_global:
         prior = []
-    account.pop("poolPermissions", None)
-    account.pop("poolActions", None)
-    grants = permissions.normalize(request.get("permissions", prior))
-    restricted = not is_global and grants != list(permissions.MANAGED)
-    if restricted:
-        # Neither 0.6.13 nor 0.7.0 may expand a restricted selection on rollback.
-        account["poolActions"] = grants
-    roles = dict.fromkeys([*assigned, *suspended], "user" if restricted else "admin")
-    updated = {**account, "globalAdmin": is_global, "poolRoles": roles}
+    if is_global:
+        updated = {**account, "globalAdmin": True, "poolRoles": {}}
+    else:
+        updated = with_grants(account, [*assigned, *suspended], request.get("permissions", prior))
+        updated["globalAdmin"] = False
     if updated.get("enabled") is False:
         updated["enabled"] = True
     return updated
 
 
-def write_roster(previous, accounts):
+def with_grants(account, assigned, actions):
+    """Older releases see only inert roles. An existing user is never promoted by inference."""
+    roles = {}
+    if account.get("enabled", True) and not permissions.needs_review(account):
+        roles = {
+            slug: "user"
+            for slug, role in permissions.managed_roles(account).items()
+            if role == "user"
+        }
+    roles.update(dict.fromkeys(assigned, "user"))
+    selected = permissions.normalize(actions, permissions.DELEGATED)
+    updated = dict(account, poolRoles=roles, deckPools=sorted(assigned), deckActions=selected)
+    for field in ("poolPermissions", "poolActions"):
+        updated.pop(field, None)
+    if permissions.needs_review(updated):
+        raise ValueError("Invalid delegated assignment")
+    return updated
+
+
+def roster_bytes(previous, accounts):
     document = json.loads(previous)
     document["ownerMemberId"] = owner_member_id(document)
     document["accounts"] = accounts
@@ -139,6 +154,11 @@ def write_roster(previous, accounts):
     data = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode()
     if len(data) > 131072:
         raise ValueError("The updated roster exceeds its configured size limit")
+    return data
+
+
+def write_roster(previous, accounts):
+    data = roster_bytes(previous, accounts)
     BACKUPS.mkdir(mode=0o700, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     with (BACKUPS / (timestamp + ".json")).open("xb") as backup:
@@ -156,13 +176,17 @@ def write_roster(previous, accounts):
         Path(name).unlink(missing_ok=True)
 
 
+def _generation(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
 def roster_version(data, registry):
-    """Bind the form to both documents, including a replaced and restored directory."""
+    """Invalidate forms after a replacement even if the old contents are restored."""
     from . import peer_policy, pool_registry
 
     def stamp():
-        info = pool_registry.REGISTRY_PATH.stat()
-        return info.st_dev, info.st_ino, info.st_mtime_ns
+        return _generation(ROSTER), _generation(pool_registry.REGISTRY_PATH)
 
     generation = stamp()
     if (
@@ -172,18 +196,52 @@ def roster_version(data, registry):
     ):
         raise RosterConflict("号池列表正在更新，请稍后刷新。")
     scope = pool_registry.registry_version(registry)
-    return hashlib.sha256(data + b"\0" + json.dumps([scope, generation]).encode()).hexdigest()
+    # A preview of native-panel grants cannot confirm a Deck-only assignment.
+    return hashlib.sha256(
+        b"deck-actions-v1\0" + data + b"\0" + json.dumps([scope, generation]).encode()
+    ).hexdigest()
+
+
+def read_versioned(registry):
+    generation = _generation(ROSTER)
+    data, accounts = read_roster()
+    digest = roster_version(data, registry)
+    if generation != _generation(ROSTER):
+        raise RosterConflict("管理员名单或号池已变化，请刷新后重试。")
+    return data, accounts, digest
+
+
+def _batch(request, accounts, pool_names, owner_id, registry):
+    """Only edit grants on unambiguous, existing assignments, including suspended pools."""
+    known = {row["slug"] for row in registry["pools"]}
+    eligible = {}
+    for address, row in accounts.items():
+        if (
+            row["memberId"] != owner_id
+            and row.get("enabled", True)
+            and not permissions.needs_review(row)
+        ):
+            roles, allowed = permissions.managed_access(row)
+            if roles.keys() <= known and "admin" in roles.values():
+                eligible[address] = allowed
+    updates = permissions.batch_changes(request, eligible, permissions.DELEGATED)
+    proposed = {}
+    for email, grants in updates.items():
+        roles = permissions.managed_roles(accounts[email])
+        assigned = [slug for slug in pool_names if roles.get(slug) == "admin"]
+        command = {"action": "Set", "global": False, "pools": assigned, "permissions": grants}
+        proposed[email] = propose(command, email, accounts, pool_names, owner_id)
+    return proposed
 
 
 def execute(request, actor_member_id=None):
     from . import peer_policy
 
-    data, accounts = read_roster()
+    registry = peer_policy.REGISTRY
+    data, accounts, digest = read_versioned(registry)
     owner_id = owner_member_id(json.loads(data))
     if actor_member_id is not None and actor_member_id != owner_id:
         raise PermissionError("需要总管理员权限")
-    registry = peer_policy.REGISTRY
-    digest = roster_version(data, registry)
     pool_names = pools(registry)
     if request["phase"] == "Read":
         return {
@@ -199,14 +257,26 @@ def execute(request, actor_member_id=None):
         raise ValueError("请核对可管理的号池。")
     from .portal_auth import canonical_email
 
-    email = canonical_email(request.get("email"))
-    before = accounts.get(email)
-    after = propose(request, email, accounts, pool_names, owner_id)
+    if request["action"] == "Batch":
+        after = _batch(request, accounts, pool_names, owner_id, registry)
+        before = {address: accounts[address] for address in after}
+        updates = after
+    else:
+        email = canonical_email(request.get("email"))
+        before = accounts.get(email)
+        after = propose(request, email, accounts, pool_names, owner_id)
+        updates = {email: after}
     if request["phase"] == "Apply" and after != before:
-        accounts[email] = after
+        if roster_version(data, registry) != digest:
+            raise RosterConflict("管理员名单或号池已变化，请刷新后重试。")
+        accounts.update(updates)
         write_roster(data, accounts)
-        if read_roster()[1] != accounts:
-            raise ValueError("Could not verify the written administrator roster")
+        try:
+            if read_roster()[1] != accounts:
+                raise OSError("Could not verify the written administrator roster")
+        except (ValueError, OSError) as exc:
+            # The write was submitted. The browser must verify the current state.
+            raise OSError("Unconfirmed administrator roster") from exc
     return {"before": before, "after": after, "digest": digest}
 
 

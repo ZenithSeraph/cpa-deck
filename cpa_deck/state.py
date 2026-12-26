@@ -230,6 +230,35 @@ class State:
             "enabled": self._pool_states(db),
         }
 
+    @staticmethod
+    def _store_grant(db, address, pools, rights, profile):
+        db.execute("DELETE FROM grants WHERE email=?", (address,))
+        db.execute("DELETE FROM admin_names WHERE email=?", (address,))
+        if pools:
+            db.execute(
+                "INSERT INTO admin_names VALUES(?,?,?)",
+                (address, *profile),
+            )
+        if pools and rights != list(permissions.STANDALONE):
+            # On rollback old Deck sees no grant. Its existing grant/revoke
+            # path always deletes the name first, retiring this assignment
+            # too, so it cannot reappear after a second upgrade.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS delegations("
+                "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TRIGGER IF NOT EXISTS retire_delegation "
+                "AFTER DELETE ON admin_names BEGIN "
+                "DELETE FROM delegations WHERE email=OLD.email; END"
+            )
+            db.execute(
+                "INSERT INTO delegations VALUES(?,?,?)",
+                (address, json.dumps(sorted(pools)), json.dumps(rights)),
+            )
+        else:
+            db.executemany("INSERT INTO grants VALUES(?,?)", [(address, p) for p in pools])
+
     def change(self, actor, command):
         # Caller holds the process-wide mutation lock. Recheck role under the write transaction.
         with self.db() as db:
@@ -254,32 +283,9 @@ class State:
                 rights = permissions.normalize(
                     command.get("permissions", prior), permissions.STANDALONE
                 )
-                db.execute("DELETE FROM grants WHERE email=?", (address,))
-                db.execute("DELETE FROM admin_names WHERE email=?", (address,))
-                if pools:
-                    db.execute(
-                        "INSERT INTO admin_names VALUES(?,?,?)",
-                        (address, command["alias"], command["fullname"]),
-                    )
-                if pools and rights != list(permissions.STANDALONE):
-                    # On rollback old Deck sees no grant. Its existing grant/revoke
-                    # path always deletes the name first, retiring this assignment
-                    # too, so it cannot reappear after a second upgrade.
-                    db.execute(
-                        "CREATE TABLE IF NOT EXISTS delegations("
-                        "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
-                    )
-                    db.execute(
-                        "CREATE TRIGGER IF NOT EXISTS retire_delegation "
-                        "AFTER DELETE ON admin_names BEGIN "
-                        "DELETE FROM delegations WHERE email=OLD.email; END"
-                    )
-                    db.execute(
-                        "INSERT INTO delegations VALUES(?,?,?)",
-                        (address, json.dumps(sorted(pools)), json.dumps(rights)),
-                    )
-                else:
-                    db.executemany("INSERT INTO grants VALUES(?,?)", [(address, p) for p in pools])
+                self._store_grant(
+                    db, address, pools, rights, (command.get("alias"), command.get("fullname"))
+                )
                 self.event(
                     db,
                     command["request"],
@@ -289,6 +295,20 @@ class State:
                     address + " " + ",".join(sorted(pools)),
                     "ok",
                 )
+            elif action == "batch":
+                strict(command, common | permissions.BATCH_FIELDS)
+                current = {
+                    addr: roster["permissions"].get(addr, permissions.STANDALONE)
+                    for addr, ids in roster["admins"].items()
+                    if addr != actor and ids and set(ids) <= self.cfg.pools.keys()
+                }
+                changes = permissions.batch_changes(command, current, permissions.STANDALONE)
+                for address, rights in changes.items():
+                    pools = roster["admins"][address]
+                    profile = roster["names"].get(address, ["", "池管理员"])
+                    self._store_grant(db, address, pools, rights, profile)
+                if changes:
+                    self.event(db, command["request"], actor, "", action, ",".join(changes), "ok")
             elif action == "enable":
                 strict(command, common | {"pool", "enabled"})
                 pid, value = command["pool"], command["enabled"]

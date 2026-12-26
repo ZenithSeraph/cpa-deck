@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+- Manage assigned pools in Deck. The owner retains access to the CPA, Billing and Keeper consoles. For existing managed installations use the [pool chooser](docs/ACCESS_EN.md#4-assign-and-check-a-pool) instead of a saved console URL.
+- Choose a daily role or read-only access, adjust individual actions and review changes for multiple administrators before saving. Upgrading does not rewrite the roster.
+- Review the [upgrade and rollback notes](docs/UPGRADE_EN.md) before deploying. Older servers cannot sign in pool administrators whose permissions have been saved in the new format.
+
 ## 0.8.0
 
 - Choose **Read-only** or **Daily tasks** for a pool admin. Use **Custom** to search for an action, review its effects and change it independently. [See examples](docs/ACCESS_EN.md#4-assign-and-check-a-pool).

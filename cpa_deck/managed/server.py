@@ -67,7 +67,7 @@ from . import (
 )
 from . import codex_quota_guard as quota_guard
 from .boundary import RequestBoundary, request_actor
-from .portal_auth import PortalAuth
+from .portal_auth import PortalAuth, RequestRoster
 from .. import banked
 from .settings import current
 from .rankings import (
@@ -5463,6 +5463,8 @@ def pool_quota_refresh(value, cfg):
         "poolName": cfg["name"],
         "lastError": "额度刷新未完成，请稍后重试。" if value.get("lastError") else None,
     }
+    if value.get("lastTrigger") in ("auto", "quota-header", "manual", "scheduler"):
+        result["lastTrigger"] = value["lastTrigger"]
     if isinstance(value.get("lastResult"), dict):
         result["lastResult"] = pool_fields(
             value["lastResult"],
@@ -6091,11 +6093,13 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
-def pool_operations_snapshot(cfg, snapshot=None):
+def pool_operations_snapshot(cfg, snapshot=None, *, diagnostics=True):
     snapshot = operations_snapshot(pool=cfg["id"]) if snapshot is None else snapshot
 
     def belongs(row):
-        return isinstance(row, dict) and peer_policy.canonical_pool(row.get("pool")) == cfg["slug"]
+        if not isinstance(row, dict) or peer_policy.canonical_pool(row.get("pool")) != cfg["slug"]:
+            return False
+        return diagnostics or row.get("kind") not in ("diagnostic", "diagnostics")
 
     operations = [row for row in pool_rows(snapshot.get("keyOperations")) if belongs(row)]
     titles = {
@@ -6238,7 +6242,7 @@ def pool_stack(value, cfg, *, summary=False):
     return result
 
 
-def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False):
+def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False, diagnostics=True):
     result = pool_fields(
         payload,
         (
@@ -6326,9 +6330,11 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
             if str(row.get("target")) == cfg["id"]
         ]
     if "operations" in payload:
-        result["operations"] = pool_operations_snapshot(cfg, payload["operations"])
+        result["operations"] = pool_operations_snapshot(
+            cfg, payload["operations"], diagnostics=diagnostics
+        )
     if any(field in payload for field in ("jobs", "events", "keyOperations")):
-        result.update(pool_operations_snapshot(cfg, payload))
+        result.update(pool_operations_snapshot(cfg, payload, diagnostics=diagnostics))
     if "keys" in payload:
         if payload.get("currency") == "USD" and "pluginHealth" in payload:
             health = payload.get("pluginHealth") or {}
@@ -6355,7 +6361,9 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
         result["refresh"] = pool_quota_refresh(payload["refresh"], cfg)
     if isinstance(payload.get("job"), dict):
         jobs = pool_operations_snapshot(
-            cfg, {"ok": True, "jobs": [payload["job"]], "events": [], "keyOperations": []}
+            cfg,
+            {"ok": True, "jobs": [payload["job"]], "events": [], "keyOperations": []},
+            diagnostics=diagnostics,
         )["jobs"]
         if jobs:
             result["job"] = jobs[0]
@@ -6723,7 +6731,7 @@ class Handler(RequestBoundary, LegacyHandler):
         tokens = self.headers.get_all("Cf-Access-Jwt-Assertion", [])
         if not self._portal_proof_verified or len(tokens) != 1:
             return None
-        return PORTAL_AUTH.principal(tokens[0])
+        return PORTAL_AUTH.principal(tokens[0], roster=getattr(self, "_roster_check", None))
 
     def _principal(self):
         if getattr(self, "_proxy_proof_verified", None) is None:
@@ -6767,6 +6775,7 @@ class Handler(RequestBoundary, LegacyHandler):
         principal_id = peer["memberId"] if peer.get("accessMode") == "https" else peer["peerId"]
         return {
             "peerId": principal_id,
+            "globalAdmin": peer["globalAdmin"],
             "permissions": peer.get("permissions", permissions.MANAGED),
             "slug": cfg["slug"],
             "name": cfg["name"],
@@ -6867,7 +6876,9 @@ class Handler(RequestBoundary, LegacyHandler):
             data = dict(data, snapshotId=prefix + data["snapshotId"])
         self._send(200, data, compact=compact, summary=summary)
 
-    def _send(self, code, payload, *, compact=False, member_meta=None, summary=False):
+    def _send(
+        self, code, payload, *, compact=False, member_meta=None, summary=False, deck_result=None
+    ):
         cfg = getattr(self, "_pool_scope", None)
         response_scope = getattr(self, "_response_scope", None)
         if response_scope == "global":
@@ -6896,6 +6907,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     payload["accessMode"] = "https"
                     payload["capabilities"] = {
                         "managed": True,
+                        "deckWorkspace": True,
                         "version": __version__,
                         "deckUpdates": bool(peer["globalAdmin"] and updates.bound()),
                         "features": {
@@ -6908,12 +6920,24 @@ class Handler(RequestBoundary, LegacyHandler):
                                     "administrators",
                                     "lifecycle",
                                     "actions",
+                                    "diagnostics",
                                 )
                             },
                         },
                         "publicAliases": PUBLIC.aliases,
                         "publicPools": [x["slug"] for x in pools if PUBLIC.includes(x["slug"])],
                     }
+                    if (
+                        F.native
+                        and F.native_write
+                        and any(
+                            permissions.permits(peer, key)
+                            for key in ("providers", "models", "test", "testSaved")
+                        )
+                    ):
+                        from . import deck_providers
+
+                        payload["capabilities"]["providerForms"] = deck_providers.catalogue()
                     payload["sessionActor"] = peer["memberId"]
                     if peer["globalAdmin"] and self._is_portal_request():
                         payload["canManagePools"] = F.lifecycle
@@ -6926,10 +6950,19 @@ class Handler(RequestBoundary, LegacyHandler):
             cfg = None
         if cfg:
             payload = pool_response_payload(
-                payload, code, cfg, member_meta=member_meta, summary=summary
+                payload,
+                code,
+                cfg,
+                member_meta=member_meta,
+                summary=summary,
+                diagnostics=bool(self._request_grant and self._request_grant[0]),
             )
+        if cfg and deck_result is not None:
+            # Only business operations construct this projection. Never pass through a raw reply.
+            payload["result"] = deck_result
         revision_hint = (
             compact == 2
+            or deck_result is not None
             or response_scope == "access"
             or (isinstance(payload, dict) and "pool" in payload and "keys" in payload)
         )
@@ -6942,8 +6975,14 @@ class Handler(RequestBoundary, LegacyHandler):
                 expand_model_rows(stack.get("keyUsage") or {})
         if compact and code == 200:
             compact_status_rankings(payload, summary=summary)
-        if cfg and "managementUrl" in payload:
-            payload["managementUrl"] = cfg["managementUrl"]
+        if cfg and self._request_grant and not self._request_grant[0]:
+            # pool_response_payload projected these into fresh dictionaries.
+            payload.pop("managementUrl", None)
+            for stack in payload.get("cliproxyStacks", ()):
+                for field in ("managementUrl", "usagePath", "usageUrl"):
+                    stack.pop(field, None)
+                if "guard" not in self._request_grant[2]:
+                    stack.pop("quotaGuard", None)
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(code)
         for name, value in (
@@ -6990,6 +7029,7 @@ class Handler(RequestBoundary, LegacyHandler):
     def _reset_scope(self):
         request_actor.set(None)
         self._request_grant = None
+        self._roster_check = RequestRoster()
         self._body_started = False
         self._proxy_proof_verified = None
         self._portal_proof_verified = None
@@ -7012,7 +7052,8 @@ class Handler(RequestBoundary, LegacyHandler):
                 (scopes[0] == "any" and bool(pools))
                 or (scopes[0] == "global" and peer["globalAdmin"])
                 or (
-                    scopes[0].startswith("pool:")
+                    peer["globalAdmin"]
+                    and scopes[0].startswith("pool:")
                     and scopes[0][5:] in peer_policy.POOLS
                     and peer_policy.can_admin(peer, scopes[0][5:])
                 )
@@ -7025,10 +7066,11 @@ class Handler(RequestBoundary, LegacyHandler):
             self._send(403, {"ok": False, "error": "administrator access required"})
         else:
             location = "/ops/" if peer["globalAdmin"] else "/ops/pools/"
-            if not peer["globalAdmin"] and len(pools) == 1:
-                location += pools[0]["slug"] + "/"
             if query in ("lang=en", "lang=zh"):
                 location += "?" + query
+            if not peer["globalAdmin"] and len(pools) == 1:
+                # The chooser is safe for the initial cross-site Access redirect.
+                location += "#enter"
             self.send_response(302)
             self.send_header("Location", location)
             self.send_header("Cache-Control", "no-store")
@@ -7288,24 +7330,25 @@ class Handler(RequestBoundary, LegacyHandler):
                 owner_id = state["ownerMemberId"]
                 accounts = []
                 for email, account in sorted(state["accounts"].items()):
+                    roles, allowed = permissions.managed_access(account)
                     review = account.get("enabled", True) and permissions.needs_review(account)
                     accounts.append(
                         {
                             "email": email,
-                            "alias": account["alias"],
-                            "fullname": account["fullname"],
+                            "alias": account.get("alias", account["identity"]),
+                            "fullname": account.get("fullname", account["identity"]),
                             "memberId": account["memberId"],
                             "enabled": account.get("enabled", True) and not review,
                             "needsReview": review,
                             "owner": account["memberId"] == owner_id,
                             "global": account["memberId"] == owner_id,
-                            "permissions": permissions.managed_grants(account),
+                            "permissions": allowed,
                             "suspendedPools": portal_admin_roster.suspended_pools(
                                 account, state["registry"]
                             ),
                             "pools": sorted(
                                 slug
-                                for slug, role in permissions.managed_roles(account).items()
+                                for slug, role in roles.items()
                                 if role == "admin" and slug in directory
                             ),
                         }
@@ -7316,7 +7359,9 @@ class Handler(RequestBoundary, LegacyHandler):
                         "ok": True,
                         "version": state["digest"],
                         "accounts": accounts,
-                        "permissionOptions": permissions.MANAGED,
+                        "permissionOptions": permissions.DELEGATED,
+                        "dailyPermissions": permissions.DAILY,
+                        "batchPermissions": True,
                         "canEditOwner": actor_id == owner_id,
                         "pools": [
                             {"id": slug, "name": directory[slug]["name"]} for slug in state["pools"]
@@ -7334,7 +7379,14 @@ class Handler(RequestBoundary, LegacyHandler):
                 raise ValueError("请核对邮箱和操作内容")
             if "memberId" in data:
                 raise ValueError(portal_admin_roster.MEMBER_BINDING_ERROR)
-            if (
+            if not isinstance(data.get("version"), str) or not re.fullmatch(
+                r"[a-f0-9]{64}", data["version"]
+            ):
+                raise ValueError("请核对邮箱和操作内容")
+            if data.get("action") == "Batch":
+                if set(data) != {"action", "version"} | permissions.BATCH_FIELDS:
+                    raise ValueError("请核对邮箱和操作内容")
+            elif (
                 set(data)
                 - {
                     "action",
@@ -7349,8 +7401,6 @@ class Handler(RequestBoundary, LegacyHandler):
                 or data.get("action") not in ("Add", "Set", "Remove")
                 or not isinstance(data.get("email"), str)
                 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data["email"])
-                or not isinstance(data.get("version"), str)
-                or not re.fullmatch(r"[a-f0-9]{64}", data["version"])
             ):
                 raise ValueError("请核对邮箱和操作内容")
             if data["action"] in ("Add", "Set") and (
@@ -7420,6 +7470,94 @@ class Handler(RequestBoundary, LegacyHandler):
         self._pool_scope = cfg
         return True
 
+    def _deck_action(self, cfg, suffix):
+        """Only the selected Deck form may call a typed business action."""
+        from . import deck_upstream as actions
+
+        if (
+            self.path != f"/ops-pool-api/{cfg['slug']}/{suffix}"
+            or self.headers.get_all("X-Ops-Pool", []) != [cfg["slug"]]
+            or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
+            or not self._is_portal_request()
+        ):
+            self._send(403, {"ok": False})
+            return
+        data = self._read_json_body(max_bytes=65536 if suffix == "upstream" else 2048)
+        if data is None:
+            return
+        peer = self._principal()
+
+        def authorize():
+            current_peer = self._principal()
+            return bool(
+                current_peer
+                and current_peer.get("accessMode") == "https"
+                and peer_policy.can_admin(current_peer, cfg["slug"])
+                and stack_by_id(cfg["id"]) == cfg
+            )
+
+        if not peer or not authorize() or data.get("pool") != cfg["id"]:
+            self._send(403, {"ok": False})
+            return
+        access = None
+        try:
+            if suffix == "keys/reveal":
+                actions.check(F.keys and permissions.permits(peer, "keyView"), 403, "denied")
+                actions.check(data.keys() == {"pool", "keyId", "memberId", "memberVersion"})
+                with MUTATION_LOCK:
+                    actions.check(authorize(), 403, "denied")
+                    meta = load_key_meta(strict=True)
+                    actions.check(not pending_key_write(meta, cfg["id"]), 409, "pending")
+                    matches = [
+                        key
+                        for key in read_api_keys(cfg["configPath"])
+                        if key_id(key) == data["keyId"]
+                    ]
+                    actions.check(len(matches) == 1, 409, "changed")
+                    note = key_meta_for(cfg["id"], matches[0], meta)
+                    for field in ("memberId", "memberVersion"):
+                        actions.check(
+                            type(note.get(field)) is type(data[field])
+                            and note.get(field) == data[field],
+                            409,
+                            "changed",
+                        )
+                    result = {"secret": matches[0]}
+            else:
+                actions.check(F.native and F.native_write, 403, "denied")
+                grants = set(
+                    permissions.DELEGATED if peer["globalAdmin"] else peer.get("permissions", ())
+                )
+                if not F.quota_guard and not peer["globalAdmin"]:
+                    grants.discard("guard")
+                action = actions.validate(data, cfg, grants)
+                with MUTATION_LOCK if action in actions.WRITES else contextlib.nullcontext():
+                    actions.check(authorize(), 403, "denied")
+                    actions.check(
+                        not pending_key_write(load_key_meta(strict=True), cfg["id"]), 409, "pending"
+                    )
+                    secret = read_env_value(
+                        os.path.join(os.path.dirname(cfg["keeperDataDir"]), ".env"),
+                        "CPA_MANAGEMENT_KEY",
+                    )
+                    actions.check(secret, 503, "unavailable")
+                    access = actions.Access(
+                        cfg, peer["memberId"], grants, secret, authorize, F.billing
+                    )
+                    result = actions.perform(access, data)
+            actions.check(authorize(), 403, "denied")
+        except actions.Refused as exc:
+            self._send(exc.code, {"ok": False}, deck_result={"reason": exc.reason})
+            return
+        except Exception:
+            reason = "unconfirmed" if access and access.dispatched else "unavailable"
+            self._send(502, {"ok": False}, deck_result={"reason": reason})
+            return
+        finally:
+            if access and access.dispatched and action in actions.WRITES:
+                invalidate_status_cache()
+        self._send(200, {"ok": True}, deck_result=result)
+
     def _connect_codex(self, cfg):
         if (
             not F.native
@@ -7469,8 +7607,8 @@ class Handler(RequestBoundary, LegacyHandler):
         self._pool_scope = None
         cfg = stack_by_id(scoped[1])
         native_path = scoped[2]
-        if not cfg or not self._can_admin_pool(cfg["slug"]):
-            self._send(403, {"ok": False, "error": "pool administrator access required"})
+        if not cfg or self._access_role() != "full-admin" or not self._can_admin_pool(cfg["slug"]):
+            self._send(403, {"ok": False, "error": "owner access required"})
             return True
         if self._is_portal_request() and not self._require_management_origin():
             return True
@@ -7601,6 +7739,7 @@ class Handler(RequestBoundary, LegacyHandler):
         cfg = stack_by_id(match[1])
         if (
             not cfg
+            or self._access_role() != "full-admin"
             or parsed.params
             or not self._is_portal_request()
             or self.headers.get_all("X-Ops-Pool", []) != [cfg["slug"]]
@@ -7736,6 +7875,12 @@ class Handler(RequestBoundary, LegacyHandler):
         if self._native_management():
             return
         parsed = urlparse(self.path)
+        from . import workspace
+
+        asset = workspace.route(parsed.path)
+        if asset:
+            workspace.serve(self, *asset, parsed.query)
+            return
         if self._keeper_page(parsed) or self._portal_dispatch(parsed.path, parsed.query):
             return
         if parsed.path == "/ops-api/maintenance":
@@ -7785,7 +7930,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     )
                 elif suffix == "keys/limits":
                     self._send(200, get_key_limits(cfg["id"]))
-                elif suffix == "models":
+                elif suffix == "models" and self._access_role() == "full-admin" and F.native:
                     # The native UI asks its root origin for /v1/models. Never trust a
                     # browser-supplied key or base URL when selecting this pool.
                     keys = read_api_keys(cfg["configPath"])
@@ -7877,6 +8022,9 @@ class Handler(RequestBoundary, LegacyHandler):
             super().do_POST()
             return
         if not self._authorize_pool(cfg, parsed.query):
+            return
+        if suffix in ("upstream", "keys/reveal"):
+            self._deck_action(cfg, suffix)
             return
         required = permissions.ROUTES.get(suffix)
         if not required or not permissions.permits(self._principal(), required):

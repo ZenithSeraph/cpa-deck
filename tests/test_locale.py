@@ -63,7 +63,7 @@ class Messages(ast.NodeVisitor):
 
 def phrases(area, entry):
     source = asset_bytes(area, entry).decode("utf8")
-    if entry == "admins.js":
+    if entry in {"admins.js", "upstream.js"}:
         extra = json.JSONDecoder().raw_decode(source.split("deckLocale.withLabels(", 1)[1])[0]
         base = phrases(area, "app.js")
         assert not base.keys() & extra.keys()
@@ -93,6 +93,7 @@ class LanguageTests(TestCase):
                 ["index.html", "app.js", "members.js", "workspace.js"],
             ),
             ("internal", "admins.js", ["admins.js"]),
+            ("internal", "upstream.js", ["upstream.js"]),
             ("internal", "pool-select.js", ["pool-select.html", "pool-select.js"]),
             ("public", "app.js", ["index.html", "app.js"]),
         ):
@@ -134,7 +135,8 @@ class LanguageTests(TestCase):
 
     def test_export_and_http_share_runtime(self):
         # The owner-only editor is fetched on demand, including its longer help text.
-        grant = "导入凭据还需开启「编辑和启停账号」。"
+        grant = "在 Deck 通过 OAuth 添加账号，登录后提交本次回调。"
+        self.assertNotIn("导入凭据还需开启「编辑和启停账号」。", phrases("internal", "admins.js"))
         self.assertNotIn(grant, phrases("internal", "app.js"))
         self.assertIn(grant, phrases("internal", "admins.js"))
         with TemporaryDirectory() as target, redirect_stdout(StringIO()):

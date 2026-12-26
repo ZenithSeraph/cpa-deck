@@ -6,13 +6,13 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.zh-CN.md)
 
-## 0.8.0 的范围
+## 0.9.0 的范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
 | Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。服务端仅支持 Linux |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | 以 8.1.31 验证 `/v8/management/config/access/api-keys`。写入要求强 ETag、If-Match 和写后回读。不自动降级到其他写协议 |
-| [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立模式为 HTTPS 链接，由目标面板鉴权。托管模式可选按池代理与服务端鉴权 |
+| [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立模式为 HTTPS 链接，由目标面板鉴权。托管模式可选按池代理，只允许总管理员打开 |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证插件自有路径 `/v0/management/plugins/cpa-key-billing/*` 下的 keys、sync、concurrency、plans 和 unbind。支持 `credentials/sync` 仅发送 `config_ref` 的格式。另可选只读 SQLite `request_events` |
 | [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | 以 2.2.3 验证登录、缓存、登出。按本地 `usage_identities` 中的有效 Codex OAuth 身份选择缓存。只使用登录密码，不支持需要交互式二次验证的 Keeper 登录 |
 | 浏览器 | 现代 Chromium 的桌面与移动视口。移动视口验证不等同于实体设备或 Safari 验证 |
@@ -54,20 +54,22 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.8.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本 `0.9.0` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 | 路由 | 用途 |
 | --- | --- |
-| `/ops/`、`/ops/pools/`、`/ops/pools/<slug>/` | 全局管理、已授权池列表、单池管理 |
-| `GET /ops-access` | `role`、`sessionActor`、`accessMode`、`pools[]`、`canManagePools`。池对象含字符串 `id`、`slug`、`name`、`role` |
+| `/ops/`、`/ops/pools/`、`/ops/pools/<slug>/` | 全局管理、选池、原单池页面。托管模式下原单池页面只限总管理员 |
+| `GET /ops-pool-api/<slug>/workspace/` | 托管模式下，`capabilities.deckWorkspace` 启用时，选池页为池管理员打开此工作区 |
+| `GET /ops-access` | `role`、`sessionActor`、`accessMode`、`pools[]`、`canManagePools`、个人 `permissions` 和 `accessRevision`。池对象含字符串 `id`、`slug`、`name`、`role` |
 | `/ops-api/`、`/ops-pool-api/<slug>/` | 总管理员与按池授权的两个 API 前缀。每次访问都由后端检查当前权限和实际目标 |
 | `GET status?compact=2`、`GET operations` | 当前授权范围的 `cliproxyStacks`、采样时间和事件，单池响应同时返回 `scope.pool` |
 | `GET latency?pool=…&hours=24` | 仅按需查询一个已授权号池的 24 或 72 小时数据。`latency` 返回可用状态、计数与首字和完成耗时百分位，不含单条事件 |
 | `GET keys?pool=…`、`GET keys/limits?pool=…` | 受限的成员与原生 Key 标识、版本、预算和并发 |
 | `POST members/update`、`keys/create`、`keys/delete`、`keys/limits` | 变更使用请求编号和当前版本。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
-| `GET/POST admins`、`GET/POST pools` | 仅全局前缀。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
+| `POST upstream`、`POST keys/reveal` | 托管模式下本池固定操作和按需查看单个下游 Key。每次复核权限。测试先预览，确认后仅提交一次 |
+| `GET/POST admins`、`GET/POST pools` | 仅全局前缀。`admins` 的 `Batch` 以同一版本对现有人员批量授予或收回操作。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
 | `POST quota/reset` | 仅按池前缀。两个模式都支持，需启用 `banked_reset` |
-| `POST quota/guard` | 托管模式。总管理员和本池管理员均可切换账号自动启停或确认恢复 |
+| `POST quota/guard` | 托管模式。总管理员和获 Credit 保护授权的本池管理员可切换账号自动启停或确认恢复 |
 | `GET/POST /ops-api/maintenance` | 仅总管理员。两种模式绑定本机更新服务后均可更新 Deck。托管模式另可启用 CPA、Keeper、Billing 维护 |
 | `/<slug>/`、`/ops-public-api/<slug>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`，可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
 
@@ -87,7 +89,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 验证边界
 
-0.8.0 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.9.0 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

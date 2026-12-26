@@ -28,6 +28,7 @@ def run(args=None):
             "prices",
             "price-daily",
             "pool-worker",
+            "pool-admin-daily",
             "maintenance-worker",
             "maintenance-daily",
             "maintenance-policy",
@@ -76,6 +77,13 @@ def run(args=None):
             with (target / name).open("x", encoding="utf8") as handle:
                 handle.write(text)
         return 0
+    if ns.action == "pool-admin-daily":
+        from .owner_grants import command
+
+        require(
+            len(ns.args) == 1 and sys.flags.isolated, "use isolated Python and preview or apply"
+        )
+        return command(cfg, *ns.args)
     if ns.action in ("maintenance-policy", "maintenance-schedule"):
         from .owner_policy import command
 

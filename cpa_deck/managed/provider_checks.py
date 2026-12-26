@@ -172,12 +172,12 @@ def _request(request, authorize):
                 conn.close()
 
 
-def exchange(request, authorize):
+def exchange(request, authorize, *, before_send=None):
     if not _CHECKS.acquire(blocking=False):
         raise BlockingIOError
     try:
         authorize()
-        return _request(request, authorize)
+        return _request(request, before_send or authorize)
     finally:
         _CHECKS.release()
 
@@ -312,13 +312,16 @@ def _sample_received(kind, payload):
             if item.get("type") != "message" or item.get("role", "assistant") != "assistant":
                 return False
             messages.extend(_items(item.get("content")))
-        return any(m.get("type") == "output_text" and _text(m.get("text")) for m in messages)
+        return not any(m.get("type") == "refusal" for m in messages) and any(
+            m.get("type") == "output_text" and _text(m.get("text")) for m in messages
+        )
     if kind == "chat":
         for item in _items(payload.get("choices")):
             message = item.get("message", {})
             if (
                 not isinstance(message, dict)
                 or message.get("role", "assistant") != "assistant"
+                or message.get("refusal")
                 or item.get("finish_reason", "stop") not in ("stop", "length")
                 or not _text(message.get("content", item.get("text")))
             ):
@@ -345,6 +348,24 @@ def _sample_received(kind, payload):
     return False
 
 
+_FAILURES = frozenset(
+    "failed failure error cancelled canceled incomplete aborted rejected denied blocked timeout".split()
+)
+
+
+def reports_failure(payload):
+    """Check the envelope itself, never status fields on individual models."""
+    if payload.get("ok", True) is not True or payload.get("success", True) is not True:
+        return True
+    status = payload.get("status")
+    if type(status) is int:
+        return 400 <= status < 600
+    if not isinstance(status, str):
+        return status is False
+    status = status.strip().lower()
+    return status in _FAILURES or re.fullmatch(r"[45][0-9]{2}", status) is not None
+
+
 def result(kind, envelope, secrets, parse):
     """CPAMC needs model IDs or the test outcome, never headers or generated text."""
     status = envelope.get("status_code") if isinstance(envelope, dict) else None
@@ -357,7 +378,11 @@ def result(kind, envelope, secrets, parse):
     payload = envelope.get("body")
     if isinstance(payload, str):
         payload = parse(payload.encode())
-    if not isinstance(payload, dict) or payload.get("error") is not None:
+    if (
+        not isinstance(payload, dict)
+        or payload.get("error") is not None
+        or reports_failure(payload)
+    ):
         raise ValueError
     if kind.endswith("models"):
         field, identifier = ("models", "name") if kind == "gemini-models" else ("data", "id")

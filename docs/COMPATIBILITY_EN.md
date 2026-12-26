@@ -10,7 +10,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.8.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
+| Deck 0.9.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Supports `credentials/sync` with just `config_ref` as the reference. Optional read-only access to SQLite `request_events`. |
@@ -58,16 +58,18 @@ The application version and `2.0.0-portal` UI revision are independent. See [rou
 
 | Route | Contract |
 | --- | --- |
-| `/ops/`, `/ops/pools/`, `/ops/pools/<slug>/` | Global dashboard, authorized pool selector and scoped dashboard. |
-| `GET /ops-access` | `role`, `sessionActor`, `accessMode`, `pools[]`, `canManagePools`. Each pool has a string ID, slug, name and role. |
+| `/ops/`, `/ops/pools/`, `/ops/pools/<slug>/` | Owner console, pool selector and original pool page. On managed sites the original pool page is owner-only. |
+| `GET /ops-pool-api/<slug>/workspace/` | Managed pool admins enter here from the pool selector when `capabilities.deckWorkspace` is available. |
+| `GET /ops-access` | `role`, `sessionActor`, `accessMode`, `pools[]`, `canManagePools`, personal `permissions` and `accessRevision`. Each pool has a string ID, slug, name and role. |
 | `/ops-api/` and `/ops-pool-api/<slug>/` | Global and scoped API prefixes. The server verifies the active grant and target on every request. |
 | `GET status?compact=2` and `GET operations` | Authorized `cliproxyStacks`, sampling time and events. Scoped responses also identify `scope.pool`. |
 | `GET latency?pool=…&hours=24` | On demand, for one authorized pool and 24 or 72 hours. `latency` contains availability and aggregate counts with first-token and completion percentiles. No individual events. |
 | `GET keys?pool=…` and `GET keys/limits?pool=…` | Authorized member and key identifiers, versions, budgets and concurrency. |
 | `POST members/update`, `keys/create`, `keys/delete`, `keys/limits` | Use request IDs and current versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
-| `GET/POST admins` and `GET/POST pools` | Global prefix only. Standalone supports delegated roles and previewing a change to an existing pool before applying it. |
+| `POST upstream`, `POST keys/reveal` | Managed pool operations and on-demand reveal of one client key. Permissions are verified for each request. Preview a test and confirm once. |
+| `GET/POST admins` and `GET/POST pools` | Global prefix only. `admins` supports `Batch` to grant or revoke actions for existing admins against one version. Standalone supports delegated roles and previewing a change to an existing pool before applying it. |
 | `POST quota/reset` | Pool prefix only. Both profiles support `banked_reset`. |
-| `POST quota/guard` | Managed. Global and assigned pool admins can toggle auto-pause and resume or confirm immediate recovery. |
+| `POST quota/guard` | Managed. The owner and assigned pool admins with credit protection permission can toggle auto-pause and resume or confirm immediate recovery. |
 | `GET/POST /ops-api/maintenance` | Owner only. Both profiles can update Deck with a bound local updater. Managed installations can also enable maintenance for CPA, Keeper and Billing. |
 | `/<slug>/` and `/ops-public-api/<slug>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack. Optional `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
 
@@ -87,7 +89,7 @@ The managed UI adds `modelRows=summary` to `compact=2` for per-model rankings. E
 
 ## Verification boundaries
 
-0.8.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
+0.9.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

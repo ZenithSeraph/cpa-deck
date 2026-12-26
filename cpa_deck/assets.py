@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 import json
+import re
 from pathlib import Path
 from urllib.parse import quote
 
@@ -22,11 +23,12 @@ FAVICON = "data:image/svg+xml," + quote(
 )
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=5)
 def language_script(area, name):
     catalog = json.loads((LOCALES / "en.json").read_bytes())
-    if area == "internal" and name == "admins.js":
-        labels = json.dumps(catalog["admins"], ensure_ascii=False, separators=(",", ":"))
+    if area == "internal" and name in ("admins.js", "upstream.js"):
+        section = name[:-3]
+        labels = json.dumps(catalog[section], ensure_ascii=False, separators=(",", ":"))
         return ("const deckT = deckLocale.withLabels(" + labels + ");\n").encode("utf-8")
     sections = ["common"]
     if area == "internal":
@@ -48,6 +50,19 @@ def asset_bytes(area, name):
         return source.replace(b"<!--deck-mark-->", MARK.encode()).replace(
             b'href="data:,"', f'href="{FAVICON}"'.encode()
         )
-    if name in {"app.js", "pool-select.js", "admins.js"}:
+    if name in {"app.js", "pool-select.js", "admins.js", "upstream.js"}:
         return language_script(area, name) + source
     return source
+
+
+def accepts_gzip(values):
+    for value in values:
+        for choice in value.split(","):
+            match = re.fullmatch(
+                r"gzip(?:\s*;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?",
+                choice.strip().lower(),
+                re.ASCII,
+            )
+            if match and float(match[1] or "1") > 0:
+                return True
+    return False

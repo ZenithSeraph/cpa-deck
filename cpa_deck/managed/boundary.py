@@ -4,6 +4,7 @@ import re
 from contextvars import ContextVar
 from urllib.parse import urlsplit
 
+from . import workspace
 from .settings import current
 
 request_actor = ContextVar("deck_actor", default=None)
@@ -13,6 +14,8 @@ WRITES = {
     "members/update": "members",
     "admins": "administrators",
     "keys/create": "keys",
+    "keys/reveal": "keys",
+    "upstream": "native_write",
     "keys/delete": "keys",
     "keys/limits": "billing",
     "quota/refresh": "quota_refresh",
@@ -184,6 +187,8 @@ class RequestBoundary:
             return True if self.command == "GET" else self._deny_request()
         if not self._same_site() or not self._principal():
             return self._deny_request()
+        if self.command == "GET" and workspace.route(path):
+            return True
         if path.startswith("/pool-native/") or re.fullmatch(
             r"/ops-pool-api/[^/]+/keeper-native/.*", path
         ):
@@ -191,8 +196,10 @@ class RequestBoundary:
             login = path.endswith(
                 ("/oauth/auth-url", "-auth-url", "/oauth/callback", "/oauth-callback")
             )
-            if not features.native or (
-                (self.command != "GET" or login) and not features.native_write
+            if (
+                self._access_role() != "full-admin"
+                or not features.native
+                or ((self.command != "GET" or login) and not features.native_write)
             ):
                 return self._deny_request()
             return True

@@ -67,10 +67,12 @@ class PortalTests(unittest.TestCase):
             )
             for addr, owner, key in [(OWNER, True, "a"), (MEMBER, False, "b")]
         }
-        self.app.auth._read_document = lambda: {
-            "ownerMemberId": "member-" + "a" * 32,
-            "accounts": self.roster,
-        }
+        self.app.auth._roster_bytes = lambda: json.dumps(
+            {
+                "ownerMemberId": "member-" + "a" * 32,
+                "accounts": self.roster,
+            }
+        ).encode()
         self.app.auth._key_for = lambda kid: self.issuer.key.public_key()
         self.server = setup.LocalServer(("127.0.0.1", 0), setup.Handler)
         self.server.app = self.app

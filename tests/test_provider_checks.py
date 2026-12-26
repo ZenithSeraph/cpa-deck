@@ -128,12 +128,21 @@ class ProviderFormTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 data = {"status_code": 200, "body": {field: [valid], "error": None}}
                 self.assertEqual(checks.result(kind, data, (), json.loads)["body"], {})
+                for field_name, value in (("ok", False), ("success", 0)):
+                    failure = dict(data, body={field: [valid], field_name: value})
+                    with self.assertRaises(ValueError):
+                        checks.result(kind, failure, (), json.loads)
                 for bad in ([], [None], [{}], [valid, None], ["synthetic"]):
                     data["body"] = {field: bad}
                     with self.assertRaises(ValueError):
                         checks.result(kind, data, (), json.loads)
         for kind, body in (
             ("responses", {"status": "failed", "output": [output]}),
+            (
+                "responses",
+                {"output": [dict(output, content=[*output["content"], dict(type="refusal")])]},
+            ),
+            ("chat", {"choices": [dict(message=dict(content="text", refusal="blocked"))]}),
             ("responses", {"status": "cancelled", "output": [output]}),
             ("responses", {"status": "incomplete", "output": [output]}),
             ("responses", {"output": [dict(output, status="incomplete")]}),
@@ -161,6 +170,27 @@ class ProviderFormTests(unittest.TestCase):
                 addresses.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 443))]
                 with self.assertRaises(ValueError):
                     checks._endpoint("api.example.com")
+
+    def test_model_lists_never_override_explicit_failure_status(self):
+        for kind in ("models", "claude-models", "gemini-models"):
+            data = (
+                {"models": [{"name": "models/alpha"}]}
+                if kind == "gemini-models"
+                else {"data": [{"id": "alpha"}]}
+            )
+            for extra in ({}, {"status": "ok"}, {"status": "success"}, {"status": 200}):
+                reply = checks.result(
+                    kind, {"status_code": 200, "body": {**data, **extra}}, (), json.loads
+                )
+                self.assertEqual(reply["body"], data)
+            for status in ("failed", " ERROR ", "cancelled", "incomplete", 503, "429"):
+                with self.subTest(kind=kind, status=status), self.assertRaises(ValueError):
+                    checks.result(
+                        kind,
+                        {"status_code": 200, "body": dict(data, status=status)},
+                        (),
+                        json.loads,
+                    )
 
     def test_slots_released_on_denial_or_interruption(self):
         with patch.object(checks, "_request", side_effect=TimeoutError) as send:

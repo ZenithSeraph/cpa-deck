@@ -189,6 +189,7 @@ class Observations(unittest.TestCase):
         self.assertEqual(case["codes"], {"503": 90, "200": 87})
         self.assertEqual(case["end"], t - 4)
         self.assertEqual(case["streakAt"], t - 1)
+        self.assertEqual(case["verifyFrom"], t - 4 + inc.WINDOW)
         self.assertEqual(case["status"], "active")
         self.assertTrue(case["repeated"])
         self.assertFalse(history["partial"])
@@ -197,8 +198,10 @@ class Observations(unittest.TestCase):
         with patch.object(inc.time, "time", return_value=t + 300):
             self.run_page([rows[-1]], t + 300)
             self.assertEqual(inc.snapshot(self.pool)["cases"][0]["status"], "waiting")
+            self.assertEqual(inc.snapshot(self.pool)["cases"][0]["verifyFrom"], t - 4 + inc.WINDOW)
             self.run_page([rows[-1], line(t + 300, 180)], t + 300)
             self.assertEqual(inc.snapshot(self.pool)["cases"][0]["status"], "recovered")
+            self.assertNotIn("verifyFrom", inc.snapshot(self.pool)["cases"][0])
             self.assertEqual(
                 [e["status"] for e in ops.snapshot()["events"]], ["resolved", "active"]
             )

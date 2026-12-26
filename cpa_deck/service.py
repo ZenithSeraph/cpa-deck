@@ -302,7 +302,11 @@ class Service:
                     id=p.number,
                     name=p.name,
                     role="admin",
-                    links=self.links(p),
+                    links={
+                        name: url
+                        for name, url in self.links(p).items()
+                        if owner or name == "Public"
+                    },
                     writable=p.keys_write,
                     bankedReset=p.banked_reset,
                     codexLogin=p.codex_login,
@@ -540,6 +544,8 @@ class Service:
         roster, result = self._owner_directory(actor)
         if route == "admins":
             result["permissionOptions"] = list(permissions.STANDALONE)
+            result["batchPermissions"] = True
+            result["dailyPermissions"] = list(permissions.STANDALONE)
             result["accounts"] = [
                 dict(email=roster["owner"], owner=True, enabled=True, fullname="总管理员", pools=[])
             ]
@@ -562,7 +568,10 @@ class Service:
         expect(body["version"], directory["version"])
         # State.change rechecks the underlying roster inside its write transaction.
         cmd = dict(version=version(roster), request=secrets.token_hex(16))
-        if route == "admins":
+        if route == "admins" and body["action"] == "Batch":
+            strict(body, {"action", "version"} | permissions.BATCH_FIELDS, permissions.BATCH_FIELDS)
+            cmd.update(action="batch", **{key: body[key] for key in permissions.BATCH_FIELDS})
+        elif route == "admins":
             remove = body["action"] == "Remove"
             check(remove or body["action"] in ("Add", "Set"))
             strict(

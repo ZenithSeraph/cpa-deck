@@ -1,0 +1,187 @@
+"""Deterministic management responses for HTTP and browser tests. No network clients."""
+
+from contextlib import contextmanager
+from copy import deepcopy
+import json
+import time
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from cpa_deck import cpa_api
+from cpa_deck.demo import Examples, fixtures
+
+
+class PoolTools:
+    client = "demo-client-key"
+    private = "private-sample-note"
+    provider = "demo-provider-key"
+    generated = "synthetic response"
+    family = "openai-compatibility"
+
+    def __init__(self):
+        self.model = "example-chat"
+        self.native = []
+        self.probes = []
+        self.generation = 0
+        self.saved = []
+        self.groups = {
+            self.family: [
+                {
+                    "base-url": "https://api.deepseek.com/v1",
+                    "name": "Example",
+                    "keys": [{"api-key": self.provider}],
+                    "models": [{"name": self.model}],
+                },
+                {
+                    "base-url": "https://other.example.com/v1",
+                    "name": "Custom",
+                    "keys": [{"api-key": "custom-example"}],
+                },
+            ]
+        }
+        self.files = [
+            {
+                "account_type": "oauth",
+                "source": "file",
+                "runtime_only": False,
+                "provider": "codex",
+                "name": f"{name}.json",
+                "id": f"{name}.json",
+                "auth_index": name[0] * 16,
+                "note": self.private,
+                "priority": 1,
+                "modtime": "2025-01-01T10:00:00Z",
+                "disabled": False,
+            }
+            for name in ("amber", "birch")
+        ]
+        self.after_read = None
+        self.before_transfer = None
+        self.reject_upstream = False
+        self.mismatch = False
+
+    @property
+    def etag(self):
+        return f'"{self.generation:064x}"'
+
+    def exchange(self, method, target, body, content_type, secret, headers, *, upstream_port):
+        assert upstream_port == 8317
+        self.native.append((method, target.partition("?")[0]))
+        args = json.loads(body) if body else {}
+        cfg = "/v8/management/config"
+        auth = cpa_api.CREDENTIALS
+        billing = cpa_api.BILLING + "/credentials/"
+        result = {"status": "ok"}
+        fields = {}
+        path = urlsplit(target)
+        query = parse_qs(path.query)
+        if method == "GET" and target == cfg:
+            result = {"api-keys": self.groups, "access": {"api-keys": [self.client]}}
+            fields["ETag"] = self.etag
+        elif method == "PUT" and target.startswith(cfg + "/api-keys/"):
+            if headers != {"If-Match": self.etag}:
+                return 412, {}, b"{}"
+            self.groups[target.split("/")[-1]] = args
+            self.generation += 1
+        elif method == "GET" and target == auth:
+            result = {"files": self.files}
+        elif method == "GET" and path.path == auth + "/models":
+            assert query["name"][0] in {f["name"] for f in self.files}
+            result = {"models": [{"id": self.model}, {"id": "example-2"}]}
+        elif method == "GET" and path.path == billing + "test-model":
+            assert query["auth_index"][0] in {f["auth_index"] for f in self.files}
+            result = {"model": self.model, "models": [self.model]}
+        elif method == "POST" and target == billing + "test":
+            assert args.keys() == {"auth_index"}
+            self.saved.append(args["auth_index"])
+            result = {"model": self.model, "latency_ms": 37, "extra": self.generated}
+        elif method == "PATCH" and target in (auth + "/status", auth + "/fields"):
+            account = next(row for row in self.files if row["name"] == args["name"])
+            if target.endswith("/status"):
+                assert args["auth_index"] == account["auth_index"]
+                result["disabled"] = args["disabled"]
+            account.update(args)
+        elif method == "DELETE" and path.path == auth:
+            self.files = [f for f in self.files if f["name"] != query["name"][0]]
+        else:
+            raise AssertionError("Unexpected local operation")
+        raw = json.dumps({} if self.mismatch and method != "GET" else result).encode()
+        if self.after_read:
+            self.after_read()
+        return 200, fields, raw
+
+    def transfer(self, request, authorize, *, before_send=None):
+        authorize()
+        if self.before_transfer:
+            self.before_transfer()
+        before_send()
+        self.probes.append((request["method"], request["url"]))
+        if self.reject_upstream:
+            return {"status_code": 429, "body": {"error": self.private}}
+        if request["method"] == "GET":
+            if "googleapis" in request["url"]:
+                reply = {"models": [{"name": "models/example"}]}
+            else:
+                reply = {"data": [{"id": self.model}, {"id": "example-2"}]}
+        elif "anthropic" in request["url"]:
+            reply = {"content": [{"type": "text", "text": self.generated}]}
+        elif "googleapis" in request["url"]:
+            reply = {"candidates": [{"content": {"parts": [{"text": self.generated}]}}]}
+        elif request["url"].endswith("/responses"):
+            part = {"type": "output_text", "text": self.generated}
+            reply = {"output": [{"type": "message", "content": [part]}]}
+        else:
+            reply = {"choices": [{"message": {"content": self.generated}}]}
+        return {"status_code": 200, "body": reply}
+
+    @contextmanager
+    def running(self, server):
+        from cpa_deck.managed import provider_checks
+
+        target = server.stack_by_id("spruce")
+        self.target = target
+        self.key = server.key_id(self.client)
+        self.member = "member-" + "f" * 32
+        person = dict(memberId=self.member, alias="Oak", fullname="Example Member", version=1)
+        self.meta = {"8317": {self.key: dict(person)}, "_members": {self.member: person}}
+        stack = fixtures(Examples(8741).pools[0], 0, int(time.time()))[0]
+        stack.update(
+            id="8317",
+            name="Spruce",
+            publicSlug="spruce",
+            quotaGuard={"enabled": True, "paused": 0, "version": "a" * 64},
+            managementUrl="https://example.com/admin/",
+            usagePath="/native/",
+        )
+        stack["quotaSummary"]["accounts"][0]["resetRef"] = "b" * 64
+        summary = dict(
+            ok=True,
+            cached=True,
+            generatedAt=int(time.time()),
+            snapshotId="example",
+            operations=dict(keyOperationsAvailable=True),
+            cliproxyStacks=[stack],
+        )
+
+        def scoped(cfg, **kwargs):
+            row = dict(stack, id=cfg["id"], name=cfg["name"], publicSlug=cfg["slug"])
+            return dict(summary, cliproxyStacks=[row])
+
+        def global_status(**kwargs):
+            rows = [scoped(item)["cliproxyStacks"][0] for item in server.CLIPROXY_STACKS]
+            return dict(summary, cliproxyStacks=deepcopy(rows))
+
+        with (
+            patch.object(server, "build_status_payload", side_effect=global_status),
+            patch.object(server, "read_api_keys", return_value=[self.client]),
+            patch.object(server, "read_env_value", return_value="sample"),
+            patch.object(server, "load_key_meta", side_effect=lambda **_: deepcopy(self.meta)),
+            patch.object(server, "usage_key_summary", return_value={"ok": True, "items": []}),
+            patch.object(
+                server, "get_key_limits", return_value={"ok": True, "pool": "8317", "keys": []}
+            ),
+            patch.object(server, "build_pool_status_payload", side_effect=scoped),
+            patch.object(server.native_management, "_exchange", self.exchange),
+            patch.object(provider_checks, "exchange", self.transfer),
+        ):
+            yield self

@@ -105,10 +105,12 @@ def connected(*addons, skip=(), codex=False, empty=False, prefix=""):
         app = guide.Guide(cfg, OWNER, (root, root / "deck.whl", root / "wheels"))
         app.auth._key_for = lambda kid: issuer.key.public_key()
         owner_id = "member-" + "a" * 32
-        app.auth._read_document = lambda: {
-            "ownerMemberId": owner_id,
-            "accounts": {OWNER: dict(globalAdmin=True, memberId=owner_id, identity="sample")},
-        }
+        app.auth._roster_bytes = lambda: json.dumps(
+            {
+                "ownerMemberId": owner_id,
+                "accounts": {OWNER: dict(globalAdmin=True, memberId=owner_id, identity="sample")},
+            }
+        ).encode()
         actor = app.actor(token)
         assert actor
 
