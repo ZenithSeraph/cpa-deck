@@ -1,6 +1,14 @@
 # Changelog
 
+## 0.7.1
+
+- Separate routine delegation from credential transfers, account deletion, tests that use saved credentials, quota and spending resets, historical recalculation and record cleanup. [See the action list](docs/ACCESS_EN.md#4-assign-and-check-a-pool).
+- Narrow **Common** to everyday actions. Explain what each switch controls and which operations require multiple permissions. Standalone keeps its six actions.
+- Preserve existing unrestricted assignments. Explicit selections from the 0.7.0 source tag do not grant the newly separated actions. Conflicting lists require an owner review. [Upgrade directly from 0.6.13](docs/UPGRADE_EN.md) and keep current state on rollback.
+
 ## 0.7.0
+
+Source tag only. Use the 0.7.1 release for these features.
 
 - The owner can [choose actions for each pool admin](docs/ACCESS_EN.md#4-assign-and-check-a-pool). One selection applies to all pools assigned to that person. Existing assignments retain their previous level of access.
 - Authorize provider keys, model discovery and short credential tests separately in the official CPA panel. Supported OpenAI-compatible endpoints include DeepSeek. Tests can incur provider charges.

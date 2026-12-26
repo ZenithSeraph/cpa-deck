@@ -6,13 +6,15 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ## Choose the right procedure
 
-**Standalone releases from 0.1.0 through 0.6.13 can upgrade directly to 0.7.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone releases from 0.1.0 through 0.6.13 can upgrade directly to 0.7.1.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
-### Upgrading to 0.7.0
+### Upgrading to 0.7.1
 
-Existing admins keep their assigned pools and actions. The managed provider form now supports direct HTTPS checks for approved endpoints. Review **Test provider keys** and **Run model checks** before delegating costs. Use the [current editor](ACCESS_EN.md#4-assign-and-check-a-pool) to narrow access. Refresh open tabs after switching.
+A direct upgrade from 0.6.13 preserves pool assignments. Previously unrestricted pool admins still have all pool actions. [Review each person’s access](ACCESS_EN.md#4-assign-and-check-a-pool), especially **Test an entered key**, **Test saved credentials** and **Run model checks**. These operations may incur charges. Refresh open tabs after switching.
+
+**Managed sites that used the 0.7.0 source tag** should review and save restricted assignments again. Explicit selections do not acquire newly separated actions. If an older editor leaves two conflicting selections, Deck suspends that person’s access until the owner chooses their pools and actions again. Old records still carry their original bundled permissions on 0.7.0. Use 0.6.13 for rollback.
 
 **Rollback to 0.6.13.** Preserve the latest roster, state database and ledgers. Restricted assignments appear as non-admin roles in managed mode or have no legacy grant in standalone mode. These admins cannot manage their pools on the older release. Do not restore an old roster or regrant them unrestricted access. After upgrading again, review assignments and restrictions, especially if the owner made changes on the older release.
 
@@ -33,7 +35,7 @@ Upgrades from versions 0.6.2 through 0.6.13 preserve existing grants, schedules 
 
 [Maintenance windows and reference refresh](SCHEDULES_EN.md) are opt-in. Verify adapters, unique triggers and task state first. Before downgrade, pause new policies and restore the matching configuration, clocks, timers and commands together. Install the new version before editing schedules. The retiming guard is absent from 0.6.0 and 0.6.1.
 
-If the updater is already bound on **0.6.0 through 0.6.13**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.7.0 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
+If the updater is already bound on **0.6.0 through 0.6.13**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.7.1 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
 
 The database format, dependency locks and 17 asset names are unchanged. Back up configuration and state and record update modes and next runs. After upgrading, verify the service version, UI and permissions, then check that each task has a single trigger. For rollback restore the old program and matching UI together, preserving later data and task records.
 

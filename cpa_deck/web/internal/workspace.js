@@ -201,7 +201,7 @@ function renderGuide() {
     const upstream = [];
     if (mayAddCodex(pool)) upstream.push(deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。"));
     if (deckOptions.managed && deckFeature('native') && deckFeature('native_write') && deckAllows('providers')) {
-      upstream.push(deckT("打开「快捷入口 → CPA 官方管理」，选择供应商并添加 Key。获取模型列表和测试供应商 Key 分别授权，测试可能收费。"));
+      upstream.push(deckT("打开「快捷入口 → CPA 官方管理」，选择供应商并添加 Key。获取模型列表和测试手填 Key 分别授权，测试可能收费。"));
     }
     if (!upstream.length) upstream.push(deckT("已有可用上游可跳过。需接入新账号时，请联系管理员。"));
     step(deckT("接入上游账号"), upstream, jump('pools'));

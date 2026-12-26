@@ -18,31 +18,53 @@ function permissionGroups(managed) {
     [deckT("上游接入"), {
       providers: [deckT("管理供应商 Key"), deckT("查看、添加、修改或删除本池的供应商密钥。")],
       models: [deckT("获取模型列表"), deckT("用填写的供应商 Key 查询可选模型，不生成内容。")],
-      test: [deckT("测试供应商 Key"), deckT("向供应商发短请求，确认密钥可用。可能收费。")],
-      oauth: [deckT("添加 OAuth 账号"), deckT("通过供应商登录授权，接入新账号。")],
-      accounts: [deckT("管理已接入账号"), deckT("修改、启停或删除已有账号。手动恢复自动暂停的账号还需「设置账号自动启停」。")],
-      settings: [deckT("修改 CPA 和 Keeper 设置"), deckT("调整 CPA 请求路由、流式响应和模型别名，也可删除 Keeper 额度历史。不能修改主机或网关。")],
+      test: [deckT("测试手填 Key"), deckT("用表单里填写的供应商 Key 发一次短请求，可能收费。")],
+      oauth: [deckT("添加 OAuth 账号"), managed ? deckT("通过供应商登录接入新账号。指定已有账号重新授权还需「编辑和启停账号」。") : deckT("通过供应商登录授权，接入新账号。")],
+      accounts: [deckT("编辑和启停账号"), deckT("编辑、刷新登录凭据或手动启停账号。恢复自动暂停的账号还需「设置账号自动启停」。")],
+      settings: [deckT("修改 CPA 请求设置"), deckT("调整请求路由、流式响应、模型别名和日志设置。不能修改主机或网关。")],
     }],
     [deckT("成员与密钥"), {
       issue: [deckT("发放下游 Key"), deckT("为新成员或已有成员创建调用模型的 Key，发放时显示一次。")],
       revoke: [deckT("撤销下游 Key"), deckT("停止指定 Key 的使用，保留历史用量。")],
-      keyView: [deckT("查看下游 Key 明文"), deckT("在 CPA 官方管理页查看已有成员 Key 的完整内容。")],
-      members: managed
-        ? [deckT("编辑资料与重置统计"), deckT("修改成员简称、姓名和 Key 备注，也可在 Keeper 重置成员统计。")]
-        : [deckT("编辑成员资料"), deckT("修改成员的简称和姓名。")],
+      keyView: [deckT("查看下游 Key 明文"), deckT("查看已发放的完整 Key。整组替换还需发放和撤销权限。")],
+      members: [deckT("编辑成员资料"), managed ? deckT("修改成员简称、姓名和 Key 备注，保留使用统计。") : deckT("修改成员的简称和姓名。")],
     }],
     [deckT("额度与计费"), {
       guard: [deckT("设置账号自动启停"), deckT("控制 Codex 额度用尽时自动暂停、额度恢复后自动启用。关闭后可能消耗 Credit。")],
-      reset: [deckT("手动重置额度"), deckT("为单个账号重置额度，可能消耗一次重置机会。")],
-      refresh: [deckT("刷新账号额度"), deckT("查询最新额度或余额，不使用重置次数。")],
-      limits: [deckT("设置预算与并发上限"), deckT("限制每把下游 Key 的花费和同时处理的请求数。")],
-      billing: [deckT("管理价格与计费记录"), deckT("调整模型价格和计费路由、重算费用，也可清理 Billing 事件和日志。")],
-      diagnostics: [deckT("运行模型诊断"), deckT("用本池 Key 发起实际模型请求，检查生成和工具调用。可能收费。")],
+      reset: [deckT("手动重置账号额度"), managed ? deckT("使用账号的重置机会恢复额度。成功后可按已有策略刷新。") : deckT("为单个账号重置额度，可能消耗一次重置机会。")],
+      refresh: [deckT("刷新账号额度"), deckT("查询并更新额度或余额。已有自动启停规则仍会生效，不消耗重置次数。")],
+      limits: [deckT("设置预算与并发上限"), deckT("设置或取消下游 Key 的预算和并发上限。")],
+      billing: [deckT("设置价格与计费路由"), deckT("编辑模型价格、同步参考价、调整计费路由。历史费用单独重算。")],
+      diagnostics: [deckT("运行模型诊断"), deckT("用池内已有下游 Key 测试生成、流式响应和工具调用，会占用该 Key 的预算。")],
     }],
+    [deckT("账号与凭据"), {
+      importAccounts: [deckT("导入账号凭据"), deckT("上传凭据文件可能替换原账号，还需「编辑和启停账号」。")],
+      exportAccounts: [deckT("导出账号凭据"), deckT("下载完整账号文件，可能包含可用于登录的令牌。")],
+      deleteAccounts: [deckT("删除已接入账号"), deckT("从当前池移除账号。仍受自动暂停保护的账号不能直接删除。")],
+      testSaved: [deckT("测试已保存凭据"), deckT("在 Billing 使用本池已有凭据发起测试，可能收费。")],
+    }, true],
+    [deckT("调度与访问"), {
+      clearCooldown: [deckT("清除请求冷却"), deckT("让 CPA 重新尝试已冷却的请求，不补充上游额度。")],
+      autoRefresh: [deckT("设置额度自动刷新"), deckT("修改 Keeper 定期查询额度的设置，账号自动启停策略不变。")],
+      sessions: [deckT("管理 Keeper 会话"), deckT("查看、修改或结束 Keeper 登录会话，不能管理 Deck 的管理员。")],
+      ranking: [deckT("发布用量排行"), deckT("在 Keeper 登记、同步或撤下排行，可能向站外发送排行数据。")],
+    }, true],
+    [deckT("订阅与用量"), {
+      subscriptions: [deckT("管理订阅计费"), deckT("在 Keeper 设置、续订、撤回或删除成员的订阅计费规则。")],
+      resetLimits: [deckT("重置预算用量"), deckT("重置下游 Key 或预算计划本期已用金额，不补充上游额度。")],
+      resetStats: [deckT("重置成员统计"), deckT("在 Keeper 重置指定成员的统计，保留成员资料和 Key。")],
+      recalculate: [deckT("重算历史费用"), deckT("在 Keeper 重新计算历史费用，可能改变以前的统计金额。")],
+    }, true],
+    [deckT("历史与日志"), {
+      deleteQuotaHistory: [deckT("删除额度历史"), deckT("在 Keeper 删除指定账号的额度周期记录，不重置当前额度。")],
+      deleteEvents: [deckT("删除计费记录"), deckT("清理 Billing 计费事件，可能影响历史用量和费用统计。")],
+      viewLogs: [deckT("查看运行日志"), deckT("查看 Billing 插件日志。CPA 原始日志可能含密钥，还需「管理供应商 Key」和「查看下游 Key 明文」。")],
+      deleteLogs: [deckT("删除运行日志"), deckT("清理 CPA 请求日志或 Billing 插件日志，保留计费事件。")],
+    }, true],
   ];
 }
 
-const commonGrants = ['providers','models','oauth','accounts','issue','revoke','members','guard','refresh','limits'];
+const commonGrants = ['models','oauth','accounts','issue','members','refresh'];
 const permissionOptions = document.getElementById('permission-options');
 const permissionList = document.getElementById('permission-list');
 
@@ -58,7 +80,13 @@ function editPermissions(account) {
   if (permissionOptions.hidden) return;
   const selected = !account ? commonGrants : account.enabled ? account.permissions : [];
   const help = document.getElementById('permission-details');
+  const more = document.createElement('details');
+  const summary = label('', 'summary');
+  more.append(summary);
+  let expandedBeforeHelp = false;
   function showDetails(open) {
+    if (open) expandedBeforeHelp = more.open;
+    more.open = open || expandedBeforeHelp;
     help.setAttribute('aria-expanded', String(open));
     help.textContent = open ? deckT("收起说明") : deckT("查看说明");
     permissionList.classList.toggle('with-details', open);
@@ -66,7 +94,7 @@ function editPermissions(account) {
   help.onclick = () => showDetails(!permissionList.classList.contains('with-details'));
   showDetails(false);
   const inputs = [];
-  for (const [title, entries] of permissionGroups(options.includes('settings'))) {
+  for (const [title, entries, extra] of permissionGroups(options.includes('settings'))) {
     const group = label('', 'fieldset');
     group.append(label(title, 'legend'));
     for (const [key, [text, description]] of Object.entries(entries)) {
@@ -87,22 +115,28 @@ function editPermissions(account) {
       group.append(row);
       inputs.push(box);
     }
-    if (group.childElementCount > 1) permissionList.append(group);
+    if (group.childElementCount > 1) (extra ? more : permissionList).append(group);
   }
+  const extraInputs = [...more.querySelectorAll('input')];
+  if (extraInputs.length) permissionList.append(more);
   const presets = document.getElementById('permission-presets');
   function refresh() {
     const chosen = inputs.filter(item => item.checked).map(item => item.value);
+    summary.textContent = deckT("更多权限 · 已开启 {0}/{1} 项", extraInputs.filter(box => box.checked).length, extraInputs.length);
     const notes = [];
-    if (chosen.some(name => ['test', 'diagnostics'].includes(name))) notes.push(deckT("测试和诊断可能产生费用。"));
+    if (chosen.some(name => ['test', 'testSaved', 'diagnostics'].includes(name))) notes.push(deckT("测试和诊断可能产生费用。"));
     if (chosen.includes('providers')) notes.push(deckT("可查看已保存的供应商 Key。"));
     if (chosen.includes('keyView')) notes.push(deckT("可在 CPA 官方管理页查看已有下游 Key。"));
     if (chosen.includes('guard')) notes.push(deckT("可关闭自动启停，可能消耗 Credit。"));
     if (chosen.includes('reset')) notes.push(deckT("可使用账号的重置次数。"));
-    if (chosen.includes('settings')) notes.push(deckT("可改路由、删除 Keeper 额度历史。"));
-    if (chosen.includes('billing')) notes.push(deckT("可清理 Billing 计费事件和日志。"));
+    if (chosen.includes('exportAccounts')) notes.push(deckT("可导出含登录令牌的账号文件。"));
+    if (chosen.includes('importAccounts') && !chosen.includes('accounts')) notes.push(deckT("导入凭据还需开启「编辑和启停账号」。"));
+    if (chosen.includes('viewLogs') && (!chosen.includes('providers') || !chosen.includes('keyView'))) notes.push(deckT("只可查看 Billing 日志。查看 CPA 原始日志还需两类密钥权限。"));
+    if (chosen.includes('ranking')) notes.push(deckT("可将排行数据发送至站外。"));
+    if (chosen.some(key => key.startsWith('delete') || ['recalculate','resetLimits','resetStats'].includes(key))) notes.push(deckT("请核对「更多权限」中已开启的删除、重置或重算操作。"));
     const note = document.getElementById('permission-note');
     note.textContent = chosen.length === options.length && options.includes('billing')
-      ? deckT("可查看供应商和成员 Key、发起收费测试、关闭自动启停、使用重置次数、改价和删除记录。")
+      ? deckT("全部权限包括查看密钥、导出账号、付费测试、关闭自动启停、发布排行和删除记录。")
       : notes.join(' ');
     note.hidden = !notes.length;
     for (const btn of presets.children) {
@@ -177,7 +211,8 @@ function drawRoster() {
         ...account.pools.map(pool => poolNames.get(pool) || pool),
         ...(account.suspendedPools || []).map(slug => slug.toUpperCase() + deckT("（已停用）"))
       ].join(deckT("、"));
-    const scope = label(account.enabled ? access : deckT("已撤销"), 'div', 'admin-access');
+    const scope = label(account.needsReview ? deckT("权限记录冲突，已停用。请重新授权。") :
+      account.enabled ? access : deckT("已撤销"), 'div', 'admin-access');
     if (account.enabled && !account.owner && state.permissionOptions && account.permissions) {
       scope.append(label(describeGrants(account.permissions, state.permissionOptions.length), 'small'));
     }

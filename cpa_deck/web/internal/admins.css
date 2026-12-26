@@ -36,6 +36,10 @@
 #permission-details { border: 0; padding: 5px; min-height: 32px; font: inherit; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; color: var(--muted); background: none; cursor: pointer; }
 #permission-details:hover, #permission-details:focus-visible { color: var(--text); }
 #permission-list fieldset > div { min-width: 0; }
+#permission-list details { margin: 12px 0 0; border-top: 1px solid var(--line); }
+#permission-list summary { padding: 12px 0 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+#permission-list summary:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+#permission-list details fieldset:first-of-type { margin-top: 4px; }
 .permission-detail { display: none; }
 #permission-list.with-details .permission-detail { display: block; font-size: 13px; line-height: 1.5; color: var(--muted); padding: 0 0 12px; }
 #permission-list fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; padding: 4px 0; border: 0; border-top: 1px solid var(--line); margin: 14px 0 0; min-width: 0; }

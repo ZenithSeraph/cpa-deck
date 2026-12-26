@@ -37,6 +37,8 @@ def required(method, route):
         return ("keyView",)
     if route == "pricing/sync/fetch":
         return ("billing",)
+    if route == "auth/sessions" or route.startswith("auth/sessions/"):
+        return ("sessions",)
     if method == "GET" or route == "quota/cache":
         return ()
     if route == "quota/reset":
@@ -44,16 +46,29 @@ def required(method, route):
     if route in ("quota/refresh", "quota/inspection"):
         return ("refresh",)
     if route == "quota/auto-refresh/settings":
-        return ("refresh", "settings")
-    if route.startswith("credentials"):
+        return ("autoRefresh",)
+    if route.startswith("quota/history/"):
+        return ("deleteQuotaHistory",)
+    if route == "credentials" and method == "DELETE":
+        return ("deleteAccounts",)
+    if route.startswith("credentials/"):
         return ("accounts",)
     if route.startswith("ai-providers/"):
         return ("providers",)
-    if route.startswith("pricing/") or "/subscription-billing" in route:
+    if route == "pricing/recalculations":
+        return ("recalculate",)
+    if route.startswith("pricing/"):
         return ("billing",)
+    if "/subscription-billing" in route:
+        return ("subscriptions",)
+    if route.endswith("/stats/reset"):
+        return ("resetStats",)
     if route.startswith("usage/"):
         return ("members",)
-    return ("settings",)
+    if route.startswith("ranking/"):
+        return ("ranking",)
+    # A new Keeper write must be classified before delegation.
+    return None
 
 
 def empty_body(method, route):

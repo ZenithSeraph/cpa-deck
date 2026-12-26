@@ -12,7 +12,7 @@
 
 ```bash
 python3 -I -S -B tools/verify_release.py wheelhouse \
-  --wheel ../cpa_deck-0.7.0-py3-none-any.whl --checksums ../SHA256SUMS
+  --wheel ../cpa_deck-0.7.1-py3-none-any.whl --checksums ../SHA256SUMS
 ```
 
 托管模式在命令末尾增加 `--managed`，使用 `requirements-managed.txt` 和它包含的 `requirements-linux.txt`。工具按当前文件读取版本和每项依赖的允许摘要，包括 pip。请为每个目标环境分别准备目录，同一依赖只保留一份。混入其他项目的包、错误版本、重复包或缺少依赖都会失败。

@@ -110,11 +110,18 @@ def propose(request, email, accounts, pool_names, owner_id):
     if is_global and "permissions" in request:
         raise ValueError("The owner's permissions cannot be changed")
     # Older clients can edit profile and membership without widening restrictions.
-    prior = account.pop("poolPermissions", list(permissions.MANAGED))
+    if permissions.needs_review(account) and "permissions" not in request:
+        raise ValueError("请重新选择可管理的号池和操作权限。")
+    prior = permissions.managed_grants(account)
+    if account.get("enabled") is False and not is_global:
+        prior = []
+    account.pop("poolPermissions", None)
+    account.pop("poolActions", None)
     grants = permissions.normalize(request.get("permissions", prior))
     restricted = not is_global and grants != list(permissions.MANAGED)
     if restricted:
-        account["poolPermissions"] = grants
+        # Neither 0.6.13 nor 0.7.0 may expand a restricted selection on rollback.
+        account["poolActions"] = grants
     roles = dict.fromkeys([*assigned, *suspended], "user" if restricted else "admin")
     updated = {**account, "globalAdmin": is_global, "poolRoles": roles}
     if updated.get("enabled") is False:

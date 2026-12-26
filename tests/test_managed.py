@@ -932,7 +932,7 @@ class AccessTests(unittest.TestCase):
 
     def restrict(self, name, *rights):
         row = self.accounts[name + "@example.com"]
-        row.update(poolRoles=dict.fromkeys(row["poolRoles"], "user"), poolPermissions=list(rights))
+        row.update(poolRoles=dict.fromkeys(row["poolRoles"], "user"), poolActions=list(rights))
 
     def test_operation_grants_belong_to_a_person_not_a_pool(self):
         from cpa_deck import permissions
@@ -1038,6 +1038,211 @@ class AccessTests(unittest.TestCase):
             latest = self.request("/ops-access", session)[1]
             self.assertEqual(latest["permissions"], ["issue"])
             self.assertEqual([p["slug"] for p in latest["pools"]], ["spruce"])
+
+    def test_older_selections_cannot_grant_advanced_actions_or_merge_conflicting_lists(self):
+        from cpa_deck import permissions
+        from cpa_deck.managed import portal_admin_roster as roster
+
+        for item in self.accounts.values():
+            item.update(alias=item["identity"], fullname=item["identity"])
+        email = "multi@example.com"
+        actor = self.accounts[email]
+        old = ["members", "settings", "limits", "billing", "oauth", "accounts"]
+        actor.update(poolRoles={"spruce": "user", "ocean": "user"}, poolPermissions=old)
+        scope = self.headers("multi")
+        path = "/ops-api/admins"
+        owner = self.headers("owner")
+
+        def read():
+            return json.dumps(self.document).encode(), self.accounts
+
+        def row():
+            code, body = self.request(path, owner)
+            self.assertEqual(code, 200, body)
+            account = next(e for e in body["accounts"] if e["email"] == email)
+            return account, body["version"]
+
+        def assign(**kwargs):
+            return self.request(
+                path,
+                owner,
+                "POST",
+                {
+                    "version": row()[1],
+                    "email": email,
+                    "action": "Set",
+                    "pools": ["ocean"],
+                    "global": False,
+                    **kwargs,
+                },
+            )[0]
+
+        with (
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster"),
+        ):
+            actual = self.request("/ops-access", scope)[1]["permissions"]
+            self.assertEqual(set(actual), set(old))
+            self.assertEqual(assign(), 200)
+            self.assertNotIn("poolPermissions", self.accounts[email])
+            self.assertEqual(set(self.accounts[email]["poolActions"]), set(old))
+            self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
+            # A different selection made in 0.7.0 after rollback must not combine
+            # with the newer list. The owner can repair just this account.
+            self.accounts[email].update(poolPermissions=["revoke"], poolRoles={"spruce": "user"})
+            self.assertIn(self.request("/ops-access", scope)[0], (401, 403))
+            account, _ = row()
+            self.assertEqual((account["enabled"], account["needsReview"]), (False, True))
+            self.assertFalse(account["pools"] or account["permissions"])
+            self.assertEqual(assign(), 400)
+            self.assertEqual(assign(permissions=["issue"]), 200)
+            self.assertEqual(self.request("/ops-access", scope)[1]["permissions"], ["issue"])
+            self.assertNotIn("poolPermissions", self.accounts[email])
+            self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
+            self.assertEqual(self.request("/ops-pool-api/spruce/status", scope)[0], 403)
+            self.accounts[email]["enabled"] = False
+            self.assertEqual(assign(), 200)
+            self.assertEqual(self.request("/ops-access", scope)[1]["permissions"], [])
+            self.assertEqual(assign(permissions=list(permissions.MANAGED)), 200)
+            self.assertNotIn("poolActions", self.accounts[email])
+            self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "admin"})
+        for field, value in (
+            ("poolActions", None),
+            ("poolActions", ["all"]),
+            ("poolPermissions", ["exportAccounts"]),
+        ):
+            with self.assertRaises(ValueError):
+                permissions.managed_roles({"poolRoles": {"spruce": "user"}, field: value})
+
+    def test_sensitive_operations_have_their_own_grants_across_the_official_panels(self):
+        from cpa_deck import permissions
+        from cpa_deck.managed import native_management as native
+
+        h = {**self.headers(), "X-Ops-Pool": "spruce"}
+        api = "/pool-native/spruce/v8/management"
+        billing = api + native.BILLING_BASE
+        keeper = "/ops-pool-api/spruce/keeper-native/api/v1/"
+        cases = [
+            ("exportAccounts", "GET", api + "/credentials/download?name=example.json", None),
+            ("deleteAccounts", "DELETE", api + "/credentials?name=example.json", None),
+            ("clearCooldown", "POST", api + "/routing/cooldown/reset", {}),
+            ("testSaved", "POST", billing + "/credentials/test", {}),
+            ("testSaved", "POST", billing + "/credentials/test-model", {}),
+            ("resetLimits", "POST", billing + "/keys/reset", {}),
+            ("resetLimits", "POST", billing + "/plans/reset", {}),
+            ("limits", "POST", billing + "/keys/concurrency", {}),
+            ("members", "POST", billing + "/keys/label", {}),
+            ("deleteEvents", "DELETE", billing + "/events", None),
+            ("deleteLogs", "DELETE", billing + "/plugin-logs", None),
+            ("deleteLogs", "DELETE", api + "/observability/logs", None),
+            ("viewLogs", "GET", billing + "/plugin-logs", None),
+            ("providers", "POST", billing + "/ai-providers/note", {}),
+            ("billing", "PUT", billing + "/prices", {}),
+            ("resetStats", "POST", keeper + "usage/identities/7/stats/reset", None),
+            ("members", "PATCH", keeper + "usage/identities/7", {"name": "Example"}),
+            ("subscriptions", "DELETE", keeper + "usage/identities/7/subscription-billing", None),
+            ("autoRefresh", "PUT", keeper + "quota/auto-refresh/settings", {}),
+            ("deleteQuotaHistory", "DELETE", keeper + "quota/history/example/cycles/7", None),
+            ("ranking", "POST", keeper + "ranking/sync", None),
+            ("sessions", "DELETE", keeper + "auth/sessions/" + "a" * 64, None),
+            (
+                "recalculate",
+                "POST",
+                keeper + "pricing/recalculations",
+                {"start_at": "2025-01-02T00:00:00Z", "config_revision": 1},
+            ),
+            ("billing", "PUT", keeper + "pricing/models", {}),
+            ("reset", "POST", keeper + "quota/reset", {"auth_index": "example"}),
+            ("refresh", "POST", keeper + "quota/refresh", {"auth_indexes": ["example"]}),
+        ]
+        with (
+            patch.object(server, "read_env_value", return_value="sample-management"),
+            patch.object(server, "load_key_meta", return_value={}),
+            patch.object(native, "_exchange", return_value=(200, {}, b"{}")) as send,
+            patch.object(
+                server.keeper_native, "fetch", return_value=("application/json", b"{}")
+            ) as fetch,
+        ):
+            for action, method, path, body in cases:
+                with self.subTest(action=action, path=path):
+                    forward = fetch if path.startswith(keeper) else send
+                    forward.reset_mock()
+                    self.restrict("single", *(p for p in permissions.MANAGED if p != action))
+                    status, _ = self.request(path, h, method, body)
+                    self.assertEqual(status, 403)
+                    forward.assert_not_called()
+                    self.restrict("single", action)
+                    status, reply = self.request(path, h, method, body)
+                    self.assertEqual(status, 200, reply)
+                    forward.assert_called_once()
+            for route, rights in [
+                (api + "/observability/logs", {"viewLogs", "providers", "keyView"}),
+                (api + "/config.yaml", {"settings", "providers", "keyView"}),
+            ]:
+                for right in rights:
+                    self.restrict("single", *(rights - {right}))
+                    send.reset_mock()
+                    self.assertEqual(self.request(route, h)[0], 403)
+                    send.assert_not_called()
+                self.restrict("single", *rights)
+                self.assertEqual(self.request(route, h)[0], 200)
+            self.restrict("single", "oauth", "accounts")
+            send.reset_mock()
+            for method, path, body in [
+                ("POST", api + "/credentials?name=example.json", {"type": "example"}),
+                ("GET", api + "/credentials/download?name=example.json", None),
+                ("DELETE", api + "/credentials?name=example.json", None),
+            ]:
+                self.assertEqual(self.request(path, h, method, body)[0], 403)
+            send.assert_not_called()
+
+            upload = api + "/credentials?name=example.json"
+            for rights in [["importAccounts"], ["accounts"], ["importAccounts", "accounts"]]:
+                with self.subTest(rights=rights):
+                    self.restrict("single", *rights)
+                    send.reset_mock()
+                    status, _ = self.request(upload, h, "POST", {"type": "example"})
+                    self.assertEqual(status, 200 if len(rights) == 2 else 403)
+                    self.assertEqual(send.call_count, int(len(rights) == 2))
+
+            fetch.return_value = ("application/json", b'{"names":["example.json"],"affected":1}')
+            for right in ("accounts", "deleteAccounts"):
+                self.restrict("single", right)
+                fetch.reset_mock()
+                status, _ = self.request(
+                    keeper + "credentials", h, "DELETE", {"names": ["example.json"]}
+                )
+                self.assertEqual(status, 200 if right == "deleteAccounts" else 403)
+                self.assertEqual(fetch.call_count, int(right == "deleteAccounts"))
+
+            def revoke_export(*args, **kwargs):
+                self.restrict("single", "accounts")
+                return 200, {}, b'{"private":"withheld"}'
+
+            self.restrict("single", "exportAccounts")
+            send.side_effect = revoke_export
+            status, reply = self.request(api + "/credentials/download?name=example.json", h)
+            self.assertEqual(status, 403)
+            self.assertNotIn("withheld", json.dumps(reply))
+
+    def test_selecting_an_action_never_adds_another_action(self):
+        from cpa_deck import permissions
+
+        for options in (permissions.MANAGED, permissions.STANDALONE):
+            self.assertEqual(len(options), len(set(options)))
+            for option in options:
+                grants = permissions.normalize([option], options)
+                if options == permissions.MANAGED:
+                    grants = permissions.managed_grants({"poolActions": grants})
+                peer = {"permissions": grants}
+                self.assertEqual(
+                    [op for op in permissions.MANAGED if permissions.permits(peer, op)], [option]
+                )
+        # Import can replace an existing credential, but never grants export.
+        self.assertFalse(permissions.permits({"permissions": ["importAccounts"]}, "accounts"))
+        self.assertFalse(permissions.permits({"permissions": ["issue"]}, "keyView"))
+        self.assertTrue(set(permissions.ROUTES.values()) <= set(permissions.MANAGED))
 
     def test_preflight_does_not_adopt_another_operators_grants(self):
         from dataclasses import replace

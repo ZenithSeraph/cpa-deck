@@ -2677,7 +2677,24 @@ def inspect_personal_permissions(browser, save=False):
             preset = page.locator("#permission-presets button")
             expect(switches).to_have_count(len(MANAGED))
             assert set(switches.evaluate_all("nodes=>nodes.map(el=>el.value)")) == set(MANAGED)
+            more = page.locator("#permission-list details")
+            summary = more.locator("summary")
+            expect(summary).to_contain_text("0/16")
+            expect(more.locator("input:visible")).to_have_count(0)
+            expected = {"models", "oauth", "accounts", "issue", "members", "refresh"}
+            selected = page.locator("#permission-list input:checked")
+            assert set(selected.evaluate_all("xs=>xs.map(x=>x.value)")) == expected
+            summary.press("Enter")
+            expect(more.locator("input:visible")).to_have_count(16)
+            for box in switches.all():
+                value = box.get_attribute("value")
+                box.press("Space")
+                chosen = set(selected.evaluate_all("xs=>xs.map(x=>x.value)"))
+                assert chosen == expected ^ {value}
+                box.press("Space")
+            summary.press("Enter")
             preset.last.click()
+            expect(summary).to_contain_text("16/16")
             expect(page.locator("[role=switch]:checked")).to_have_count(len(MANAGED))
             expect(page.locator("#permission-note")).to_be_visible()
             details = page.locator("#permission-details")
@@ -2692,9 +2709,15 @@ def inspect_personal_permissions(browser, save=False):
                 ("models", "No text is generated", "不生成内容"),
                 ("test", "Charges", "可能收费"),
                 ("settings", "routing", "请求路由"),
-                ("billing", "delete Billing events", "清理 Billing 事件"),
+                ("billing", "model prices", "模型价格"),
+                ("deleteEvents", "Delete Billing events", "清理 Billing 计费事件"),
                 ("guard", "credits", "Credit"),
-                ("members", "Keeper", "Keeper"),
+                ("members", "aliases", "成员简称"),
+                ("resetStats", "Keeper statistics", "Keeper 重置"),
+                ("exportAccounts", "tokens", "令牌"),
+                ("testSaved", "Billing", "Billing"),
+                ("resetLimits", "amount spent", "本期已用金额"),
+                ("clearCooldown", "cooldown", "冷却"),
                 ("reset", "reset credit", "重置机会"),
             ]:
                 description = "explain-" + key
@@ -2718,9 +2741,20 @@ def inspect_personal_permissions(browser, save=False):
             details.click()
             expect(page.locator(".permission-detail:visible")).to_have_count(0)
             expect(page.locator("[role=switch]:checked")).to_have_count(len(MANAGED))
+            expect(more.locator("input:visible")).to_have_count(0)
             preset.first.click()
             expect(page.locator("#permission-note")).to_be_hidden()
+            summary.click()
+            page.locator("input[value=importAccounts]").check()
+            expect(page.locator("#permission-note")).to_contain_text(
+                "also require" if english else "还需"
+            )
+            expect(selected).to_have_count(1)
+            summary.click()
+            expect(summary).to_contain_text("1/16")
             preset.nth(1).click()
+            expect(summary).to_contain_text("0/16")
+            assert set(selected.evaluate_all("xs=>xs.map(x=>x.value)")) == expected
             expect(page.locator("input[value=issue]")).to_be_checked()
             expect(page.locator("input[value=test]")).not_to_be_checked()
             expect(page.locator("input[value=keyView]")).not_to_be_checked()
@@ -3198,6 +3232,7 @@ def exercise(browser, english=False, save=False):
         )
         expect(page.locator("#admin-form [name=email]")).to_be_focused()
         assert server.state.role(MEMBER) == (False, {"spruce"})
+        assert server.state.access(MEMBER)[2] == ["oauth", "issue", "members"]
         check_form(page)
         page.click("#close-editor")
         page.close()
@@ -3238,11 +3273,36 @@ def exercise(browser, english=False, save=False):
         assert key not in page.evaluate("JSON.stringify([localStorage,sessionStorage])")
         print("Key creation and one-time display OK", flush=True)
         member = page.locator(".member-person").filter(has_text="Orchid")
-        member.wait_for()
-        if member.get_attribute("open") is None:
-            member.locator("summary").click()
-        member.locator("[data-member-key-budget]").click()
-        page.locator('[data-limit-view="concurrency"]').click()
+
+        def open_concurrency():
+            member.wait_for()
+            if member.get_attribute("open") is None:
+                member.locator("summary").click()
+            member.locator("[data-member-key-budget]").click()
+            page.locator('[data-limit-view="concurrency"]').click()
+
+        # Common permits issuance but neither limit changes nor revocation.
+        open_concurrency()
+        expect(member.locator("[data-member-key-delete]")).to_have_count(0)
+        expect(page.locator("#keyConcurrencyForm")).to_have_count(0)
+        expect(page.locator("#concurrencyPanel")).to_contain_text(
+            "Read-only concurrency" if english else "并发限制只读"
+        )
+        page.click("#modalClose")
+        owner = authenticated(browser, server, OWNER, 1100, errors)
+        owner.goto(ORIGIN + "/ops/?lang=en#admins")
+        row = owner.locator("#admin-list article").filter(has_text=MEMBER)
+        row.locator("button").first.click()
+        for right in ("limits", "revoke"):
+            toggle = owner.locator(f"#permission-list input[value={right}]")
+            expect(toggle).not_to_be_checked()
+            toggle.check()
+        owner.click("#save-admin")
+        expect(owner.locator("#admin-dialog")).to_be_hidden()
+        assert server.state.access(MEMBER)[2] == ["oauth", "issue", "revoke", "limits", "members"]
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.evaluate("void verifyManagementAccess()")
+        open_concurrency()
         page.fill("#keyConcurrencyForm [name=concurrency]", "3")
         assert page.locator(".concurrency-field input").evaluate("el => el.offsetHeight >= 44")
         check_form(page)
@@ -3308,10 +3368,7 @@ def exercise(browser, english=False, save=False):
         assert key not in server.cpa.keys and len(server.other.keys) == 1
 
         # Revoke in a separate owner session while the assigned operator has the pool open.
-        owner = authenticated(browser, server, OWNER, 1100, errors)
-        owner.goto(ORIGIN + "/ops/?lang=en#admins")
         assert not errors, errors
-        row = owner.locator("#admin-list article").filter(has_text=MEMBER)
         # Buffer an authorized read before revocation. Exercise both late headers
         # and a late JSON body. Neither may substitute for a read on tab return.
         page.evaluate(

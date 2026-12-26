@@ -7205,16 +7205,18 @@ class Handler(RequestBoundary, LegacyHandler):
                 owner_id = state["ownerMemberId"]
                 accounts = []
                 for email, account in sorted(state["accounts"].items()):
+                    review = account.get("enabled", True) and permissions.needs_review(account)
                     accounts.append(
                         {
                             "email": email,
                             "alias": account["alias"],
                             "fullname": account["fullname"],
                             "memberId": account["memberId"],
-                            "enabled": account.get("enabled", True),
+                            "enabled": account.get("enabled", True) and not review,
+                            "needsReview": review,
                             "owner": account["memberId"] == owner_id,
                             "global": account["memberId"] == owner_id,
-                            "permissions": account.get("poolPermissions", permissions.MANAGED),
+                            "permissions": permissions.managed_grants(account),
                             "suspendedPools": portal_admin_roster.suspended_pools(account),
                             "pools": sorted(
                                 slug
@@ -7533,7 +7535,8 @@ class Handler(RequestBoundary, LegacyHandler):
             path = path.replace("%40", "@").replace("%2B", "+").replace("%2b", "+")
         route = path.removeprefix("api/v1/")
         peer = self._principal()
-        if not permissions.permits(peer, *keeper_scope.required(method, route)):
+        required = keeper_scope.required(method, route)
+        if required is None or not permissions.permits(peer, *required):
             self._send(403, {"ok": False, "error": "Keeper operation denied"})
             return True
         body = None

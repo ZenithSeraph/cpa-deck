@@ -338,32 +338,43 @@ def _required(kind, suffix, method):
         "/oauth-session",
     ):
         return ("oauth",)
-    if kind in ("download", "upload"):
-        return ("oauth", "accounts")
+    if kind == "download":
+        return ("exportAccounts",)
+    if kind == "upload":
+        # A file import can replace a current account, even without an OAuth flow.
+        return ("importAccounts", "accounts")
     if suffix in ("/routing/cooldown/reset", "/reset-quota"):
-        return ("reset",)
-    if kind in ("status", "fields", "delete", "refresh"):
+        return ("clearCooldown",)
+    if kind == "delete":
+        return ("deleteAccounts",)
+    if kind in ("status", "fields", "refresh"):
         return ("accounts",)
     if kind == "billing":
         path = suffix[len(BILLING_BASE) :]
         if path in ("/credentials/test", "/credentials/test-model") and method != "GET":
-            return ("test",)
+            return ("testSaved",)
         if path == "/auth-files/quota/reset":
             return ("reset",)
+        if path == "/plugin-logs":
+            return ("viewLogs",) if method == "GET" else ("deleteLogs",)
         if method == "GET":
             return ()
+        if path == "/events":
+            return ("deleteEvents",)
         if path == "/keys/sync":
             return ("issue", "revoke", "keyView")
         if path == "/keys/label":
             return ("members",)
-        if path.startswith("/plans") or path in (
+        if path in ("/plans/reset", "/keys/reset"):
+            return ("resetLimits",)
+        if path in (
+            "/plans",
             "/keys/bind",
             "/keys/unbind",
-            "/keys/reset",
             "/keys/concurrency",
         ):
             return ("limits",)
-        if path == "/credentials/sync":
+        if path in ("/credentials/sync", "/ai-providers/note"):
             return ("providers",)
         if path == "/ai-providers/balance":
             return ("refresh",)
@@ -1687,8 +1698,14 @@ def portal_request(handler, secret, cfg):
             return False
         if suffix == "/config/":
             _deny("Use the canonical configuration path")
-        if suffix == "/config.yaml" or suffix.startswith("/observability/logs"):
+        if suffix == "/config.yaml":
             _grant(handler, "settings", "providers", "keyView")
+        elif suffix.startswith("/observability/logs"):
+            if method == "DELETE":
+                _grant(handler, "deleteLogs")
+            else:
+                # CPA request logs can include both sets of unredacted keys.
+                _grant(handler, "viewLogs", "providers", "keyView")
         elif method == "GET" and suffix.startswith("/config/"):
             section = suffix.split("/")[2]
             if section == "access":
@@ -1698,7 +1715,7 @@ def portal_request(handler, secret, cfg):
             elif section not in ("routing", "oauth", "requests", "credentials", "observability"):
                 _grant(handler, "settings")
         elif suffix == "/credentials/download":
-            _grant(handler, "accounts", "oauth")
+            _grant(handler, "exportAccounts")
         elif suffix == "/models/refresh":
             _grant(handler, "models")
         elif suffix == "/observability/usage/api-keys":
