@@ -6233,6 +6233,12 @@ def pool_response_payload(payload, code, cfg):
     result.update(
         role="pool-admin", scope={"pool": cfg["id"], "slug": cfg["slug"], "name": cfg["name"]}
     )
+    if (
+        code == 400
+        and result.get("loginStatus") == "invalid"
+        and payload.get("callbackIssue") in codex_login.CALLBACK_ISSUES
+    ):
+        result["callbackIssue"] = payload["callbackIssue"]
     for field in ("enabled", "passwordSet"):
         if field in payload:
             result[field] = payload[field] is True
@@ -7331,11 +7337,8 @@ class Handler(RequestBoundary, LegacyHandler):
                 if reply["loginStatus"] in ("connected", "review"):
                     invalidate_status_cache()
         except codex_login.Refused as exc:
-            reason = str(exc)
-            self._send(
-                {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(reason, 409),
-                {"ok": False, "loginStatus": reason},
-            )
+            body, status = exc.response()
+            self._send(status, body)
         except Exception:
             reason = "unknown" if data.get("phase") == "callback" else "unavailable"
             self._send(503, {"ok": False, "loginStatus": reason})

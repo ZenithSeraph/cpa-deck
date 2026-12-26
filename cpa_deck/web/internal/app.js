@@ -1223,7 +1223,11 @@ async function addCodex(pool) {
     const result = await fetchWithTimeout(`/ops-pool-api/${slug}/codex/connect`, {
       method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', body:JSON.stringify(body)
     }, 12000);
-    if (!result.ok || result.data?.ok !== true) throw new Error(result.data?.loginStatus || 'unavailable');
+    if (!result.ok || result.data?.ok !== true) {
+      const error = new Error(result.data?.loginStatus || 'unavailable');
+      error.issue = result.data?.callbackIssue;
+      throw error;
+    }
     return result.data;
   }};
   codexFlow = flow;
@@ -1279,7 +1283,7 @@ async function addCodex(pool) {
     root.innerHTML = `<a class="btn btn-primary" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${deckT("打开 OpenAI 授权页")} ↗</a>
       <p>${deckT("在新窗口登录。跳转后即使本机页面打不开，也请复制地址栏中的完整回调地址，粘贴到下方。")}</p>
       <form autocomplete="off">
-        <label>${deckT("回调地址")}<input type="text" required autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off" maxlength="8192" placeholder="http://localhost:1455/auth/callback?…"></label>
+        <label>${deckT("回调地址")}<input type="text" required autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off" maxlength="8193" placeholder="http://localhost:1455/auth/callback?…"></label>
         <p>${deckT("仅提交本次登录的回调地址，请勿分享。链接 5 分钟内有效。")}</p>
         <p role="alert"></p>
         <div><button class="btn" type="button">${deckT("取消")}</button><button class="btn btn-primary" type="submit">${deckT("确认添加")}</button></div>
@@ -1288,28 +1292,40 @@ async function addCodex(pool) {
     link.href = reply.loginUrl;
     link.focus();
     const input = root.querySelector('input');
+    const redirect = new URL(reply.loginUrl).searchParams.get('redirect_uri');
+    if (redirect === 'http://127.0.0.1:1455/auth/callback') input.placeholder = redirect + '?…';
     const submit = root.querySelector('[type=submit]');
     const alert = root.querySelector('[role=alert]');
+    function correct(issue) {
+      switch (issue) {
+        case 'destination': alert.textContent = deckT("请复制登录后跳转的本机地址，开头应与输入框示例一致。"); break;
+        case 'incomplete': alert.textContent = deckT("缺少 code 或 state，请复制地址栏中包含全部参数的链接。"); break;
+        case 'duplicate': alert.textContent = deckT("回调参数重复，请只粘贴一个链接。"); break;
+        case 'mismatch': alert.textContent = deckT("这条链接来自另一次登录。请粘贴从本窗口发起的登录结果。"); break;
+        case 'denied': alert.textContent = deckT("授权未完成，请取消后重新登录。"); break;
+        case 'tooLong': alert.textContent = deckT("回调地址过长，请检查是否多粘贴了内容。"); break;
+        default: alert.textContent = deckT("回调地址格式有误，请从浏览器地址栏重新复制，不要改动参数。");
+      }
+      flow.submitted = input.disabled = submit.disabled = false;
+      input.focus();
+    }
     root.querySelector('[type=button]').onclick = closeModal;
     flow.timer = setTimeout(() => { if (active() && !flow.submitted) message(expired); },300000);
     root.querySelector('form').onsubmit = async event => {
       event.preventDefault();
       if (!active() || flow.submitted) return;
-      const url = input.value.trim();
+      const raw = input.value;
       input.value = '';
-      if (!url) return;
+      // The extra character makes a truncated paste detectable before sending.
+      if (raw.length > 8192) return correct('tooLong');
+      if (!raw.trim()) return correct('incomplete');
       flow.submitted = input.disabled = submit.disabled = true;
       alert.textContent = waiting;
       try {
-        await flow.send('callback',url);
+        await flow.send('callback',raw.trim());
       } catch (err) {
         if (!active()) return;
-        if (err.message === 'invalid') {
-          alert.textContent = deckT("请粘贴本次授权产生的完整回调地址。");
-          flow.submitted = input.disabled = submit.disabled = false;
-          input.focus();
-          return;
-        }
+        if (err.message === 'invalid') return correct(err.issue);
         if (err.message === 'expired') { message(expired); return; }
       }
       clearTimeout(flow.timer);

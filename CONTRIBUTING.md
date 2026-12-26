@@ -37,9 +37,21 @@ Linux 持续集成使用 `pip install --require-hashes --only-binary=:all: -r re
 - 变更状态格式需提供迁移工具、预检、可恢复备份、失败边界与前后版本测试。变更接口需说明对已有托管后端的影响。依赖变化需同时更新锁定清单、哈希和许可证说明。
 - 在提交说明里列出用户可见变化、测试结果与未验证范围。PR 通过审查并合入后按发布流程交付，CI 不会部署任何服务。
 
+## 版本号
+
+正式版使用三段数字 `X.Y.Z`。Git 标签和 GitHub Release 标题均为 `vX.Y.Z`，发行说明使用英文，保留升级、校验和回退提示。已发布的版本号、标签和附件保持不变。
+
+| 变更范围 | 从 0.6.12 起的示例 |
+| --- | --- |
+| 兼容的修复、性能或排版改进 | `0.6.13` |
+| 兼容的新功能，含同时交付的修复 | `0.7.0` |
+| 不兼容的接口、配置或数据变更 | `1.0.0`，先验证迁移和回退方案 |
+
+按影响最大的变更选择主版本、次版本或补丁版本。对应数字加一，右侧数字归零。仅整理文档或发布说明无需发新版。更新器拒绝跨主版本安装。界面协议和数据库格式独立编号。
+
 ## 维护者发布检查
 
-1. 更新 `pyproject.toml`、`cpa_deck/__init__.py`、资源版本、安装示例和更新记录。核对依赖发行物、来源及适用许可证。
+1. 同步 `pyproject.toml`、`cpa_deck/__init__.py` 和安装示例。在 `CHANGELOG.md` 顶部新增 `## X.Y.Z`，按版本从新到旧排列。核对依赖发行物、来源及适用许可证。
 2. 运行上述检查。`python tools/audit.py` 检查当前非忽略文件，`--source index` 检查暂存内容，`--source head` 检查提交。脚本只能辅助检查，仍需人工审阅敏感信息、截图内容和 Git 作者。
 3. 从干净的 Git 提交执行 `python tools/release.py`。脚本只从 HEAD 的已审核文件构建，核对源码归档、wheel 和许可文件，生成 `dist/SHA256SUMS`。不要手工打包工作目录。
 4. 在干净主机按安装指南验证同一组附件。确认服务权限、拒绝匿名管理请求、有效登录、池隔离、公开投影、升级与回滚。记录提交、文件哈希及未测试项。
@@ -56,3 +68,9 @@ Run the commands in [local checks](#本地检查) in an isolated Python 3.11–3
 - Cover duplicate and lost replies, concurrent changes, readback failures and rate limits. Check missing and zero costs, time boundaries and minimum group sizes.
 - Include migration, backup and rollback tests for state changes. Document impact on existing clients and update locked dependencies and license notices when necessary.
 - Describe visible changes, verification and remaining limits. CI never deploys pull requests. Release maintainers check a clean commit, privacy, archive contents, hashes, isolated installation and rollback before tagging that commit.
+
+### Versioning
+
+Use `X.Y.Z` in `pyproject.toml`, `cpa_deck/__init__.py` and installation examples. Add `## X.Y.Z` at the top of the changelog. The Git tag and GitHub release title both use `vX.Y.Z`. Write release notes in English and keep verification, upgrade and rollback guidance. Preserve published versions, tags and assets.
+
+Choose the largest applicable change and reset the digits to its right. From 0.6.12, a compatible fix, performance improvement or layout change gives `0.6.13`. A compatible new feature gives `0.7.0`. Breaking API, configuration or data changes require a major release such as `1.0.0` and a tested migration and rollback plan. The updater blocks cross-major installs. The UI protocol and database schema have independent versions. Documentation and release note edits alone need no new release.

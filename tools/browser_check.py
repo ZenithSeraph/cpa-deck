@@ -2139,17 +2139,47 @@ def authenticated(browser, server, actor, width, errors):
     return page
 
 
-def connect_codex(page, server, english, *, issue):
+def connect_codex(page, server, english, errors, *, issue):
     """Use Deck's callback form and native client, with a local CPA peer only."""
-    from tests.test_codex_login import CALLBACK, STATE
+    from tests.test_codex_login import CALLBACK, REDIRECT, STATE
     from tests.test_journeys import authorize_account
 
     server.cpa.oauth = authorize_account
     page.locator("[data-codex-pool]:visible").first.click()
     form = page.locator(".codex-connect")
     expect(form.locator("a")).to_have_attribute("rel", "noopener noreferrer")
-    form.locator("input").fill(CALLBACK)
-    form.locator('button[type="submit"]').click()
+    field = form.locator("input")
+    submit = form.locator('button[type="submit"]')
+    assert not errors, errors
+    field.fill(CALLBACK + "&extra=" + "a" * 8192)
+    submit.click()
+    expect(form.get_by_role("alert")).to_contain_text("too long" if english else "地址过长")
+    expect(field).to_have_value("")
+    assert not errors, errors
+    for url, label in (
+        (REDIRECT + "?code=example", ("缺少 code", "Missing code")),
+        (CALLBACK.replace(STATE, "other"), ("另一次登录", "different sign-in")),
+        (CALLBACK + "&code=again", ("参数重复", "Duplicate callback")),
+        (CALLBACK + "&error_description=private text", ("授权未完成", "Authorization did not")),
+        (CALLBACK.replace("1455", "1555"), ("本机地址", "local URL")),
+        (CALLBACK.replace("example", "%ZZ"), ("格式有误", "Invalid callback")),
+    ):
+        field.fill(url)
+        submit.click()
+        expect(form.get_by_role("alert")).to_contain_text(label[int(english)])
+        expect(field).to_have_value("")
+        expect(field).to_be_focused()
+        expect(submit).to_be_enabled()
+        expect(form).not_to_contain_text("private text")
+        fits(page)
+    assert [e for e in errors if e != "error"] == [(400, "/ops-pool-api/spruce/codex/connect")] * 6
+    errors.clear()
+    assert [verb for verb, path in server.cpa.trace if "/oauth/" in path] == ["GET"]
+    pasted = CALLBACK.replace("offline_access", "openid profile email offline_access")
+    if english:
+        pasted = pasted.removeprefix("http://").replace("&", "&amp;") + "#"
+    field.fill(pasted)
+    submit.click()
     expect(form).to_contain_text("Account linked" if english else "账号已添加")
     expect(form.locator("input")).to_have_count(0)
     assert STATE not in page.content() + page.evaluate(
@@ -2771,7 +2801,7 @@ def inspect_existing(browser):
         page = authenticated(browser, server, MEMBER, 320, errors)
         url = ORIGIN + "/ops/pools/spruce/?lang=en"
         page.goto(url)
-        connect_codex(page, server, True, issue=False)
+        connect_codex(page, server, True, errors, issue=False)
         page.goto(url + "#members")
         expect(page.locator(".member-empty")).to_contain_text("read-only")
         expect(page.locator("#createCpaKey")).to_be_hidden()
@@ -2975,7 +3005,7 @@ def exercise(browser, english=False, save=False):
         print("Admin grant and links OK", flush=True)
         page = authenticated(browser, server, MEMBER, 390, errors)
         page.goto(ORIGIN + "/ops/pools/spruce/" + suffix)
-        connect_codex(page, server, english, issue=True)
+        connect_codex(page, server, english, errors, issue=True)
         expect(page.locator('#workspaceNav a[href="#members"] .nav-icon')).to_have_attribute(
             "aria-hidden", "true"
         )

@@ -29,6 +29,7 @@ def offer(**extra):
 
 class StandaloneLoginTests(unittest.TestCase):
     def test_explicit_cpa_only_grant_with_role_and_origin_recheck(self):
+        from cpa_deck.http import UI
         from cpa_deck.native import Native
         from tests.support import site, OWNER, MEMBER
 
@@ -77,7 +78,16 @@ class StandaloneLoginTests(unittest.TestCase):
             self.assertEqual(s.request(route, MEMBER, body=callback).status_code, 403)
             self.assertEqual(len(sent), 1)
             s.grant()
-            self.assertEqual(s.data(route, MEMBER, body=callback)["loginStatus"], "pending")
+            wrong = callback | dict(redirect=CALLBACK.replace(STATE, "other"))
+            response = s.request(route, MEMBER, body=wrong)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(
+                response.json(),
+                dict(ok=False, loginStatus="invalid", callbackIssue="mismatch", uiRevision=UI),
+            )
+            self.assertEqual(len(sent), 1)
+            corrected = callback | dict(redirect=CALLBACK.replace("offline_access", "openid email"))
+            self.assertEqual(s.data(route, MEMBER, body=corrected)["loginStatus"], "pending")
             status = s.data(
                 route, MEMBER, body=dict(phase="status", pool=s.a.number, session=handle)
             )
@@ -189,6 +199,137 @@ class LoginTests(unittest.TestCase):
         self.assertFalse(self.logins.sessions)
         with self.assertRaisesRegex(codex_login.Refused, "expired"):
             self.run_step("callback", redirect=CALLBACK)
+
+    def test_address_bar_forms_keep_the_original_code_and_never_forward_metadata(self):
+        for host in ("localhost", "127.0.0.1"):
+            redirect = REDIRECT.replace("localhost", host)
+            for prefix, scope, separator, suffix in (
+                (redirect, "openid+email", "&", ""),
+                (redirect, "openid%20email", "&", "#"),
+                (redirect, "openid profile email offline_access", "&", ""),
+                (redirect.removeprefix("http://"), "openid email", "&", "&"),
+                (redirect.replace(host, host.upper()), "openid", "&amp;", ""),
+            ):
+                with self.subTest(host=host, scope=scope):
+                    self.calls.reset_mock()
+                    self.calls.return_value = offer(redirect_uri=redirect)
+                    self.run_step("start")
+                    query = separator.join(
+                        ["code=example%2B%2F%3D%252B", "scope=" + scope, "state=" + STATE]
+                    )
+                    url = "\r\n " + prefix + "?" + query + suffix + "\t"
+                    self.assertEqual(self.run_step("callback", redirect=url), "pending")
+                    self.calls.assert_called_with(
+                        "/v8/management/oauth/callback",
+                        "POST",
+                        dict(provider="codex", state=STATE, code="example+/=%2B"),
+                    )
+                    with self.assertRaisesRegex(codex_login.Refused, "pending"):
+                        self.run_step("callback", redirect=url)
+                    self.assertEqual(self.calls.call_count, 2)
+                    self.calls.return_value = dict(status="ok", saved=True, adopted=True)
+                    self.assertEqual(self.run_step("status"), "connected")
+
+    def test_invalid_paste_has_only_safe_labels_and_can_be_corrected(self):
+        self.run_step("start")
+        for url, issue in (
+            (offer()["url"], "destination"),
+            (CALLBACK.replace("localhost", "127.0.0.1"), "destination"),
+            (CALLBACK.replace("http:", "https:"), "destination"),
+            (CALLBACK.replace("1455", "1555"), "destination"),
+            (CALLBACK.replace("callback", "Callback"), "destination"),
+            (CALLBACK.replace("callback", "callback/"), "destination"),
+            (CALLBACK.replace(STATE, "other"), "mismatch"),
+            (REDIRECT + "?code=sample", "incomplete"),
+            (REDIRECT + "?state=" + STATE + "&code=", "incomplete"),
+            (CALLBACK + "&amp;%73tate=" + STATE, "duplicate"),
+            (CALLBACK + "&%63ode=other", "duplicate"),
+            (CALLBACK + "&error=cancelled", "denied"),
+            (CALLBACK + "&error_description=private text", "denied"),
+            (REDIRECT + "?error=access_denied&state=" + STATE, "denied"),
+        ):
+            with self.subTest(issue=issue), self.assertRaises(codex_login.Refused) as err:
+                self.run_step("callback", redirect=url)
+            self.assertEqual(
+                err.exception.response(),
+                (dict(ok=False, loginStatus="invalid", callbackIssue=issue), 400),
+            )
+        self.assertEqual(self.calls.call_count, 1)
+        self.assertEqual(self.run_step("callback", redirect=CALLBACK), "pending")
+        self.assertEqual(self.calls.call_count, 2)
+
+    def test_corrupted_or_ambiguous_paste_never_consumes_the_login(self):
+        self.run_step("start")
+        for value in (
+            CALLBACK + "#other",
+            CALLBACK + "##",
+            CALLBACK.replace("localhost", "localhost.example.com"),
+            CALLBACK.replace("http://", "//"),
+            CALLBACK.replace("/auth/", "/other/../auth/"),
+            CALLBACK.replace("example", "ex ample"),
+            CALLBACK.replace(STATE, STATE + "%00"),
+            CALLBACK.replace("example", "ex\nample"),
+            CALLBACK.replace("example", "%ZZ"),
+            CALLBACK.replace("example", "%FF"),
+            CALLBACK.replace("example", "x" * 4097),
+            CALLBACK + "&extra=" + "a" * 8192,
+            CALLBACK + "".join(f"&a{i}=test" for i in range(30)),
+            CALLBACK.split("?", 1)[1],
+            "example",
+        ):
+            with self.assertRaisesRegex(codex_login.Refused, "invalid"):
+                self.run_step("callback", redirect=value)
+        self.assertEqual(self.calls.call_count, 1)
+        self.calls.return_value = dict(status="ok", cancelled=True)
+        self.assertEqual(self.run_step("cancel"), "cancelled")
+
+    def test_paste_normalization_does_not_apply_to_the_authorization_link(self):
+        valid = offer()
+        for url in (
+            valid["url"] + "#",
+            valid["url"] + "&scope=openid email",
+            valid["url"].removeprefix("https://"),
+            valid["url"].replace("&", "&amp;"),
+            offer(redirect_uri=REDIRECT.removeprefix("http://"))["url"],
+        ):
+            self.calls.return_value = valid | {"url": url}
+            with self.assertRaises(codex_login.Refused):
+                self.run_step("start")
+        self.assertFalse(self.logins.sessions)
+
+    def test_permission_loss_before_dispatch_keeps_the_original_session(self):
+        self.run_step("start")
+        session = next(iter(self.logins.sessions.values()))
+        deadline = session.expires
+        self.grant.side_effect = [True, False]
+        with self.assertRaisesRegex(codex_login.Refused, "forbidden"):
+            self.run_step("callback", redirect=CALLBACK)
+        self.assertFalse(session.submitted)
+        self.assertEqual(session.expires, deadline)
+        self.assertEqual(self.calls.call_count, 1)
+        self.grant.side_effect = None
+        self.assertEqual(self.run_step("callback", redirect=CALLBACK), "pending")
+        self.assertEqual(self.calls.call_count, 2)
+
+    def test_session_expiring_during_permission_check_is_not_sent(self):
+        with patch.object(codex_login.time, "monotonic", side_effect=[1, 300, 301, 302]):
+            self.run_step("start")
+            with self.assertRaisesRegex(codex_login.Refused, "expired"):
+                self.run_step("callback", redirect=CALLBACK)
+            self.assertEqual(self.calls.call_count, 1)
+            self.assertEqual(self.run_step("start"), "ready")
+
+    def test_permission_loss_after_dispatch_keeps_the_replay_guard(self):
+        self.run_step("start")
+        self.grant.side_effect = [True, True, False]
+        with self.assertRaisesRegex(codex_login.Refused, "forbidden"):
+            self.run_step("callback", redirect=CALLBACK)
+        self.grant.side_effect = None
+        with self.assertRaisesRegex(codex_login.Refused, "pending"):
+            self.run_step("callback", redirect=CALLBACK)
+        self.assertEqual(self.calls.call_count, 2)
+        self.calls.return_value = dict(status="ok", saved=True, adopted=True)
+        self.assertEqual(self.run_step("status"), "connected")
 
     def test_uncertain_callback_is_never_replayed(self):
         self.run_step("start")

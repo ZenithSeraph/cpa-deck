@@ -231,6 +231,39 @@ class OfflineReleaseTests(unittest.TestCase):
         self.assertNotIn(str(self.root), output.getvalue())
 
 
+class ReleaseNumberTests(unittest.TestCase):
+    @staticmethod
+    def files(version, *older):
+        return {
+            "pyproject.toml": f'[project]\nversion = "{version}"\n'.encode(),
+            "cpa_deck/__init__.py": f'__version__ = "{version}"\n'.encode(),
+            "CHANGELOG.md": "".join(f"## {v}\n\nNotes\n" for v in (version, *older)).encode(),
+        }
+
+    def test_numeric_steps_with_or_without_a_local_tag(self):
+        history = ["1.0.0", "0.7.0", "0.6.13", "0.6.12", "0.6.11", "0.6.10", "0.6.9"]
+        for i, version in enumerate(history):
+            files = self.files(*history[i:])
+            self.assertEqual(release.release_version(files), version)
+            self.assertEqual(release.release_version(files, ["v" + version]), version)
+
+    def test_bad_numbers_and_out_of_order_history(self):
+        for version in ("0.6", "v0.7.0", "0.06.0", "0.7.0rc1", "0.7.0+local", "0.6.1000000"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "X.Y.Z"):
+                release.release_version(self.files(version))
+        for version in ("0.6.11", "0.6.12", "0.6.14", "0.7.1", "0.8.0", "1.0.1"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "version step"):
+                release.release_version(self.files(version, "0.6.12"))
+
+    def test_disagreement_between_release_sources(self):
+        files = self.files("0.7.0", "0.6.12")
+        for path, blob in self.files("0.6.12").items():
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                release.release_version({**files, path: blob})
+        with self.assertRaisesRegex(ValueError, "Git tag"):
+            release.release_version(files, ["v0.7.0", "v0.6.12"])
+
+
 class ReleaseGuidanceTests(unittest.TestCase):
     def test_maintenance_line_must_match_the_release_in_both_languages(self):
         for notice in (

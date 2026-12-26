@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.13
+
+- Fix Codex sign-in when copied callback URLs contain spaces in the scope list, an omitted HTTP prefix, escaped query separators or an empty trailing fragment.
+- Distinguish incomplete links, repeated parameters, a different sign-in and denied authorization. Correct a paste in the same dialog before submission. If delivery is uncertain, check the account before starting over.
+- Recheck access and expiry before sending a code to CPA. A preflight refusal no longer marks the callback as sent. The original address, state, pool and administrator remain bound to the session.
+- Check release version numbers against the package, changelog and any local version tag during the build. See [versioning](CONTRIBUTING.md#versioning).
+
 ## 0.6.12
 
 - Find the local demo, an existing CPA connection, a new host install and an in-place upgrade in the shorter English and Chinese READMEs.

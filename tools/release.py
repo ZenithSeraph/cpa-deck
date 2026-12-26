@@ -147,6 +147,37 @@ def check_release_guidance(files, version):
     )
 
 
+def release_version(files, tags=()):
+    """Check a committed release without importing the package or fetching Git history."""
+    version = tomllib.loads(files["pyproject.toml"].decode())["project"]["version"]
+    init = files["cpa_deck/__init__.py"].decode()
+    require(
+        re.findall(r"^__version__\s*=.*$", init, re.MULTILINE) == [f'__version__ = "{version}"'],
+        "version mismatch in cpa_deck/__init__.py",
+    )
+    headings = re.findall(r"^## (.*)$", files["CHANGELOG.md"].decode(), re.MULTILINE)
+    require(
+        headings and headings[0] == version, "first CHANGELOG.md entry must match pyproject.toml"
+    )
+    previous = None
+    for heading in reversed(headings):
+        # Match the stable numeric format accepted by the installed updater.
+        require(
+            re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}", heading),
+            "expected X.Y.Z in CHANGELOG.md",
+        )
+        current = tuple(map(int, heading.split(".")))
+        if previous is not None:
+            major, minor, patch = previous
+            require(
+                current in {(major, minor, patch + 1), (major, minor + 1, 0), (major + 1, 0, 0)},
+                f"unexpected version step in CHANGELOG.md at {heading}",
+            )
+        previous = current
+    require(all(tag == f"v{version}" for tag in tags), "Git tag does not match package version")
+    return version
+
+
 def main():
     require(
         not git("status", "--porcelain", "--untracked-files=normal"), "commit reviewed files first"
@@ -154,11 +185,9 @@ def main():
     commit = git("rev-parse", "HEAD").decode().strip()
     files = snapshot("head")
     audit(files)
-    version = tomllib.loads(files["pyproject.toml"].decode())["project"]["version"]
+    tags = git("tag", "--points-at", commit, "--list", "v[0-9]*").decode().splitlines()
+    version = release_version(files, tags)
     check_release_guidance(files, version)
-    require(
-        f'__version__ = "{version}"'.encode() in files["cpa_deck/__init__.py"], "version mismatch"
-    )
     prefix = "cpa-deck-" + version
     (ROOT / ".work").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / ".work") as tmp:

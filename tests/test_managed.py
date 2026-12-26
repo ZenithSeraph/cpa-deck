@@ -1369,8 +1369,32 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(bind.call_args.args[0]["slug"], "spruce")
             submit = dict(start, phase="callback", session=data["loginSession"], redirect=CALLBACK)
             self.assertEqual(self.request(path, owner, "POST", submit)[0], 409)
+            bad = submit | dict(redirect=CALLBACK + "&error_description=private text")
+            status, refused = self.request(path, pool, "POST", bad)
+            self.assertEqual(status, 400)
+            self.assertEqual(
+                refused,
+                dict(
+                    ok=False,
+                    loginStatus="invalid",
+                    callbackIssue="denied",
+                    role="pool-admin",
+                    scope=dict(pool="8317", slug="spruce", name="SPRUCE"),
+                ),
+            )
+            for code, issue in ((200, "denied"), (400, "private text")):
+                projected = server.pool_response_payload(
+                    dict(loginStatus="invalid", callbackIssue=issue),
+                    code,
+                    server.stack_by_id("spruce"),
+                )
+                self.assertNotIn("callbackIssue", projected)
             self.assertEqual(call.call_count, 1)
+            submit["redirect"] = (
+                CALLBACK.removeprefix("http://").replace("offline_access", "openid email") + "#"
+            )
             self.assertEqual(self.request(path, pool, "POST", submit)[1]["loginStatus"], "pending")
+            self.assertEqual(call.call_count, 2)
             call.return_value = dict(status="ok", saved=True, adopted=True, auth_id="internal")
             result = self.request(
                 path, pool, "POST", dict(start, phase="status", session=data["loginSession"])

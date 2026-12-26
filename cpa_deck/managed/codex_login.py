@@ -4,31 +4,72 @@ from dataclasses import dataclass
 import re
 import secrets
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode
+
+CALLBACK_ISSUES = ("destination", "incomplete", "mismatch", "denied", "duplicate")
 
 
 class Refused(Exception):
-    pass
+    def __init__(self, reason, issue=None):
+        super().__init__(reason)
+        self.issue = issue
+
+    def response(self):
+        # Keep the existing loginStatus for older dashboards. Only fixed labels
+        # may leave the parser, never a query value or a provider error.
+        reason = str(self)
+        body = dict(ok=False, loginStatus=reason)
+        if reason == "invalid" and self.issue in CALLBACK_ISSUES:
+            body["callbackIssue"] = self.issue
+        return body, {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(reason, 409)
 
 
-def require(ok, reason="invalid"):
+def require(ok, reason="invalid", *, issue=None):
     if not ok:
-        raise Refused(reason)
+        raise Refused(reason, issue)
 
 
-def params(url):
-    require(type(url) is str and 0 < len(url) <= 8192 and re.fullmatch(r"[!-~]+", url))
+def params(url, *, pasted=False):
+    require(type(url) is str and 0 < len(url) <= 8192)
+    if pasted:
+        url = url.strip(" \t\r\n").removesuffix("#")
+    require(re.fullmatch(r"[ -~]+" if pasted else r"[!-~]+", url))
     require("#" not in url and "\\" not in url)
+    # Both endpoints are compared with fixed addresses below. Avoid passing a
+    # one-time code to urlsplit, which caches its input in the process.
+    base, _, query = url.partition("?")
+    if pasted:
+        query = query.replace("&amp;", "&").removesuffix("&")
+        # An address bar can display the scope list with literal spaces.
+        for field in query.split("&", 32):
+            require(" " not in field or field.startswith(("scope=", "error_description=")))
+    require(not re.search(r"%(?![a-fA-F0-9]{2})", query))
     try:
-        parts = urlsplit(url)
         pairs = parse_qsl(
-            parts.query, keep_blank_values=True, strict_parsing=True, max_num_fields=32
+            query, keep_blank_values=True, strict_parsing=True, max_num_fields=32, errors="strict"
         )
     except ValueError:
         raise Refused("invalid") from None
     values = dict(pairs)
-    require(len(values) == len(pairs))
-    return url.partition("?")[0], values
+    require(len(values) == len(pairs), issue="duplicate" if pasted else None)
+    return base, values
+
+
+def callback_code(url, session):
+    base, values = params(url, pasted=True)
+    # Only the browser's display of the issued HTTP loopback may omit the
+    # scheme. Never infer the state, switch hosts or follow a pasted URL.
+    host = session.redirect.split("/")[2]
+    require(
+        re.fullmatch(r"(?i:(?:http://)?" + re.escape(host) + r")/auth/callback", base),
+        issue="destination",
+    )
+    require(values.get("state"), issue="incomplete")
+    require(values["state"] == session.state, issue="mismatch")
+    require(not {"error", "error_description", "error_uri"} & values.keys(), issue="denied")
+    require(values.get("code"), issue="incomplete")
+    require(re.fullmatch(r"[!-~]{1,4096}", values["code"]))
+    return values["code"]
 
 
 def authorization(reply):
@@ -86,6 +127,13 @@ class Logins:
 
         def request(path, method="GET", body=None):
             require(authorize(), "forbidden")
+            if path == "callback":
+                # A refusal before dispatch leaves the original session intact.
+                # Once the call starts, even a lost reply must prevent replay.
+                sending = time.monotonic()
+                require(sending < session.expires, "expired")
+                session.submitted = True
+                session.expires = sending + 120
             result = call(prefix + path, method, body)
             require(authorize(), "forbidden")
             require(type(result) is dict, "unavailable")
@@ -108,19 +156,10 @@ class Logins:
             return dict(loginStatus="cancelled")
         if action == "callback":
             require(not session.submitted, "pending")
-            destination, values = params(data["redirect"])
-            require(
-                destination == session.redirect
-                and values.get("state") == session.state
-                and "error" not in values
-                and re.fullmatch(r"[!-~]{1,4096}", values.get("code", ""))
-            )
-            # Do not forward the pasted URL or any optional fields. On uncertain
-            # delivery, only the status read is safe to repeat.
-            session.submitted = True
-            session.expires = now + 120
+            code = callback_code(data["redirect"], session)
+            # Do not forward the pasted URL or any optional fields.
             reply = request(
-                "callback", "POST", dict(provider="codex", state=session.state, code=values["code"])
+                "callback", "POST", dict(provider="codex", state=session.state, code=code)
             )
             require(reply.get("status") == "ok", "unknown")
             return dict(loginStatus="pending")

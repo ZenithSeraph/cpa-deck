@@ -54,6 +54,8 @@ Open `https://deck.example.com/ops/?lang=en#guide`. Confirm **Global admin**, th
 
 **Prepare the pool.** Keep existing working upstreams. For an empty pool with Codex sign-in enabled, open **Pool overview → Add your first Codex account**. Check the pool name, follow the provider sign-in and paste the full local callback URL into the original Deck dialog. Never share that URL. Wait for CPA to confirm. Use the native CPA panel for other providers.
 
+You can copy the address even if the local page fails to load. If parameters are missing or the URL belongs to another sign-in, paste the full address from this attempt in the original dialog. If submission is unconfirmed, check the account in CPA before starting over. Never resend or share the callback.
+
 **Prepare the model address.** With an existing gateway, verify its external HTTPS URL and set [`api_url`](CONFIGURATION_EN.md) for that pool. On a new managed site, arrange DNS and TLS for the API hostname. [Render and review the gateway](MANAGED_EN.md#3-export-pages-and-review-the-gateway) before enabling it. Route only approved model paths to CPA. Keep native management ports private. The display name **Spruce** in these screenshots has code `demo`, so the managed example ends in `/api/demo/v1`. A displayed URL is not a connectivity test.
 
 ## 4. Assign and check a pool

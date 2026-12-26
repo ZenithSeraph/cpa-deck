@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cpa-deck"
-version = "0.6.12"
+version = "0.6.13"
 description = "A self-hosted multi-pool console for CLIProxyAPI"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]

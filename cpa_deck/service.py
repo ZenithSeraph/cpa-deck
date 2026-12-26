@@ -219,8 +219,7 @@ class Service:
                 if reply["loginStatus"] in ("connected", "review"):
                     self.invalidate(pool)
         except codex_login.Refused as exc:
-            code = {"forbidden": 403, "invalid": 400, "unavailable": 503}.get(str(exc), 409)
-            return dict(ok=False, loginStatus=str(exc)), code
+            return exc.response()
         except Exception:
             reason = (
                 "unknown"
