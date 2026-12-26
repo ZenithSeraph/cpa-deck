@@ -27,9 +27,6 @@ function prepareAdmins() {
     }
     adminBundle = import('/ops/admins.js?v=0.3.0').catch(() => {
       adminBundle = null;
-      const status = document.getElementById(workspaceView === 'registry' ? 'registry-status' : workspaceView === 'maintenance' ? 'maintenance-status' : 'page-message');
-      status.dataset.error = 'true';
-      status.textContent = deckT("管理页面加载失败，请重试。");
     });
   }
   return adminBundle;
@@ -218,7 +215,7 @@ function renderGuide() {
     if (!scopedAdmin) {
       const assign = deckFeature('administrators');
       step(deckT("邀请池管理员"), assign ? [
-        deckT("在「管理员权限」分配号池，展开各组核对可执行的操作。每人的权限适用于其所有授权池。将邮箱加入 Access 允许名单。"),
+        deckT("在「管理员权限」分配号池，选择「只读」或「日常管理」。需要单独调整时选「自定义」。这套权限对该管理员的所有池生效。将邮箱加入 Access 允许名单。"),
         deckT("请对方访问 /ops/pools/，验证只能进入授权池。撤权时移除 Deck 权限，再撤回 Access 授权和会话。")
       ] : [deckT("本机未开启管理员分配。需要邀请时，请先在托管配置开启此功能。")], assign ? jump('admins') : '');
     }
@@ -280,7 +277,7 @@ function updateRefreshButton() {
 }
 els.refreshBtn.addEventListener('click', () => {
   const source = refreshSource();
-  if (source === 'members') return void loadKeyDirectory(true);
+  if (source === 'members') return void refreshSelectedDirectory();
   if (source === 'admins') return void loadAdmins();
   void load(true);
 });
@@ -289,7 +286,13 @@ async function loadAdmins() {
   setRefreshBusy('admins', true);
   try {
     const module = await prepareAdmins();
-    if (workspaceView === view && !managementAccessBlocked) await module?.activate();
+    if (workspaceView !== view || managementAccessBlocked || !httpsAccess || scopedAdmin) return;
+    if (module?.matchingPage) await module.activate();
+    else {
+      const status = document.getElementById(view === 'registry' ? 'registry-status' : view === 'maintenance' ? 'maintenance-status' : 'page-message');
+      status.dataset.error = 'true';
+      status.textContent = deckT("管理界面未能加载。请重新加载页面后再操作。");
+    }
   } finally {
     setRefreshBusy('admins', false);
   }

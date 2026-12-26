@@ -2,7 +2,9 @@
 
 import hashlib
 
-from . import billing_usage, money_usage
+from . import billing_usage, member_identity, money_usage
+
+_MAX_USD = float(billing_usage.MAX_AMOUNT)
 
 
 def key_id(api_key):
@@ -148,6 +150,8 @@ def summarize_key_usage_stats(
         usage72h = usage_window_from_stat(stat, 72)
         active = key in active_set if active_api_keys is not None else None
         deleted = not active if active is not None else None
+        if active and meta_item:
+            meta_item = member_identity.current_note(meta, meta_item)
         items.append(
             {
                 "keyId": kid,
@@ -268,8 +272,54 @@ def expand_model_rows(usage):
         group["items"] = group["items24h"]
 
 
-def compact_status_rankings(payload):
-    """Trim only duplicate permutations on the request's own projected copy.
+def recorded_ranking(window):
+    """Whitelist the three cells of a fully priced model ranking, if available."""
+    if not isinstance(window, dict) or window.get("available") is not True:
+        return None
+    money = window.get("money")
+    if not isinstance(money, dict):
+        return None
+    amount = money.get("amountUsd")
+    unpriced = money.get("unpricedRequests")
+    excluded = money.get("excludedRequests")
+    requests = window.get("requests")
+    rate = window.get("successRate")
+    if (
+        type(requests) is not int
+        or requests < 0
+        or (rate is not None and (type(rate) not in (int, float) or not 0 <= rate <= 100))
+        or type(amount) not in (float, int)
+        or not 0 <= amount <= (_MAX_USD if type(amount) is float else billing_usage.MAX_AMOUNT)
+        or money.get("basis") != billing_usage.BASIS
+        or money.get("currency") != "USD"
+        or money.get("available") is not True
+        or money.get("complete") is not True
+        or type(unpriced) is not int
+        or unpriced != 0
+        or type(excluded) is not int
+        or excluded != 0
+    ):
+        return None
+    return dict(requests=requests, successRate=rate, recordedUsd=float(amount))
+
+
+def _ranking_window(window):
+    # This input is already authorized. Keep partial and estimated costs explicit.
+    return recorded_ranking(window) or window
+
+
+def _model_row(row):
+    return dict(
+        keyId=row.get("keyId"),
+        label=row.get("label") or row.get("displayKey") or "",
+        deleted=bool(row.get("deleted") or row.get("active") is False),
+        usage24h=_ranking_window(row.get("usage24h")),
+        usage72h=_ranking_window(row.get("usage72h")),
+    )
+
+
+def compact_status_rankings(payload, *, summary=False):
+    """Trim duplicate permutations on the request's own projected copy.
 
     Both pages sort each period themselves. Preserve limited, empty or
     otherwise different windows, including ties between identical labels.
@@ -297,3 +347,9 @@ def compact_status_rankings(payload):
                     common = ordered(rows)
                 if window is rows or ordered(window) == common:
                     del group[field + period]
+            if summary and not public and group is not usage:
+                # Replace lists only after tie handling. Never edit a cached
+                # row, the member directory or the windows used for totals.
+                for key in ("items", "items24h", "items72h"):
+                    if isinstance(group.get(key), list):
+                        group[key] = [_model_row(row) for row in group[key]]

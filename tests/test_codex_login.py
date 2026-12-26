@@ -331,6 +331,39 @@ class LoginTests(unittest.TestCase):
         self.calls.return_value = dict(status="ok", saved=True, adopted=True)
         self.assertEqual(self.run_step("status"), "connected")
 
+    def test_missing_callback_can_be_cancelled_without_a_native_status_request(self):
+        self.run_step("start")
+        self.calls.reset_mock()
+        with self.assertRaisesRegex(codex_login.Refused, "expired"):
+            self.run_step("status", actor="other")
+        for _ in range(2):
+            self.assertEqual(self.run_step("status"), "awaiting_callback")
+        self.calls.assert_not_called()
+        self.calls.return_value = dict(status="ok", cancelled=True)
+        self.assertEqual(self.run_step("cancel"), "cancelled")
+        self.calls.assert_called_once_with(
+            "/v8/management/oauth/session?state=" + STATE, "DELETE", None
+        )
+        old = self.session
+        self.calls.return_value = offer()
+        self.assertEqual(self.run_step("start"), "ready")
+        with self.assertRaisesRegex(codex_login.Refused, "expired"):
+            self.run_step("callback", session=old, redirect=CALLBACK)
+        self.assertEqual(self.run_step("status"), "awaiting_callback")
+        self.assertEqual(self.calls.call_count, 2)
+
+    def test_callback_arriving_before_cancel_can_only_be_checked(self):
+        self.run_step("start")
+        self.assertEqual(self.run_step("status"), "awaiting_callback")
+        self.assertEqual(self.run_step("callback", redirect=CALLBACK), "pending")
+        with self.assertRaisesRegex(codex_login.Refused, "pending"):
+            self.run_step("cancel")
+        self.calls.return_value = dict(status="ok", saved=True, adopted=True)
+        self.assertEqual(self.run_step("status"), "connected")
+        self.assertEqual(
+            [call.args[1] for call in self.calls.call_args_list], ["GET", "POST", "GET"]
+        )
+
     def test_uncertain_callback_is_never_replayed(self):
         self.run_step("start")
         self.calls.side_effect = TimeoutError()

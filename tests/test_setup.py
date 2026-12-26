@@ -324,6 +324,44 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.app.deck_mode, "off")
         self.assertFalse(self.app.schedule)
 
+    def test_review_retains_off_grid_or_blank_times_until_explicitly_corrected(self):
+        self.use_guide()
+        for mode in ("existing", "new"):
+            self.step("go=" + mode)
+            review = "go=review&slug=spruce&deck_mode=upgrade"
+            if mode == "new":
+                review += "&api=api.example.com&maintenance=yes"
+            for value in ("04:01", "", "04:01"):
+                self.step(review + "&deck_time=" + value)
+                self.assertEqual((self.app.state, self.app.plan), (mode, None))
+                for lang in ("zh", "en"):
+                    page = self.http(setup.ROUTE + "?lang=" + lang)[1]
+                    self.assertIn(f'name="deck_time" value="{value}"', page)
+                    self.assertEqual(page.count('aria-invalid="true"'), 1)
+                    self.assertIn('aria-describedby="deck_time-error"', page)
+            if mode == "new":
+                slots = review + "&deck_time=05:10&prices=yes&price_time=03:50"
+                self.step(slots + "&cpa=03:11&keeper=03:50:00&billing=")
+                page = self.http()[1]
+                for name, value in (
+                    ("cpa", "03:11"),
+                    ("keeper", "03:50"),
+                    ("billing", ""),
+                    ("price_time", "03:50"),
+                ):
+                    self.assertIn(f'name="{name}" value="{value}"', page)
+                    self.assertIn(f'aria-describedby="{name}-error"', page)
+                self.assertEqual(page.count('aria-invalid="true"'), 4)
+                self.step(slots + "&cpa=03:10&keeper=03:20&billing=%22onfocus%3Dfoo")
+                self.assertNotIn("onfocus", self.http()[1])
+                self.assertIsNone(self.app.plan)
+            self.step(review + "&deck_time=05:15")
+            self.assertEqual(self.app.state, "confirm")
+            self.step("go=back")
+            self.assertNotIn('aria-invalid="true"', self.http()[1])
+            self.step("go=back")
+            self.assertIsNone(self.app.worker)
+
     def test_optional_prices_do_not_enable_other_policies(self):
         self.use_guide()
         self.step("go=new")

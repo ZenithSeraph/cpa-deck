@@ -11,8 +11,10 @@ Sign in as the owner and open **Global access → Updates & maintenance**. Pool 
 ## Check before you install
 
 1. Select **Check** next to a component. Review the scope and confirm. Opening this view reads local status. Only an explicit check, an installation or an authorized automatic job needs the release service.
-2. Expand **Manage** to see versions, latest backups, next executions and rollback eligibility. A valid backup does not establish that an older program can read the current database.
-3. If a compatible release is available, review the version and affected pools before confirming. You can close the page once the task is accepted. If the connection drops, reopen the page to check the receipt before doing anything else. Verify the running version, anonymous Access denial and pool health after a switch. Checking versions does not call paid models.
+2. Expand **Manage** to see each pool’s version, backup and verification times, rollback target and next run. The summary shows the earliest of the pools’ latest backups. Direct rollback also requires a common target version compatible with current data.
+3. If a compatible release is available, review the version and affected pools before confirming. After the switch, check the running version, anonymous access denial and pool health and usage. Version checks do not call paid models.
+
+**If the connection drops after submission**, use **Refresh** in the maintenance view and check the job or current settings before submitting again. You can still inspect details while the result is unknown. To run another action in this tab, wait for a matching receipt or review the result manually and dismiss the reminder. Reloading or closing the tab clears the reminder. Dismissing it never cancels or retries the job.
 
 | Component | Approval covers | What changes |
 | --- | --- | --- |
@@ -33,6 +35,7 @@ At the top of the page, choose **Edit schedule**. Pick an IANA time zone and loc
 
 - Start with local off-peak slots about half an hour apart, with Deck last. Adjust the gaps to allow for downloads and snapshots on the actual host. Heavy work shares maintenance locks. Only acquisition of a busy lock is retried, with bounded delays.
 - Editing times never enrolls a policy. Approve daily backups and auto-updates separately for each component. Updates alone create no point on a day without an upgrade. With both selected, a verified pre-switch point covers that run. An independent backup is still attempted when a check fails.
+- Expand **Manage** to see when and why a rollback, interruption or permission change paused auto-updates. A successful backup leaves the pause in place. Review the versions, pools and permissions before re-enabling updates. Older records without a reason show only the current settings.
 - **CPA Deck → Auto-update** starts off. Confirm it to check, back up and install compatible stable releases on schedule. For notifications only, choose daily checks under **Manage**. Manual mode leaves the timer disabled and wakes the updater on demand.
 - If the switch is unavailable, choose **Set time first** or expand **Manage**. Set a distinct slot with enough time left in the window, then confirm auto-update separately. Custom installers that lack window support still allow manual updates and scheduled checks. Standard installs need no extra registration.
 - If the timer state and the update mode disagree, check the service and select a mode again under **Manage** for Deck. Viewing the page never starts a timer.

@@ -52,6 +52,40 @@ def policy(items, hidden, pools):
 
     newest = max(map(stamp, rules))
     wave = [r for r in rules if r.get("updates") or r.get("backups") or stamp(r) == newest]
+    value = dict(
+        at=at,
+        timezone=timezone,
+        expected=expected,
+        revoke=token,
+        enabledAt=min(
+            (r.get("enabledAt", 0) for r in rules if r.get("updates") or r.get("backups")),
+            default=0,
+        ),
+        **receipt(wave),
+        backupStale=any(r.get("backupStale") for r in rules),
+    )
+    for field in ("updates", "backups"):
+        flags = [bool(r.get(field)) for r in rules]
+        value[field] = any(flags)
+        value[field + "Mixed"] = any(flags) and (
+            not all(flags) or any(r.get("daily", {}).get(field) for r in hidden)
+        )
+    # A failed dispatch can turn off its own grant. Keep its evidence for
+    # the window summary without changing the latest dispatch shown above.
+    earlier = [
+        r
+        for r in rules
+        if stamp(r) < newest
+        and not (r.get("updates") or r.get("backups"))
+        and r.get("status") in ("failed", "interrupted", "skipped")
+    ]
+    if earlier or (len(wave) > 1 and not value["startedAt"]):
+        fields = ("enabledAt", "startedAt", "updated", "status", "updates", "backups", "outcome")
+        value["windowRecords"] = [{k: r[k] for k in fields if k in r} for r in wave + earlier]
+    return value
+
+
+def receipt(wave):
     problems = [r for r in wave if r.get("status") in ("failed", "interrupted")]
     skipped = [r for r in wave if r.get("status") == "skipped"]
     last = max(problems or skipped or wave, key=lambda r: r.get("updated", 0))
@@ -64,29 +98,13 @@ def policy(items, hidden, pools):
             status = "running"
         elif "updated" in states:
             status = "updated"
-    value = dict(
-        at=at,
-        timezone=timezone,
-        expected=expected,
-        revoke=token,
-        enabledAt=min(
-            (r.get("enabledAt", 0) for r in rules if r.get("updates") or r.get("backups")),
-            default=0,
-        ),
+    return dict(
         startedAt=started,
         updated=updated,
         status=status,
         reason=last.get("reason", ""),
         backupSucceeded=all(r.get("backupSucceeded") for r in wave),
-        backupStale=any(r.get("backupStale") for r in rules),
     )
-    for field in ("updates", "backups"):
-        flags = [bool(r.get(field)) for r in rules]
-        value[field] = any(flags)
-        value[field + "Mixed"] = any(flags) and (
-            not all(flags) or any(r.get("daily", {}).get(field) for r in hidden)
-        )
-    return value
 
 
 def explain(row):
@@ -149,11 +167,14 @@ def component(name, rows, pools):
                 healthy=r["healthy"],
                 reason=r["reason"],
                 rollbackReason=r.get("rollbackReason", ""),
+                rollbackVersion=r["pointVersion"] if "rollback" in r["actions"] else "",
+                backupVersion=r.get("latest", {}).get("version") or r.get("pointVersion", ""),
                 backupAt=stamp,
                 verifiedAt=r.get("latest", {}).get("verifiedAt", 0),
                 reused=r.get("latest", {}).get("reused"),
                 dailyStatus=r.get("daily", {}).get("status", ""),
                 dailyReason=r.get("daily", {}).get("reason", ""),
+                updatePause=r.get("daily", {}).get("updatePause"),
                 outcome=r.get("daily", {}).get("outcome", {}),
                 backupStale=r.get("daily", {}).get("backupStale", False),
             )

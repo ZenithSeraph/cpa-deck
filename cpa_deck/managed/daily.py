@@ -87,6 +87,29 @@ def active(rule):
     return bool(rule.get("updates") or rule.get("backups"))
 
 
+def pause_updates(rule, reason):
+    """Keep the reason for a protective stop independent of the latest backup."""
+    if rule.get("updates"):
+        rule["updatePause"] = dict(reason=reason, at=int(time.time()), nonce=rule.get("nonce"))
+        rule["updates"] = None
+
+
+def current_pause(rule):
+    pause = rule.get("updatePause")
+    nonce = rule.get("nonce")
+    if (
+        not rule.get("updates")
+        and type(pause) is dict
+        and isinstance(nonce, str)
+        and re.fullmatch(r"[0-9a-f]{32}", nonce)
+        and pause.get("nonce") == nonce
+        and pause.get("reason") in ("switch", "interrupted", "rollback", "grant")
+        and type(pause.get("at")) is int
+        and 0 < pause["at"] <= 253402300799
+    ):
+        return dict(reason=pause["reason"], at=pause["at"])
+
+
 def resolve_orphaned_claim(rule):
     # Revocation and dispatch share the same lock. Once both grants are gone,
     # no worker can finish this old claim. Retain the date to prevent replay.
@@ -147,9 +170,16 @@ def rules(cfg):
 def write_rule(db, key, rule, *, source=None):
     target = "/".join(key)
     resolve_orphaned_claim(rule)
-    if source and active(rule):
+    if source:
         prior = db.execute("SELECT body FROM daily WHERE target=?", (target,)).fetchone()
         before = json.loads(prior[0], object_pairs_hook=m.unique) if prior else {}
+        if source in ("access", "local-root"):
+            # A backup-only edit keeps a known pause. A new update grant clears
+            # it. Older writers change the nonce without carrying the evidence.
+            rule.pop("updatePause", None)
+            if not rule.get("updates") and (pause := current_pause(before)):
+                rule["updatePause"] = dict(pause, nonce=rule.get("nonce"))
+    if source and active(rule):
         # Changing another option must not restart an existing grant's clock.
         rule["enabledAt"] = before.get("enabledAt", 0) if active(before) else rule["changed"]
         if rule.get("backups"):
@@ -198,20 +228,16 @@ def suspend(cfg, job, *, source="rollback"):
     ]
     if not selected:
         return False
+    cause = {"rollback": "rollback", "batch_interrupted": "interrupted", "batch_failed": "switch"}
     with database(cfg, write=True) as db:
         for key, rule in selected:
-            write_rule(
-                db,
-                key,
-                dict(
-                    rule,
-                    updates=None,
-                    nonce=secrets.token_hex(16),
-                    changed=int(time.time()),
-                    changedBy=job.get("actor", "system"),
-                ),
-                source=source,
+            rule.update(
+                nonce=secrets.token_hex(16),
+                changed=int(time.time()),
+                changedBy=job.get("actor", "system"),
             )
+            pause_updates(rule, cause[source])
+            write_rule(db, key, rule, source=source)
     return True
 
 
@@ -323,6 +349,8 @@ def view(cfg, pools):
             outcome=outcomes(rule),
             reason=rule.get("reason", ""),
         )
+        if pause := current_pause(rule):
+            row["daily"]["updatePause"] = pause
         # A missed timer never owns the daily claim. Do not hide a real result
         # if a duplicate dispatch found the lock held later the same day.
         skip = skips[key[0]]
@@ -640,7 +668,7 @@ def process_component(cfg, component, due, day, zone):
                         # A missing post-switch receipt cannot prove a usable snapshot.
                         due[key]["outcome"].update(upgrade="review", backup="review")
                 if attempted or reason in ("forbidden", "changed", "incomplete"):
-                    due[key]["updates"] = None
+                    pause_updates(due[key], "switch" if attempted else "grant")
             if attempted and len(results) == len(attempted) and reason != "window":
                 for key in results:
                     reasons.setdefault(key, reason)
@@ -744,7 +772,8 @@ def run(cfg, component=None):
             if (component and key[0] != component) or not active(rule):
                 continue
             if rule.get("status") == "running":
-                rule.update(status="interrupted", reason="review", updates=None, backups=None)
+                pause_updates(rule, "interrupted")
+                rule.update(status="interrupted", reason="review", backups=None)
                 save(cfg, key, rule)
                 outcomes.append(False)
             elif schedules.claimed_today(rule, day, timezone):

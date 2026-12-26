@@ -131,13 +131,6 @@ const deckLocale = (() => {
     document.documentElement.lang = tag();
     document.title = text(baseTitle);
     for (const update of staticLabels) update();
-    const footer = document.querySelector('[data-timezone-footer]');
-    if (footer) {
-      const zone = document.querySelector('meta[name="deck-zone"]')?.content;
-      const supplied = footer.dataset.timezoneFooter;
-      const label = language === 'en' && /[\u3400-\u9fff]/.test(supplied) ? zone : supplied;
-      footer.textContent = text('每 30 秒自动更新 · {0}', label || zone || text('浏览器本地时间'));
-    }
     if (languageControl) {
       const en = language === 'en';
       languageControl.textContent = en ? '中文' : 'EN';
@@ -174,6 +167,14 @@ const deckLocale = (() => {
   });
   return Object.freeze({
     text, withLabels, payload, message:formatMessage,
+    dateTime(options) {
+      try { return new Intl.DateTimeFormat(tag(), options); }
+      catch (error) {
+        if (!(error instanceof RangeError) || !options.timeZone) throw error;
+        // Browser zone data can lag behind the server. Label every fallback.
+        return new Intl.DateTimeFormat(tag(), {...options, timeZone:'UTC', timeZoneName:'short'});
+      }
+    },
     get english() { return language === 'en'; },
     get tag() { return tag(); },
     get accessRule() { return document.querySelector('[data-access-rule]')?.textContent || text('本应用的 Access 规则'); },

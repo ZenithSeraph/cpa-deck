@@ -12,7 +12,16 @@ from .ledger import read_usage, _aggregate_money
 from .native import exchange, key_id, scope
 from .state import Problem, member_revision
 
-from .plans import PLANS, latest_samples, shared_windows, subscription
+from .plans import (
+    PLANS,
+    SHARED_KEYS,
+    latest_samples,
+    quota_reply_ok,
+    quota_timestamp,
+    quota_window_seconds,
+    shared_windows,
+    subscription,
+)
 
 
 def aggregate(stats, hours):
@@ -148,19 +157,6 @@ def publication(pool, data, quota, generated, directory):
     return {"public": True, "generatedAt": generated, "stacks": [stack]}
 
 
-def timestamp(raw):
-    if type(raw) in (float, int):
-        return int(raw) if 0 <= raw <= 253402300799 else None
-    if isinstance(raw, str):
-        try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            if dt.tzinfo:
-                return int(dt.timestamp())
-        except (OverflowError, ValueError):
-            pass
-    return None
-
-
 def quotas(ids, items, now):
     windows = defaultdict(list)
     plans = Counter()
@@ -187,24 +183,13 @@ def quotas(ids, items, now):
             if not isinstance(w, dict):
                 continue
             # Do not mix model/feature-specific caps into the shared account allowance.
-            if w.get("key") not in (
-                None,
-                "",
-                "rate_limit.primary_window",
-                "rate_limit.secondary_window",
-                "weekly",
-                "5h",
-            ):
+            if w.get("key") not in SHARED_KEYS:
                 continue
-            window = w.get("window")
-            seconds = window.get("seconds") if isinstance(window, dict) else None
-            if seconds is None:
-                seconds = w.get("windowSeconds")
+            seconds = quota_window_seconds(w)
             used = w.get("usedPercent")
-            reset = timestamp(w.get("resetAt"))
+            reset = quota_timestamp(w.get("resetAt"))
             if (
-                type(seconds) not in (int, float)
-                or seconds not in (18000, 604800)
+                seconds not in (18000, 604800)
                 or seconds in used_windows
                 or type(used) not in (int, float)
                 or not 0 <= used <= 1e12
@@ -303,7 +288,7 @@ class Keeper:
             session = {"Cookie": "; ".join(f"{k}={v.coded_value}" for k, v in jar.items())}
             try:
                 data, _ = post("quota/cache", {"auth_indexes": sorted(ids)}, session)
-                check(isinstance(data.get("items"), list))
+                check(quota_reply_ok(data) and isinstance(data.get("items"), list))
                 # A cache refresh can finish after collection starts. Compare
                 # with receipt time while continuing to reject future samples.
                 stamp = time.time() if now is None else now

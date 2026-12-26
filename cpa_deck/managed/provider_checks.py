@@ -288,6 +288,63 @@ def prepare(call, management_secret, parse):
     return kind, key, body
 
 
+def _items(value):
+    if not isinstance(value, list) or not value or not all(isinstance(v, dict) for v in value):
+        raise ValueError
+    return value
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _sample_received(kind, payload):
+    """Require a text sample from the fixed prompt, not just an HTTP success."""
+    if payload.get("status", "completed") != "completed" or payload.get("incomplete_details"):
+        return False
+    if kind == "responses":
+        messages = []
+        for item in _items(payload.get("output")):
+            if item.get("status", "completed") != "completed":
+                return False
+            if item.get("type") == "reasoning":
+                continue
+            if item.get("type") != "message" or item.get("role", "assistant") != "assistant":
+                return False
+            messages.extend(_items(item.get("content")))
+        return any(m.get("type") == "output_text" and _text(m.get("text")) for m in messages)
+    if kind == "chat":
+        for item in _items(payload.get("choices")):
+            message = item.get("message", {})
+            if (
+                not isinstance(message, dict)
+                or message.get("role", "assistant") != "assistant"
+                or item.get("finish_reason", "stop") not in ("stop", "length")
+                or not _text(message.get("content", item.get("text")))
+            ):
+                return False
+        return True
+    if kind == "claude":
+        return payload.get("stop_reason", "end_turn") in ("end_turn", "max_tokens") and any(
+            block.get("type") == "text" and _text(block.get("text"))
+            for block in _items(payload.get("content"))
+        )
+    if kind == "gemini":
+        for candidate in _items(payload.get("candidates")):
+            content = candidate.get("content")
+            if (
+                candidate.get("finishReason", "STOP") not in ("STOP", "MAX_TOKENS")
+                or not isinstance(content, dict)
+                or not any(
+                    not part.get("thought") and _text(part.get("text"))
+                    for part in _items(content.get("parts"))
+                )
+            ):
+                return False
+        return True
+    return False
+
+
 def result(kind, envelope, secrets, parse):
     """CPAMC needs model IDs or the test outcome, never headers or generated text."""
     status = envelope.get("status_code") if isinstance(envelope, dict) else None
@@ -300,7 +357,7 @@ def result(kind, envelope, secrets, parse):
     payload = envelope.get("body")
     if isinstance(payload, str):
         payload = parse(payload.encode())
-    if not isinstance(payload, dict) or "error" in payload:
+    if not isinstance(payload, dict) or payload.get("error") is not None:
         raise ValueError
     if kind.endswith("models"):
         field, identifier = ("models", "name") if kind == "gemini-models" else ("data", "id")
@@ -318,13 +375,6 @@ def result(kind, envelope, secrets, parse):
                 raise ValueError
             values.append({identifier: name})
         result["body"] = {field: values}
-    else:
-        field = {
-            "chat": "choices",
-            "responses": "output",
-            "claude": "content",
-            "gemini": "candidates",
-        }[kind]
-        if not isinstance(payload.get(field), list) or not payload[field]:
-            raise ValueError
+    elif not _sample_received(kind, payload):
+        raise ValueError
     return result

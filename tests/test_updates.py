@@ -272,6 +272,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.calls[-1][1]["job"]["status"], "running")
         self.assertEqual(self.view()["job"]["result"], "available")
         request = self.preview("upgrade")
+        job_id = self.calls[-1][1]["jobId"]
         self.switch.assert_not_called()
 
         def replace(*args):
@@ -288,6 +289,7 @@ class AgentTests(unittest.TestCase):
         self.fetch.assert_called_once()
         self.assertEqual(self.agent.state()["history"][0]["action"], "check")
         public = self.view()
+        self.assertEqual(public["job"]["id"], job_id)
         self.assertEqual(public["job"]["result"], "updated")
         self.assertFalse(public["item"]["candidate"])
         for private in (self.actor, self.binding["key"], "sample-assertion", self.root.name):
@@ -438,6 +440,44 @@ class AgentTests(unittest.TestCase):
         self.latest.assert_not_called()
         self.switch.assert_not_called()
 
+    def test_staging_cannot_move_an_automatic_switch_to_another_window(self):
+        self.window_setup()
+        del self.binding["hook"]
+        self.path.write_text(json.dumps(self.binding), encoding="utf8")
+        self.perform("enable_daily")
+        self.guard.side_effect = [self.deadline, self.deadline, self.deadline + 86400]
+        stopped = []
+
+        def staged(*args, before_stop=None):
+            if before_stop:
+                before_stop()
+            stopped.append(True)
+
+        self.switch.side_effect = staged
+        with patch.object(a.window, "policy", return_value="04:00-06:00"):
+            self.assertFalse(self.agent.scheduled())
+        self.switch.assert_called_once()
+        self.assertFalse(stopped)
+        state = self.agent.state()
+        self.assertEqual(state["scheduled"]["reason"], "window")
+        self.assertEqual(state["scheduled"]["status"], "failed")
+        self.assertTrue(state["review"])
+        self.assertFalse(state["grant"])
+        self.assertTrue(self.agent.scheduled())
+        self.switch.assert_called_once()
+
+    def test_staging_within_same_window_allows_one_switch(self):
+        self.window_setup()
+        del self.binding["hook"]
+        self.path.write_text(json.dumps(self.binding), encoding="utf8")
+        self.perform("enable_daily")
+        self.switch.side_effect = lambda *args, before_stop: before_stop()
+        self.assertTrue(self.agent.scheduled())
+        self.assertTrue(self.agent.scheduled())
+        self.assertEqual(self.guard.call_count, 3)
+        self.switch.assert_called_once()
+        self.assertEqual(self.agent.state()["scheduled"]["result"], "updated")
+
     def test_revoked_scheduled_grant_does_not_return_with_the_role(self):
         for mode in ("enable_check", "enable_daily"):
             with self.subTest(mode=mode):
@@ -495,6 +535,11 @@ class AgentTests(unittest.TestCase):
         self.perform("enable_check")
         self.assertTrue(self.agent.scheduled())
         self.assertEqual(self.view()["item"]["daily"]["status"], "available")
+        version = a.__version__
+        with patch.object(a, "__version__", "8.0.0"):
+            row = self.view()["item"]
+            self.assertEqual(row["current"], "8.0.0")
+            self.assertEqual(row["daily"]["runVersion"], version)
         self.switch.assert_not_called()
         self.perform("enable_daily")
         self.assertTrue(self.agent.scheduled())

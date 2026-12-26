@@ -7,10 +7,6 @@ const directoryReads = new Map();
 let partialRender = 0;
 let directoryPromise = null;
 
-function memberDisplayName(member) {
-  return String(member?.alias || member?.identity || '').trim().toLocaleUpperCase();
-}
-
 function clearSensitiveMemberData() {
   if (managementAccessBlocked) {
     lastMarkup.delete(document.getElementById('peerMembers'));
@@ -86,11 +82,8 @@ function currentMemberKeys(values) {
   if (keys.some(key => !key) || new Set(keys.map(key => key.id)).size !== keys.length) {
     throw new Error(deckT("Key 数据暂不可读取"));
   }
-  const masks = new Map();
-  for (const key of keys) masks.set(key.maskedKey, (masks.get(key.maskedKey) || 0) + 1);
-  for (const key of keys) {
-    if (masks.get(key.maskedKey) > 1) key.maskedKey += ' · ' + key.id.slice(-6);
-  }
+  const hints = duplicateHints(keys, key => key.maskedKey, (key, n) => key.id.slice(-n));
+  for (const [key, hint] of hints) key.maskedKey += ' · ' + hint;
   return keys;
 }
 
@@ -171,7 +164,7 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
     data.observedCount = stack.apiKeyCount;
     return false;
   });
-  if (!targets.length) return directoryPromise;
+  if (!targets.length) return onlyPool ? directoryReads.get(poolSlugById[onlyPool]) : directoryPromise;
   for (const stack of targets) {
     const request = readDirectoryEntry(stack, memberRevision(stack,stack.keyDirectory)).then(value => {
       if (directoryReads.get(value.slug) !== request) return;
@@ -194,19 +187,29 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
     });
     directoryReads.set(stack.publicSlug, request);
   }
-  const promise = Promise.all(directoryReads.values());
-  directoryPromise = promise;
-  setRefreshBusy('members',true);
-  updateCreateKeyControl();
-  try { await promise; } finally {
+  const promise = Promise.all(directoryReads.values()).finally(() => {
     if (directoryPromise === promise) {
       clearTimeout(partialRender);
       partialRender = 0;
       directoryPromise = null;
-      setRefreshBusy('members',false);
       renderMembers();
     }
-  }
+  });
+  directoryPromise = promise;
+  updateDirectoryControls();
+  return onlyPool ? directoryReads.get(targets[0].publicSlug) : promise;
+}
+
+function updateDirectoryControls() {
+  const slug = selectedMemberPool();
+  setRefreshBusy('members', slug ? directoryReads.has(slug) : directoryReads.size > 0);
+  updateCreateKeyControl();
+}
+
+function refreshSelectedDirectory(retry = false) {
+  const selected = selectedMemberPool();
+  if (selected && !poolDefinitions[selected]?.id) return;
+  return loadKeyDirectory(true, false, selected ? poolDefinitions[selected].id : '', retry);
 }
 
 window.activateMembers = function () {
@@ -259,8 +262,9 @@ function memberGroupId(slug, id) {
 function memberInventory() {
   const groups = new Map();
   const selected = selectedMemberPool();
-  const obtain = (identifier, fields) => {
+  const obtain = (identifier, fields, slug) => {
     if (!groups.has(identifier)) groups.set(identifier, {memberId:fields.memberId || '', alias:fields.alias || fields.identity || '',
+      sourcePool:deckOptions.standalone ? slug : '', keyId:fields.id,
       fullname:fields.fullname || '', editPools:[], selectable:false, keys:[]});
     return groups.get(identifier);
   };
@@ -273,14 +277,14 @@ function memberInventory() {
     // directory until a new read arrives, then use only that read's windows.
     const fresh = data.revision === statusRevision;
     const usage = stack.keyUsage;
-    const usable = !fresh && !stack.unavailable && stack.apiKeysAvailable !== false &&
+    const usable = !fresh && (!selected || selected === slug) && !stack.unavailable && stack.apiKeysAvailable !== false &&
       usage?.keysAvailable !== false && usage?.available !== false && usage?.ok !== false;
     const currentUsage = new Map((usable && Array.isArray(usage?.items) ? usage.items : []).map(row =>
       [row.keyId || row.id,row]));
     const idle = usable && stack.memberRevision && stack.memberRevision === data.membersVersion
       ? usage?.idleKey : null;
     for (const member of data.members) {
-      const group = obtain(memberGroupId(slug,member.memberId), member);
+      const group = obtain(memberGroupId(slug,member.memberId), member, slug);
       // Managed owner reads include the whole directory. A slower or
       // unchanged pool must not restore an older profile over a new one.
       if (!group.selectable || member.version > group.version) {
@@ -292,8 +296,8 @@ function memberInventory() {
     for (const key of data.keys) {
       const identifier = key.memberId ? memberGroupId(slug,key.memberId) : `legacy-key-${slug}-${key.id}`;
       const current = fresh ? key : currentUsage.get(key.id) || idle;
-      const windows = {usage24h:usageWindow(current,'usage24h',24),usage72h:usageWindow(current,'usage72h',72)};
-      obtain(identifier, key).keys.push({...key,...windows,slug,pool:data.pool});
+      obtain(identifier, key, slug).keys.push({id:key.id, maskedKey:key.maskedKey, slug, pool:data.pool,
+        usage24h:current?.usage24h, usage72h:current?.usage72h});
     }
   }
   for (const member of groups.values()) {
@@ -352,14 +356,14 @@ function loadVisibleBudgets(root, opened = false) {
 }
 
 function renderMembers(updateWorkspace = true) {
-  updateCreateKeyControl();
+  updateDirectoryControls();
   const target = document.getElementById('peerMembers');
   if (!target || !memberScope()) return;
   target.querySelectorAll('details.member-person').forEach(member => {
     if (member.open) expandedMembers.add(member.dataset.memberRow);
     else expandedMembers.delete(member.dataset.memberRow);
   });
-  const search = (document.getElementById('peerSearch')?.value || '').trim().toLocaleLowerCase();
+  const search = (document.getElementById('peerSearch')?.value || '').normalize('NFKC').trim().toLocaleLowerCase();
   const pool = selectedMemberPool();
   const visiblePools = memberScope().pools.filter(stack => !pool || stack.publicSlug === pool);
   const failed = visiblePools.filter(stack => {
@@ -376,28 +380,28 @@ function renderMembers(updateWorkspace = true) {
     unversioned.length ? deckT("{0} 未提供 Key 列表版本，暂时只读。", names(unversioned)) : '',
   ].filter(Boolean).join(' ');
   const inventory = memberInventory();
-  const shown = [...inventory.entries()].map(([identifier, member]) => {
-    const keys = member.keys.filter(key => !pool || key.slug === pool);
-    const text = [member.alias,memberFullname(member),...keys.flatMap(key=>[key.maskedKey,poolDefinitions[key.slug].name])]
-      .join(' ').toLocaleLowerCase();
-    const hasMembership = !pool && member.selectable;
-    return {identifier, member, keys, visible:(!search || text.includes(search)) &&
-      (hasMembership || keys.length > 0)};
-  }).filter(row => row.visible).sort((a,b) => labelOrder.compare(a.member.alias,b.member.alias));
-  const duplicates = new Map();
-  inventory.forEach(member => {
-    const label = `${memberDisplayName(member)}\0${memberFullname(member)}`;
-    duplicates.set(label,(duplicates.get(label)||0)+1);
-  });
+  const hints = memberHints(inventory.values());
+  const shown = [];
+  for (const [identifier, member] of inventory) {
+    const keys = pool ? member.keys.filter(key => key.slug === pool) : member.keys;
+    if (!keys.length && (pool || !member.selectable)) continue;
+    if (search) {
+      const text = [member.alias,memberFullname(member),hints.get(member),
+        ...keys.flatMap(key=>[key.maskedKey,poolDefinitions[key.slug].name])].filter(Boolean).join(' ');
+      if (!text.normalize('NFKC').toLocaleLowerCase().includes(search)) continue;
+    }
+    shown.push({identifier, member, keys});
+  }
+  shown.sort((a,b) => labelOrder.compare(a.member.alias,b.member.alias));
   const deferDetails = shown.length > 40 || shown.some(row => row.keys.length > 40);
   const markup = shown.map(({identifier,member,keys}) => {
     const lazy = deferDetails && !expandedMembers.has(identifier);
     const editable = deckAllows('members') && deckFeature('members') && member.memberId && member.canEditMember === true;
-    const duplicate = duplicates.get(`${memberDisplayName(member)}\0${memberFullname(member)}`) > 1;
+    const hint = hints.get(member);
     return `<details class="member-person" data-member-row="${escapeHtml(identifier)}"${expandedMembers.has(identifier) ? ' open' : ''}>
       <summary class="member-person-head">
         <span class="member-toggle-icon" aria-hidden="true">${controlIcon('chevron-down')}</span>
-        <div class="member-person-identity"><strong>${escapeHtml(memberDisplayName(member))}${duplicate ? `<small class="member-disambiguator">${escapeHtml(identifier.slice(-6))}</small>` : ''}</strong>
+        <div class="member-person-identity"><strong>${escapeHtml(memberDisplayName(member))}${hint ? ` <small class="member-disambiguator">${escapeHtml(hint)}</small>` : ''}</strong>
           ${member.fullname ? `<span class="member-person-note">${escapeHtml(memberFullname(member))}</span>` : ''}
         </div>
         <span class="member-head-actions">
@@ -564,8 +568,7 @@ updateControl(document.getElementById('createCpaKey'),'key-round',deckT("新建 
 document.addEventListener('click', event => {
   if (event.target.closest('[data-member-directory-refresh]')) {
     event.preventDefault();
-    const selected = selectedMemberPool();
-    void loadKeyDirectory(true, false, selected ? poolDefinitions[selected]?.id : '', true);
+    void refreshSelectedDirectory(true);
     return;
   }
   const keyAction = event.target.closest('[data-member-key-create],[data-member-key-budget],[data-member-key-delete]');

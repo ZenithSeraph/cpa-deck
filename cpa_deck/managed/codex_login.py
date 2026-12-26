@@ -163,7 +163,10 @@ class Logins:
             )
             require(reply.get("status") == "ok", "unknown")
             return dict(loginStatus="pending")
-        require(session.submitted)
+        if not session.submitted:
+            # A browser can lose its request before it reaches Deck. The
+            # session stays open. Cancel still checks submitted under the lock.
+            return dict(loginStatus="awaiting_callback")
         result = request("status" + query)
         status = result.get("status")
         if status == "wait":

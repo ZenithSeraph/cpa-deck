@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 # Single waves for shared components. Per-pool switches reserve time sequentially.
 DEFAULT_MINUTES = dict(cpa=15, keeper=10, billing=10, prices=5, deck=15)
+SUCCESS = frozenset(("updated", "unchanged", "backed_up", "succeeded", "available"))
 CLOCK = r"(?:[01][0-9]|2[0-3]):[0-5][05]"
 
 
@@ -84,6 +85,33 @@ def enabled_after_slot(record, schedule, kind, start, end, zone):
     return tick is not None and start <= tick < end and since > tick
 
 
+def current_status(record, start, now):
+    began, finished = record.get("startedAt", 0), record.get("updated", 0)
+    if (
+        type(began) is int
+        and type(finished) is int
+        and start <= (began or finished) <= finished <= now
+    ):
+        return record.get("status", "")
+    return ""
+
+
+def window_receipt(rows, start, now):
+    """A component may finish in several dispatches with different claim times."""
+    states = [(row, current_status(row, start, now)) for row in rows]
+    for group in (("failed", "interrupted"), ("skipped",), ("running",)):
+        matches = [row for row, status in states if status in group]
+        if matches:
+            return max(matches, key=lambda r: r["updated"]).copy()
+    if all(row.get("startedAt") and status in SUCCESS for row, status in states):
+        return dict(
+            status="succeeded",
+            startedAt=min(row["startedAt"] for row in rows),
+            updated=max(row["updated"] for row in rows),
+        )
+    return {}
+
+
 def summary(items, schedule, now):
     """Summarize this local window using receipts alone, never timer activations."""
     period = schedule.get("window")
@@ -103,11 +131,13 @@ def summary(items, schedule, now):
         return None
     successes = []
     ended = []
-    checks = []
+    checks = {}
+    deck_result = ""
     missing = []
     total = skipped = failures = 0
     for item in items:
         kind = item["component"]
+        members = item.get("members")
         if kind == "prices":
             if item.get("external"):
                 continue
@@ -124,13 +154,29 @@ def summary(items, schedule, now):
             record = item.get("daily", {})
             grant = record
             active = record.get("updates") or record.get("backups") or record.get("checkOnly")
+            if kind == "deck" and item.get("reason") in ("timer_mismatch", "review"):
+                # A missing trigger or a pending review is not a manual opt-out.
+                active = True
+            if record.get("windowRecords"):
+                # Only the window view filters late grants. Keep the next run,
+                # revocation scope and actual failures/skips intact.
+                members = [
+                    r
+                    for r in record["windowRecords"]
+                    if current_status(r, start, now)
+                    or (
+                        (r.get("updates") or r.get("backups"))
+                        and not enabled_after_slot(
+                            dict(r, at=grant.get("at")), schedule, kind, start, end, zone
+                        )
+                    )
+                ]
+                if not members:
+                    continue
+                record = window_receipt(members, start, now)
+                record["updates"] = any(r.get("updates") for r in members)
         began, finished = record.get("startedAt", 0), record.get("updated", 0)
-        current = (
-            type(began) is int
-            and type(finished) is int
-            and start <= (began or finished) <= finished <= now
-        )
-        status = record.get("status") if current else ""
+        status = current_status(record, start, now)
         if not status and enabled_after_slot(grant, schedule, kind, start, end, zone):
             continue
         failed = status in ("failed", "interrupted")
@@ -140,18 +186,19 @@ def summary(items, schedule, now):
         total += 1
         failures += int(failed)
         skipped += int(status == "skipped")
-        if began and status in ("updated", "unchanged", "backed_up", "succeeded", "available"):
+        if began and status in SUCCESS:
             successes.append(finished)
             ended.append(finished)
+            if kind == "deck":
+                deck_result = status
         elif failed:
             if began and status == "failed":
                 ended.append(finished)
         elif status not in ("running", "skipped"):
             missing.append(kind)
         if kind in ("cpa", "keeper", "billing") and record.get("updates"):
-            checks.extend(
-                row.get("outcome", {}).get("upgrade") == "unchanged"
-                for row in item.get("members") or [record]
+            checks[kind] = all(
+                row.get("outcome", {}).get("upgrade") == "unchanged" for row in members or [record]
             )
     if not total:
         return None
@@ -164,7 +211,13 @@ def summary(items, schedule, now):
     )
     if len(successes) == total:
         last = max(successes)
-        result.update(finishedAt=last, remaining=end - last, unchanged=bool(checks) and all(checks))
+        result.update(
+            finishedAt=last, remaining=end - last, unchanged=bool(checks) and all(checks.values())
+        )
+        if result["unchanged"]:
+            result["unchangedComponents"] = list(checks)
+        if deck_result:
+            result["deckResult"] = deck_result
     else:
         if ended:
             result["lastFinishedAt"] = max(ended)

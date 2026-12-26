@@ -429,19 +429,39 @@ class State:
                 backup.close()
 
     def recent(self, pool, owner, actor=None):
+        return self.recent_by_pool([pool], owner, actor)[pool]
+
+    def recent_by_pool(self, pools, owner, actor):
+        """Last 30 insertions per requested pool in one short read transaction."""
+        fields = "request,at,action,target,status"
+        if owner:
+            fields += ",actor"
+        if actor is not None:
+            fields += ",actor=? AS own"
+        select = "SELECT " + fields + " FROM journal "
+        result = {}
         with self.db() as db:
-            fields = "request,at,action,target,status"
-            if owner:
-                fields += ",actor"
-            if actor is not None:
-                fields += ",actor=? AS own"
-            return [
-                dict(r)
-                for r in db.execute(
-                    "SELECT " + fields + " FROM journal WHERE pool=? ORDER BY rowid DESC LIMIT 30",
-                    (actor, pool) if actor is not None else (pool,),
-                )
-            ]
+            db.execute("BEGIN")
+            # The pool/time index does not order insertions after a clock change.
+            # Seek through a bounded tail first, without sorting a busy pool's
+            # entire history. Use the pool index for older rows of quiet pools.
+            cutoff = (db.execute("SELECT max(rowid) FROM journal").fetchone()[0] or 0) - 1024
+            for pool in pools:
+                args = (actor, pool, cutoff) if actor is not None else (pool, cutoff)
+                rows = db.execute(
+                    select + "NOT INDEXED WHERE pool=? AND rowid>? ORDER BY rowid DESC LIMIT 30",
+                    args,
+                ).fetchall()
+                if len(rows) < 30 and cutoff > 0:
+                    rows.extend(
+                        db.execute(
+                            select + "WHERE rowid IN (SELECT rowid FROM journal WHERE pool=? "
+                            "AND rowid<=? ORDER BY rowid DESC LIMIT ?) ORDER BY rowid DESC",
+                            (*args, 30 - len(rows)),
+                        )
+                    )
+                result[pool] = [dict(row) for row in rows]
+        return result
 
     @staticmethod
     def _pending(db, pool):

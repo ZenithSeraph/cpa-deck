@@ -62,6 +62,31 @@ class ScheduleSummaryTests(unittest.TestCase):
         self.rows[0]["daily"]["outcome"]["upgrade"] = "succeeded"
         self.assertFalse(self.report()["unchanged"])
 
+    def test_split_dispatch_needs_success_at_every_due_target_in_the_window(self):
+        record = self.rows[0]["daily"]
+        first = record.copy()
+        second = dict(first, startedAt=self.start + 90, updated=self.start + 98)
+        record.update(windowRecords=[first, second], startedAt=0)
+        self.assertEqual(self.report()["completed"], 2)
+        for changes in (
+            dict(startedAt=0),
+            dict(updated=self.now + 1),
+            dict(status=""),
+            dict(startedAt=self.start - 86400, updated=self.start - 86399, status="failed"),
+        ):
+            with self.subTest(changes=changes), patch.dict(first, changes):
+                result = self.report()
+                self.assertEqual(result["completed"], 1)
+                self.assertEqual(result["missing"], ["cpa"])
+                self.assertEqual(result["failed"], 0)
+        for status in ("failed", "interrupted", "skipped", "running"):
+            with self.subTest(status=status), patch.dict(first, status=status):
+                result = self.report()
+                self.assertEqual(result["completed"], 1)
+                self.assertEqual(result["failed"], status in ("failed", "interrupted"))
+                self.assertEqual(result["skipped"], status == "skipped")
+                self.assertNotIn("missing", result)
+
     def test_does_not_assume_a_success_from_a_clock_or_manual_or_old_receipt(self):
         for changes in (
             {"scheduled": False},
@@ -108,6 +133,29 @@ class ScheduleSummaryTests(unittest.TestCase):
         # A legacy grant has no known start. Never invent a successful receipt for it.
         del self.rows[0]["daily"]["enabledAt"]
         self.assertEqual(self.report()["unconfirmed"], 1)
+
+    def test_component_checks_and_deck_results_are_independent(self):
+        deck = self.rows[-1]["daily"]
+        for status in ("available", "updated", "unchanged"):
+            deck.update(checkOnly=True, status=status, startedAt=self.start, updated=self.start + 8)
+            summary = self.report()
+            self.assertEqual(summary["deckResult"], status)
+            self.assertEqual(summary["unchangedComponents"], ["cpa"])
+            self.assertTrue(summary["unchanged"])
+
+    def test_inconsistent_or_unconfirmed_deck_policy_is_not_manual(self):
+        deck = self.rows[-1]
+        for problem in ("timer_mismatch", "review"):
+            with self.subTest(problem=problem), patch.dict(deck, reason=problem):
+                pending = self.report()
+                self.assertEqual((pending["completed"], pending["total"]), (2, 3))
+                self.assertEqual(pending["missing"], ["deck"])
+                self.assertNotIn("remaining", pending)
+                with patch.dict(
+                    deck["daily"], status="failed", startedAt=self.start, updated=self.start + 10
+                ):
+                    self.assertEqual(self.report()["failed"], 1)
+        self.assertEqual(self.report()["remaining"], 90)
 
     def test_only_scheduled_work_counts_and_missing_data_stays_unknown(self):
         price = self.rows[1]

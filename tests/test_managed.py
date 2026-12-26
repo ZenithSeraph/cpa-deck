@@ -436,6 +436,75 @@ def report(*, sparse=True, active=("alpha", "beta", "idle"), limit=None):
 
 
 class RankingTests(unittest.TestCase):
+    def test_short_model_totals_require_a_complete_finite_recorded_cost(self):
+        from cpa_deck.managed.rankings import _ranking_window
+
+        full = server.billing_usage.known(0)
+        window = dict(available=True, requests=1, successRate=100, money=full)
+        self.assertEqual(_ranking_window(window), dict(requests=1, successRate=100, recordedUsd=0))
+        missing = full.copy()
+        del missing["amountUsd"]
+        for cost in (
+            missing,
+            None,
+            "unknown",
+            dict(full, basis="current-reference-estimate"),
+            dict(full, excludedRequests=1),
+            dict(full, excludedRequests=False),
+            dict(full, unpricedRequests=0.0),
+            dict(full, unpricedRequests=False),
+            dict(full, unpricedRequests=2),
+            dict(full, complete=False),
+            dict(full, currency="EUR"),
+            *(dict(full, amountUsd=value) for value in (None, True, "", -1, 1e31, float("nan"))),
+        ):
+            original = dict(window, money=cost)
+            self.assertIs(_ranking_window(original), original)
+
+    def test_pool_ranking_projection_matches_the_full_whitelist(self):
+        full = server.billing_usage.known(0.375)
+        window = dict(available=True, requests=2, successRate=50, money=full)
+        private = {"hidden": "not-for-the-pool"}
+        row = dict(
+            keyId="key", label="Example", alias="Account", memberId="member", usage24h=window
+        )
+
+        def project(item, abbreviated):
+            group = dict(items=[item])
+            usage = server.pool_key_usage(dict(modelUsage=[group]), summary=abbreviated)
+            data = dict(cliproxyStacks=[dict(keyUsage=usage)])
+            server.compact_status_rankings(data, summary=True)
+            return usage["modelUsage"][0]["items"][0]
+
+        for override in (
+            None,
+            private,
+            2,
+            window,
+            dict(window, available=False),
+            dict(window, requests=private),
+            dict(window, successRate=[private]),
+            dict(window, money=dict(full, amountUsd=private)),
+            dict(window, money=dict(full, amountUsd="0.375")),
+            dict(window, money=dict(full, amountUsd=10**30 + 1)),
+            dict(window, money=dict(full, unpricedRequests=False)),
+            dict(window, money=dict(full, unpricedRequests=0.0)),
+            dict(window, money=dict(full, excludedRequests=False)),
+            dict(window, money=dict(full, currency="EUR")),
+            dict(window, money=server.money_usage.known(3)),
+            dict(window, money=server.billing_usage.known(2, 1)),
+        ):
+            item = dict(row, usage72h=override, label=private, displayKey="Safe", note=private)
+            expected = project(item, False)
+            self.assertEqual(project(item, True), expected)
+            self.assertNotIn("not-for-the-pool", str(expected))
+            self.assertNotIn("memberId", expected)
+
+        with patch.object(server, "pool_usage_window", wraps=server.pool_usage_window) as detailed:
+            compact = project(dict(row, usage72h=window), True)
+            self.assertEqual(compact["usage72h"]["recordedUsd"], 0.375)
+            detailed.assert_not_called()
+
     def test_cached_pool_is_shared_internally_but_isolated_on_every_response(self):
         cfg = server.CLIPROXY_STACKS[0]
         server.invalidate_status_cache()
@@ -1541,6 +1610,152 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(code, 403)
             self.assertNotIn("latency", data)
 
+    def test_key_and_member_lists_share_one_snapshot_without_sharing_other_pools(self):
+        identity = server.member_identity
+        member = identity.selection({}, mode="new", alias_value="alpha", fullname_value="Example")
+        other = identity.selection({}, mode="new", alias_value="ocean", fullname_value="Hidden")
+        key = secrets.token_hex(22)
+        kid = server.key_id(key)
+        meta = {
+            "8317": {kid: identity.key_fields(member)},
+            "8402": {kid: identity.key_fields(other)},
+        }
+        identity.install(meta, member)
+        identity.install(meta, other)
+
+        def edit(*args, **kw):
+            meta["_members"][member["memberId"]].update(alias="beta", version=2)
+            return {}
+
+        for path, actor in (
+            ("/ops-api/keys?pool=8317", "owner"),
+            ("/ops-pool-api/spruce/keys?pool=8317", "single"),
+        ):
+            meta["_members"][member["memberId"]] = dict(member)
+            with (
+                self.subTest(actor=actor),
+                patch.object(server, "read_api_keys", return_value=[key]),
+                patch.object(
+                    server, "load_key_meta", side_effect=lambda **kw: deepcopy(meta)
+                ) as read,
+                patch.object(server, "usage_key_summary", side_effect=edit),
+            ):
+                for name, revision in (("alpha", 1), ("beta", 2)):
+                    read.reset_mock()
+                    code, reply = self.request(path, self.headers(actor))
+                    self.assertEqual(code, 200)
+                    read.assert_called_once_with(strict=True)
+                    item = reply["keys"][0]
+                    members = {m["memberId"]: m for m in reply["members"]}
+                    self.assertEqual((item["alias"], item["memberVersion"]), (name, revision))
+                    person = members[item["memberId"]]
+                    self.assertEqual((person["alias"], person["version"]), (name, revision))
+                    self.assertEqual(other["memberId"] in members, actor == "owner")
+                    self.assertNotIn(key, str(reply))
+                    self.assertNotIn("_members", reply)
+                    self.assertEqual(
+                        reply["accessRevision"],
+                        self.request("/ops-access", self.headers(actor))[1]["accessRevision"],
+                    )
+
+    def test_banked_status_is_personal_without_adding_reads_for_viewers(self):
+        from dataclasses import replace
+
+        cfg = server.stack_by_id("spruce")
+        ref = "a" * 64
+        path = "/ops-pool-api/spruce/status"
+        account = dict(label="cached", autoPaused=True, resetCredits=4, resetRef=ref)
+        stack = dict(id=cfg["id"], quotaSummary=dict(accounts=[account]))
+        shared = dict(
+            ok=True, cached=True, snapshotId="unique", operations={}, cliproxyStacks=[stack]
+        )
+        with (
+            patch.object(server, "F", replace(server.F, banked_reset=True)),
+            patch.object(server, "build_pool_status_payload", return_value=shared),
+            patch.object(server, "reset_client") as client,
+        ):
+            client.return_value.rows.side_effect = lambda: {
+                ref: dict(autoPaused=True),
+                "b" * 64: dict(file_name="directory-only", plan="pro"),
+            }
+            self.restrict("single", "reset")
+            full = self.request(path + "?compact=2", self.headers())[1]
+            self.assertIn("directory-only", str(full))
+            self.assertIn(ref, str(full))
+            poll = path + "?compact=2&since="
+            self.assertTrue(self.request(poll + full["snapshotId"], self.headers())[1]["unchanged"])
+            self.restrict("single", "guard")
+            for uri in [path, path + "?compact=1", poll + full["snapshotId"]]:
+                code, limited = self.request(uri, self.headers())
+                self.assertEqual(code, 200)
+                (row,) = limited["cliproxyStacks"][0]["quotaSummary"]["accounts"]
+                self.assertEqual((row["label"], row["autoPaused"]), ("cached", True))
+                for key in ("resetRef", "resetCredits", "nativeOnly", "resetUnavailable"):
+                    self.assertNotIn(key, str(limited))
+            self.assertTrue(
+                self.request(poll + limited["snapshotId"], self.headers())[1]["unchanged"]
+            )
+            client.assert_called_once()
+            self.restrict("single", "reset")
+            self.assertIn(
+                "directory-only", str(self.request(poll + limited["snapshotId"], self.headers())[1])
+            )
+            self.assertEqual(client.call_count, 2)
+            self.assertEqual((account["resetRef"], account["resetCredits"]), (ref, 4))
+            self.assertEqual(shared["snapshotId"], "unique")
+            client.return_value.rows.side_effect = lambda: self.restrict("single") or {}
+            code, late = self.request(path, self.headers())
+            self.assertEqual(code, 403)
+            self.assertNotIn("cached", str(late))
+
+    def test_disabled_resets_never_expose_cached_or_native_reset_details(self):
+        from dataclasses import replace
+
+        account = dict(label="cached", autoPaused=True, resetCredits=4, resetRef="a" * 64)
+        quota = dict(accounts=[account, dict(label="directory-only", nativeOnly=True)])
+        stack = dict(id=server.stack_by_id("spruce")["id"], quotaSummary=quota)
+        data = dict(ok=True, cached=True, operations={}, cliproxyStacks=[stack])
+        with (
+            patch.object(server, "F", replace(server.F, banked_reset=False)),
+            patch.object(server, "build_pool_status_payload", return_value=data),
+            patch.object(server, "reset_client") as client,
+        ):
+            for grants in ((), ("guard",), ("reset",)):
+                self.restrict("single", *grants)
+                for query in ("", "?compact=1", "?compact=2", "?compact=2&modelRows=summary"):
+                    status, value = self.request(
+                        "/ops-pool-api/spruce/status" + query, self.headers()
+                    )
+                    self.assertEqual(status, 200)
+                    (row,) = value["cliproxyStacks"][0]["quotaSummary"]["accounts"]
+                    self.assertTrue(row["autoPaused"])
+                    self.assertNotIn("resetCredits", row)
+                    self.assertNotIn("resetRef", row)
+            client.assert_not_called()
+            self.assertEqual(account["resetCredits"], 4)
+            self.assertEqual(len(quota["accounts"]), 2)
+
+    def test_status_grant_hint_is_per_request_even_if_pool_data_is_unchanged(self):
+        data = dict(ok=True, cached=True, snapshotId="spruce", operations={}, generatedAt=20)
+        url = "/ops-pool-api/spruce/status?compact=2"
+        headers = self.headers()
+        with patch.object(server, "build_pool_status_payload", return_value=data):
+            first = self.request("/ops-access", headers)[1]["accessRevision"]
+            self.assertEqual(self.request(url, headers)[1]["accessRevision"], first)
+            self.assertNotEqual(
+                self.request(url, self.headers("multi"))[1]["accessRevision"], first
+            )
+            self.restrict("single", "issue")
+            poll = self.request(url + "&since=spruce", headers)[1]
+            self.assertTrue(poll["unchanged"])
+            self.assertNotEqual(poll["accessRevision"], first)
+            self.assertEqual(
+                poll["accessRevision"], self.request("/ops-access", headers)[1]["accessRevision"]
+            )
+            self.assertNotIn("permissions", poll)
+            self.assertNotIn("accessRevision", data)
+            self.assertNotIn("accessRevision", self.request(url[:-1] + "1", headers)[1])
+
     def test_scope_cache_and_actor_isolation(self):
         multi = self.headers("multi")
         with patch.object(
@@ -1564,6 +1779,78 @@ class AccessTests(unittest.TestCase):
                 self.request("/ops-pool-api/ocean/keys/limits", self.headers(), "POST", {})[0], 403
             )
             op.assert_not_called()
+
+    def test_only_the_managed_ranking_view_omits_repeated_model_row_details(self):
+        original = report()
+        history = next(g for g in original["modelUsage"] if g["model"] == "blue")
+        # An incomplete amount must keep all of its quality signals.
+        active = next(row for row in history["items"] if row["active"])
+        active["usage72h"]["money"] = server.billing_usage.known(1, 2)
+        before = deepcopy(original)
+        stack = dict(id="8317", keyUsage=original)
+
+        def build(*args, **kwargs):
+            return dict(
+                ok=True,
+                snapshotId="test",
+                cached=True,
+                operations={},
+                cliproxyStacks=[server._http_stack(stack)],
+            )
+
+        with (
+            patch.object(server, "build_status_payload", side_effect=build),
+            patch.object(server, "build_pool_status_payload", side_effect=build),
+        ):
+            for name, path in (
+                ("owner", "/ops-api/status"),
+                ("single", "/ops-pool-api/spruce/status"),
+            ):
+                headers = self.headers(name)
+                url = path + "?compact=2"
+                summary = url + "&modelRows=summary"
+                old = self.request(url, headers)[1]
+                doc = self.request(summary, headers)[1]
+                usage = doc["cliproxyStacks"][0]["keyUsage"]
+                full = old["cliproxyStacks"][0]["keyUsage"]
+                self.assertEqual(usage["items"], full["items"])
+                self.assertEqual(usage["modelIdle"], full["modelIdle"])
+                for model, complete in zip(usage["modelUsage"], full["modelUsage"], strict=True):
+                    for key in ("items", "items24h", "items72h"):
+                        self.assertEqual(key in model, key in complete)
+                        for row, rich in zip(
+                            model.get(key, []), complete.get(key, []), strict=True
+                        ):
+                            for field in ("keyId", "label", "deleted"):
+                                self.assertEqual(row[field], rich[field])
+                            self.assertNotIn("maskedKey", row)
+                            for window in ("usage24h", "usage72h"):
+                                value = rich[window]
+                                cost = value["money"]
+                                if cost["complete"]:
+                                    self.assertEqual(
+                                        row[window],
+                                        dict(
+                                            requests=value["requests"],
+                                            successRate=value["successRate"],
+                                            recordedUsd=cost["amountUsd"],
+                                        ),
+                                    )
+                                else:
+                                    self.assertEqual(row[window], value)
+                tag = doc["snapshotId"]
+                self.assertTrue(self.request(summary + "&since=" + tag, headers)[1]["unchanged"])
+                self.assertNotIn("unchanged", self.request(url + "&since=" + tag, headers)[1])
+                for suffix in ("", "&modelRows=summary&modelRows=", "&modelRows=unknown"):
+                    self.assertEqual(self.request(url + suffix, headers)[1], old)
+                self.assertNotIn(
+                    "recordedUsd",
+                    str(self.request(path + "?compact=1&modelRows=summary", headers)[1]),
+                )
+                self.assertNotIn(
+                    "recordedUsd", str(self.request(summary + "&compact=", headers)[1])
+                )
+        self.assertEqual(original, before)
 
     def test_usage_protocol_opt_in_legacy_and_scope(self):
         original = report()
@@ -2699,6 +2986,169 @@ class AccessTests(unittest.TestCase):
 
 
 class MixedSubscriptions(unittest.TestCase):
+    def test_quota_failure_keeps_retry_mode_without_the_transport_message(self):
+        from urllib.error import HTTPError
+
+        failure = HTTPError("local", 401, "private fixture detail", {}, None)
+        with (
+            patch.object(server, "QUOTA_REFRESH_STATE", {}),
+            patch.object(server, "QUOTA_REFRESH_ENABLED", True),
+            patch.object(server, "stack_by_id", return_value={"id": "a", "name": "Demo"}),
+            patch.object(server, "invalidate_status_cache"),
+            patch.object(server, "emit_event") as event,
+        ):
+            server.finish_quota_refresh("a", 1, "manual", error=failure)
+            state = server.snapshot_quota_refresh_state("a")
+            self.assertEqual(state["retryMode"], "authentication")
+            self.assertEqual(state["nextRefreshAt"] - state["lastFinishedAt"], state["intervalSec"])
+            self.assertNotIn("private fixture detail", str((state, event.call_args)))
+            self.assertNotIn("lastError", server.snapshot_quota_refresh_state("a", public=True))
+
+    def test_refresh_receipt_cannot_confirm_another_account(self):
+        done = dict(status="completed")
+        task = dict(done, authIndex="a")
+        for reply, valid in (
+            (done, True),  # Older poll replies omit the identity.
+            (dict(task=task), True),
+            (dict(status="ok", task=task), True),
+            (dict(auth_index="a", task=task), True),
+            (dict(done, authIndex="b"), False),
+            (dict(task, auth_index="b"), False),
+            (dict(authIndex="a", task=dict(done, auth_index="b")), False),
+            (dict(status="failed", task=task), False),
+            (dict(task, error="unconfirmed"), False),
+            (dict(task, error=None), True),
+            (dict(task, ok=True), True),
+            (dict(task, http_status_code=0, error=""), True),
+            (dict(task, upstream_responses=[dict(status_code=429, body="previous")]), True),
+            (dict(task, http_status_code=429), False),
+            (dict(task=dict(task, httpStatusCode=503)), False),
+            (dict(task, ok=False), False),
+            (dict(task=task, ok=False), False),
+            (dict(task=dict(task, ok=False)), False),
+            (dict(task, task="malformed"), False),
+            (dict(status="completed", task=dict(authIndex="a")), False),
+            (dict(status="completed", authIndex=""), False),
+        ):
+            with (
+                self.subTest(reply=reply),
+                patch.object(server, "post_json_with_cookies", return_value=reply) as get,
+                patch.object(server.time, "time", side_effect=(0, 0, 2, 2)),
+            ):
+                result = server.poll_quota_refresh_tasks(None, "local", ["a"], 1)
+                self.assertEqual(result["completedIndexes"], {"a"} if valid else set())
+                self.assertEqual(result["failed"], int(not valid))
+                get.assert_called_once()
+        self.assertIsNone(server.quota_task_auth_index(dict(auth_index="b", task=task)))
+
+    def test_only_accepted_or_already_queued_identities_are_polled(self):
+        targets = ["a", "b"]
+        accepted = dict(authIndex="a")
+        duplicate = dict(authIndex="b", error="duplicate")
+        for reply, expected in (
+            ({}, targets),  # Legacy acknowledgment, no per-account results.
+            (dict(skipped=2, tasks=None, rejected=None), []),
+            (dict(accepted=0, tasks=None, rejected=None), []),
+            (dict(accepted=2), targets),
+            (dict(tasks=[accepted], rejected=[duplicate]), targets),
+            (dict(tasks=[accepted], rejected=None), ["a"]),
+            (dict(tasks=None, rejected=[duplicate]), ["b"]),
+            (dict(tasks=[dict(accepted, error="unconfirmed")], rejected=[duplicate]), ["b"]),
+            (dict(tasks=[dict(accepted, ok=False)], rejected=[duplicate]), ["b"]),
+            (dict(tasks=[accepted, dict(accepted, ok=False)], rejected=[duplicate]), ["b"]),
+            (dict(tasks=[dict(accepted, task={"status": "failed"})]), []),
+            (dict(tasks=[accepted], rejected="malformed"), []),
+            (dict(tasks=[accepted], status="failed"), []),
+            (dict(status="failed", accepted=2), []),
+            (dict(tasks=[accepted, dict(authIndex="other")]), ["a"]),
+            (dict(tasks=[accepted], rejected=[dict(authIndex="other", error="invalid")]), ["a"]),
+            (dict(tasks=[accepted], rejected=[dict(authIndex="a", error="invalid")]), []),
+            (dict(tasks=[dict(accepted, auth_index="b")]), []),
+            (dict(tasks="bad"), []),
+            (None, []),
+        ):
+            with self.subTest(reply=reply):
+                counts = {"rejected": 0}
+                self.assertEqual(server.quota_poll_targets(reply, targets, counts), expected)
+                self.assertNotIn("other", str(counts))
+                self.assertLessEqual(counts["accepted"] + counts["duplicate"], len(expected))
+                self.assertGreaterEqual(counts["rejected"], len(targets) - len(expected))
+
+    def test_duplicate_identity_cannot_receive_a_neighbours_quota_decision(self):
+        from contextlib import closing, nullcontext
+        import sqlite3
+        from types import SimpleNamespace as NS
+
+        guard = server.quota_guard
+        pool = dict(id="demo", name="Demo", slug="demo", keeperDataDir="unused")
+        now = 1_800_000_000
+        checked = []
+
+        def keeper(opener, url, payload, **options):
+            if payload:
+                checked.append(payload["auth_indexes"])
+            if url.endswith("/refresh"):
+                return dict(tasks=[dict(authIndex=k) for k in payload["auth_indexes"]])
+            if url.endswith("/cache"):
+                return dict(
+                    items=[
+                        dict(
+                            authIndex=k,
+                            refreshedAt=now,
+                            status="completed",
+                            quota=dict(
+                                quota=[
+                                    dict(
+                                        key="rate_limit.primary_window",
+                                        windowSeconds=604800,
+                                        allowed=True,
+                                        usedPercent=used,
+                                    )
+                                ]
+                            ),
+                        )
+                        for k, used in (("a", 10), ("b", 100))
+                    ]
+                )
+            return dict(status="completed")
+
+        with (
+            closing(sqlite3.connect(":memory:")) as db,
+            patch.object(server, "sqlite_connect_ro", return_value=nullcontext(db)),
+            patch.object(server, "usage_keeper_session", return_value=nullcontext((None, "local"))),
+            patch.object(server, "post_json_with_cookies", side_effect=keeper),
+            patch.object(server.time, "time", return_value=now),
+            patch.object(guard, "current", return_value=NS(features=NS(quota_guard=True))),
+            patch.object(guard, "pauses", return_value={}),
+            patch.object(guard, "policy", return_value=dict(enabled=True)),
+            patch.object(guard, "_transition") as change,
+        ):
+            db.execute(
+                "CREATE TABLE usage_identities (id INTEGER PRIMARY KEY, identity, name, "
+                "file_name, account_id, disabled, is_deleted, type, auth_type_name)"
+            )
+            db.executemany(
+                "INSERT INTO usage_identities VALUES(NULL,?,?,?,'',0,0,'codex','oauth')",
+                [("a", "One", "a"), ("a", "Copy", "copy"), ("b", "Two", "b")],
+            )
+            result = server.perform_quota_refresh(pool)
+            self.assertEqual(result["status"], "partial")
+            change.assert_called_once()
+            self.assertEqual(change.call_args.args[1]["identity"], "b")
+            self.assertTrue(change.call_args.args[3])
+            self.assertEqual(checked, [["b"], ["b"]])
+            db.execute("DELETE FROM usage_identities WHERE identity='b'")
+            change.reset_mock()
+            checked.clear()
+            self.assertFalse(server.perform_quota_refresh(pool)["ok"])
+            self.assertFalse(checked)
+            change.assert_not_called()
+            with patch.object(server, "usage_keeper_session") as session:
+                summary = server.usage_quota_summary(pool)
+                session.assert_not_called()
+                self.assertEqual(summary["capacity"]["unknownAccounts"], 1)
+                self.assertNotIn("Copy", str(summary))
+
     def test_mixed_pool_has_one_sample_per_account_and_uses_only_the_newest_cache(self):
         now = int(time.time())
 
@@ -2777,6 +3227,261 @@ class MixedSubscriptions(unittest.TestCase):
                 [exhausted(a, now) for a in quota["accounts"]],
                 [True, False, False, True, False, True, None],
             )
+
+    def test_incomplete_quota_observations_do_not_borrow_another_accounts_time(self):
+        now = 1_800_000_000
+        rows = [dict(identity=k) for k in "ab"]
+
+        def sample(k, used, reset=now + 60, **changes):
+            return {
+                "authIndex": k,
+                "status": "completed",
+                "refreshedAt": now - 10,
+                "quota": {
+                    "subscription": {"plan": "pro"},
+                    "quota": [
+                        dict(
+                            key="rate_limit.primary_window",
+                            windowSeconds=604800,
+                            usedPercent=used,
+                            allowed=True,
+                            resetAt=reset,
+                        )
+                    ],
+                },
+                **changes,
+            }
+
+        with (
+            patch.object(server.time, "time", return_value=now),
+            patch.object(server, "QUOTA_REFRESH_ENABLED", True),
+            patch.object(server, "QUOTA_REFRESH_STALE_AFTER_SEC", 300),
+            patch.object(server, "PUBLIC", weekly=True, minimum=2),
+        ):
+            a = sample("a", 80)
+            for changes, state in (
+                (dict(refreshedAt=None), "unknown"),
+                (dict(refreshedAt="not a date"), "unknown"),
+                (dict(refreshedAt=now + 10), "unknown"),
+                (dict(refreshedAt=now - 301), "stale"),
+                (dict(status="failed"), "unknown"),
+                (dict(status="running"), "unknown"),
+                (dict(reset=now), "stale"),
+                (dict(reset="invalid"), "unknown"),
+            ):
+                with self.subTest(changes=changes):
+                    q = server.summarize_quota_cache(rows, [a, sample("b", 0, **changes)])
+                    self.assertEqual(q["cachedAccounts"], 1)
+                    self.assertEqual(q["capacity"]["readyAccounts"], 1)
+                    self.assertEqual(q["accounts"][1]["capacityStatus"], state)
+                    self.assertEqual(server.quota_freshness(q, {})["status"], "partial")
+                    self.assertFalse(server.quota_freshness(q, {"refreshing": True})["ok"])
+                    if "reset" in changes or "status" in changes:
+                        self.assertIsNone(server.quota_guard.exhausted(q["accounts"][1], now))
+                    self.assertEqual(q["windows"][0]["remainingPct"], 20)
+                    self.assertEqual(q["windows"][0]["sampleCount"], 1)
+                    self.assertEqual(server.published_quota(q)["groups"], [])
+            q = server.summarize_quota_cache(
+                rows, [a, sample("b", 0, reset=now + 1, refreshedAt=now - 300)]
+            )
+            self.assertEqual(server.quota_freshness(q, {})["status"], "fresh")
+            self.assertEqual(q["capacity"]["readyAccounts"], 2)
+            self.assertEqual(server.published_quota(q)["groups"][0]["remainingPct"], 60)
+            stale = server.summarize_quota_cache(rows[:1], [sample("a", 70, refreshedAt=now - 301)])
+            self.assertEqual(server.quota_freshness(stale, {})["status"], "stale")
+            self.assertFalse(stale["available"])
+            self.assertEqual(stale["accounts"][0]["refreshedAt"], now - 301)
+
+    def test_expired_window_cannot_imply_ready_even_when_another_window_is_current(self):
+        now = int(time.time())
+        short = dict(
+            key="rate_limit.primary_window",
+            windowSeconds=18000,
+            usedPercent=10,
+            allowed=True,
+            resetAt=now - 1,
+        )
+        week = dict(
+            key="rate_limit.secondary_window",
+            windowSeconds=604800,
+            usedPercent=80,
+            allowed=True,
+            resetAt=now + 600,
+        )
+        item = dict(
+            authIndex="a",
+            status="completed",
+            refreshedAt=now - 10,
+            quota=dict(subscription=dict(plan="plus"), quota=[short, week]),
+        )
+        with patch.object(server, "QUOTA_REFRESH_ENABLED", True):
+            q = server.summarize_quota_cache([dict(identity="a")], [item])
+            self.assertEqual([w["windowSeconds"] for w in q["windows"]], [604800])
+            self.assertEqual(q["capacity"]["readyAccounts"], 0)
+            self.assertEqual(q["capacity"]["staleAccounts"], 1)
+            self.assertFalse(server.quota_freshness(q, {})["ok"])
+            self.assertEqual(len(q["accounts"][0]["windows"]), 2)
+            self.assertIsNone(server.quota_guard.exhausted(q["accounts"][0], now))
+            paused = server.summarize_quota_cache([dict(identity="a", autoPaused=True)], [item])
+            self.assertEqual(paused["capacity"]["limitedAccounts"], 1)
+            self.assertFalse(server.quota_freshness(paused, {})["ok"])
+            detail = server.pool_quota_summary(paused, dict(id="demo", name="Demo"))["accounts"][0]
+            self.assertTrue(detail["primary"]["cachedOnly"])
+            self.assertNotIn("cachedOnly", detail["secondary"])
+            short.update(usedPercent=100, resetAt=now + 20)
+            item["refreshedAt"] = now - server.QUOTA_REFRESH_STALE_AFTER_SEC - 1
+            old = server.summarize_quota_cache([dict(identity="a", autoPaused=True)], [item])
+            self.assertIsNone(old["capacity"]["nextResetAt"])
+            self.assertTrue(all(w["cachedOnly"] for w in old["accounts"][0]["windows"]))
+
+    def test_keeper_flags_clocks_and_window_aliases_cannot_invent_a_recovery(self):
+        from datetime import datetime, timezone
+
+        now = 1_800_000_000
+        first = dict(
+            key="rate_limit.primary_window", windowSeconds=604800, usedPercent=0, allowed=True
+        )
+        alias = dict(first, key="weekly")
+        aware = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
+        local = datetime.fromtimestamp(now - 5).isoformat()
+        reset = datetime.fromtimestamp(now + 60).isoformat()
+
+        def read(*windows, refreshed=aware):
+            sample = dict(
+                authIndex="one",
+                status="completed",
+                refreshedAt=refreshed,
+                quota=dict(
+                    subscription=dict(plan="pro"), quota=windows and list(windows) or [first]
+                ),
+            )
+            return server.summarize_quota_cache([dict(identity="one")], [sample])
+
+        with patch.object(server.time, "time", return_value=now):
+            for bad in ("true", "false", 0, 1, None, []):
+                for key in ("limitReached", "allowed"):
+                    with self.subTest(key=key, value=bad):
+                        data = read(dict(first, **{key: bad}))
+                        self.assertEqual(data["cachedAccounts"], 0)
+                        self.assertEqual(data["capacity"]["unknownAccounts"], 1)
+                        self.assertIsNone(server.quota_guard.exhausted(data["accounts"][0], now))
+            for data in (
+                read(refreshed=local + "INVALID"),
+                read(dict(first, resetAt=reset + "INVALID")),
+            ):
+                self.assertEqual(data["windows"], [])
+                self.assertNotIn("INVALID", json.dumps(data))
+                account = data["accounts"][0]
+                self.assertTrue(
+                    not account["refreshedAt"] or server.quota_guard.exhausted(account, now) is None
+                )
+            for windows in ([first, alias], [alias, first]):
+                for stamp in (
+                    aware,
+                    local,
+                    local.replace("T", " "),
+                    aware.replace("+00:00", ".123456789Z"),
+                ):
+                    data = read(*windows, refreshed=stamp)
+                    self.assertEqual(data["cachedAccounts"], 1)
+                    self.assertEqual(data["accounts"][0]["refreshedAt"], now - 5)
+                    self.assertIs(server.quota_guard.exhausted(data["accounts"][0], now), False)
+            # An alias alone is still not evidence for an automatic transition.
+            self.assertIsNone(server.quota_guard.exhausted(read(alias)["accounts"][0], now))
+
+    def test_paused_account_needs_unambiguous_current_evidence_before_resuming(self):
+        from types import SimpleNamespace as NS
+
+        now = 1_800_000_000
+        rows = [dict(identity="one", autoPaused=True)]
+        first = dict(
+            key="rate_limit.primary_window", windowSeconds=604800, usedPercent=0, allowed=True
+        )
+        alias = dict(first, key="weekly")
+        guard = server.quota_guard
+
+        def check(windows, refreshed=now, *, started=now - 8, extra=()):
+            sample = dict(
+                authIndex="one",
+                status="completed",
+                refreshedAt=refreshed,
+                quota=dict(subscription=dict(plan="pro"), quota=windows),
+            )
+            data = server.summarize_quota_cache(rows, [sample, *extra])
+            return guard.reconcile(
+                {"id": "demo"}, rows, data["accounts"], {"one"}, started, None, None
+            )
+
+        with (
+            patch.object(server.time, "time", return_value=now),
+            patch.object(guard, "current", return_value=NS(features=NS(quota_guard=True))),
+            patch.object(guard, "_transition") as change,
+        ):
+            for bad in (
+                dict(limitReached="true"),
+                dict(allowed=1),
+                dict(resetAt=now),
+                dict(resetAt="2029-01-02T01:02:03INVALID"),
+                dict(window={"seconds": 18000}),
+                dict(windowSeconds="604800"),
+            ):
+                with self.subTest(bad=bad):
+                    self.assertEqual(check([first, dict(first, **bad)]), (0, None))
+                    change.assert_not_called()
+            self.assertEqual(check([first], "2027-01-15T08:00:00+00:00INVALID"), (0, None))
+            self.assertEqual(check([alias]), (0, None))
+            change.assert_not_called()
+            for entry in (
+                dict(authIndex="one", refreshedAt="invalid"),
+                dict(authIndex="one", refreshedAt=now + 60),
+                dict(authIndex="other", auth_index="one", refreshedAt=now - 4),
+                dict(authIndex="one", refreshed_at=now - 5, refreshedAt=now),
+            ):
+                self.assertEqual(check([first], extra=[entry]), (0, None))
+                change.assert_not_called()
+            # Avoid rounding two observations into the same second before
+            # evaluating whether the sample belongs to this refresh.
+            for fraction in ("299999999", "300000000", "300000001"):
+                check([first], f"2027-01-15T08:00:00.{fraction}Z", started=now + 0.3)
+                self.assertEqual(change.call_count, int(fraction >= "300000000"))
+                change.reset_mock()
+            for windows in ([first, alias], [alias, first]):
+                change.reset_mock()
+                self.assertEqual(check(windows), (0, None))
+                change.assert_called_once()
+                self.assertIs(change.call_args.args[3], False)
+
+    def test_cache_failure_cannot_confirm_a_pause_or_resume(self):
+        from cpa_deck.managed.codex_quota_guard import exhausted
+
+        now = int(time.time())
+        rows = [dict(identity="one", autoPaused=True)]
+        main = dict(key="rate_limit.primary_window", windowSeconds=604800, usedPercent=10)
+        sample = dict(
+            authIndex="one",
+            refreshedAt=now,
+            status="completed",
+            quota=dict(subscription=dict(plan="pro"), quota=[main]),
+        )
+        older = dict(sample, refreshedAt=now - 1)
+        for fields in (dict(ok=False), dict(error="unconfirmed"), dict(http_status_code=429)):
+            with (
+                self.subTest(fields=fields),
+                patch.object(
+                    server, "post_json_with_cookies", return_value=dict(fields, items=[sample])
+                ),
+                self.assertRaises(ValueError),
+            ):
+                server.read_quota_cache_items(rows, None, "local")
+            broken = dict(sample, **fields)
+            for entries in ([older, broken], [sample, broken], [broken, sample]):
+                data = server.summarize_quota_cache(rows, entries)
+                self.assertFalse(data["windows"])
+                self.assertIsNone(exhausted(data["accounts"][0], now))
+        history = dict(sample, upstream_responses=[dict(status_code=429, body="previous")])
+        data = server.summarize_quota_cache(rows, [older, history])
+        self.assertFalse(exhausted(data["accounts"][0], now))
+        self.assertNotIn("previous", str(data))
 
     def test_quota_cache_uses_the_latest_unambiguous_observation(self):
         from cpa_deck.managed.codex_quota_guard import exhausted
@@ -2898,6 +3603,139 @@ class MixedSubscriptions(unittest.TestCase):
         server.compact_status_rankings(dict(public=True, stacks=[result]))
         self.assertIn("keyUsage72h", result)
         self.assertNotIn("keyUsage24h", result)
+
+
+class MemberConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        self.a = server.limit_cfg("8317")
+        self.b = server.limit_cfg("8402")
+        self.key = secrets.token_hex(22)
+        self.kid = server.key_id(self.key)
+        self.member = server.member_identity.selection(
+            {}, mode="new", alias_value="alpha", fullname_value="Example Member"
+        )
+        self.mid = self.member["memberId"]
+        self.note = server.member_identity.key_fields(self.member)
+        self.meta = {
+            "_members": {self.mid: self.member},
+            self.a["id"]: {self.kid: dict(self.note)},
+            self.b["id"]: {self.kid: dict(self.note)},
+        }
+        for item in (
+            patch.object(server, "load_key_meta", return_value=self.meta),
+            patch.object(server, "invalidate_status_cache"),
+            patch.object(server, "emit_event"),
+        ):
+            self.enterContext(item)
+        self.save = self.enterContext(patch.object(server, "save_key_meta"))
+        self.scope = server.billing_scope(self.key)
+        self.snapshot = {
+            "records": {self.scope: dict(scope=self.scope, in_config=True, concurrency_limit=0)},
+            "plans": {},
+        }
+
+    def change_name(self, value):
+        server.commit_member_edit(server.prepare_member_edit(self.mid, value, "Example Member"))
+
+    def limit(self):
+        return server.key_limit_row(self.a, self.key, self.meta, self.snapshot)
+
+    def test_paused_relationship_is_still_shared_but_not_visible_in_active_pool(self):
+        other = server.member_identity.selection(
+            {}, mode="new", alias_value="birch", fullname_value="Other Member"
+        )
+        server.member_identity.install(self.meta, other)
+        parked = self.meta[self.b["id"]]
+        parked["paused"] = server.member_identity.key_fields(other)
+        parked["old"] = dict(self.note, deletedAt=1)
+        data = deepcopy(server.peer_policy.REGISTRY)
+        for row in data["pools"]:
+            if str(row["port"]) == self.b["id"]:
+                row["enabled"] = False
+        with (
+            patch.object(server.peer_policy, "REGISTRY", data),
+            patch.object(server.peer_policy, "POOLS", server.peer_policy.active_directory(data)),
+            patch.object(server, "CLIPROXY_STACKS", [self.a]),
+        ):
+            visible = server.member_directory(self.a["id"])
+            self.assertEqual([r["memberId"] for r in visible], [self.mid])
+            self.assertFalse(visible[0]["canEditMember"])
+            self.assertEqual(server.member_directory(self.b["id"]), [])
+            self.assertEqual([r["memberId"] for r in server.member_directory()], [self.mid])
+            with self.assertRaises(ValueError):
+                server.prepare_member_edit(self.mid, "beta", "Example Member", self.a["id"])
+            self.save.assert_not_called()
+            self.change_name("beta")
+            self.assertEqual(parked[self.kid]["alias"], "beta")
+            self.assertEqual(parked["old"]["alias"], "alpha")
+        self.assertEqual(self.meta[self.a["id"]][self.kid]["alias"], "beta")
+        self.assertFalse(server.member_directory(self.a["id"])[0]["canEditMember"])
+        parked[self.kid]["deletedAt"] = 2
+        self.assertTrue(server.member_directory(self.a["id"])[0]["canEditMember"])
+
+    def test_previously_stale_notes_project_live_identity_without_rewriting_history(self):
+        self.change_name("beta")
+        self.meta[self.a["id"]][self.kid] = dict(self.note)
+        before = deepcopy(self.meta)
+        row = server.key_directory_for_stack(self.a, [self.key], {}, self.meta)[0]
+        self.assertEqual((row["label"], row["alias"], row["memberVersion"]), ("BETA", "beta", 2))
+        self.assertEqual(self.limit()["label"], "BETA")
+        from cpa_deck.managed.rankings import summarize_key_usage_stats
+
+        def ranking(keys):
+            return summarize_key_usage_stats(
+                {}, {self.key: {"requests_72h": 1}}, keys, self.a["id"], self.meta, {24: 0, 72: 0}
+            )["items"][0]
+
+        self.assertEqual(ranking([self.key])["label"], "BETA")
+        self.assertEqual(ranking([])["label"], "ALPHA")
+        self.assertEqual(before, self.meta)
+
+    def test_limits_bind_only_target_member_revision_and_preserve_committed_receipts(self):
+        original = self.limit()["version"]
+        other = server.member_identity.selection(
+            {}, mode="new", alias_value="alpha", fullname_value="Example Member"
+        )
+        server.member_identity.install(self.meta, other)
+        self.snapshot["records"][self.scope]["requests"] = 10
+        self.assertEqual(self.limit()["version"], original)
+        note = self.meta[self.a["id"]][self.kid]
+        note["memberId"] = other["memberId"]
+        self.assertNotEqual(self.limit()["version"], original)
+        note["memberId"] = self.mid
+        with (
+            patch.object(server, "cpa_api_keys", return_value=[self.key]),
+            patch.object(server, "read_api_keys", return_value=[self.key]),
+            patch.object(server, "billing_snapshot", return_value=self.snapshot),
+            patch.object(server, "billing_request") as send,
+        ):
+            for name in ("beta", "alpha"):
+                self.change_name(name)
+                self.save.reset_mock()
+                for policy in (dict(concurrency=3), dict(enabled=True, amount="2", period="daily")):
+                    with self.assertRaises(server.KeyOperationError) as rejected:
+                        server.mutate_key_limit(
+                            self.a["id"], self.kid, policy, original, "sample-stale-123"
+                        )
+                    self.assertEqual(rejected.exception.status, "conflict")
+                self.save.assert_not_called()
+                send.assert_not_called()
+
+            def update(*args):
+                self.snapshot["records"][self.scope]["concurrency_limit"] = 3
+
+            send.side_effect = update
+            params = (
+                self.a["id"],
+                self.kid,
+                {"concurrency": 3},
+                self.limit()["version"],
+                "sample-new-123",
+            )
+            self.assertEqual(server.mutate_key_limit(*params)["operationStatus"], "succeeded")
+            self.change_name("cedar")
+            self.assertTrue(server.mutate_key_limit(*params)["replayed"])
+            send.assert_called_once()
 
 
 class RecoveryTests(unittest.TestCase):
@@ -3487,6 +4325,49 @@ class ManagementContractTests(unittest.TestCase):
                 self.assertEqual(json.loads(sent.pop("data")), payload)
                 self.assertEqual(sent, {k: v for k, v in check.items() if k != "data"})
         self.assertFalse(hits)
+
+    def test_provider_short_responses_accepts_null_error_without_replaying_incomplete_tests(self):
+        from cpa_deck.managed import native_management as native, provider_checks
+
+        def serve(*args):
+            return 200, {}, b'{"api-keys":{}}'
+
+        sample = dict(
+            method="POST",
+            url="https://api.openai.com/v1/responses",
+            header={
+                "Authorization": "Bearer synthetic-provider-key",
+                "Content-Type": "application/json",
+            },
+            data=json.dumps(dict(model="example", stream=False, input="Hi")),
+        )
+        output = [
+            dict(type="reasoning"),
+            dict(type="message", content=[dict(type="output_text", text="private reply")]),
+        ]
+        for status in ("completed", "incomplete", "failed"):
+            response = dict(status=status, error=None, output=output)
+            with (
+                self.subTest(status=status),
+                patch.object(
+                    provider_checks,
+                    "_request",
+                    return_value=dict(status_code=200, body=json.dumps(response)),
+                ) as send,
+            ):
+                if status == "completed":
+                    result = self.bridge(self.call, sample, serve, grants=["test"])
+                    self.assertEqual(result, dict(status_code=200, header={}, body={}))
+                else:
+                    with self.assertRaisesRegex(native.NativeError, "Provider reached") as failure:
+                        self.bridge(self.call, sample, serve, grants=["test"])
+                    self.assertEqual(failure.exception.status, 502)
+                    self.assertNotIn("private reply", failure.exception.message)
+                    self.assertNotIn("synthetic-provider-key", failure.exception.message)
+                send.assert_called_once()
+                self.assertEqual(
+                    json.loads(send.call_args.args[0]["data"])["max_output_tokens"], 16
+                )
 
     def test_panel_explains_permission_and_endpoint_failures_before_io(self):
         from unittest.mock import Mock

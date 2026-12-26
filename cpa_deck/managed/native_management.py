@@ -1885,7 +1885,12 @@ def _provider_check(handler, secret, call, content_type, transport, preflight):
     try:
         return provider_checks.result(kind, envelope, (key, secret), _parse_json)
     except (ValueError, TypeError, NativeError):
-        raise NativeError(502, "Invalid provider check response") from None
+        message = (
+            "Invalid provider model list"
+            if kind.endswith("models")
+            else "Provider reached, but the test did not confirm a reply. Usage may have been billed."
+        )
+        raise NativeError(502, message) from None
 
 
 def proxy_request(handler, upstream_secret, *, transport=None, preflight=None):

@@ -1,45 +1,23 @@
-"""USD amount projection and aggregation for Ops responses."""
+"""Project USD amounts without mixing estimates and recorded costs."""
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+
+from .. import ledger
 
 BASIS = "current-reference-estimate"
-RECORDED_BASIS = "billing-recorded-cost"
-
-
-def decimal(value):
-    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
-        raise ValueError("invalid numeric value")
-    try:
-        value = Decimal(str(value))
-    except InvalidOperation as exc:
-        raise ValueError("invalid numeric value") from exc
-    if not value.is_finite() or value < 0 or value > Decimal("1e30"):
-        raise ValueError("invalid numeric value")
-    return value
+RECORDED_BASIS = ledger.BASIS
 
 
 def unknown(requests=None, excluded=0):
-    return {
-        "available": False,
-        "amountUsd": None,
-        "complete": False,
-        "currency": "USD",
-        "basis": BASIS,
-        "unpricedRequests": requests,
-        "excludedRequests": excluded,
-    }
+    item = ledger.unknown(requests, excluded)
+    item["basis"] = BASIS
+    return item
 
 
 def known(amount=0, unpriced=0, complete=True, excluded=0):
-    return {
-        "available": True,
-        "amountUsd": float(decimal(amount)),
-        "complete": complete,
-        "currency": "USD",
-        "basis": BASIS,
-        "unpricedRequests": unpriced,
-        "excludedRequests": excluded,
-    }
+    item = ledger.known(amount, unpriced, complete, excluded)
+    item["basis"] = BASIS
+    return item
 
 
 def project(value):
@@ -47,85 +25,60 @@ def project(value):
     if not isinstance(value, dict):
         return unknown()
     basis = value.get("basis")
-
-    def result(value):
-        if basis == RECORDED_BASIS:
-            value["basis"] = basis
-        return value
-
+    recorded = basis == RECORDED_BASIS
     count = value.get("unpricedRequests")
     count = count if type(count) is int and count >= 0 else None
     excluded = value.get("excludedRequests", 0)
+    missing = ledger.unknown if recorded else unknown
     if type(excluded) is not int or excluded < 0:
-        return result(unknown(count))
+        return missing(count)
     if (
         value.get("available") is not True
         or value.get("currency") != "USD"
         or basis not in (BASIS, RECORDED_BASIS)
     ):
-        return result(unknown(count, excluded))
+        return missing(count, excluded)
+    priced = ledger.known if recorded else known
     try:
-        amount = decimal(value.get("amountUsd"))
+        return priced(value.get("amountUsd"), count, value.get("complete") is True, excluded)
     except ValueError:
-        return result(unknown(count, excluded))
-    complete = value.get("complete") is True and count == 0
-    return result(known(amount, count, complete, excluded))
+        return missing(count, excluded)
 
 
 def aggregate(values):
-    normalized = [project(value) for value in values]
-    bases = {value["basis"] for value in normalized}
-    if len(bases) > 1:
-        return unknown()
-    if bases != {RECORDED_BASIS}:
-        return _aggregate_normalized(normalized)
-    usable = [value for value in normalized if value["available"]]
-    count = (
-        sum(value["unpricedRequests"] for value in normalized)
-        if all(value["unpricedRequests"] is not None for value in normalized)
-        else None
-    )
-    excluded = sum(value["excludedRequests"] for value in normalized)
-    try:
-        value = (
-            known(
-                sum((decimal(item["amountUsd"]) for item in usable), Decimal(0)),
-                count,
-                all(item["complete"] for item in normalized),
-                excluded,
-            )
-            if usable
-            else unknown(count, excluded)
+    """A recorded zero is evidence even when the other rows have no price."""
+    basis = None
+    amount = Decimal(0)
+    count = excluded = 0
+    usable = False
+    complete = True
+    for value in values:
+        row = project(value)
+        if basis is not None and row["basis"] != basis:
+            return unknown()
+        basis = row["basis"]
+        count = (
+            None
+            if count is None or row["unpricedRequests"] is None
+            else count + row["unpricedRequests"]
         )
-    except ValueError:
-        value = unknown(count, excluded)
-    value["basis"] = RECORDED_BASIS
-    return value
-
-
-def _aggregate_normalized(values):
-    """Private core for already-normalized amount results."""
-    values = list(values)
-    if not values:
+        excluded += row["excludedRequests"]
+        complete = complete and row["complete"]
+        if row["available"]:
+            usable = True
+            amount += ledger._amount(row["amountUsd"])
+    if basis is None:
         return known()
-    usable = [value for value in values if value["available"]]
-    count = (
-        sum(value["unpricedRequests"] for value in values)
-        if all(value["unpricedRequests"] is not None for value in values)
-        else None
-    )
-    excluded = (
-        sum(value["excludedRequests"] for value in values)
-        if all(value["excludedRequests"] is not None for value in values)
-        else None
-    )
-    if not usable or (
-        any(not value["complete"] for value in values)
-        and not any(decimal(value["amountUsd"]) > 0 for value in usable)
-    ):
-        return unknown(count, excluded or 0)
-    amount = sum((decimal(value["amountUsd"]) for value in usable), Decimal(0))
+    if basis == RECORDED_BASIS:
+        if not usable:
+            return ledger.unknown(count, excluded)
+        try:
+            return ledger.known(amount, count, complete, excluded)
+        except ValueError:
+            return ledger.unknown(count, excluded)
+    if not usable or (not complete and not amount):
+        return unknown(count, excluded)
     try:
-        return known(amount, count, all(value["complete"] for value in values), excluded or 0)
+        return known(amount, count, complete, excluded)
     except ValueError:
-        return unknown(None, excluded or 0)
+        return unknown(None, excluded)

@@ -407,11 +407,13 @@ def api(cfg, pools, actor, data, authorize):
                 if k == request["component"]
             )
             row = dict(row, daily=dict(updates=enabled))
-        prefix = str(int(time.time())) + "." + secrets.token_hex(16)
+        job_id = secrets.token_hex(16)
+        prefix = f"{int(time.time())}.{job_id}"
         return 200, dict(
             ok=True,
             item=row,
             pools=pools,
+            jobId=job_id,
             ticket=prefix + "." + signature(prefix, actor, request, previous),
         )
     job = dict(

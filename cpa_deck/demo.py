@@ -236,13 +236,23 @@ class Examples:
                 if name == "billing":
                     row.update(candidate="1.1.0")
                     row["actions"].append("upgrade")
-                if name != "cpa":
-                    row.update(
-                        members=[
-                            dict(scope=s, current=number, healthy=True, backupAt=last)
-                            for s in pools
-                        ]
+                if name == "cpa":
+                    row["latest"] = dict(
+                        version=number, created=last, verifiedAt=last, reused=False
                     )
+                else:
+                    row["members"] = [
+                        dict(
+                            scope=s,
+                            current=number,
+                            healthy=True,
+                            backupAt=last,
+                            backupVersion=number,
+                            verifiedAt=last,
+                            reused=False,
+                        )
+                        for s in pools
+                    ]
             items.append(row)
         price_at = tomorrow + 4 * 3600 + 50 * 60
         next_at["prices"] = price_at if price_at > now else price_at + 86400

@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.7.2.tar.gz
-cd cpa-deck-0.7.2
+tar -xzf cpa-deck-0.8.0.tar.gz
+cd cpa-deck-0.8.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.7.2-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.7.2-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.7.2
+  --wheel ../cpa_deck-0.8.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.8.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.8.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.7.2`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.8.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -181,7 +181,7 @@ After saving an OpenAI-compatible connection, the panel groups `api.moonshot.cn`
 
 ### Edit a pool
 
-With lifecycle enabled, the owner can edit the display name, description and public code under **Pool management → Edit**. The gateway uses the approved host. Ports, internal `slug`, services, grants, keys, stored data and recovery identities stay the same.
+With lifecycle enabled, the owner can edit the display name, description and public code under **Pool management → Edit**. The gateway uses the approved host. Ports, internal `slug`, services, grants, keys, stored data and recovery identities stay the same. If the response is lost, refresh and check the job and current pool before taking further action.
 
 Tell clients before changing a code. Once confirmed, the previous `/api/<old-code>/v1` and public usage paths stop accepting new requests **without a redirect period**. Distribute the new Base URL and check the model list, native access and any authorized public page. Only the original pool may reclaim a retired code. Adapt custom gateway checks, deployment and recovery tools for `code`, `displayName` and `retiredCodes` before the first edit. Management routes and grants continue to use `slug`. Review [downgrade requirements](UPGRADE_EN.md) first.
 
@@ -219,7 +219,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.7.2",
+  "venv": "/opt/cpa-deck/managed-releases/0.8.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

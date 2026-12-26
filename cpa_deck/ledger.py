@@ -15,6 +15,7 @@ BASIS = "billing-recorded-cost"
 QUERY_BUDGET_SECONDS = 2
 MAX_GROUPS = 50000
 MAX_AMOUNT = Decimal("1e30")
+_MAX_USD = float(MAX_AMOUNT)
 # Share the fixed column names across all key/model groups in both windows.
 _WINDOWS = tuple(
     SimpleNamespace(
@@ -63,7 +64,7 @@ def _amount(value):
     if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
         raise ValueError("invalid amount")
     try:
-        result = Decimal(str(value))
+        result = value if type(value) is Decimal else Decimal(str(value))
     except InvalidOperation as error:
         raise ValueError("invalid amount") from error
     if not result.is_finite() or not 0 <= result <= MAX_AMOUNT:
@@ -76,9 +77,13 @@ def known(amount=0, unpriced=0, complete=True, excluded=0):
         raise ValueError("invalid request count")
     if type(excluded) is not int or excluded < 0:
         raise ValueError("invalid excluded count")
+    # The wire format is a float. Avoid converting already bounded JSON
+    # numbers to text and back. Sums still use the exact decimal path above.
+    if type(amount) is not float or not 0 <= amount <= _MAX_USD:
+        amount = float(_amount(amount))
     return {
         "available": True,
-        "amountUsd": float(_amount(amount)),
+        "amountUsd": amount,
         "complete": bool(complete and unpriced == 0 and excluded == 0),
         "currency": "USD",
         "basis": BASIS,

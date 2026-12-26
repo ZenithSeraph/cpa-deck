@@ -245,6 +245,8 @@ class PublicRefreshTests(unittest.TestCase):
             self.assertEqual(same["operations"]["events"], [{"title": "Latest"}])
             collect.assert_not_called()
         self.assertNotIn("snapshotId", service.public("one"))
+        self.assertNotIn("accessRevision", service.public("one"))
+        self.assertEqual(same["accessRevision"], first["accessRevision"])
         original = first["cliproxyStacks"]
         service.invalidate(self.b, refresh=False)
         self.assertIsNone(service._snapshot_id(OWNER, True, None, [self.a, self.b], original))
@@ -414,13 +416,52 @@ class PublicRefreshTests(unittest.TestCase):
             balances.assert_not_called()
             self.assertTrue(service.snapshot(self.a)["ok"])
 
+    def test_status_only_fetches_reset_directory_with_the_individual_grant(self):
+        service = self.service
+        pool = replace(self.a, banked_reset=True)
+        rights = []
+        balance = dict(label="private-directory", resetRef="f" * 64)
+        with (
+            patch.dict(service.config.pools, {pool.id: pool}),
+            patch.object(
+                service.state, "access", side_effect=lambda _: (False, {pool.id}, list(rights))
+            ),
+            patch("cpa_deck.service.collect", return_value=({"ok": True}, None)),
+            patch("cpa_deck.service.banked.for_admin", return_value=balance) as directory,
+        ):
+
+            def status(**params):
+                return service.read(MEMBER, pool.id, "status", params)
+
+            for params in [{}, {"compact": "1"}, {"compact": "2"}]:
+                self.assertNotIn("private-directory", str(status(**params)))
+            snapshot = status(compact="2")["snapshotId"]
+            self.assertTrue(status(compact="2", since=snapshot)["unchanged"])
+            directory.assert_not_called()
+            rights.append("reset")
+            full = status(compact="2", since=snapshot)
+            self.assertEqual(full["cliproxyStacks"], [balance])
+            self.assertNotIn("snapshotId", full)
+            directory.assert_called_once()
+
+            def revoke(*args):
+                rights.clear()
+                return balance
+
+            directory.side_effect = revoke
+            with self.assertRaises(Problem) as stopped:
+                status(compact="2")
+            self.assertEqual(stopped.exception.status, 403)
+            self.assertNotIn("private-directory", str(status(compact="2")))
+            self.assertEqual(directory.call_count, 2)
+
     def test_revoked_reader_does_not_start_a_personal_balance_lookup(self):
         service = self.service
         active = self.a.id, self.b.id
         with (
             patch.dict(service.config.pools, {self.a.id: replace(self.a, banked_reset=True)}),
             patch.object(
-                service.state, "role", side_effect=[(False, active), (False, {self.b.id})]
+                service.state, "access", side_effect=[(False, active, []), (False, {self.b.id}, [])]
             ),
             patch("cpa_deck.service.collect", return_value=({"ok": True}, None)),
             patch("cpa_deck.service.banked.for_admin") as balances,
@@ -433,6 +474,48 @@ class PublicRefreshTests(unittest.TestCase):
 
 
 class ScopeTests(unittest.TestCase):
+    def test_status_reuses_authorization_read_to_signal_personal_changes(self):
+        with site() as s:
+            s.grant([s.a.number, s.b.number])
+            url = "/ops-pool-api/spruce/status?compact=2"
+            first = s.data(url, MEMBER)
+            revision = first["accessRevision"]
+            self.assertEqual(revision, s.data("/ops-access", MEMBER)["accessRevision"])
+            self.assertNotEqual(revision, s.data(url, OWNER)["accessRevision"])
+            self.assertNotIn("accessRevision", s.data("/ops-api/status?compact=1"))
+            endpoints = [
+                f"/ops-pool-api/spruce/{path}?pool={s.a.number}" for path in ("keys", "keys/limits")
+            ]
+            for endpoint in endpoints:
+                self.assertEqual(s.data(endpoint, MEMBER)["accessRevision"], revision)
+            poll = url + "&since=" + first["snapshotId"]
+            s.data(
+                "/ops-api/admins",
+                body={
+                    "action": "Set",
+                    "email": MEMBER,
+                    "alias": "sample",
+                    "fullname": "Sample",
+                    "global": False,
+                    "pools": [s.a.number, s.b.number],
+                    "permissions": [],
+                    "version": s.data("/ops-api/admins")["version"],
+                },
+            )
+            changed = s.data(poll, MEMBER)
+            self.assertTrue(changed["unchanged"])
+            self.assertNotEqual(changed["accessRevision"], revision)
+            self.assertEqual(
+                changed["accessRevision"], s.data("/ops-access", MEMBER)["accessRevision"]
+            )
+            self.assertNotIn("permissions", changed)
+            for endpoint in endpoints:
+                self.assertEqual(
+                    s.data(endpoint, MEMBER)["accessRevision"], changed["accessRevision"]
+                )
+            s.grant([s.a.number])
+            self.assertNotEqual(changed["accessRevision"], s.data(poll, MEMBER)["accessRevision"])
+
     def test_timing_is_optional_scoped_and_rechecked_after_wait(self):
         with (
             site() as s,
@@ -505,24 +588,31 @@ class ScopeTests(unittest.TestCase):
                     with patch.object(service, "_snapshot_job", job):
                         try:
                             tasks = []
-                            for actor in (OWNER, MEMBER, OWNER):
+                            # Six readers retain access, three disconnect and
+                            # three lose this pool while the first job is queued.
+                            for actor in [OWNER, MEMBER, OWNER] + [MEMBER] * 3 + [OWNER] * 6:
                                 tasks.append(asyncio.create_task(read(s.a, actor)))
                                 await asyncio.wait_for(waiting.get(), 3)
                             other = await asyncio.wait_for(read(s.b, MEMBER), 3)
                             self.assertEqual(other.json()["cliproxyStacks"], [{"id": s.b.number}])
-                            tasks[0].cancel()
-                            with self.assertRaises(asyncio.CancelledError):
-                                await tasks[0]
+                            for reader in tasks[:3]:
+                                reader.cancel()
+                            for reader in tasks[:3]:
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await reader
                             s.grant([s.b.number])
                             self.assertFalse(slow.done())
                         finally:
                             limiter.total_tokens = previous
                             if not slow.done():
                                 slow.set_result({"id": s.a.number})
-                        denied, owner = await asyncio.gather(*tasks[1:])
-                        self.assertEqual(denied.status_code, 403)
-                        self.assertNotIn("cliproxyStacks", denied.json())
-                        self.assertEqual(owner.json()["cliproxyStacks"], [{"id": s.a.number}])
+                        results = await asyncio.wait_for(asyncio.gather(*tasks[3:]), 5)
+                        for denied in results[:3]:
+                            self.assertEqual(denied.status_code, 403)
+                            self.assertNotIn("cliproxyStacks", denied.json())
+                        for owner in results[3:]:
+                            self.assertEqual(owner.status_code, 200)
+                            self.assertEqual(owner.json()["cliproxyStacks"], [{"id": s.a.number}])
 
             asyncio.run(exercise())
 
@@ -799,8 +889,17 @@ class ScopeTests(unittest.TestCase):
 
     def test_roster_belongs_to_the_owner_at_read_and_on_return(self):
         with site() as s:
-            initial = s.state.role(OWNER)
-            changed = dict(s.state.roster(), owner=MEMBER)
+            initial = s.state.roster()
+            changed = dict(initial, owner=MEMBER)
+
+            def move_owner_after_read():
+                # An offline role restoration can leave the former owner
+                # authorized for one pool. Exercise the real final DB read.
+                with s.state.db() as db:
+                    db.execute("UPDATE owner SET email=?", (MEMBER,))
+                    db.execute("INSERT INTO grants VALUES(?, ?)", (OWNER, s.a.id))
+                return initial
+
             preview = dict(
                 action="disable",
                 slug="spruce",
@@ -817,10 +916,14 @@ class ScopeTests(unittest.TestCase):
                         reply = s.request(path, body=body)
                         self.assertEqual(reply.status_code, 403)
                         self.assertNotIn(MEMBER, reply.text)
-                    with patch.object(State, "role", side_effect=[initial, (False, {s.a.id})]):
+                    with patch.object(State, "roster", side_effect=move_owner_after_read):
                         reply = s.request(path, body=body)
-                        self.assertEqual(reply.status_code, 403)
-                        self.assertTrue({"accounts", "pools", "pool"}.isdisjoint(reply.json()))
+                    self.assertEqual(s.state.role(OWNER), (False, {s.a.id}))
+                    with s.state.db() as db:
+                        db.execute("DELETE FROM grants WHERE email=?", (OWNER,))
+                        db.execute("UPDATE owner SET email=?", (OWNER,))
+                    self.assertEqual(reply.status_code, 403)
+                    self.assertTrue({"accounts", "pools", "pool"}.isdisjoint(reply.json()))
             s.data("/ops-api/pools", body={**preview, "phase": "apply"})
             self.assertEqual(len(s.data("/ops-api/pools")["pools"]), 2)
             self.assertEqual(len(s.data("/ops-access")["pools"]), 1)
@@ -859,6 +962,92 @@ class ScopeTests(unittest.TestCase):
                 db.execute("UPDATE owner SET email=?", (OWNER,))
             s.state.validate()
             self.assertEqual(s.state.role(MEMBER), (False, {"spruce"}))
+
+    def test_admin_form_cannot_follow_another_pool_on_a_reused_port(self):
+        with site() as s:
+            endpoint = "/ops-api/admins"
+            body = {
+                "action": "Add",
+                "email": MEMBER,
+                "global": False,
+                "alias": "sample",
+                "fullname": "Sample",
+                "pools": [s.a.number],
+                "permissions": ["issue"],
+                "version": s.data(endpoint)["version"],
+            }
+            # A restart may keep the same slugs and SQLite state while the
+            # operator changes the display name or moves both CPA listeners.
+            service = Service(s.cfg)
+            self.addCleanup(service.shutdown)
+            initial = service.administration(OWNER, "admins")["version"]
+            self.assertNotEqual(initial, body["version"])
+            body["version"] = initial
+            for first, second in (
+                (replace(s.a, name="Renamed"), s.b),
+                (replace(s.a, port=s.b.port), replace(s.b, port=s.a.port)),
+            ):
+                config = replace(s.cfg, pools={first.id: first, second.id: second})
+                with patch.object(service, "config", config):
+                    with self.assertRaises(Problem) as error:
+                        service.admin_write(OWNER, "admins", body)
+                    self.assertEqual(error.exception.status, 409)
+                    self.assertFalse(s.state.roster()["admins"])
+            s.data(endpoint, body=dict(body, version=s.data(endpoint)["version"]))
+            self.assertEqual(s.state.access(MEMBER), (False, {s.a.id}, ["issue"]))
+
+    def test_admin_form_expires_when_pool_or_assignment_returns_to_original(self):
+        with site() as s:
+            endpoint = "/ops-api/admins"
+            s.grant()
+            original = s.data(endpoint)
+            remove = dict(action="Remove", email=MEMBER, version=original["version"])
+            for action in ("disable", "enable"):
+                cmd = dict(
+                    action=action, slug=s.a.id, phase="preview", version=s.data(endpoint)["version"]
+                )
+                preview = s.data("/ops-api/pools", body=cmd)
+                self.assertEqual(preview["version"], cmd["version"])
+                s.data("/ops-api/pools", body=dict(cmd, phase="apply"))
+            self.assertEqual(s.request(endpoint, body=remove).status_code, 409)
+            current = s.data(endpoint)
+            self.assertEqual(original["accounts"], current["accounts"])
+            self.assertEqual(original["pools"], current["pools"])
+            remove["version"] = current["version"]
+            s.data(endpoint, body=remove)
+            s.grant()
+            self.assertEqual(s.request(endpoint, body=remove).status_code, 409)
+            self.assertEqual(s.state.role(MEMBER), (False, {s.a.id}))
+
+    def test_admin_read_cannot_attach_a_new_generation_to_an_older_snapshot(self):
+        with site() as s:
+            s.grant()
+            service = Service(s.cfg)
+            self.addCleanup(service.shutdown)
+            read = service.state.roster
+
+            def paused_read():
+                prior = read()
+                with patch.object(service.state, "roster", read):
+                    for action in ("disable", "enable"):
+                        current = service.administration(OWNER, "pools")["version"]
+                        service.write(
+                            OWNER,
+                            None,
+                            "pools",
+                            dict(phase="apply", action=action, slug=s.a.id, version=current),
+                        )
+                return prior
+
+            with patch.object(service.state, "roster", paused_read):
+                delayed = service.administration(OWNER, "admins")
+            latest = service.administration(OWNER, "admins")
+            self.assertEqual(delayed["pools"], latest["pools"])
+            body = dict(action="Remove", email=MEMBER, version=delayed["version"])
+            with self.assertRaises(Problem) as error:
+                service.write(OWNER, None, "admins", body)
+            self.assertEqual(error.exception.status, 409)
+            self.assertEqual(s.state.role(MEMBER), (False, {s.a.id}))
 
     def test_owner_and_registry(self):
         with site() as s:
@@ -947,6 +1136,61 @@ class ScopeTests(unittest.TestCase):
 
 
 class JournalTests(unittest.TestCase):
+    def test_recent_receipts_use_one_snapshot_and_keep_the_last_30_insertions_per_pool(self):
+        with site() as s:
+            service = Service(s.cfg)
+            self.addCleanup(service.shutdown)
+            # One pool is quiet for more than a thousand operations. A clock
+            # correction must not hide its newest interrupted request.
+            sequence = [s.b] * 34 + [s.a] * 1100 + [s.b, s.a]
+            with s.state.db() as db:
+                db.executemany(
+                    "INSERT INTO journal VALUES(?,?,?,?,?,?,?)",
+                    (
+                        (
+                            f"receipt-{i}",
+                            1000 if i < len(sequence) - 2 else 500,
+                            MEMBER if i % 2 == 0 else OWNER,
+                            pool.id,
+                            "budget",
+                            "Example",
+                            "pending" if i >= len(sequence) - 2 else "ok",
+                        )
+                        for i, pool in enumerate(sequence)
+                    ),
+                )
+            with patch.object(service.state, "db", wraps=service.state.db) as connect:
+                events = service.events([s.a, s.b], True, OWNER)["events"]
+            self.assertEqual(connect.call_count, 1)
+            for pool in (s.a, s.b):
+                last = [i for i, item in enumerate(sequence) if item == pool][-30:]
+                expected = [f"receipt-{i}" for i in reversed(last)]
+                rows = s.state.recent(pool.id, True)
+                self.assertEqual([r["request"] for r in rows], expected)
+                group = [e for e in events if e["pool"] == pool.number]
+                self.assertEqual(
+                    [e["detail"].split()[-1] for e in group], expected[1:] + expected[:1]
+                )
+            private = service.events([s.b], False, MEMBER)["events"]
+            self.assertEqual(len(private), 30)
+            self.assertTrue(all(row["pool"] == s.b.number for row in private))
+            self.assertNotIn(OWNER, str(private))
+            self.assertNotIn("receipt-33", str(private))
+            self.assertIn("receipt-1134", str(private))
+
+            s.grant([s.b.number])
+            read = service.state.recent_by_pool
+
+            def revoke_after_snapshot(*args):
+                result = read(*args)
+                s.grant([s.a.number])
+                return result
+
+            with patch.object(service.state, "recent_by_pool", revoke_after_snapshot):
+                with self.assertRaises(Problem) as error:
+                    service.read(MEMBER, s.b.id, "operations", {})
+            self.assertEqual(error.exception.status, 403)
+
     def test_member_retry_and_backup(self):
         with site() as s:
             m = s.directory()["members"][0]

@@ -41,7 +41,15 @@ from ..cpa_api import (
     plan_members,
 )
 from ..plans import PLANS as QUOTA_PLAN_LABELS
-from ..plans import latest_samples, shared_windows, subscription
+from ..plans import (
+    latest_samples,
+    quota_reply_ok,
+    quota_timestamp,
+    sampled_since,
+    quota_window_seconds,
+    shared_windows,
+    subscription,
+)
 from .upstream import gate
 from . import (
     billing_usage,
@@ -70,6 +78,7 @@ from .rankings import (
     key_id,
     mask_key,
     model_idle,
+    recorded_ranking,
     sorted_usage_items_for_window,
     summarize_key_usage_stats,
     unknown_usage_window,
@@ -564,7 +573,8 @@ def save_key_meta(data):
 def key_meta_for(pool_id, api_key, meta=None):
     meta = meta if meta is not None else load_key_meta()
     pool_meta = meta.get(str(pool_id), {}) if isinstance(meta, dict) else {}
-    return pool_meta.get(key_id(api_key), {}) if isinstance(pool_meta, dict) else {}
+    note = pool_meta.get(key_id(api_key), {}) if isinstance(pool_meta, dict) else {}
+    return member_identity.current_note(meta, note)
 
 
 def key_directory_for_stack(cfg, api_keys=None, usage=None, meta=None):
@@ -589,9 +599,7 @@ def key_directory_for_stack(cfg, api_keys=None, usage=None, meta=None):
                 "memberId": note.get("memberId"),
                 "alias": note.get("alias"),
                 "fullname": note.get("fullname"),
-                "memberVersion": meta.get("_members", {})
-                .get(note.get("memberId"), {})
-                .get("version"),
+                "memberVersion": note.get("memberVersion"),
                 "createdAt": note.get("createdAt"),
                 "maskedKey": mask_key(api_key),
                 "usage24h": stat.get("usage24h")
@@ -897,15 +905,26 @@ def member_key_ids(pool_id, member_id):
     }
 
 
-def member_directory(pool_id=None):
-    meta = load_key_meta(strict=True)
-    visible = {cfg["id"]: member_identity.visible_ids(meta, cfg["id"]) for cfg in CLIPROXY_STACKS}
+def registered_pool_ids():
+    # A paused pool cannot be accessed, but it still owns its member links.
+    return (str(pool["port"]) for pool in peer_policy.REGISTRY["pools"])
+
+
+def member_directory(pool_id=None, *, meta=None):
+    meta = meta if meta is not None else load_key_meta(strict=True)
+    active = {cfg["id"] for cfg in CLIPROXY_STACKS}
     if pool_id is None:
-        allowed = set().union(*visible.values())
+        allowed = set().union(*(member_identity.visible_ids(meta, pid) for pid in active))
         shared = set()
     else:
-        allowed = visible.pop(str(pool_id), set())
-        shared = allowed.intersection(set().union(*visible.values()))
+        pool_id = str(pool_id)
+        if pool_id not in active:
+            return []
+        allowed = member_identity.visible_ids(meta, pool_id)
+        shared = set()
+        for pid in registered_pool_ids():
+            if pid != pool_id:
+                shared.update(allowed.intersection(member_identity.visible_ids(meta, pid)))
     return [
         {**member_identity.public_member(member), "canEditMember": identifier not in shared}
         for identifier, member in meta.get("_members", {}).items()
@@ -913,8 +932,10 @@ def member_directory(pool_id=None):
     ]
 
 
-def member_edit_capabilities(scope):
-    return {member["memberId"]: member["canEditMember"] for member in member_directory(scope)}
+def member_edit_capabilities(scope, meta):
+    return {
+        member["memberId"]: member["canEditMember"] for member in member_directory(scope, meta=meta)
+    }
 
 
 def prepare_member_edit(member_id, alias, fullname, scope=None):
@@ -923,7 +944,7 @@ def prepare_member_edit(member_id, alias, fullname, scope=None):
         current = meta.get("_members", {}).get(member_id)
         if not current:
             raise ValueError("The authorized member does not exist")
-        if scope and not member_edit_capabilities(stack_by_id(scope)["id"]).get(member_id):
+        if scope and not member_edit_capabilities(stack_by_id(scope)["id"], meta).get(member_id):
             raise ValueError("Global administrator access is required for this member")
         after = {
             **current,
@@ -944,8 +965,8 @@ def commit_member_edit(edit):
         if current != old:
             raise ValueError("Member metadata changed concurrently")
         meta["_members"][old["memberId"]] = new
-        for cfg in CLIPROXY_STACKS:
-            for item in meta.get(cfg["id"], {}).values():
+        for pid in registered_pool_ids():
+            for item in meta.get(pid, {}).values():
                 if (
                     isinstance(item, dict)
                     and item.get("memberId") == old["memberId"]
@@ -1137,8 +1158,8 @@ def mutate_api_key(
                 original.setdefault("_operations", {})[request_id] = operation
                 if rolled_back and member and member_payload.get("memberMode") == "new":
                     bound = any(
-                        member["memberId"] in member_identity.visible_ids(original, item["id"])
-                        for item in CLIPROXY_STACKS
+                        member["memberId"] in member_identity.visible_ids(original, pid)
+                        for pid in registered_pool_ids()
                     )
                     if not bound and original.get("_members", {}).get(member["memberId"]) == member:
                         original["_members"].pop(member["memberId"], None)
@@ -1374,7 +1395,9 @@ def limit_bindings(snapshot, plan_id):
     return bindings.get(plan_id, [])
 
 
-def limit_version(cfg, api_key, snapshot):
+def limit_version(cfg, api_key, snapshot, note=None):
+    if note is None:
+        note = key_meta_for(cfg["id"], api_key)
     scope = billing_scope(api_key)
     row = snapshot["records"].get(scope, {})
     plan_id = billing_plan_id(cfg, scope)
@@ -1382,6 +1405,10 @@ def limit_version(cfg, api_key, snapshot):
     value = {
         "pool": cfg["id"],
         "keyId": key_id(api_key),
+        "target": [
+            note.get(field)
+            for field in ("memberId", "memberVersion", "createdAt", "alias", "identity")
+        ],
         "boundPlan": row.get("plan_id") or "",
         "plan": snapshot["plans"].get(row.get("plan_id") or plan_id),
         "bindings": limit_bindings(snapshot, plan_id),
@@ -1435,9 +1462,10 @@ def limit_timestamp(value):
 
 
 def key_limit_row(cfg, api_key, meta, snapshot=None):
+    note = key_meta_for(cfg["id"], api_key, meta)
     result = {
         "keyId": key_id(api_key),
-        "label": display_label_for_key(api_key, key_meta_for(cfg["id"], api_key, meta)),
+        "label": display_label_for_key(api_key, note),
         "maskedKey": mask_key(api_key),
         "policy": {"enabled": None, "amount": None, "period": None},
         "usage": {"used": None, "remaining": None, "periodStart": None, "periodEnd": None},
@@ -1449,7 +1477,7 @@ def key_limit_row(cfg, api_key, meta, snapshot=None):
         return result
     scope = billing_scope(api_key)
     native_row = snapshot["records"].get(scope, {})
-    result["version"] = limit_version(cfg, api_key, snapshot)
+    result["version"] = limit_version(cfg, api_key, snapshot, note)
     limit = native_row.get("concurrency_limit")
     if (
         valid_concurrency(limit)
@@ -1595,11 +1623,11 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
         if api_key is None:
             raise ValueError("key not found in this pool")
         snapshot = billing_snapshot(cfg)
-        if limit_version(cfg, api_key, snapshot) != expected_version:
-            raise KeyOperationError("限额已改变，请刷新后重试。", request_id, "conflict")
+        before_row = key_limit_row(cfg, api_key, meta, snapshot)
+        if before_row["version"] != expected_version:
+            raise KeyOperationError("成员或限额已改变，请刷新后重试。", request_id, "conflict")
         scope = billing_scope(api_key)
         plan = None
-        before_row = key_limit_row(cfg, api_key, meta, snapshot)
         if concurrent:
             # A native per-Key limit is independent of any plan, including shared plans.
             if before_row["concurrencyLimit"] is None:
@@ -1647,7 +1675,8 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                 or current["records"][scope].get("in_config") is False
                 or set(cpa_api_keys(cfg)) != set(keys)
                 or set(read_api_keys(cfg["configPath"])) != set(keys)
-                or limit_version(cfg, api_key, current) != expected_version
+                or limit_version(cfg, api_key, current, key_meta_for(cfg["id"], api_key, meta))
+                != expected_version
             ):
                 raise RuntimeError("policy changed before write")
             attempted = not concurrent or policy["concurrency"] != before_row["concurrencyLimit"]
@@ -2055,25 +2084,35 @@ def quota_freshness(summary, refresh_state):
     codex_accounts = int(summary.get("codexAccounts") or 0)
     cached_accounts = int(summary.get("cachedAccounts") or 0)
     available = bool(summary.get("available"))
-    updated_at = parse_time_to_epoch(summary.get("oldestRefresh"))
+    updated_at = quota_timestamp(summary.get("oldestRefresh"), local=True)
     age_sec = max(0, now - updated_at) if updated_at else None
     stale_after = int(refresh_state.get("staleAfterSec") or QUOTA_REFRESH_STALE_AFTER_SEC)
+    stale = bool((summary.get("capacity") or {}).get("staleAccounts"))
+    complete = (
+        available
+        and cached_accounts == codex_accounts
+        and not stale
+        and age_sec is not None
+        and age_sec <= stale_after
+    )
 
     if summary.get("sourceAvailable") is False:
         status, label, ok = "unknown", "额度来源暂不可读取", False
     elif not QUOTA_REFRESH_ENABLED:
-        status, label, ok = "disabled", "自动刷新已关闭", available
+        status, label, ok = "disabled", "自动刷新已关闭", complete
     elif refresh_state.get("refreshing"):
-        status, label, ok = "refreshing", "刷新中", available
+        status, label, ok = "refreshing", "刷新中", complete
     elif codex_accounts <= 0:
         status, label, ok = "no-auths", "无启用 Codex 账号", True
+    elif not available and stale:
+        status, label, ok = "stale", "数据偏旧", False
     elif not available:
-        status, label, ok = "missing", "暂无额度缓存", False
+        status, label, ok = "missing", "暂无有效额度缓存", False
     elif cached_accounts < codex_accounts:
         status, label, ok = "partial", "缓存未覆盖全部账号", False
     elif age_sec is None:
         status, label, ok = "unknown", "缓存时间未知", False
-    elif age_sec > stale_after:
+    elif age_sec > stale_after or stale:
         status, label, ok = "stale", "数据偏旧", False
     else:
         status, label, ok = "fresh", "数据新鲜", True
@@ -2095,11 +2134,19 @@ def attach_quota_refresh_status(summary, cfg):
     return summary
 
 
+def quota_indexes(auth_rows):
+    return [r["identity"] for r in auth_rows if r.get("identity") and not r.get("ambiguous")]
+
+
 def read_quota_cache_items(auth_rows, opener, api_base, timeout=8):
-    auth_indexes = [row["identity"] for row in auth_rows if row.get("identity")]
+    auth_indexes = quota_indexes(auth_rows)
+    if not auth_indexes:
+        return []
     data = post_json_with_cookies(
         opener, api_base + "/quota/cache", {"auth_indexes": auth_indexes}, timeout=timeout
     )
+    if not quota_reply_ok(data):
+        raise ValueError("Keeper quota cache unavailable")
     return data.get("items") or []
 
 
@@ -2109,33 +2156,78 @@ def read_quota_cache_summary(cfg, auth_rows, opener, api_base, timeout=8):
     )
 
 
-def quota_task_auth_index(item):
+def quota_task_auth_index(item, expected=None):
+    """A poll URL identifies the task only when the reply does not contradict it."""
     if not isinstance(item, dict):
         return None
-    for key in ("authIndex", "auth_index", "authindex"):
-        value = item.get(key)
-        if value:
-            return str(value)
-    nested = item.get("task")
-    if isinstance(nested, dict):
-        return quota_task_auth_index(nested)
-    return None
+    for part in (item, item.get("task")):
+        if not isinstance(part, dict):
+            continue
+        for key in ("authIndex", "auth_index", "authindex"):
+            if key in part:
+                value = part[key]
+                if not isinstance(value, str) or not value or (expected and value != expected):
+                    return None
+                expected = value
+    return expected
 
 
-def quota_task_status(payload):
-    if not isinstance(payload, dict):
-        return ""
+def quota_poll_targets(reply, indexes, counts):
+    """Only poll requested accounts that Keeper queued or already has in flight."""
+    accepted, duplicate, denied = set(), set(), set()
+    if quota_reply_ok(reply):
+        tasks, rejected = reply.get("tasks"), reply.get("rejected")
+        if (
+            tasks is None
+            and rejected is None
+            and not reply.get("skipped")
+            and type(reply.get("accepted", 0)) is int
+            and reply.get("accepted", len(indexes)) == len(indexes)
+        ):
+            # Legacy responses have no per-account list. A task and fresh cache
+            # must still be confirmed independently for each requested account.
+            counts.update(accepted=0, duplicate=0)
+            return list(indexes)
+        if all(items is None or isinstance(items, list) for items in (tasks, rejected)):
+            for task in tasks or ():
+                if index := quota_task_auth_index(task):
+                    target = denied if quota_task_status(task, index) == "failed" else accepted
+                    target.add(index)
+            for item in rejected or ():
+                if index := quota_task_auth_index(item):
+                    target = duplicate if str(item.get("error")).lower() == "duplicate" else denied
+                    target.add(index)
+    denied.intersection_update(indexes)
+    if denied:
+        counts["rejectedAuthIndexes"] = sorted(denied)[:8]
+    accepted.intersection_update(indexes)
+    accepted.difference_update(denied)
+    duplicate.intersection_update(indexes)
+    duplicate.difference_update(denied, accepted)
+    counts.update(accepted=len(accepted), duplicate=len(duplicate))
+    counts["rejected"] += len(indexes) - len(accepted) - len(duplicate)
+    return sorted(accepted | duplicate)
+
+
+def quota_task_status(payload, expected):
+    if not quota_reply_ok(payload) or quota_task_auth_index(payload, expected) != expected:
+        return "failed"
+    status = str(payload.get("status") or "").lower()
     task = payload.get("task")
-    if isinstance(task, dict):
-        return str(task.get("status") or payload.get("status") or "").lower()
-    return str(payload.get("status") or "").lower()
+    if "task" in payload:
+        if not quota_reply_ok(task):
+            return "failed"
+        inner = str(task.get("status") or "").lower()
+        if status not in ("", "ok", "success", inner):
+            return "failed"
+        return inner
+    return status
 
 
 def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline):
     pending = set(auth_indexes)
     completed = set()
-    failed = {}
-    unknown = {}
+    failed = set()
     while pending and time.time() < deadline:
         for auth_index in list(pending):
             remaining = deadline - time.time()
@@ -2149,23 +2241,17 @@ def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline):
                     timeout=min(8, max(0.1, remaining)),
                     method="GET",
                 )
-                status = quota_task_status(payload)
-                if status == "completed":
-                    completed.add(auth_index)
+                status = quota_task_status(payload, auth_index)
+                if status in ("completed", "failed"):
+                    (completed if status == "completed" else failed).add(auth_index)
                     pending.discard(auth_index)
-                elif status == "failed":
-                    failed[auth_index] = payload.get("error") or payload.get("message") or "failed"
-                    pending.discard(auth_index)
-                elif status:
-                    unknown[auth_index] = status
             except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    unknown[auth_index] = "not-found"
-                else:
-                    failed[auth_index] = f"HTTP {e.code}"
+                if e.code != 404:
+                    failed.add(auth_index)
                     pending.discard(auth_index)
-            except Exception as e:
-                unknown[auth_index] = str(e)
+            except Exception:
+                # A transient read error leaves this account pending until the deadline.
+                continue
         if pending:
             remaining = deadline - time.time()
             if remaining > 0:
@@ -2175,8 +2261,7 @@ def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline):
         "completedIndexes": completed,
         "failed": len(failed),
         "pending": len(pending),
-        "failedAuthIndexes": sorted(failed.keys())[:8],
-        "unknownSample": dict(list(unknown.items())[:5]),
+        "failedAuthIndexes": sorted(failed)[:8],
     }
 
 
@@ -2241,14 +2326,14 @@ def perform_quota_refresh(cfg):
     started_at = time.time()
     deadline = started_at + QUOTA_REFRESH_TIMEOUT_SEC
     auth_rows = quota_codex_accounts(cfg)
-    auth_indexes = [row["identity"] for row in auth_rows if row.get("identity")]
+    auth_indexes = quota_indexes(auth_rows)
     result = {
         "pool": cfg["id"],
         "poolName": cfg["name"],
-        "accountCount": len(auth_indexes),
+        "accountCount": len(auth_rows),
         "accepted": 0,
         "duplicate": 0,
-        "rejected": 0,
+        "rejected": len(auth_rows) - len(auth_indexes),
         "completed": 0,
         "failed": 0,
         "pending": 0,
@@ -2256,7 +2341,7 @@ def perform_quota_refresh(cfg):
         "available": False,
     }
     if not auth_indexes:
-        result.update({"ok": True, "status": "no-auths"})
+        result.update(ok=not auth_rows, status="partial" if auth_rows else "no-auths")
         return result
 
     def request(action, target):
@@ -2276,30 +2361,7 @@ def perform_quota_refresh(cfg):
             {"auth_indexes": auth_indexes},
             timeout=min(30, remaining),
         )
-        tasks = refresh_resp.get("tasks") if isinstance(refresh_resp, dict) else []
-        rejected = refresh_resp.get("rejected") if isinstance(refresh_resp, dict) else []
-        tasks = tasks if isinstance(tasks, list) else []
-        rejected = rejected if isinstance(rejected, list) else []
-
-        accepted = [quota_task_auth_index(item) for item in tasks]
-        accepted = [item for item in accepted if item]
-        duplicate = []
-        hard_rejected = []
-        for item in rejected:
-            auth_index = quota_task_auth_index(item)
-            error = str((item or {}).get("error") or "").lower() if isinstance(item, dict) else ""
-            if error == "duplicate" and auth_index:
-                duplicate.append(auth_index)
-            else:
-                hard_rejected.append(auth_index or "unknown")
-
-        result["accepted"] = len(accepted)
-        result["duplicate"] = len(duplicate)
-        result["rejected"] = len(hard_rejected)
-
-        poll_targets = sorted(set(accepted + duplicate))
-        if not tasks and not rejected:
-            poll_targets = list(auth_indexes)
+        poll_targets = quota_poll_targets(refresh_resp, auth_indexes, result)
         completed = set()
         if poll_targets:
             poll_result = poll_quota_refresh_tasks(
@@ -2335,7 +2397,7 @@ def perform_quota_refresh(cfg):
         fresh_accounts = sum(
             1
             for account in summary.get("accounts", [])
-            if account.get("cached") and (account.get("refreshedAt") or 0) >= int(started_at)
+            if account.get("cached") and sampled_since(account, started_at)
         )
         result["refreshedAccounts"] = fresh_accounts
         result["ok"] = (
@@ -2348,8 +2410,6 @@ def perform_quota_refresh(cfg):
             and fresh_accounts >= result["accountCount"]
         )
         result["status"] = "ok" if result["ok"] else ("pending" if result["pending"] else "partial")
-        if hard_rejected:
-            result["rejectedAuthIndexes"] = hard_rejected[:8]
     errors, reset = quota_guard.reconcile(
         cfg, auth_rows, summary["accounts"], completed, started_at, request, parse_time_to_epoch
     )
@@ -2408,13 +2468,9 @@ def finish_quota_refresh(
             delay = 0
         state["nextRefreshAt"] = finished + delay if QUOTA_REFRESH_ENABLED else None
         state["lastResult"] = result
-        state["lastError"] = (
-            str(error)[:240]
-            if error
-            else ((result or {}).get("status") or "refresh failed")
-            if not full_success
-            else None
-        )
+        # Transport errors can contain request addresses and upstream response text.
+        reason = type(error).__name__ if error else (result or {}).get("status")
+        state["lastError"] = None if full_success else reason or "refresh failed"
         if full_success:
             state["lastSuccessAt"] = finished
             state["lastFullRefreshAt"] = finished
@@ -2433,7 +2489,7 @@ def finish_quota_refresh(
                     (result or {}).get("completed", 0),
                     (result or {}).get("pending", 0),
                     (result or {}).get("failed", 0),
-                    type(error).__name__ if error else (result or {}).get("status", "--"),
+                    reason or "--",
                 ),
             },
         )
@@ -2581,21 +2637,8 @@ def quota_plan_label(plan):
     return QUOTA_PLAN_LABELS.get(plan, QUOTA_PLAN_LABELS["unknown"])
 
 
-def quota_window_seconds(row):
-    window = row.get("window")
-    value = window.get("seconds") if isinstance(window, dict) else None
-    if value is None:
-        value = row.get("windowSeconds")
-    return (
-        int(value)
-        if type(value) in (int, float) and 0 < value <= 31536000 and value == int(value)
-        else None
-    )
-
-
-def quota_window_label(row):
+def quota_window_label(row, seconds):
     label = str(row.get("label") or "")
-    seconds = quota_window_seconds(row)
     if seconds == 18000:
         return "5小时"
     if seconds == 604800:
@@ -2610,25 +2653,30 @@ def quota_window_label(row):
 def quota_window_detail(row):
     if not isinstance(row, dict):
         return None
-    key = str(row.get("key") or row.get("label") or "quota")
-    label = quota_window_label(row)
+    key = str(row.get("key") or "quota")
+    seconds = quota_window_seconds(row)
+    label = quota_window_label(row, seconds)
     used = row.get("usedPercent")
     used_pct = float(used) if type(used) in (int, float) and 0 <= used <= 1e12 else None
     remaining_pct = max(0, min(100, 100 - used_pct)) if used_pct is not None else None
-    reset_at = row.get("resetAt") or ""
-    return {
+    reset_text = row.get("resetAt", "")
+    reset_at = quota_timestamp(reset_text, local=True)
+    detail = {
         "key": key,
         "label": label,
         "plan": row.get("planType") or "",
-        "windowSeconds": quota_window_seconds(row),
+        "windowSeconds": seconds,
         "usedPct": used_pct,
         "remainingPct": remaining_pct,
-        "resetAt": parse_time_to_epoch(reset_at),
-        "resetAtText": reset_at,
+        "resetAt": reset_at,
+        "resetAtText": reset_text if reset_at is not None else "",
         "resetAfterSeconds": row.get("resetAfterSeconds"),
         "limitReached": row.get("limitReached") is True,
         "allowed": row.get("allowed") if type(row.get("allowed")) is bool else None,
     }
+    if reset_at is None and reset_text not in (None, ""):
+        detail["invalidReset"] = True
+    return detail
 
 
 def pick_quota_window(windows, primary):
@@ -2636,7 +2684,7 @@ def pick_quota_window(windows, primary):
     return next((item for item in windows if item.get("key") == key), None)
 
 
-def quota_account_detail(auth_row, cache_item):
+def quota_account_detail(auth_row, stamp, cache_item):
     label = auth_row_label(auth_row)
     quota = cache_item.get("quota") if isinstance(cache_item, dict) else None
     rows = quota.get("quota") if isinstance(quota, dict) else []
@@ -2661,9 +2709,9 @@ def quota_account_detail(auth_row, cache_item):
         "cached": bool(cache_item and windows),
         "windowConflict": conflict,
         "status": status,
-        "refreshedAt": parse_time_to_epoch(refreshed),
-        "refreshedAtText": refreshed or "",
-        "resetCredits": quota_reset_credit_count(quota),
+        "refreshedAt": stamp or None,
+        "refreshedAtText": refreshed if stamp else "",
+        **({"resetCredits": quota_reset_credit_count(quota)} if F.banked_reset else {}),
         "primary": pick_quota_window(windows, True),
         "secondary": pick_quota_window(windows, False),
         "windows": windows,
@@ -2686,19 +2734,23 @@ def quota_capacity_summary(accounts, source_available=True, now=None):
             or not account.get("cached")
             or account.get("windowConflict")
             or not windows
-            or refreshed is None
-            or str(account.get("status") or "").lower() in ("failed", "error")
+            or not refreshed
+            or account.get("status") != "completed"
+            or any(quota_guard.invalid_reset(window) for window in windows)
         ):
             state = "unknown"
-        elif now - refreshed > QUOTA_REFRESH_STALE_AFTER_SEC or refreshed > now + 60:
+        elif now - refreshed > QUOTA_REFRESH_STALE_AFTER_SEC or refreshed > now + 5:
             state = "stale"
         elif any(
             window.get("allowed") is False
             or window.get("limitReached") is True
             or (window.get("remainingPct") is not None and window["remainingPct"] <= 0)
             for window in windows
+            if window.get("resetAt") is None or window["resetAt"] > now
         ):
             state = "limited"
+        elif any(w.get("resetAt") is not None and w["resetAt"] <= now for w in windows):
+            state = "stale"
         elif all(
             window.get("allowed") is True
             and window.get("remainingPct") is not None
@@ -2714,7 +2766,8 @@ def quota_capacity_summary(accounts, source_available=True, now=None):
             resets.extend(
                 window["resetAt"]
                 for window in windows
-                if window.get("resetAt") is not None
+                if not window.get("cachedOnly")
+                and window.get("resetAt") is not None
                 and window["resetAt"] > now
                 and (
                     window.get("allowed") is False
@@ -2745,8 +2798,7 @@ def quota_capacity_summary(accounts, source_available=True, now=None):
 
 
 def is_quota_summary_window(row):
-    key = str(row.get("key") or "").lower()
-    return key in ("rate_limit.primary_window", "rate_limit.secondary_window")
+    return row.get("key") in quota_guard.WINDOW_KEYS
 
 
 def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
@@ -2754,102 +2806,88 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
     auth_rows = list({r["identity"]: r for r in auth_rows if r.get("identity")}.values())
     auth_count = len(auth_rows)
     by_window = {}
+    now = time.time()
     samples = latest_samples(
         cache_items,
-        {row["identity"] for row in auth_rows},
-        time.time() + 5,
-        legacy_time=parse_time_to_epoch,
+        set(quota_indexes(auth_rows)),
+        now + 5,
+        local=True,
     )
     accounts = [
-        quota_account_detail(row, samples.get(row["identity"], (None, None))[1])
-        for row in auth_rows
+        quota_account_detail(row, *samples.get(row["identity"], (None, None))) for row in auth_rows
     ]
     if cfg and F.banked_reset:
         for row, account in zip(auth_rows, accounts):
             if ref := banked.reference(cfg, row):
                 account["resetRef"] = ref
+    # The account view already selected the latest observation and de-duplicated
+    # mirrored windows. Reuse it for the totals so a failed observation cannot
+    # inherit a timestamp from another account. Keep older details for inspection.
     plans = {}
+    cached = 0
+    oldest_refresh = oldest_stamp = None
     for account in accounts:
         plan = account["plan"]
         plans[plan] = plans.get(plan, 0) + 1
-    cached_auths = set()
-    oldest_refresh = None
-    for auth_index, (stamp, item) in samples.items():
-        quota = item.get("quota") or {}
-        rows = quota.get("quota") if isinstance(quota, dict) else []
-        if not auth_index or not isinstance(rows, list):
-            continue
-        plan = quota_plan(quota, rows)
-        rows, _ = shared_windows(rows, plan)
-        usable_rows = 0
-        counted = set()
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            used = row.get("usedPercent")
-            if type(used) not in (int, float) or not 0 <= used <= 1e12:
-                continue
+        stamp = account["refreshedAt"]
+        current = (
+            stamp
+            and now - QUOTA_REFRESH_STALE_AFTER_SEC <= stamp <= now + 5
+            and account["status"] == "completed"
+        )
+        complete = not account["windowConflict"]
+        measured = False
+        for row in account["windows"]:
             if not is_quota_summary_window(row):
                 continue
-            key = row.get("key") or row.get("label") or "quota"
-            label = quota_window_label(row)
-            seconds = quota_window_seconds(row)
-            if not seconds or seconds in counted or quota_guard.obsolete_window(plan, key, seconds):
+            seconds, used, reset = row["windowSeconds"], row["usedPct"], row["resetAt"]
+            if (
+                not current
+                or not seconds
+                or used is None
+                or quota_guard.invalid_reset(row)
+                or (reset is not None and reset <= now)
+            ):
+                row["cachedOnly"] = True
+                complete = False
                 continue
-            counted.add(seconds)
-            remaining = max(0, min(100, 100 - float(used)))
-            bucket = by_window.setdefault(
-                (plan, seconds),
-                {
-                    "key": key,
-                    "label": label,
-                    "plan": plan,
-                    "planLabel": quota_plan_label(plan),
-                    "windowSeconds": seconds,
-                    "remainingValues": [],
-                    "reportedValues": [],
-                    "usedValues": [],
-                    "resetAt": row.get("resetAt") or "",
-                },
-            )
-            bucket["remainingValues"].append(
-                0 if row.get("allowed") is False or row.get("limitReached") is True else remaining
-            )
-            bucket["reportedValues"].append(remaining)
-            bucket["usedValues"].append(float(used))
-            reset, prior = (
-                parse_time_to_epoch(row.get("resetAt")),
-                parse_time_to_epoch(bucket["resetAt"]),
-            )
-            if reset is not None and (prior is None or reset < prior):
-                bucket["resetAt"] = row.get("resetAt")
-            usable_rows += 1
-        if usable_rows:
-            cached_auths.add(auth_index)
-            refreshed = item.get("refreshed_at") or item.get("refreshedAt")
-            prior = parse_time_to_epoch(oldest_refresh)
-            if stamp and (not prior or stamp < prior):
-                oldest_refresh = refreshed
-
-    def sort_key(window):
-        return (window["plan"], window["windowSeconds"])
+            measured = True
+            group = plan, seconds
+            if group not in by_window:
+                by_window[group] = dict(
+                    key=row["key"],
+                    label=row["label"],
+                    plan=plan,
+                    planLabel=account["planLabel"],
+                    windowSeconds=seconds,
+                    remainingPct=0.0,
+                    reportedRemainingPct=0.0,
+                    usedPct=0.0,
+                    sampleCount=0,
+                    resetAt="",
+                    earliest=None,
+                )
+            bucket = by_window[group]
+            bucket["sampleCount"] += 1
+            bucket["usedPct"] += used
+            bucket["reportedRemainingPct"] += row["remainingPct"]
+            if row["allowed"] is not False and not row["limitReached"]:
+                bucket["remainingPct"] += row["remainingPct"]
+            if reset is not None and (bucket["earliest"] is None or reset < bucket["earliest"]):
+                bucket.update(earliest=reset, resetAt=row["resetAtText"])
+        if measured and complete:
+            cached += 1
+            if oldest_stamp is None or stamp < oldest_stamp:
+                oldest_stamp, oldest_refresh = stamp, account["refreshedAtText"]
 
     windows = []
-    for bucket in sorted(by_window.values(), key=sort_key):
-        remaining_values = bucket.pop("remainingValues")
-        used_values = bucket.pop("usedValues")
-        reported_values = bucket.pop("reportedValues")
-        count = len(remaining_values)
-        windows.append(
-            {
-                **bucket,
-                "sampleCount": count,
-                "accountCount": plans[bucket["plan"]],
-                "remainingPct": round(sum(remaining_values) / count, 1) if count else None,
-                "reportedRemainingPct": round(sum(reported_values) / count, 1) if count else None,
-                "usedPct": round(sum(used_values) / count, 1) if count else None,
-            }
-        )
+    for group in sorted(by_window):
+        bucket = by_window[group]
+        del bucket["earliest"]
+        bucket["accountCount"] = plans[bucket["plan"]]
+        for field in ("remainingPct", "reportedRemainingPct", "usedPct"):
+            bucket[field] = round(bucket[field] / bucket["sampleCount"], 1)
+        windows.append(bucket)
 
     return {
         "ok": bool(windows) or auth_count == 0,
@@ -2858,8 +2896,8 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
         "source": "usage-keeper-cache",
         "codexAccounts": auth_count,
         "pausedAccounts": sum(1 for a in accounts if a["autoPaused"]),
-        "cachedAccounts": len(cached_auths),
-        "missingAccounts": max(0, auth_count - len(cached_auths)),
+        "cachedAccounts": cached,
+        "missingAccounts": auth_count - cached,
         "windows": windows,
         "plans": [
             {"plan": plan, "label": quota_plan_label(plan), "count": count}
@@ -2867,7 +2905,7 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
         ],
         "aggregationNote": "按套餐与实际额度窗口分别显示账号平均比例；不同套餐不折算为总额度，仅含通用额度。",
         "accounts": accounts,
-        "capacity": quota_capacity_summary(accounts),
+        "capacity": quota_capacity_summary(accounts, now=now),
         "oldestRefresh": oldest_refresh,
     }
 
@@ -2929,7 +2967,7 @@ def usage_quota_summary(cfg):
             },
             cfg,
         )
-    if not auth_rows:
+    if not any(not row.get("ambiguous") for row in auth_rows):
         return attach_quota_refresh_status(summarize_quota_cache(auth_rows, [], cfg=cfg), cfg)
     try:
         with usage_keeper_session(cfg) as (opener, api_base):
@@ -5288,10 +5326,12 @@ def pool_usage_window(value):
     return result
 
 
-def pool_key_row(value):
+def pool_key_row(value, *, summary=False):
     result = pool_fields(
         value,
-        (
+        ("keyId", "label", "displayKey", "active", "deleted")
+        if summary
+        else (
             "id",
             "keyId",
             "label",
@@ -5312,11 +5352,14 @@ def pool_key_row(value):
     )
     for key in ("usage24h", "usage72h"):
         if key in value:
-            result[key] = pool_usage_window(value[key])
+            # The short form has its own scalar allowlist. Never fall back to
+            # the unprojected row if a price is partial or cannot be verified.
+            ranking = recorded_ranking(value[key]) if summary else None
+            result[key] = ranking or pool_usage_window(value[key])
     return result
 
 
-def pool_key_usage(value, include_models=True):
+def pool_key_usage(value, include_models=True, *, summary=False):
     value = value if isinstance(value, dict) else {}
     result = pool_fields(
         value,
@@ -5356,14 +5399,15 @@ def pool_key_usage(value, include_models=True):
         for item in pool_rows(value.get(key)):
             token = id(item)
             if token not in projected:
-                projected[token] = pool_key_row(item)
+                projected[token] = pool_key_row(item, summary=summary and not include_models)
             rows.append(projected[token])
         result[key] = rows
     if include_models:
         if "modelIdle" in value:
             result["modelIdle"] = model_idle()
         result["modelUsage"] = [
-            pool_key_usage(item, False) for item in pool_rows(value.get("modelUsage"))
+            pool_key_usage(item, False, summary=summary)
+            for item in pool_rows(value.get("modelUsage"))
         ]
     result["aggregationNote"] = "请求、Token 与金额均来自 Billing 同一时间窗口；不重新定价。"
     return result
@@ -5382,6 +5426,7 @@ def pool_quota_window(value):
             "windowSeconds",
             "resetAt",
             "resetAtText",
+            "cachedOnly",
             "resetAfterSeconds",
             "sampleCount",
             "accountCount",
@@ -5508,7 +5553,7 @@ def pool_quota_summary(value, cfg):
     return result
 
 
-def pool_business_stack(value, cfg):
+def pool_business_stack(value, cfg, *, summary=False):
     result = {
         **pool_fields(
             value, ("userNetworkReady", "apiKeyCount", "apiKeysAvailable", "emptyPool", "ok")
@@ -5561,7 +5606,7 @@ def pool_business_stack(value, cfg):
         ),
     )
     result["keyDirectory"] = [pool_key_row(item) for item in pool_rows(value.get("keyDirectory"))]
-    result["keyUsage"] = pool_key_usage(value.get("keyUsage"))
+    result["keyUsage"] = pool_key_usage(value.get("keyUsage"), summary=summary)
     result["quotaSummary"] = pool_quota_summary(value.get("quotaSummary"), cfg)
     result["quotaGuard"] = pool_fields(value.get("quotaGuard"), ("enabled", "paused", "version"))
     result["httpHealth"] = pool_fields(
@@ -5853,8 +5898,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, {"ok": False, "error": "unknown pool"})
                 return
             try:
-                keys = key_directory_for_stack(cfg)
-                members = member_directory()
+                meta = load_key_meta(strict=True)
+                keys = key_directory_for_stack(cfg, meta=meta)
+                members = member_directory(meta=meta)
             except Exception as exc:
                 self._send(
                     503,
@@ -6159,8 +6205,8 @@ def pool_operations_snapshot(cfg, snapshot=None):
     }
 
 
-def pool_stack(value, cfg):
-    result = pool_business_stack(value, cfg)
+def pool_stack(value, cfg, *, summary=False):
+    result = pool_business_stack(value, cfg, summary=summary)
     if isinstance(value.get("serviceHistory"), dict):
         result["serviceHistory"] = incidents.for_pool(value["serviceHistory"])
     refresh = value.get("billingRefresh")
@@ -6192,7 +6238,7 @@ def pool_stack(value, cfg):
     return result
 
 
-def pool_response_payload(payload, code, cfg):
+def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False):
     result = pool_fields(
         payload,
         (
@@ -6257,7 +6303,7 @@ def pool_response_payload(payload, code, cfg):
         result["latency"] = timing.project(payload["latency"])
     if "cliproxyStacks" in payload:
         result["cliproxyStacks"] = [
-            pool_stack(row, cfg)
+            pool_stack(row, cfg, summary=summary)
             for row in pool_rows(payload["cliproxyStacks"])
             if row.get("id") == cfg["id"]
         ]
@@ -6295,12 +6341,12 @@ def pool_response_payload(payload, code, cfg):
         else:
             result["keys"] = [pool_key_row(row) for row in pool_rows(payload["keys"])]
     if payload.get("_includeMembers") is True or isinstance(payload.get("members"), list):
-        result["members"] = member_directory(cfg["id"])
+        result["members"] = member_directory(cfg["id"], meta=member_meta)
     if isinstance(payload.get("member"), dict):
         result["member"] = next(
             (
                 item
-                for item in member_directory(cfg["id"])
+                for item in member_directory(cfg["id"], meta=member_meta)
                 if item["memberId"] == payload["member"].get("memberId")
             ),
             None,
@@ -6762,13 +6808,32 @@ class Handler(RequestBoundary, LegacyHandler):
             return
         self._send(200, dict(ok=True, pool=number, latency=value))
 
+    def _grant_revision(self):
+        owner, roles, rights = self._request_grant
+        assigned = dict(roles)
+        visible = [
+            (slug, p["id"], p["name"], p.get("code"))
+            for slug, p in peer_policy.POOLS.items()
+            if owner or assigned.get(slug) == "admin"
+        ]
+        grant = json.dumps([request_actor.get(), owner, visible, rights])
+        return hashlib.sha256(grant.encode()).hexdigest()[:24]
+
     def _send_status(self, parsed, build, *args):
-        qs = parse_qs(parsed.query)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
         force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
         mode = qs.get("compact")
         compact = 2 if mode == ["2"] else 1 if mode == ["1"] else 0
         supplied = qs.get("since", [])
         since = supplied[0] if compact and not force and len(supplied) == 1 else None
+        # Only reset-enabled sites have an extra, personal credential directory.
+        # A cached reply from before a grant change cannot stand in for this one.
+        prefix = self._grant_revision() + "." if F.banked_reset else ""
+        summary = compact == 2 and qs.get("modelRows") == ["summary"]
+        if summary:
+            prefix = "m." + prefix
+        if since and prefix:
+            since = since[len(prefix) :] if since.startswith(prefix) else None
         try:
             options = dict(since=since) if since else dict(force=force)
             if compact == 2:
@@ -6784,19 +6849,25 @@ class Handler(RequestBoundary, LegacyHandler):
                 # The per-pool operations timeline is read fresh even on cache hits.
                 brief["operations"] = data["operations"]
             data = dict(brief, unchanged=True)
-        elif F.banked_reset:
-            # Add only to a fresh, authorized administrative response, never to public/monitor reads.
+        elif data.get("cliproxyStacks"):
+            # Cached Keeper data can predate both site and personal restrictions.
+            allow = F.banked_reset and "reset" in self._request_grant[2]
             stacks = []
-            for stack in data.get("cliproxyStacks", []):
+            for stack in data["cliproxyStacks"]:
+                if not allow:
+                    stacks.append(banked.without_resets(stack))
+                    continue
                 cfg = stack_by_id(stack["id"])
                 if not cfg or (args and cfg != args[0]) or not self._can_admin_pool(cfg["slug"]):
                     self._send(403, {"ok": False})
                     return
                 stacks.append(banked.for_admin(stack, reset_client(cfg)))
             data = dict(data, cliproxyStacks=stacks)
-        self._send(200, data, compact=compact)
+        if prefix and data.get("snapshotId"):
+            data = dict(data, snapshotId=prefix + data["snapshotId"])
+        self._send(200, data, compact=compact, summary=summary)
 
-    def _send(self, code, payload, *, compact=False):
+    def _send(self, code, payload, *, compact=False, member_meta=None, summary=False):
         cfg = getattr(self, "_pool_scope", None)
         response_scope = getattr(self, "_response_scope", None)
         if response_scope == "global":
@@ -6854,12 +6925,23 @@ class Handler(RequestBoundary, LegacyHandler):
             code, payload = 403, {"ok": False, "error": "pool administrator access required"}
             cfg = None
         if cfg:
-            payload = pool_response_payload(payload, code, cfg)
+            payload = pool_response_payload(
+                payload, code, cfg, member_meta=member_meta, summary=summary
+            )
+        revision_hint = (
+            compact == 2
+            or response_scope == "access"
+            or (isinstance(payload, dict) and "pool" in payload and "keys" in payload)
+        )
+        if code == 200 and revision_hint and self._request_grant:
+            # Bind the hint to this caller only, after the final live permission
+            # check. A shared status snapshot must never memorize a user's grant.
+            payload = dict(payload, accessRevision=self._grant_revision())
         if code == 200 and compact != 2 and isinstance(payload, dict):
             for stack in payload.get("cliproxyStacks", []):
                 expand_model_rows(stack.get("keyUsage") or {})
         if compact and code == 200:
-            compact_status_rankings(payload)
+            compact_status_rankings(payload, summary=summary)
         if cfg and "managementUrl" in payload:
             payload["managementUrl"] = cfg["managementUrl"]
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -7688,14 +7770,18 @@ class Handler(RequestBoundary, LegacyHandler):
                 elif suffix == "operations":
                     self._send(200, pool_operations_snapshot(cfg))
                 elif suffix == "keys":
+                    # Keep private metadata separate from the response. Project
+                    # keys and people from one snapshot, even during a slow read.
+                    meta = load_key_meta(strict=True)
                     self._send(
                         200,
                         {
                             "ok": True,
                             "pool": cfg["id"],
-                            "keys": key_directory_for_stack(cfg),
+                            "keys": key_directory_for_stack(cfg, meta=meta),
                             "_includeMembers": True,
                         },
+                        member_meta=meta,
                     )
                 elif suffix == "keys/limits":
                     self._send(200, get_key_limits(cfg["id"]))

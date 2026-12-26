@@ -160,6 +160,7 @@ class DailyTests(unittest.TestCase):
         row = d.rules(self.cfg)[self.keeper]
         self.assertEqual((row["status"], row["reason"]), ("skipped", "window"))
         self.assertTrue(row["updates"] and row["backups"])
+        self.assertNotIn("updatePause", row)
         self.t.return_value -= 3600
         self.assertEqual(d.run(self.cfg), 0)
         self.assertFalse(self.actions)
@@ -191,6 +192,8 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(rules[self.second]["reason"], "window")
         group = next(r for r in self.api()["items"] if r["component"] == "keeper")
         self.assertEqual(group["daily"]["status"], "skipped")
+        for member in group["members"]:
+            self.assertEqual(member["updatePause"]["reason"], "switch")
         self.assertEqual(
             group["members"][0]["outcome"],
             dict(check="succeeded", upgrade="succeeded", backup="protected"),
@@ -288,6 +291,97 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(summary["remaining"], 5400)
         self.assertTrue(summary["unchanged"])
         self.assertEqual(len(self.actions), 4)
+
+    def test_window_keeps_the_completed_batch_when_another_pool_is_granted_later(self):
+        self.with_window()
+        self.offer = ""
+        tick = self.t.return_value
+        clock = dict(window="02:00-04:00", timezone="Etc/UTC", times={"keeper": "02:30:00"})
+
+        def report():
+            return maintenance_window.summary(self.api()["items"], clock, self.t.return_value)
+
+        self.enable(self.keeper, "enable_backup")
+        other = d.rules(self.cfg)[self.second]
+        d.save(self.cfg, self.second, {})
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.t.return_value += 8 * 3600
+        before = report()
+        self.assertEqual((before["completed"], before["total"]), (1, 1))
+        self.assertFalse(before["unchanged"])
+        for granted in (self.t.return_value, tick + 1):
+            d.save(self.cfg, self.second, dict(other, enabledAt=granted))
+            self.assertEqual(report(), before)
+        for granted in (tick, tick - 1, 0):
+            d.save(self.cfg, self.second, dict(other, enabledAt=granted))
+            self.assertEqual(report()["missing"], ["keeper"])
+        for status, field in (("skipped", "skipped"), ("failed", "failed")):
+            d.save(
+                self.cfg,
+                self.second,
+                dict(other, enabledAt=tick + 1, claimedAt=tick, updated=tick + 2, status=status),
+            )
+            self.assertEqual(report()[field], 1)
+            self.assertNotIn("finishedAt", report())
+        self.assertEqual(len(self.actions), 1)
+
+    def test_window_counts_two_successful_dispatches_of_the_same_component_once(self):
+        self.with_window()
+        self.offer = ""
+        tick = self.t.return_value
+        clock = dict(window="02:00-04:00", timezone="Etc/UTC", times={"keeper": "02:30:00"})
+        pool = self.pools.pop()
+        entry = self.registry.pop()
+        rows = {key: self.rows.pop(key) for key in (self.second, self.second_bill)}
+        self.t.return_value = tick - 60
+        self.enable(self.keeper, "enable_backup")
+        self.t.return_value = tick
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.pools.append(pool)
+        self.registry.append(entry)
+        self.rows.update(rows)
+        self.t.return_value = tick + 600
+        self.enable(self.keeper, "enable_backup")
+        self.t.return_value = tick + 900
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.assertEqual(self.actions, [(*self.keeper, "backup"), (*self.second, "backup")])
+        self.t.return_value += 8 * 3600
+        summary = maintenance_window.summary(self.api()["items"], clock, self.t.return_value)
+        self.assertEqual((summary["completed"], summary["total"]), (1, 1))
+        self.assertEqual(summary["finishedAt"], tick + 900)
+        self.assertEqual(summary["remaining"], 4500)
+
+    def test_later_dispatch_does_not_hide_a_failure_that_withdrew_its_grant(self):
+        self.with_window()
+        tick = self.t.return_value
+        clock = dict(window="02:00-04:00", timezone="Etc/UTC", times={"keeper": "02:30:00"})
+        self.enable(self.keeper, "enable_backup")
+        d.save(self.cfg, self.keeper, {})
+        self.t.return_value += 90
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        self.t.return_value += 7200
+        for state, offset, counts in (
+            ("failed", 0, (0, 1, 0)),
+            ("interrupted", 0, (0, 1, 0)),
+            ("skipped", 0, (0, 0, 1)),
+            ("failed", -86400, (1, 0, 0)),
+            ("backed_up", 0, (1, 0, 0)),
+        ):
+            with self.subTest(state=state, offset=offset):
+                began = tick + offset
+                d.save(
+                    self.cfg, self.keeper, dict(status=state, claimedAt=began, updated=began + 10)
+                )
+                items = self.api()["items"]
+                latest = next(r for r in items if r["component"] == "keeper")["daily"]
+                self.assertEqual(latest["status"], "backed_up")
+                summary = maintenance_window.summary(items, clock, self.t.return_value)
+                self.assertEqual(
+                    tuple(summary[k] for k in ("completed", "failed", "skipped")), counts
+                )
+                self.assertEqual("finishedAt" in summary, bool(counts[0]))
+        self.assertEqual(self.actions, [(*self.second, "backup")])
 
     def test_only_the_current_wave_can_report_a_revoked_failure(self):
         info = dict(at="01:00:00", timezone="Etc/UTC")
@@ -647,9 +741,66 @@ class DailyTests(unittest.TestCase):
     def test_rollback_suspends_only_updates(self):
         self.enable(self.cpa)
         self.enable(self.cpa, "enable_backup")
+        stamp = self.t.return_value
         d.suspend(self.cfg, dict(component="cpa", scope="all"))
+        self.t.return_value += 120
         self.assertEqual(d.run(self.cfg), 0)
         self.assertEqual(self.actions, [(*self.cpa, "backup")])
+        row = self.api()["items"][0]["daily"]
+        self.assertEqual(row["updatePause"], {"reason": "rollback", "at": stamp})
+        self.assertTrue(row["backupSucceeded"])
+        self.assertFalse(row["updates"])
+        self.enable(self.cpa)
+        self.enable(self.cpa, "disable_daily")
+        self.assertNotIn("updatePause", self.api()["items"][0]["daily"])
+
+    def test_pause_survives_backup_until_owner_reenables_updates(self):
+        self.enable(self.keeper)
+        self.enable(self.keeper, "enable_backup")
+        self.offer = "1.2"
+        self.failures.add((*self.second, "upgrade"))
+        stamp = self.t.return_value
+        self.assertEqual(d.run(self.cfg, "keeper"), 1)
+        # The fixture keeps a single point. A new same-version backup replaces it.
+        self.assertEqual(self.rows[self.keeper]["current"], "1.2")
+        self.rows[self.keeper]["actions"] = ["check", "backup"]
+        self.enable(self.keeper, "disable_backup")
+        self.enable(self.keeper, "enable_backup")
+        self.t.return_value += 86400
+        self.assertEqual(d.run(self.cfg, "keeper"), 0)
+        group = self.api()["items"][1]
+        self.assertTrue(group["daily"]["backupSucceeded"])
+        self.assertFalse(group["daily"]["updates"])
+        for member in group["members"]:
+            self.assertEqual(member["dailyStatus"], "backed_up")
+            self.assertEqual(member["updatePause"], {"reason": "switch", "at": stamp})
+        self.enable(self.keeper)
+        for member in self.api()["items"][1]["members"]:
+            self.assertFalse(member.get("updatePause"))
+        self.assertEqual(sum(a[-1] == "upgrade" for a in self.actions), 2)
+
+    def test_pause_is_local_to_one_target_and_one_policy_revision(self):
+        self.enable(self.keeper)
+        d.suspend(self.cfg, dict(component="keeper", scope="ocean"), source="batch_interrupted")
+        first, second = self.api()["items"][1]["members"]
+        self.assertFalse(first.get("updatePause"))
+        self.assertEqual(second["updatePause"]["reason"], "interrupted")
+        rule = d.rules(self.cfg)[self.second]
+        for broken in (dict(nonce="new"), dict(updatePause="invalid")):
+            d.save(self.cfg, self.second, dict(rule, **broken))
+            self.assertFalse(self.api()["items"][1]["members"][1].get("updatePause"))
+
+    def test_pause_needs_a_valid_policy_revision_even_when_both_values_match(self):
+        pause = dict(reason="interrupted", at=1700000000)
+        self.assertIsNone(d.current_pause(dict(updatePause=pause)))
+        for nonce in (None, "", "invalid", "0" * 31, "z" * 32, 123, False, [], {}):
+            with self.subTest(nonce=nonce):
+                rule = dict(nonce=nonce, updatePause=dict(pause, nonce=nonce))
+                self.assertIsNone(d.current_pause(rule))
+        nonce = "a1" * 16
+        rule = dict(nonce=nonce, updatePause=dict(pause, nonce=nonce))
+        self.assertEqual(d.current_pause(rule), pause)
+        self.assertIsNone(d.current_pause(dict(rule, updates={"actor": "owner"})))
 
     def test_downgrades_and_changed_major_rejected(self):
         for version in ("0.9", "2.0", "1.0-beta", "1.1-dev"):
@@ -665,6 +816,7 @@ class DailyTests(unittest.TestCase):
         self.roles.side_effect = lambda _: False
         self.assertEqual(d.run(self.cfg), 1)
         self.assertEqual(self.actions, [])
+        self.assertEqual(d.rules(self.cfg)[self.cpa]["updatePause"]["reason"], "grant")
         self.roles.side_effect = None
         self.enable(self.cpa)
         self.registry[0]["port"] += 1
@@ -963,6 +1115,28 @@ class DailyTests(unittest.TestCase):
         with self.assertRaises(m.Rejected):
             self.draft(self.keeper)
 
+    def test_latest_backup_is_not_a_common_rollback_destination(self):
+        for target, version in ((self.keeper, "0.9"), (self.second, "0.8")):
+            self.rows[target].update(
+                point="a" * 32,
+                pointVersion=version,
+                backupAt=42,
+                actions=["check", "backup", "rollback"],
+                latest=dict(version="1.0", created=75, verifiedAt=90, bytes=42, reused=True),
+            )
+        row = self.api()["items"][1]
+        self.assertEqual(row["backupAt"], 75)
+        self.assertNotIn("rollback", row["actions"])
+        self.assertEqual([p["rollbackVersion"] for p in row["members"]], ["0.9", "0.8"])
+        for pool in row["members"]:
+            self.assertEqual((pool["backupVersion"], pool["verifiedAt"]), ("1.0", 90))
+            self.assertNotIn("point", pool)
+        self.rows[self.second].update(current="0.9", actions=["check", "backup"])
+        row = self.api()["items"][1]
+        self.assertIn("rollback", row["actions"])
+        self.assertEqual(row["pointVersion"], "0.9")
+        self.assertEqual(row["members"][1]["rollbackVersion"], "")
+
     def test_old_point_schema_only_blocks_rollback_on_a_healthy_pool(self):
         self.rows[self.keeper].update(
             reason="incompatible", point="a" * 32, pointVersion="0.9", backupAt=42
@@ -1118,13 +1292,15 @@ class DailyTests(unittest.TestCase):
             expected=row["expected"],
             action="upgrade",
         )
-        ticket = self.api(body)["ticket"]
+        preview = self.api(body)
+        ticket = preview["ticket"]
 
         def queue(cfg, job, *args):
             m.record(cfg, job, "queued")
 
         with patch.object(m, "submit", side_effect=queue):
             job = self.api(dict(body, phase="apply", ticket=ticket))["job"]
+        self.assertEqual(preview["jobId"], job["id"])
         self.assertNotIn("actor", job)
         self.after_action = lambda *args: self.rows[self.second].update(revision="c" * 64)
         self.assertEqual(m.worker(self.cfg, job["id"]), 1)

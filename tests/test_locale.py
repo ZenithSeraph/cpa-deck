@@ -133,6 +133,10 @@ class LanguageTests(TestCase):
         self.assertEqual(installer.keys, set(catalog["setup"]) | {"中文"})
 
     def test_export_and_http_share_runtime(self):
+        # The owner-only editor is fetched on demand, including its longer help text.
+        grant = "导入凭据还需开启「编辑和启停账号」。"
+        self.assertNotIn(grant, phrases("internal", "app.js"))
+        self.assertIn(grant, phrases("internal", "admins.js"))
         with TemporaryDirectory() as target, redirect_stdout(StringIO()):
             export(target, "https://usage.example.com", access_group="Example Group")
             for area, entry in (

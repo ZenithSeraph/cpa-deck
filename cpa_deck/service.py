@@ -99,6 +99,7 @@ class Service:
         self.workers = ThreadPoolExecutor(max_workers=6)
         self.stop = threading.Event()
         self.salt = secrets.token_hex(16)
+        self.directory_generation = self.salt
 
     def shutdown(self):
         self.stop.set()
@@ -278,10 +279,15 @@ class Service:
             links["Public"] = f"https://{self.config.public_host}/{p.public_slug}/"
         return links
 
+    def _access_revision(self, actor, owner, active, rights):
+        return version([self.salt, actor, owner, sorted(active), rights])[:24]
+
     def identity(self, actor, owner, allowed, rights=None):
+        grants = list(permissions.STANDALONE) if rights is None else rights
         return dict(
             role="full-admin" if owner else "pool-admin",
-            permissions=list(permissions.STANDALONE) if rights is None else rights,
+            permissions=grants,
+            accessRevision=self._access_revision(actor, owner, (p.id for p in allowed), grants),
             accessMode="https",
             sessionActor=version([self.salt, actor]),
             canManagePools=owner,
@@ -318,14 +324,16 @@ class Service:
             "concurrency": "更新并发",
             "rename": "更新成员资料",
         }
-        for p in pools:
-            for row in self.state.recent(p.id, owner, actor):
+        numbers = {p.id: p.number for p in pools}
+        history = self.state.recent_by_pool(numbers, owner, actor)
+        for slug, number in numbers.items():
+            for row in history.pop(slug):
                 # The owner needs the request ID for local reconciliation.
                 # Other pool admins may see activity but only their own IDs.
                 request = row["request"] if owner or row["own"] else None
                 events.append(
                     dict(
-                        pool=p.number,
+                        pool=number,
                         kind=row["action"],
                         createdAt=row["at"],
                         title=names.get(row["action"], row["action"]),
@@ -342,14 +350,14 @@ class Service:
             updatedAt=int(time.time()),
         )
 
-    def _snapshot_id(self, actor, owner, slug, pools, stacks):
+    def _snapshot_id(self, actor, owner, slug, pools, stacks, *, live_resets=True):
         """Bind a short poll to the exact in-memory generations the caller read."""
         revisions = []
         for pool, stack in zip(pools, stacks):
             entry = self.cache.get(pool.id)
             # Live reset balances are attached after collection. A racing
             # invalidation or a new collection must not certify an old reply.
-            if pool.banked_reset or entry is None or entry[1] is not stack:
+            if (pool.banked_reset and live_resets) or entry is None or entry[1] is not stack:
                 return None
             revisions.append((pool.id, entry[2]))
         return version([self.salt, actor, owner, slug, revisions])[:32]
@@ -367,9 +375,10 @@ class Service:
     def _confirm_scope(self, actor, owner, pools):
         # Pool reads can outlive a role edit or a pause. Do not keep a DB
         # transaction open while waiting for CPA, Billing or Keeper.
-        still_owner, active = self.state.role(actor)
+        still_owner, active, rights = self.state.access(actor)
         if owner != still_owner or any(pool.id not in active for pool in pools):
             raise Problem("forbidden", 403)
+        return active, rights
 
     def start_status(self, actor, slug, params):
         owner, pools = self._read_scope(actor, slug)
@@ -378,6 +387,7 @@ class Service:
 
         def finish():
             stacks = []
+            live_resets = False
             for pool, job in zip(pools, jobs):
                 stack = job.result()
                 if stack is None:
@@ -385,8 +395,10 @@ class Service:
                 elif pool.banked_reset:
                     # Collection may have waited. Confirm access before a
                     # separate credential lookup, then again before returning.
-                    self._confirm_scope(actor, owner, (pool,))
-                    stack = banked.for_admin(stack, self.reset_client(pool))
+                    _, rights = self._confirm_scope(actor, owner, (pool,))
+                    if "reset" in rights:
+                        live_resets = True
+                        stack = banked.for_admin(stack, self.reset_client(pool))
                 stacks.append(stack)
             result = dict(
                 role="pool-admin" if slug else "full-admin",
@@ -395,14 +407,19 @@ class Service:
                 cliproxyStacks=stacks,
                 operations=self.events(pools, owner, actor),
             )
+            active, rights = self._confirm_scope(actor, owner, pools)
+            if live_resets and "reset" not in rights:
+                raise Problem("forbidden", 403)
             if params.get("compact") == "2":
-                tag = self._snapshot_id(actor, owner, slug, pools, stacks)
+                tag = self._snapshot_id(
+                    actor, owner, slug, pools, stacks, live_resets="reset" in rights
+                )
                 if tag:
                     result["snapshotId"] = tag
                     if not force and params.get("since") == tag:
                         del result["cliproxyStacks"]
                         result["unchanged"] = True
-            self._confirm_scope(actor, owner, pools)
+                result["accessRevision"] = self._access_revision(actor, owner, active, rights)
             return result
 
         return StatusRead(jobs, finish)
@@ -437,7 +454,9 @@ class Service:
             pools = ()
         else:
             raise Problem("missing", 404)
-        self._confirm_scope(actor, owner, pools)
+        active, rights = self._confirm_scope(actor, owner, pools)
+        if route in ("keys", "keys/limits"):
+            result["accessRevision"] = self._access_revision(actor, owner, active, rights)
         return result
 
     @staticmethod
@@ -506,16 +525,19 @@ class Service:
             publicUrl=self.links(p).get("Public", ""),
         )
 
-    def _owner_roster(self, actor):
+    def _owner_directory(self, actor):
+        # A delayed read must not inherit a later revoke/regrant generation.
+        generation = self.directory_generation
         roster = self.state.roster()
         if roster["owner"] != actor:
             raise Problem("forbidden", 403)
-        return roster
+        # The form selects a pool by port, while the database stores its slug.
+        # A configuration change can reassign a port without changing SQLite.
+        pools = [self.pool_view(p, roster) for p in self.config.pools.values()]
+        return roster, dict(pools=pools, version=version([generation, roster, pools]))
 
     def administration(self, actor, route):
-        roster = self._owner_roster(actor)
-        pools = [self.pool_view(p, roster) for p in self.config.pools.values()]
-        result = dict(pools=pools, version=version(roster))
+        roster, result = self._owner_directory(actor)
         if route == "admins":
             result["permissionOptions"] = list(permissions.STANDALONE)
             result["accounts"] = [
@@ -536,9 +558,10 @@ class Service:
         return result
 
     def admin_write(self, actor, route, body):
-        roster = self._owner_roster(actor)
-        expect(body["version"], version(roster))
-        cmd = dict(version=body["version"], request=secrets.token_hex(16))
+        roster, directory = self._owner_directory(actor)
+        expect(body["version"], directory["version"])
+        # State.change rechecks the underlying roster inside its write transaction.
+        cmd = dict(version=version(roster), request=secrets.token_hex(16))
         if route == "admins":
             remove = body["action"] == "Remove"
             check(remove or body["action"] in ("Add", "Set"))
@@ -592,13 +615,16 @@ class Service:
             if body["phase"] == "preview":
                 self._confirm_scope(actor, True, ())
                 return dict(
-                    version=cmd["version"],
+                    version=directory["version"],
                     pool=self.pool_view(p, roster),
                     message="仅改变 Deck 访问和公开展示，不启停 CPA。重新启用时原授权会恢复。",
                 )
             check(body["phase"] == "apply")
             cmd.update(action="enable", pool=pid, enabled=enabled)
         self.state.change(actor, cmd)
+        # The mutation lock also serializes enable/disable and revoke/regrant.
+        # Retire open forms even if a second change restores the same values.
+        self.directory_generation = cmd["request"]
         if route == "pools":
             self.invalidate(p, refresh=enabled)
             return dict(

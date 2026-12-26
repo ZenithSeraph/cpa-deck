@@ -54,6 +54,8 @@ border-top:1px solid #303436;margin-top:12px;padding-top:12px}
 .clock-row .field{color:#c1c5c5;font-size:14px}
 .clock-row input[type=time]{min-width:0;max-width:100%;color-scheme:dark;font-size:16px;padding:6px}
 .field select,.field input{color-scheme:dark;min-width:0}
+.field input[aria-invalid]{border-color:#ffb8a0}
+.field small.time-error{display:block;color:#ffb8a0;font-size:14px;max-width:16ch}
 .field small{margin-top:6px}.deck-plan .field{margin:12px 0}
 .prep{border-block:1px solid #323c3c;margin-top:24px}
 .prep summary{min-height:44px;padding:10px 0;font-weight:600}
@@ -164,6 +166,7 @@ class Guide(setup.Setup):
         self.price_time = ""
         self.codex_login = False
         self.invalid = False
+        self.clock_errors = {}
         self.port_unavailable = False
         self.deck_mode = "off"
         self.deck_time = update_setup.DEFAULT_TIME
@@ -273,6 +276,25 @@ class Guide(setup.Setup):
             def checked(name):
                 return "checked" if name in inputs else ""
 
+            def clock_input(name, default):
+                value = inputs.get(name, default)
+                if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+                    value = ""
+                attrs = " required" if name != "price_time" else ""
+                help_text = ""
+                if self.draft is None and name in self.clock_errors:
+                    attrs += f' aria-invalid="true" aria-describedby="{name}-error"'
+                    reason = (
+                        t("与其他任务重复", "Time already in use")
+                        if self.clock_errors[name] == "duplicate"
+                        else t("请按 5 分钟一档填写", "Use a 5-minute step")
+                    )
+                    help_text = f'<small class="time-error" id="{name}-error">{reason}</small>'
+                return (
+                    f'<input type="time" min="00:00" step="300" name="{name}" '
+                    f'value="{escape(value)}"{attrs}>{help_text}'
+                )
+
             title = (
                 t("创建第一个池", "Create the first pool")
                 if fresh
@@ -298,7 +320,7 @@ class Guide(setup.Setup):
                     clocks += f"""<div class="clock-row"><strong>{name}</strong>
                     <label><input type="checkbox" name="{key}_backups" value="yes" {checked(key + "_backups")}>{t("每日备份", "Daily backup")}</label>
                     <label><input type="checkbox" name="{key}_updates" value="yes" {checked(key + "_updates")}>{t("自动升级", "Auto-update")}</label>
-                    <label class="field">{t("时间", "Time")}<input type="time" step="300" name="{key}" value="{draft.get(key, self.times[key][:5])}" required></label></div>"""
+                    <label class="field">{t("时间", "Time")}{clock_input(key, self.times[key][:5])}</label></div>"""
                 sources = "".join(project(name) for name in UPSTREAM)
                 extra = f"""<div class="upstream">{sources}</div><small>{t("登录使用 Cloudflare Access。每个池自动生成独立的 CPA 和 Keeper 强凭据，无需另设密码。", "Sign in with Cloudflare Access. Each pool gets separate, randomly generated CPA and Keeper credentials. No extra password to set.")}</small><label class="field">{t("模型 API 域名", "Model API hostname")}<input name="api" required maxlength="253" placeholder="api.example.com" autocapitalize="none" spellcheck="false" value="{escape(inputs.get("api", ""))}"><small>{t("只填域名，须与管理域分开。模型请求经网关进入对应号池。", "Enter a hostname only. Use a different domain from the admin portal. Your gateway routes model traffic to the pool.")}</small></label>
                 {zone_field}
@@ -310,7 +332,7 @@ class Guide(setup.Setup):
                 <div class="schedules"><small>{t("按当地时间选择 5 分钟整点。升级会从项目官方渠道检查稳定版，验证恢复点后逐项切换。服务可能短暂中断。", "Use five-minute intervals in local time. Updates check official stable releases and verify recovery points before switching. Service may briefly pause.")}</small>
                 {clocks}
                 <div class="clock-row"><label><input type="checkbox" name="prices" value="yes" {checked("prices")}><span>{t("每日刷新 Billing 参考价", "Refresh Billing reference prices daily")}<small>{t("不改自定义价格或历史账本。", "Leaves custom prices and past charges unchanged.")}</small></span></label>
-                <label class="field">{t("时间", "Time")}<input type="time" step="300" name="price_time" value="{escape(inputs.get("price_time", "04:50"))}"></label></div>
+                <label class="field">{t("时间", "Time")}{clock_input("price_time", "04:50")}</label></div>
                 <small>{t("每项操作覆盖全部启用池。新增号池后需要重新确认自动任务。", "Each action covers all active pools. Reconfirm schedules after adding a pool.")}</small></div></fieldset>"""
             else:
                 note = t(
@@ -353,7 +375,7 @@ class Guide(setup.Setup):
             <label class="field">{t("更新方式", "Update mode")}<select name="deck_mode">{options}</select></label>
             <small>{t("仅总管理员可用。只检查时由你决定何时安装。自动更新从 GitHub 获取稳定版，安装会短暂重启 Deck。", "Owner only. Daily checks leave installation to you. Auto-update installs stable releases from GitHub and briefly restarts Deck.")}</small>
             <div class="optional-clock">{"" if fresh else zone_field}
-            <label class="field">{t("每日时间 · 5 分钟一档", "Daily time · 5-minute steps")}<input type="time" step="300" name="deck_time" value="{escape(draft.get("deck_time", self.deck_time))}" required></label></div></fieldset>"""
+            <label class="field">{t("每日时间 · 5 分钟一档", "Daily time · 5-minute steps")}{clock_input("deck_time", self.deck_time)}</label></div></fieldset>"""
             error = ""
             if self.invalid == "slug":
                 error = t(
@@ -645,8 +667,8 @@ class Guide(setup.Setup):
         if fields.get("deck_mode") in ("off", "manual", "check", "upgrade"):
             draft["deck_mode"] = fields["deck_mode"]
         for key in fields.keys() & clocks:
-            if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", fields[key]):
-                draft[key] = fields[key]
+            value = fields[key]
+            draft[key] = value if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) else ""
         # A second tab must not overwrite these choices, even in the same second.
         self.key = secrets.token_bytes(32)
         self.draft = draft
@@ -677,6 +699,7 @@ class Guide(setup.Setup):
         except (KeyError, TypeError, ValueError):
             return False
         self.invalid = False
+        self.clock_errors = {}
         if go == "back" and not fields and self.state in ("confirm", "existing", "new"):
             if self.state == "confirm":
                 # Restore only the form. A revised plan needs a new review and confirmation.
@@ -716,13 +739,9 @@ class Guide(setup.Setup):
             self.schedule = {}
             self.price_time = ""
             self.deck_mode = mode
-            clock = fields.pop("deck_time", update_setup.DEFAULT_TIME)
+            clock = fields.pop("deck_time", "")
             self.deck_time = update_setup.DEFAULT_TIME
-            if mode in ("check", "upgrade"):
-                if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]", clock):
-                    self.invalid = "times"
-                else:
-                    self.deck_time = clock
+            clocks = {"deck_time": clock} if mode in ("check", "upgrade") else {}
             proposed_zone = schedules.canonical_zone(fields.pop("timezone", self.timezone))
             if proposed_zone not in timezones():
                 self.invalid = "zone"
@@ -757,48 +776,38 @@ class Guide(setup.Setup):
                 if "maintenance" in fields:
                     for key in times:
                         value = fields.get(key, times[key])
-                        times[key] = value + ":00" if len(value) == 5 else value
+                        clocks[key] = value.removesuffix(":00") if len(value) == 8 else value
                         selected = {f: key + "_" + f in fields for f in ("backups", "updates")}
                         if any(selected.values()):
                             self.schedule[key] = selected
-                    try:
-                        settings.validate_times(times)
-                        require(
-                            all(
-                                x.endswith((":00")) and int(x[3:5]) % 5 == 0 for x in times.values()
-                            ),
-                            "times",
-                        )
-                        if "prices" in fields:
-                            stamp = fields.get("price_time", "")
-                            require(
-                                re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]", stamp)
-                                and stamp + ":00" not in times.values(),
-                                "times",
-                            )
-                            self.price_time = stamp + ":00"
-                        if mode in ("check", "upgrade"):
-                            require(
-                                self.deck_time + ":00" not in (*times.values(), self.price_time),
-                                "times",
-                            )
-                    except settings.ValidationError:
-                        self.invalid = "times"
-                        # Keep valid entries visible while the user resolves a conflict.
-                        for k, v in times.items():
-                            if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]:00", v):
-                                self.times[k] = v
-                    else:
-                        self.times = times
+                    if "prices" in fields:
+                        clocks["price_time"] = fields.get("price_time", "")
                 else:
                     self.times = times
-                    for key in choices | {"prices", "price_time"}:
+                    for key in choices | times.keys() | {"prices", "price_time"}:
                         self.inputs.pop(key, None)
             else:
                 self.inputs = fields.copy()
                 self.connections = frozenset(fields.keys() - {"slug"})
                 if self.codex_login:
                     self.inputs["codex_login"] = "yes"
+            # Validate only enabled clocks. An invalid review must not turn a
+            # blank or off-grid value into an accepted default on the next click.
+            self.inputs.update(clocks)
+            for name, value in clocks.items():
+                if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][05]", value):
+                    self.clock_errors[name] = "step"
+                elif list(clocks.values()).count(value) > 1:
+                    self.clock_errors[name] = "duplicate"
+            if self.clock_errors:
+                self.invalid = "times"
+            else:
+                self.deck_time = clocks.get("deck_time", update_setup.DEFAULT_TIME)
+                if "price_time" in clocks:
+                    self.price_time = clocks["price_time"] + ":00"
+                if "maintenance" in fields:
+                    self.times = {key: clocks[key] + ":00" for key in times}
+                    settings.validate_times(self.times)
             slug, api = fields["slug"], fields.get("api", "").strip().lower()
             if not re.fullmatch("[a-z][a-z0-9]{1,19}", slug) or slug in settings.RESERVED_SLUGS:
                 self.invalid = "slug"

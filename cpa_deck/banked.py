@@ -98,6 +98,27 @@ def credentials(cfg, call, tracked=None):
     return {reference(cfg, r): r for r in rows if not r["disabled"] or r.get("autoPaused")}
 
 
+def without_resets(stack):
+    """Keep Keeper's account and window data without privileged reset details."""
+    quota = stack.get("quotaSummary")
+    if not quota or (
+        "resetUnavailable" not in quota
+        and not any(
+            "resetRef" in row or "resetCredits" in row or "nativeOnly" in row
+            for row in quota.get("accounts") or ()
+        )
+    ):
+        return stack
+    summary = dict(quota)
+    summary.pop("resetUnavailable", None)
+    summary["accounts"] = [
+        {k: v for k, v in row.items() if k not in ("resetRef", "resetCredits", "nativeOnly")}
+        for row in summary.get("accounts") or ()
+        if not row.get("nativeOnly")
+    ]
+    return dict(stack, quotaSummary=summary)
+
+
 def for_admin(stack, client):
     """Keep privileged credential discovery out of the anonymous collector and shared cache."""
     summary = dict(stack.get("quotaSummary") or {"sourceAvailable": False})

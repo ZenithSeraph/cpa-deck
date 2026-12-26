@@ -91,10 +91,21 @@ function usageMoney(usage) {
     recorded, excluded, state: known ? money.complete === true ? 'complete' : 'partial' : 'unknown' };
 }
 
-const makePublicTime = () => new Intl.DateTimeFormat(deckLocale.tag, {
-  timeZone: document.querySelector('meta[name="deck-zone"]')?.content || undefined, hourCycle:'h23', year:'numeric', month:'numeric', day:'numeric',
-  hour:'2-digit', minute:'2-digit', second:'2-digit',
-});
+function makePublicTime() {
+  const zone = document.querySelector('meta[name="deck-zone"]')?.content;
+  const fmt = deckLocale.dateTime({
+    timeZone:zone || undefined, hourCycle:'h23', year:'numeric', month:'numeric', day:'numeric',
+    hour:'2-digit', minute:'2-digit', second:'2-digit',
+  });
+  const footer = document.querySelector('[data-timezone-footer]');
+  if (footer) {
+    const supplied = footer.dataset.timezoneFooter;
+    const label = deckLocale.english && /[\u3400-\u9fff]/.test(supplied) ? zone : supplied;
+    const display = fmt.resolvedOptions().timeZoneName ? 'UTC' : label || zone || deckT('浏览器本地时间');
+    footer.textContent = deckT('每 30 秒自动更新 · {0}', display);
+  }
+  return fmt;
+}
 
 let publicTime = makePublicTime();
 

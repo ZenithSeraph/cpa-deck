@@ -116,3 +116,14 @@ def key_fields(member):
         "fullname": member["fullname"],
         "note": member["fullname"],
     }
+
+
+def current_note(meta, note):
+    """Use the current profile for a live link, including notes from older versions."""
+    if not note or note.get("deletedAt"):
+        return note
+    member_id = note.get("memberId")
+    member = meta.get("_members", {}).get(member_id) if member_id else None
+    if not member or member.get("memberId") != member_id:
+        return note
+    return {**note, **key_fields(member), "memberVersion": member["version"]}

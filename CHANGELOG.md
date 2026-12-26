@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.0
+
+- Choose **Read-only** or **Daily tasks** for a pool admin. Use **Custom** to search for an action, review its effects and change it independently. [See examples](docs/ACCESS_EN.md#4-assign-and-check-a-pool).
+- Keep existing grants and pool assignments. **Daily tasks** includes the same actions as the previous **Common** preset. The editor no longer offers a single button to grant every action.
+- Find pool admins by name, email, pool or granted action. Review the changes before saving. A stale pool list requires a fresh review. If a save is interrupted, Deck reloads the list without resubmitting.
+- Defer background tabs’ first access check until they become visible. Retry a stalled pool list without reloading the page.
+- Read recent operations for all selected pools in one local database snapshot in standalone mode. Keep the last 30 entries per pool even if the clock moves back.
+- Refresh the selected pool separately. Open member pages pick up changes to an admin’s permissions during normal refreshes. A pending write keeps its reference if permission is withdrawn.
+- Keep member names consistent across paused and active pools. A change to the member associated with a key invalidates an open budget or concurrency form.
+- Distinguish a missing OAuth callback from a submitted one. Check the response to a short provider test before confirming success.
+- Keep stale or contradictory quota readings out of automatic recovery decisions. Distinguish cached readings from current quota. Skip credential lookups for admins who cannot reset accounts.
+- Match pool changes and maintenance results to the submitted job. Keep unconfirmed results visible when moving between views.
+- Show scheduled results in the effective time zone. Count verified work across multiple runs in one window, flag timer conflicts and show why automatic upgrades paused when a reason was recorded.
+- Distinguish a verified backup from an available rollback version. Recheck the scheduled installation window before stopping Deck.
+- Reduce the size of managed model rankings. Keep the full price details for incomplete records and preserve older clients.
+- Keep invalid setup times visible for correction.
+- [Upgrade or roll back](docs/UPGRADE_EN.md) with matching application and dashboard files. Reload open tabs before editing access.
+
 ## 0.7.2
 
 - Group pool permissions by task. Show basic viewing access once, summarize active actions and let the owner review changes before saving. Existing grants and pool assignments stay unchanged.

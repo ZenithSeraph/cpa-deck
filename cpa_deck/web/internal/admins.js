@@ -8,6 +8,9 @@ const save = document.querySelector('#save-admin');
 const closeEditor = document.querySelector('#close-editor');
 const pageMessage = document.querySelector('#page-message');
 const formMessage = document.querySelector('#form-message');
+const directorySearch = document.getElementById('admin-search');
+const matchCount = document.getElementById('admin-matches');
+let rosterEpoch = 0;
 let state;
 let current;
 let editorVersion;
@@ -16,13 +19,13 @@ let saving = false;
 function permissionGroups(managed) {
   return [
     [deckT("供应商 Key"), {
-      providers: [deckT("管理供应商 Key"), deckT("查看、添加、修改或删除本池的供应商密钥。")],
+      providers: [deckT("管理供应商 Key"), deckT("在 CPA 官方管理页查看、添加、修改或删除本池的供应商密钥。获取模型和测试需分别授权。")],
       models: [deckT("获取模型列表"), deckT("用填写的供应商 Key 查询可选模型，不生成内容。")],
       test: [deckT("测试手填 Key"), deckT("用表单里填写的供应商 Key 发一次短请求，可能收费。")],
     }],
     [deckT("上游账号"), {
       oauth: [deckT("添加 OAuth 账号"), managed ? deckT("通过供应商登录接入新账号。指定已有账号重新授权还需「编辑和启停账号」。") : deckT("通过供应商登录授权，接入新账号。")],
-      accounts: [deckT("编辑和启停账号"), deckT("编辑、刷新登录凭据或手动启停账号。恢复自动暂停的账号还需「设置账号自动启停」。")],
+      accounts: [deckT("编辑和启停账号"), deckT("编辑、刷新登录凭据或手动启停账号。恢复自动暂停的账号还需「设置 Credit 保护」。")],
       testSaved: [deckT("测试已保存凭据"), deckT("在 Billing 使用本池已有凭据发起测试，可能收费。")],
       importAccounts: [deckT("导入账号凭据"), deckT("上传凭据文件可能替换原账号，还需「编辑和启停账号」。")],
       exportAccounts: [deckT("导出账号凭据"), deckT("下载完整账号文件，可能包含可用于登录的令牌。")],
@@ -31,7 +34,7 @@ function permissionGroups(managed) {
     [deckT("账号额度"), {
       refresh: [deckT("刷新账号额度"), deckT("查询并更新额度或余额。已有自动启停规则仍会生效，不消耗重置次数。")],
       autoRefresh: [deckT("设置额度自动刷新"), deckT("修改 Keeper 定期查询额度的设置，账号自动启停策略不变。")],
-      guard: [deckT("设置账号自动启停"), deckT("控制 Codex 额度用尽时自动暂停、额度恢复后自动启用。关闭后可能消耗 Credit。")],
+      guard: [deckT("设置 Credit 保护"), deckT("控制 Codex 额度用尽时自动暂停、额度恢复后自动启用。关闭后可能消耗 Credit。")],
       reset: [deckT("手动重置账号额度"), managed ? deckT("使用账号的重置机会恢复额度。成功后可按已有策略刷新。") : deckT("为单个账号重置额度，可能消耗一次重置机会。")],
       deleteQuotaHistory: [deckT("删除额度历史"), deckT("在 Keeper 删除指定账号的额度周期记录，不重置当前额度。")],
     }],
@@ -66,24 +69,29 @@ const commonGrants = ['models','oauth','accounts','issue','members','refresh'];
 const permissionOptions = document.getElementById('permission-options');
 const permissionList = document.getElementById('permission-list');
 
-function describeGrants(selected, options) {
-  if (!selected.length) return deckT("只读");
-  if (selected.length === options.length) return deckT("全部操作");
-  return options.every(key => selected.includes(key) === commonGrants.includes(key))
-    ? deckT("常用") : deckT("自定义 · {0} 项", selected.length);
-}
-
+const presets = document.getElementById('permission-presets');
+const picker = document.getElementById('permission-picker');
 const tally = document.getElementById('permission-tally');
 const delta = document.getElementById('permission-delta');
 const poolList = document.getElementById('pool-list');
 const retainedPools = account => account?.enabled ? account.suspendedPools || [] : [];
+const sameGrants = (a, b) => a.length === b.length && a.every(key => b.includes(key));
+let readGrants;
+
+function describeGrants(selected, options) {
+  if (!selected.length) return deckT("只读");
+  if (sameGrants(selected, options)) return deckT("全部操作");
+  return sameGrants(selected, commonGrants.filter(key => options.includes(key)))
+    ? deckT("日常管理") : deckT("自定义 · {0} 项", selected.length);
+}
 
 function clearPermissions() {
-  permissionList.onchange = poolList.onchange = field.email.oninput = null;
+  readGrants = poolList.onchange = field.email.oninput = picker.onkeydown = null;
   permissionList.replaceChildren();
-  document.getElementById('permission-presets').replaceChildren();
+  picker.replaceChildren();
+  presets.replaceChildren();
   document.getElementById('permission-note').textContent = '';
-  tally.hidden = delta.hidden = true;
+  picker.hidden = tally.hidden = delta.hidden = true;
   const person = tally.querySelector('strong');
   person.textContent = person.title = '';
   tally.querySelector('span').textContent = '';
@@ -92,122 +100,307 @@ function clearPermissions() {
   delta.querySelector('div').replaceChildren();
 }
 
-function editPermissions(account) {
-  const options = state.permissionOptions;
-  permissionOptions.hidden = Boolean(account?.owner) || !Array.isArray(options);
-  clearPermissions();
-  if (permissionOptions.hidden) return;
-  const selected = !account ? commonGrants : account.enabled ? account.permissions : [];
-  const groups = [];
-  for (const [title, entries] of permissionGroups(options.includes('settings'))) {
-    const group = document.createElement('details');
-    const summary = document.createElement('summary');
-    const enabled = label('', 'span', 'permission-summary');
-    summary.append(label(title, 'strong'), enabled);
-    group.append(summary);
-    const actions = [];
-    for (const [key, [text, description]] of Object.entries(entries)) {
-      if (!options.includes(key)) continue;
-      const box = document.createElement('input');
-      box.type = 'checkbox';
-      box.name = 'permission';
-      box.value = key;
-      box.checked = selected.includes(key);
-      box.setAttribute('role', 'switch');
-      const item = label('', 'label');
-      const name = label(text);
-      name.id = 'action-' + key;
-      const note = label(description, 'small', 'permission-detail');
-      note.id = 'explain-' + key;
-      box.setAttribute('aria-labelledby', name.id);
-      box.setAttribute('aria-describedby', note.id);
-      item.append(name, note, box);
-      group.append(item);
-      actions.push({box, text});
-    }
-    if (actions.length) {
-      permissionList.append(group);
-      groups.push({enabled, actions});
-    }
+const fold = text => text.normalize('NFKC').toLowerCase();
+const normalize = text => fold(text).replace(/[\s_-]+/g, '');
+const matchesAction = (terms, words) => words.every(word => terms.some(value => value.includes(word)));
+function catalogue(managed) {
+  const aliases = {
+    providers: deckT("上游 Key 加 Key 供应商密钥 API Key"), guard: deckT("账号自动启停 额度保护"),
+    issue: deckT("发 Key 发放 Key 下游密钥"), revoke: deckT("撤销 Key 收回 Key"),
+    keyView: deckT("查看 Key 复制 Key"), oauth: deckT("添加账号 授权登录 Codex"),
+    test: deckT("测试 Key"), models: deckT("拉取模型"),
+    refresh: deckT("刷新额度 余额"), reset: deckT("重置额度"), deleteAccounts: deckT("删除账号 移除账号"),
+  };
+
+  const providerNames = 'DeepSeek OpenAI Moonshot Kimi xAI Claude Anthropic Gemini';
+  return permissionGroups(managed).flatMap(([group, entries]) =>
+    Object.entries(entries).map(([key, [text, description]]) => ({
+      group, key, text, description,
+      terms: [text, key, group, aliases[key] || '',
+        ['providers','models','test'].includes(key) ? providerNames : ''
+      ].map(normalize)
+    })));
+}
+
+// Search narrows the list, never the saved selection. Only the confirmation
+// button for the chosen action can change a custom grant.
+function actionPicker(actions, allowed, change) {
+  const query = document.createElement('input');
+  query.type = 'search';
+  query.autocomplete = 'off';
+  query.maxLength = 96;
+  query.placeholder = deckT("查找操作");
+  query.setAttribute('aria-label', query.placeholder);
+  const filter = document.createElement('select');
+  filter.setAttribute('aria-label', deckT("按授权状态筛选"));
+  const counts = [deckT("全部操作"), deckT("已允许"), deckT("未允许")];
+  filter.append(...['','yes','no'].map(value => new Option('', value)));
+  function updateCounts() {
+    const n = actions.filter(action => allowed.get(action.key)).length;
+    [actions.length, n, actions.length - n].forEach((count, i) => {
+      filter.options[i].text = counts[i] + ' (' + count + ')';
+    });
   }
-  const presets = document.getElementById('permission-presets');
-  tally.hidden = false;
+  updateCounts();
+  const tools = label('', 'div', 'permission-tools');
+  tools.append(query, filter);
+  const results = label('', 'div', 'permission-results');
+  const detail = label('', 'div', 'permission-detail');
+  detail.hidden = true;
+  const first = ['providers','oauth','guard','issue','limits','revoke'];
+  const rank = key => first.includes(key) ? first.indexOf(key) : first.length;
+  const ordered = [...actions].sort((a,b) => rank(a.key) - rank(b.key));
+  const status = key => label(allowed.get(key) ? deckT("已允许") : deckT("未允许"), 'small');
+  const items = ordered.map(action => {
+    const item = button('', () => inspect(action, item));
+    item.dataset.grant = action.key;
+    item.append(label(action.text), status(action.key));
+    return {item, key: action.key, terms: action.terms};
+  });
+  function search() {
+    detail.hidden = true;
+    detail.replaceChildren();
+    results.hidden = false;
+    const words = query.value.trim().split(/\s+/).map(normalize);
+    const options = items.filter(({key, terms}) =>
+      (!filter.value || allowed.get(key) === (filter.value === 'yes')) &&
+      matchesAction(terms, words));
+    results.replaceChildren(...options.map(({item}) => item));
+    if (!options.length) results.append(label(deckT("没有匹配的操作，请调整筛选条件。"), 'p', 'permission-help'));
+    results.scrollTop = 0;
+  }
+  function inspect(action, item) {
+    const {key, text, description} = action;
+    results.hidden = true;
+    detail.hidden = false;
+    const heading = label('', 'div', 'permission-heading');
+    const title = label(text, 'strong');
+    title.id = 'permission-action';
+    heading.append(title, status(key));
+    const help = label(description, 'p', 'permission-help');
+    help.id = 'permission-description';
+    const back = button(deckT("返回列表"), () => {
+      if (filter.value && allowed.get(key) !== (filter.value === 'yes')) {
+        search();
+        (results.querySelector('button') || filter).focus();
+      } else {
+        detail.hidden = true;
+        results.hidden = false;
+        item.focus();
+      }
+    });
+    const confirm = button(allowed.get(key) ? deckT("收回此项") : deckT("允许此项"), () => {
+      if (saving) return;
+      change(key);
+      updateCounts();
+      item.lastElementChild.replaceWith(status(key));
+      inspect(action, item);
+    });
+    confirm.classList.add('btn-primary');
+    confirm.setAttribute('aria-describedby', title.id + ' ' + help.id);
+    const controls = label('', 'div', 'admin-actions');
+    controls.append(back, confirm);
+    detail.replaceChildren(heading, help, controls);
+    back.focus();
+  }
+  query.oninput = filter.onchange = search;
+  picker.onkeydown = event => {
+    if (event.isComposing) return;
+    const {key, target} = event;
+    if (key === 'Escape' && !detail.hidden) {
+      event.preventDefault();
+      detail.querySelector('button').click();
+    } else if (key === 'Escape' && (query.value || filter.value)) {
+      event.preventDefault();
+      if (query.value) query.value = '';
+      else filter.value = '';
+      search();
+      query.focus();
+    } else if (target === query && (key === 'Enter' || key === 'ArrowDown')) {
+      // Enter in a filter must not submit the administrator form.
+      event.preventDefault();
+      const item = results.querySelector('button');
+      if (!detail.hidden) detail.querySelector('button').focus();
+      else if (key === 'Enter' && results.childElementCount === 1) item?.click();
+      else item?.focus();
+    } else if (results.contains(target) && (key === 'ArrowDown' || key === 'ArrowUp')) {
+      event.preventDefault();
+      (key === 'ArrowDown' ? target.nextElementSibling : target.previousElementSibling || query)?.focus();
+    }
+  };
+  picker.replaceChildren(tools, results, detail);
+  search();
+}
+
+function editPermissions(account) {
+  clearPermissions();
+  permissionOptions.hidden = Boolean(account?.owner);
+  if (permissionOptions.hidden) return;
+  const options = state.permissionOptions;
+  const managed = Array.isArray(options) && options.includes('settings');
+  const actions = catalogue(managed);
+  const supported = managed ? actions.map(a => a.key) : ['oauth','reset','issue','revoke','limits','members'];
+  const daily = commonGrants.filter(key => supported.includes(key));
+  const selected = !account ? daily : account.enabled ? account.permissions : [];
+  const valid = value => Array.isArray(value) && new Set(value).size === value.length &&
+    value.every(key => supported.includes(key));
+  if (!valid(options) || options.length !== supported.length || !valid(selected)) {
+    permissionList.hidden = false;
+    permissionList.textContent = deckT("权限选项已更新，请刷新页面后重试。");
+    return;
+  }
+  const available = actions.filter(({key}) => options.includes(key));
+  const allowed = new Map(options.map(key => [key, selected.includes(key)]));
+  const grants = () => options.filter(key => allowed.get(key));
+  readGrants = grants;
+  let plan = !selected.length ? 'read' : sameGrants(selected, daily) ? 'daily' : 'custom';
+  let previous;
+  const pools = [...poolList.querySelectorAll('input')];
+  const suspended = retainedPools(account).length;
   const person = tally.querySelector('strong');
+  tally.hidden = false;
   function showPerson() {
     person.textContent = person.title = field.email.value.trim();
   }
   field.email.oninput = showPerson;
   showPerson();
-  const pools = [...poolList.querySelectorAll('input')];
-  const retained = retainedPools(account).length;
-  const actions = groups.flatMap(group => group.actions);
-  const inputs = actions.map(action => action.box);
-  function refresh() {
-    const chosen = inputs.filter(item => item.checked).map(item => item.value);
-    for (const {enabled, actions} of groups) {
-      const titles = actions.filter(item => item.box.checked).map(item => item.text);
-      const all = titles.length === actions.length && actions.length > 1;
-      const list = titles.join(deckT("、"));
-      enabled.textContent = all ? deckT("全部操作") : titles.length > 2
-        ? deckT("已选 {0} 项", titles.length) : list || deckT("无额外操作");
-      enabled.title = list;
-      enabled.classList.toggle('inactive', !titles.length);
+
+  function showActions(open) {
+    picker.hidden = !open;
+    presets.querySelector('[data-plan=custom]').setAttribute('aria-expanded', String(open));
+    if (!open) return;
+    if (!picker.firstElementChild) actionPicker(available, allowed, key => {
+      allowed.set(key, !allowed.get(key));
+      previous = null;
+      refresh();
+    });
+    if (editor.open) permissionOptions.scrollIntoView({block: 'start'});
+  }
+
+  function choose(next, values, expand = true) {
+    if (saving) return;
+    if (values) {
+      const old = grants();
+      if (plan === 'custom' && old.length && !sameGrants(old, daily)) previous = old;
+      for (const key of options) allowed.set(key, values.includes(key));
     }
-    const active = pools.filter(box => box.checked).length;
+    plan = next;
+    for (const btn of presets.children) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.plan === plan));
+    }
+    picker.replaceChildren();
+    picker.onkeydown = null;
+    refresh();
+    showActions(plan === 'custom' && expand);
+  }
+
+  function summarize(chosen) {
+    permissionList.replaceChildren();
+    permissionList.hidden = plan === 'read';
+    if (permissionList.hidden) return;
+    const names = keys => available.filter(a => keys.includes(a.key)).map(a => a.text).join(deckT("、"));
+    function line(title, text) {
+      const row = label('', 'p', 'permission-line');
+      row.append(label(title, 'strong'), label(text));
+      permissionList.append(row);
+    }
+    if (plan === 'daily') {
+      const downstream = ['members','issue'];
+      line(deckT("上游"), names(daily.filter(key => !downstream.includes(key))));
+      line(deckT("下游"), names(daily.filter(key => downstream.includes(key))));
+      return;
+    }
+    const extra = chosen.filter(key => !daily.includes(key));
+    const omitted = options.filter(key => !allowed.get(key));
+    if (!chosen.length) line(deckT("当前"), deckT("只读"));
+    else if (!omitted.length) line(deckT("当前"), deckT("全部 {0} 项操作", chosen.length));
+    else if (sameGrants(chosen, daily)) line(deckT("当前"), deckT("日常管理"));
+    else if (chosen.length <= 4) line(deckT("已允许"), names(chosen));
+    else if (omitted.length <= 4) line(deckT("仅禁止"), names(omitted));
+    else if (extra.length <= 3 && daily.every(key => allowed.get(key))) {
+      line(deckT("已允许"), deckT("日常管理 + {0}", names(extra)));
+    } else {
+      const details = label('', 'details');
+      details.append(label(deckT("已允许 {0} 项操作", chosen.length), 'summary'),
+        label(names(chosen), 'p', 'permission-help'));
+      permissionList.append(details);
+    }
+  }
+  function refresh() {
+    const chosen = grants();
+    summarize(chosen);
+    if (previous && !sameGrants(previous, chosen)) {
+      permissionList.hidden = false;
+      const restore = button(deckT("还原上次自定义选择（{0} 项）", previous.length), () => {
+        choose('custom', previous);
+        picker.querySelector('input').focus();
+      });
+      restore.id = 'permission-restore';
+      permissionList.append(restore);
+    }
+    const checked = pools.filter(box => box.checked);
+    const active = checked.filter(box => !box.dataset.paused).length;
+    const retained = suspended + checked.length - active;
     tally.querySelector('span').textContent = retained
       ? deckT("启用 {0} · 停用保留 {1} · 操作 {2}", active, retained, chosen.length)
       : deckT("{0} 个池 · {1} 项操作", active, chosen.length);
     if (account?.enabled) {
       const lines = [];
+      const counts = [];
       for (const add of [true, false]) {
         const scope = pools.filter(box => box.checked === add && box.checked !== box.defaultChecked);
-        const changed = actions.filter(({box}) => box.checked === add && selected.includes(box.value) !== add);
+        const changed = available.filter(({key}) => allowed.get(key) === add && selected.includes(key) !== add);
         if (scope.length) {
           const names = scope.map(box => box.parentElement.textContent).join(deckT("、"));
           lines.push(add ? deckT("新增号池（应用同一组权限） · {0}", names) : deckT("移除号池 · {0}", names));
         }
         if (changed.length) {
+          counts.push(add ? deckT("新增 {0} 项", changed.length) : deckT("收回 {0} 项", changed.length));
           const names = changed.map(item => item.text).join(deckT("、"));
           lines.push(add ? deckT("新增操作 · {0}", names) : deckT("收回操作 · {0}", names));
         }
       }
       delta.hidden = !lines.length;
-      delta.querySelector('summary').textContent = deckT("核对权限变更");
+      delta.querySelector('summary').textContent = [deckT("核对权限变更"), ...counts].join(' · ');
       delta.querySelector('div').replaceChildren(...lines.map(text => label(text, 'p')));
     }
     const risks = [];
     if (chosen.includes('providers')) risks.push(deckT("查看供应商 Key"));
     if (chosen.includes('keyView')) risks.push(deckT("查看已发 Key 明文"));
     if (chosen.includes('exportAccounts')) risks.push(deckT("导出登录凭据"));
-    if (chosen.some(key => ['test','testSaved','diagnostics'].includes(key))) risks.push(deckT("可能收费的测试"));
-    if (chosen.includes('guard')) risks.push(deckT("关闭自动启停"));
-    if (chosen.includes('reset')) risks.push(deckT("消耗重置次数"));
+    if (chosen.some(key => ['test','testSaved','diagnostics'].includes(key))) risks.push(deckT("发起可能收费的测试"));
+    if (chosen.includes('guard')) risks.push(deckT("关闭 Credit 保护"));
+    if (chosen.includes('reset')) risks.push(deckT("使用额度重置次数"));
     if (chosen.includes('ranking')) risks.push(deckT("对外发布排行"));
     if (chosen.includes('deleteAccounts')) risks.push(deckT("删除账号"));
     if (chosen.some(key => ['deleteEvents','deleteQuotaHistory','deleteLogs'].includes(key))) risks.push(deckT("删除历史记录"));
     if (chosen.some(key => ['resetLimits','resetStats','recalculate'].includes(key))) risks.push(deckT("重置或重算数据"));
-    const notes = risks.length ? [deckT("涉及{0}。", risks.join(deckT("、")))] : [];
+    const notes = risks.length ? [deckT("保存后，此人可{0}。", risks.join(deckT("、")))] : [];
     if (!active && retained) notes.push(deckT("停用池恢复后仍会应用本次权限。如需完全撤权，请在管理员名单选择「撤销权限」。"));
     if (chosen.includes('importAccounts') && !chosen.includes('accounts')) notes.push(deckT("导入凭据还需开启「编辑和启停账号」。"));
-    if (chosen.includes('viewLogs') && (!chosen.includes('providers') || !chosen.includes('keyView'))) notes.push(deckT("只可查看 Billing 日志。查看 CPA 原始日志还需两类密钥权限。"));
+    if (chosen.includes('viewLogs')) {
+      const missing = available.filter(a => ['providers','keyView'].includes(a.key) && !allowed.get(a.key));
+      if (missing.length) notes.push(deckT("目前只可查看 Billing 日志。查看 CPA 原始日志还需开启{0}。",
+        missing.map(a => deckT("「{0}」", a.text)).join(deckT("、"))));
+    }
     const note = document.getElementById('permission-note');
     note.textContent = notes.join(' ');
     note.hidden = !notes.length;
-    for (const btn of presets.children) {
-      btn.setAttribute('aria-pressed', String(inputs.every(box => box.checked === btn.grants.includes(box.value))));
-    }
   }
-  presets.replaceChildren(...[[deckT("只读"), []], [deckT("常用"), commonGrants], [deckT("全部"), options]].map(([text, grants]) => {
-    const btn = button(text, () => {
-      if (saving) return;
-      for (const box of inputs) box.checked = grants.includes(box.value);
-      refresh();
+  presets.replaceChildren(...[
+    ['read', deckT("只读"), []], ['daily', deckT("日常管理"), daily], ['custom', deckT("自定义")],
+  ].map(([id, title, values]) => {
+    const btn = button(title, () => {
+      if (plan !== id) choose(id, values);
+      else if (id === 'custom') showActions(picker.hidden);
     });
-    btn.grants = grants;
+    if (id === 'custom') btn.setAttribute('aria-controls', picker.id);
+    btn.dataset.plan = id;
     return btn;
   }));
-  permissionList.onchange = poolList.onchange = refresh;
-  refresh();
+  poolList.onchange = refresh;
+  // Editing a name or an assignment does not require a list of every action.
+  choose(plan, null, false);
 }
 
 function message(target, text = '', error = false) {
@@ -228,6 +421,9 @@ async function request(data, url = endpoint) {
   }
   const reply = response.data || {};
   if (!response.ok || reply.ok !== true) {
+    // A proxy timeout or incomplete acknowledgement can follow a commit.
+    // Treat it like a lost reply, never like an explicit rejection.
+    if (response.ok || response.status === 408) throw new Error(deckT("未能读取完整响应，请核对结果。"));
     const error = new Error(reply.error || (response.status === 409 ? deckT("号池状态已变化，请核对后重试。") : deckT("管理服务暂不可用，请重试。")));
     error.status = response.status;
     throw error;
@@ -249,13 +445,22 @@ function button(text, callback) {
   return element;
 }
 
+function poolLabel(pool) {
+  const paused = pool.enabled === false ? deckT("（已停用）") : '';
+  const duplicate = state.pools.some(other => other.id !== pool.id && other.name === pool.name);
+  return pool.name + (duplicate ? ' · ' + (pool.slug || pool.id) : '') + paused;
+}
+
 function drawRoster() {
   const editable = deckFeature('administrators') && !deckOptions.demo;
   if (!editable && !deckOptions.demo) {
     document.getElementById('admin-intro').textContent = deckT("管理员名单只读。请在托管配置中开启管理员分配。");
   }
-  const poolNames = new Map(state.pools.map(pool => [pool.id, pool.name]));
-  list.replaceChildren(...state.accounts.map(account => {
+  const poolNames = new Map(state.pools.map(pool => [pool.id, poolLabel(pool)]));
+  const permissions = Array.isArray(state.permissionOptions) ? state.permissionOptions : [];
+  const actionsByKey = new Map(catalogue(permissions.includes('settings'))
+    .filter(action => permissions.includes(action.key)).map(action => [action.key, action]));
+  const rows = state.accounts.map(account => {
     const row = label('', 'article', 'admin-row');
     const person = label('', 'div');
     const name = deckOptions.standalone && account.owner && !deckOptions.demo
@@ -267,7 +472,7 @@ function drawRoster() {
       ].join(deckT("、"));
     const scope = label(account.needsReview ? deckT("权限记录冲突，已停用。请重新授权。") :
       account.enabled ? access : deckT("已撤销"), 'div', 'admin-access');
-    if (account.enabled && !account.owner && state.permissionOptions && account.permissions) {
+    if (account.enabled && !account.owner && Array.isArray(state.permissionOptions) && Array.isArray(account.permissions)) {
       scope.append(label(describeGrants(account.permissions, state.permissionOptions), 'small'));
     }
     const actions = label('', 'div', 'admin-actions');
@@ -276,22 +481,61 @@ function drawRoster() {
         () => openEditor(account)));
     }
     if (editable && account.enabled && !account.owner) actions.append(button(deckT("撤销权限"), () => revoke(account)));
+    const grants = account.enabled && !account.owner && Array.isArray(account.permissions)
+      ? account.permissions.map(key => actionsByKey.get(key)).filter(Boolean) : [];
+    const match = label('', 'small');
+    match.hidden = true;
+    const fields = [name, account.alias, account.email, scope.textContent].filter(Boolean).map(fold);
+    scope.append(match);
     row.append(person, scope, actions);
-    return row;
-  }));
+    return {row, fields, grants, match};
+  });
+  list.replaceChildren(...rows.map(({row}) => row));
+  directorySearch.parentElement.hidden = !state.accounts.some(account => !account.owner);
+  if (directorySearch.parentElement.hidden) directorySearch.value = '';
+  directorySearch.oninput = () => {
+    const query = fold(directorySearch.value).trim();
+    const parts = query ? query.split(/\s+/).map(word => [word, normalize(word)]) : [];
+    let total = 0;
+    for (const {row, fields, grants, match} of rows) {
+      // After matching the person and pool, any remaining words must describe
+      // one granted action. Never join fragments of two unrelated permissions.
+      const words = parts.filter(([word]) => !fields.some(field => field.includes(word))).map(([,term]) => term);
+      const found = words.length && words.every(Boolean) ? grants.filter(action => matchesAction(action.terms, words)) : [];
+      match.hidden = !found.length;
+      match.textContent = found.length ? deckT("已授权 · {0}", found.map(action => action.text).join(deckT("、"))) : '';
+      row.hidden = !!words.length && !found.length;
+      if (!row.hidden) total++;
+    }
+    list.hidden = !total;
+    matchCount.textContent = !query ? '' : total ? deckT("匹配 {0} 人", total) : deckT("没有匹配的管理员。");
+  };
+  directorySearch.oninput();
 }
 
-async function load() {
+function resetRoster() {
+  state = current = editorVersion = null;
+  list.replaceChildren();
+  directorySearch.oninput = null;
+  directorySearch.parentElement.hidden = add.disabled = true;
+  matchCount.textContent = directorySearch.value = '';
+}
+
+async function load(filter = '') {
+  const epoch = rosterEpoch;
   try {
     const latest = await request();
-    if (managementAccessBlocked || workspaceView !== 'admins') return false;
+    if (epoch !== rosterEpoch || managementAccessBlocked || workspaceView !== 'admins') return false;
     state = latest;
+    directorySearch.value = filter;
     drawRoster();
     add.hidden = !deckFeature('administrators') || !!deckOptions.demo;
     add.disabled = add.hidden;
     message(pageMessage, state.accounts.length ? '' : deckT("暂无管理员记录。"));
     return true;
   } catch (error) {
+    if (epoch !== rosterEpoch || managementAccessBlocked) return false;
+    resetRoster();
     message(pageMessage, error.message, true);
     return false;
   }
@@ -315,9 +559,10 @@ function openEditor(account = null) {
     checkbox.type = 'checkbox';
     checkbox.name = 'pool';
     checkbox.value = pool.id;
+    if (pool.enabled === false) checkbox.dataset.paused = 'true';
     checkbox.defaultChecked = Boolean(account?.enabled && account.pools.includes(pool.id));
     const option = label('', 'label');
-    option.append(checkbox, document.createTextNode(pool.name));
+    option.append(checkbox, document.createTextNode(poolLabel(pool)));
     return option;
   }));
   const retained = retainedPools(account);
@@ -328,6 +573,7 @@ function openEditor(account = null) {
   editPermissions(account);
   message(formMessage);
   editor.showModal();
+  window.addEventListener('resize', keepFocusVisible);
   editor.scrollTop = 0;
   (account ? field.fullname : field.email).focus();
 }
@@ -335,29 +581,39 @@ function openEditor(account = null) {
 async function apply(data, status, notice, version = state.version) {
   if (saving) return;
   saving = true;
+  const epoch = rosterEpoch;
   save.disabled = true;
   closeEditor.disabled = true;
-  const fields = [...form.querySelectorAll('input:enabled,select:enabled,#permission-presets button:enabled')];
+  const fields = [...form.querySelectorAll('input:enabled,select:enabled,#permission-options button:enabled')];
   fields.forEach(input => { input.disabled = true; });
   try {
-    await request({ ...data, version });
+    let success = false;
+    try {
+      await request({ ...data, version });
+      success = true;
+    } catch (error) {
+      if (epoch !== rosterEpoch || managementAccessBlocked) return;
+      if (error.status === 409) notice = deckT("未保存。请核对最新的管理员名单和号池状态后重试。");
+      else if (!error.status || error.status >= 500) {
+        notice = deckT("无法确认是否保存。请先核对名单和权限，避免重复提交。");
+      } else {
+        message(status, error.message, true);
+        return;
+      }
+    }
+    if (epoch !== rosterEpoch || managementAccessBlocked) return;
     if (editor.open) editor.close();
-    if (await load()) message(pageMessage, notice);
-  } catch (error) {
-    if (error.status === 409) {
-      if (editor.open) editor.close();
-      state = current = editorVersion = null;
-      list.replaceChildren();
-      add.disabled = true;
-      if (await load()) message(pageMessage, deckT("未保存。请核对最新的管理员名单和号池状态后重试。"), true);
-    } else {
-      message(status, error.message, true);
+    resetRoster();
+    const loaded = await load();
+    if (epoch === rosterEpoch && !managementAccessBlocked) {
+      message(pageMessage, loaded ? notice : notice + ' ' + pageMessage.textContent, !success || !loaded);
     }
   } finally {
     saving = false;
     fields.forEach(input => { input.disabled = false; });
     save.disabled = false;
     closeEditor.disabled = false;
+    if (epoch !== rosterEpoch && workspaceView === 'admins' && !managementAccessBlocked) void activate();
   }
 }
 
@@ -368,10 +624,26 @@ function revoke(account) {
 
 add.addEventListener('click', () => openEditor());
 closeEditor.addEventListener('click', () => editor.close());
+function keepFocusVisible() {
+  const target = document.activeElement;
+  if (editor.open && editor.contains(target)) target.scrollIntoView({block: 'nearest'});
+}
+
+editor.addEventListener('close', () => {
+  if (editor.open) return;
+  window.removeEventListener('resize', keepFocusVisible);
+  current = editorVersion = null;
+  form.reset();
+  poolList.replaceChildren();
+  clearPermissions();
+});
 editor.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
-form.addEventListener('submit', event => {
-  event.preventDefault();
-  if (saving || !editor.open || !state) return;
+// Older bundles still listen for submit. This editor requires a click or
+// keyboard activation of Save, never an Enter press in a profile field.
+save.type = 'button';
+form.addEventListener('submit', event => event.preventDefault());
+save.addEventListener('click', () => {
+  if (saving || !editor.open || !state || !form.reportValidity()) return;
   const email = current?.email || field.email.value.trim();
   if (!current && state.accounts.some(account => account.email.toLowerCase() === email.toLowerCase())) {
     message(formMessage, deckT("该邮箱已在管理员名单中，请从名单编辑权限。"), true);
@@ -385,12 +657,12 @@ form.addEventListener('submit', event => {
     return;
   }
   const data = { action: current ? 'Set' : 'Add', email, global, pools };
-  if (!global && !permissionOptions.hidden) {
-    if (permissionList.querySelectorAll('input').length !== state.permissionOptions.length) {
+  if (!global) {
+    if (!readGrants) {
       message(formMessage, deckT("权限选项已更新，请刷新页面后重试。"), true);
       return;
     }
-    data.permissions = Array.from(permissionList.querySelectorAll('input:checked'), box => box.value);
+    data.permissions = readGrants();
   }
   for (const name of ['alias', 'fullname']) {
     const value = field[name].value.trim();
@@ -443,7 +715,7 @@ document.addEventListener('visibilitychange', async () => {
     next();
   }
 });
-let registryState, draft;
+let registryState, draft, poolSubmission;
 let registryEpoch = 0;
 let submitting = false;
 
@@ -458,6 +730,7 @@ function clearRegistry() {
   registry('count').textContent = registry('impact').textContent = '';
   registryAdd.disabled = true;
   registryState = draft = null;
+  if (managementAccessBlocked || !canManagePools || scopedAdmin) poolSubmission = null;
   submitting = false;
   message(registryStatus, deckT("正在读取号池…"));
 }
@@ -465,7 +738,7 @@ function clearRegistry() {
 function drawRegistry() {
   const { pools, job } = registryState;
   const active = pools.filter(pool => pool.enabled);
-  const pending = jobRunning(job);
+  const pending = jobRunning(job) || !!poolSubmission?.sending;
   registry('count').textContent = deckT("{0} 个启用 · {1} 个停用", active.length, pools.length - active.length);
   registryAdd.hidden = !!deckOptions.standalone;
   registryAdd.disabled = pending || !!deckOptions.standalone;
@@ -496,7 +769,19 @@ function drawRegistry() {
     return row;
   }));
   const progress = { queued: deckT("等待执行"), running: deckT("正在执行"), succeeded: deckT("已完成"), failed: deckT("失败") };
-  message(registryStatus, job ? [job.slug.toUpperCase(), actions[job.action], progress[job.status], job.message].filter(Boolean).join(' · ') : '', job?.status === 'failed');
+  const expected = poolSubmission;
+  const matches = expected?.id && expected.id === job?.id &&
+    expected.action === job.action && expected.slug === job.slug && Object.hasOwn(progress, job.status);
+  if (expected && !matches) {
+    const note = expected.sending ? deckT("正在提交任务…") :
+      expected.notice || deckT("无法确认结果，请先查看任务状态。");
+    message(registryStatus, [expected.slug.toUpperCase(), actions[expected.action], note].join(' · '),
+      !expected.sending && !expected.saved);
+    if (expected.notice) poolSubmission = null;
+  } else {
+    message(registryStatus, job ? [job.slug.toUpperCase(), actions[job.action], progress[job.status], job.message].filter(Boolean).join(' · ') : '', job?.status === 'failed');
+    if (!pending) poolSubmission = null;
+  }
   return active;
 }
 
@@ -529,7 +814,7 @@ async function refreshRegistry(retry = 0) {
 }
 
 function openPool(action, slug = '') {
-  if (!registryAllowed() || !registryState || jobRunning(registryState.job) || registryDialog.open) return;
+  if (!registryAllowed() || !registryState || poolSubmission?.sending || jobRunning(registryState.job) || registryDialog.open) return;
   registryEpoch++;
   draft = { action, slug, version: registryState.version };
   registryForm.reset();
@@ -559,6 +844,35 @@ function openPool(action, slug = '') {
   else void submitPool();
 }
 
+async function applyPool(change) {
+  // A registry read exposes just the last job. Keep the submitted identity
+  // across internal navigation, never the preview ticket or the form fields.
+  const expected = { slug: change.slug, action: change.action, sending: true };
+  poolSubmission = expected;
+  drawRegistry();
+  try {
+    const { job } = await request({ ...change, phase: 'apply' }, registryEndpoint);
+    if (job?.slug === expected.slug && job.action === expected.action) {
+      if (deckOptions.standalone && job.status === 'succeeded') {
+        expected.saved = true;
+        expected.notice = deckT("已保存");
+      } else if (typeof job.id === 'string' && job.id &&
+          ['queued','running','failed','succeeded'].includes(job.status)) {
+        expected.id = job.id;
+        if (poolSubmission === expected && registryState) registryState.job = job;
+      }
+    }
+  } catch (error) {
+    if (error.status && error.status < 500) expected.notice = error.message;
+  }
+  if (poolSubmission !== expected) return;
+  expected.sending = false;
+  if (!registryAllowed()) return;
+  submitting = false;
+  registryDialog.close();
+  void refreshRegistry();
+}
+
 async function submitPool() {
   if (!registryAllowed() || submitting || !draft || !registryDialog.open) return;
   const epoch = registryEpoch;
@@ -578,50 +892,43 @@ async function submitPool() {
   registryFields.disabled = registryConfirm.disabled = registryCancel.disabled = true;
   const feedback = registry('feedback');
   message(feedback, preview ? deckT("正在核对变更…") : deckT("正在提交任务…"));
+  if (!preview) return applyPool(draft);
   try {
-    const reply = await request({ ...draft, phase: preview ? 'preview' : 'apply' }, registryEndpoint);
+    const reply = await request({ ...draft, phase: 'preview' }, registryEndpoint);
     if (epoch !== registryEpoch || !registryAllowed()) return;
-    if (preview) {
-      const { pool } = reply;
-      if (reply.version !== draft.version || pool.slug !== draft.slug) throw Object.assign(new Error(deckT("号池状态已变化，请核对后重试。")), {status:409});
-      if (editing) {
-        const retiring = before.code === draft.code ? '' : before.code;
-        if (!reply.ticket || !reply.expires || reply.retire !== retiring ||
-            pool.name !== draft.displayName || pool.code !== draft.code || pool.summary !== draft.summary)
-          throw Object.assign(new Error(deckT("号池状态已变化，请核对后重试。")),{status:409});
-        Object.assign(draft,{ticket:reply.ticket,expires:reply.expires,retire:retiring});
-        registry('retire').hidden = registryForm.elements.acknowledge.disabled = !retiring;
-        registryForm.elements.acknowledge.required = !!retiring;
-      }
-      registryFields.hidden = true;
-      registry('preview').hidden = false;
-      registry('impact').textContent = reply.message;
-      const details = registry('details');
-      details.replaceChildren();
-      const publicUrl = deckOptions.standalone || Object.hasOwn(pool, 'publicUrl') ? pool.publicUrl :
-        (document.querySelector('meta[name="deck-public"]')?.content || '') + '/' + pool.slug + '/';
-      const rows = [[deckT("显示名称"),pool.name],[deckT("说明"),pool.summary]];
-      if (draft.retire) {
-        registry('impact').textContent = deckT("先通知使用者修改 Base URL。保存后旧地址立即停用，不转发。原有 Key 和数据不变。");
-        rows.push([deckT("原地址"),before.baseUrl],[deckT("新地址"),pool.baseUrl]);
-        if (before.publicUrl) rows.push([deckT("原公开页"),before.publicUrl]);
-      } else if (pool.baseUrl) rows.push(["Base URL",pool.baseUrl]);
-      rows.push([deckT("公开页"),publicUrl]);
-      for (const [key, value] of rows) {
-        if (value) details.append(label(key, 'dt'), label(value, 'dd'));
-      }
-      registryConfirm.textContent = deckT("确认{0}", actions[action]);
-      message(feedback);
-    } else {
-      submitting = false;
-      registryDialog.close();
-      registryState.job = reply.job;
-      drawRegistry();
-      void refreshRegistry();
+    const { pool } = reply;
+    if (reply.version !== draft.version || pool.slug !== draft.slug) throw Object.assign(new Error(deckT("号池状态已变化，请核对后重试。")), {status:409});
+    if (editing) {
+      const retiring = before.code === draft.code ? '' : before.code;
+      if (!reply.ticket || !reply.expires || reply.retire !== retiring ||
+          pool.name !== draft.displayName || pool.code !== draft.code || pool.summary !== draft.summary)
+        throw Object.assign(new Error(deckT("号池状态已变化，请核对后重试。")),{status:409});
+      Object.assign(draft,{ticket:reply.ticket,expires:reply.expires,retire:retiring});
+      registry('retire').hidden = registryForm.elements.acknowledge.disabled = !retiring;
+      registryForm.elements.acknowledge.required = !!retiring;
     }
+    registryFields.hidden = true;
+    registry('preview').hidden = false;
+    registry('impact').textContent = reply.message;
+    const details = registry('details');
+    details.replaceChildren();
+    const publicUrl = deckOptions.standalone || Object.hasOwn(pool, 'publicUrl') ? pool.publicUrl :
+      (document.querySelector('meta[name="deck-public"]')?.content || '') + '/' + pool.slug + '/';
+    const rows = [[deckT("显示名称"),pool.name],[deckT("说明"),pool.summary]];
+    if (draft.retire) {
+      registry('impact').textContent = deckT("先通知使用者修改 Base URL。保存后旧地址立即停用，不转发。原有 Key 和数据不变。");
+      rows.push([deckT("原地址"),before.baseUrl],[deckT("新地址"),pool.baseUrl]);
+      if (before.publicUrl) rows.push([deckT("原公开页"),before.publicUrl]);
+    } else if (pool.baseUrl) rows.push(["Base URL",pool.baseUrl]);
+    rows.push([deckT("公开页"),publicUrl]);
+    for (const [key, value] of rows) {
+      if (value) details.append(label(key, 'dt'), label(value, 'dd'));
+    }
+    registryConfirm.textContent = deckT("确认{0}", actions[action]);
+    message(feedback);
   } catch (error) {
     if (epoch !== registryEpoch || !registryAllowed()) return;
-    if (error.status === 409 || !preview || (action !== 'create' && !editing)) {
+    if (error.status === 409 || (action !== 'create' && !editing)) {
       submitting = false;
       registryDialog.close();
       const text = error.status && error.status < 500 ? error.message : deckT("无法确认结果，请先查看任务状态。");
@@ -651,29 +958,40 @@ registryForm.addEventListener('submit', event => {
 });
 
 let reading;
+// This module may load for the first time after a site upgrade or rollback.
+export const matchingPage = Boolean(directorySearch && picker && deckLocale.dateTime);
 export function activate() {
+  if (!matchingPage) {
+    const status = workspaceView === 'maintenance' ? maint('status') :
+      workspaceView === 'registry' ? registryStatus : pageMessage;
+    message(status, deckT("界面版本不一致。请重新加载页面，核对后再操作。"), true);
+    return;
+  }
   if (workspaceView === 'maintenance') return refreshMaintenance();
   if (workspaceView === 'registry') return refreshRegistry();
   if (reading || saving || editor.open) return reading;
-  add.disabled = true;
-  list.replaceChildren();
+  // Only retain the filter on an ordinary refresh in the same access scope.
+  const filter = directorySearch.value;
+  resetRoster();
   message(pageMessage, deckT("正在读取管理员名单…"));
-  reading = load().finally(() => { reading = null; });
-  return reading;
+  const pending = load(filter);
+  reading = pending;
+  return pending.finally(() => { if (reading === pending) reading = null; });
 }
 
 window.clearAdminView = () => {
+  if (!matchingPage) return;
   clearMaintenance();
   clearRegistry();
   editor.close();
   form.reset();
   message(pageMessage, deckT("正在读取管理员名单…"));
-  state = current = editorVersion = null;
-  list.replaceChildren();
+  rosterEpoch++;
+  reading = null;
+  resetRoster();
   poolList.replaceChildren();
   clearPermissions();
   message(formMessage);
-  add.disabled = true;
 };
 
 // This module is loaded only on global administration pages.
@@ -700,7 +1018,7 @@ const reasons = {
   disabled:deckT("Deck 自身更新已关闭。"),
   unbound:deckT("尚未连接本机更新服务。"),
   capacity:deckT("没有足够的安全回收空间。"), protected:deckT("检测到受保护的文件，请核对恢复点。"),
-  review:deckT("需要人工核对，自动任务已暂停。"), forbidden:deckT("授权已失效。"),
+  review:deckT("需人工核对本次结果。"), forbidden:deckT("授权已失效。"),
   busy:deckT("有任务正在运行，请稍后刷新。"), changed:deckT("状态已变化，请刷新后重新确认。"),
   no_backup:deckT("没有已验证的回退点。"), incompatible:deckT("当前数据与目标版本不兼容。"),
   candidate_incompatible:deckT("候选版本不兼容，已阻止升级。"),
@@ -713,7 +1031,8 @@ const visibleMaintenance = () => canMaintain && workspaceView === 'maintenance' 
 let maintenanceEpoch = 0, maintenanceBusy = false;
 function clearMaintenance() {
   maintenanceEpoch++;
-  watchingJob=null;
+  // Navigation cancels UI work, not the owner's pending receipt.
+  if (managementAccessBlocked || !canMaintain || scopedAdmin) watchingJob=null;
   reconnects=0;
   stopPolling();
   maintenanceBusy = false;
@@ -737,7 +1056,7 @@ function scheduleTime(daily) {
 function nextTime(clock,id) {
   if (!clock?.nextAt?.[id]) return '';
   try {
-    return new Intl.DateTimeFormat(deckLocale.tag, {month:'short',day:'numeric',hour:'2-digit',
+    return deckLocale.dateTime({month:'short',day:'numeric',hour:'2-digit',
       minute:'2-digit',second:clock.nextAt[id]%60 ? '2-digit' : undefined,hourCycle:'h23',timeZone:clock.timezone}).format(clock.nextAt[id]*1000);
   } catch { return ''; }
 }
@@ -749,11 +1068,11 @@ function runTime(receipt, zone) {
   if (!end) return '';
   if (!zone) return fmtShortTs(end);
   try {
-    const fmt = new Intl.DateTimeFormat(deckLocale.tag,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:zone});
+    const fmt = deckLocale.dateTime({month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:zone});
     if (!start || end<start || ['running','interrupted'].includes(status)) return fmt.format(end*1000);
     const elapsed = end===start ? deckT("不到 1 秒") : duration(end-start);
     return fmt.formatRange(start*1000,end*1000)+' · '+elapsed;
-  } catch { return fmtShortTs(end); }
+  } catch { return fmtShortTs(end, zone); }
 }
 function roundText(summary, clock) {
   if (!summary || !clock?.timezone) return '';
@@ -766,7 +1085,7 @@ function roundText(summary, clock) {
       ? deckT("{0} 定时记录待核对",missing[0]) : deckT("缺少定时记录 {0} 项",summary.unconfirmed));
   }
   if (summary.finishedAt || summary.lastFinishedAt) {
-    const end = new Intl.DateTimeFormat(deckLocale.tag,{hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:clock.timezone});
+    const end = deckLocale.dateTime({hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:clock.timezone});
     if (!summary.finishedAt) {
       parts.push(deckT("最近一项于 {0} 结束",end.format(summary.lastFinishedAt*1000)));
       return parts.join(' · ');
@@ -775,7 +1094,9 @@ function roundText(summary, clock) {
     const gap = summary.remaining;
     if (gap>0) parts.push(deckT("提前 {0}",duration(gap)));
     if (gap<0) parts.push(deckT("超出时段 {0}",duration(-gap)));
-    if (summary.unchanged) parts.push(deckT("组件无新版"));
+    const checked = summary.unchangedComponents?.map(id=>components[id]).filter(Boolean);
+    if (summary.unchanged && checked?.length) parts.push(deckT("{0} 无新版",checked.join(' / ')));
+    if (phases[summary.deckResult]) parts.push('Deck ' + phases[summary.deckResult]);
   }
   return parts.join(' · ');
 }
@@ -883,11 +1204,21 @@ function showPolicy(item) {
   return box;
 }
 function scheduledReason(reason, status) {
+  if (status==='failed' && reason==='window') return deckT("维护时段变化或剩余时间不足，请核对当前版本。");
   if (status==='skipped' && reason==='day_changed') return deckT("已跨过当地午夜，保留下次计划。");
   if (status==='skipped' && reason==='manual') return deckT("当天已手动发起，未重复刷新。");
   return reason==='busy' && status==='skipped' ? deckT("其他维护任务占用，本次已跳过。") : reasons[reason];
 }
+const pauseReasons = {
+  rollback:deckT("已发起回退"), interrupted:deckT("维护中断"),
+  switch:deckT("升级结果未全部确认"), grant:deckT("需重新核对升级授权或号池范围")
+};
+function pauseNote(pause, zone) {
+  if (!pause || !Object.hasOwn(pauseReasons,pause.reason)) return '';
+  return [deckT("自动升级已暂停"),pauseReasons[pause.reason],fmtTs(pause.at,'—',zone)].join(' · ');
+}
 function renderPriceRow(item,main,more,name,detail,controls,clock) {
+  const zone = item.timezone || clock?.timezone;
   const pools=item.pools || [], stamp=item.last?.updated || Math.max(0,...pools.map(p=>p.checkedAt||0));
   const problem=item.reason || item.last?.reason;
   const failed=pools.filter(p=>p.checkedAt && !p.ok);
@@ -902,29 +1233,29 @@ function renderPriceRow(item,main,more,name,detail,controls,clock) {
   const bad=failed.length || stale || (problem && !['busy','window','day_changed'].includes(problem));
   name.append(label(text,'span',bad ? 'maintenance-issue' : 'maintenance-version'));
   const plan = showSchedule(item,clock);
-  if (stamp) detail.append(label(skipped ? deckT("最近调度") : deckT("最近检查"),'span'),label(fmtShortTs(stamp),'span'));
+  if (stamp) detail.append(label(skipped ? deckT("最近调度") : deckT("最近检查"),'span'),label(fmtShortTs(stamp,zone),'span'));
   if (item.actions.includes('refresh')) controls.prepend(taskButton(item,'refresh'));
   main.append(name,plan,detail,controls);
   const details=label('','div','maintenance-info');
-  const next=item.automatic && nextTime({timezone:item.timezone,nextAt:{prices:item.nextAt}},'prices');
+  const next=item.automatic && nextTime({timezone:zone,nextAt:{prices:item.nextAt}},'prices');
   const source = item.last?.scheduled===true ? deckT("最近定时任务") : item.last?.scheduled===false ? deckT("手动刷新") : '';
-  const status=[source,phases[item.last?.status],scheduledReason(problem,item.last?.status),runTime(item.last,item.timezone),next&&deckT("下次执行 {0}",next+' '+displayZone(item.timezone))].filter(Boolean);
+  const status=[source,phases[item.last?.status],scheduledReason(problem,item.last?.status),runTime(item.last,zone),next&&deckT("下次执行 {0}",next+' '+displayZone(zone))].filter(Boolean);
   if (item.external) status.push(deckT("外部调度，不受 Deck 维护时段约束。"));
   if (item.bound && item.last?.id && item.last.scheduled==null) status.push(deckT("旧版记录未标明执行来源。"));
   if (item.last?.completed!=null && item.last.completed<pools.length) status.push(deckT("已回读 {0}/{1} 个池",item.last.completed,pools.length));
   if (status.length) details.append(label(status.join(' · '),'p'));
   if (item.lastScheduled) {
     const prior = item.lastScheduled;
-    details.append(label([deckT("最近定时任务"),phases[prior.status],scheduledReason(prior.reason,prior.status),runTime(prior,item.timezone)].filter(Boolean).join(' · '),'p'));
+    details.append(label([deckT("最近定时任务"),phases[prior.status],scheduledReason(prior.reason,prior.status),runTime(prior,zone)].filter(Boolean).join(' · '),'p'));
   }
   details.append(label(deckT("校验时的模型价格覆盖"),'strong'));
   const members=label('','ul','maintenance-members');
   for (const pool of pools) {
     const line=label('','li');
     const value=pool.covered==null ? '—' : pool.covered+' / '+pool.available;
-    const last=pool.refreshedAt ? deckT("最近有效目录 {0}",fmtShortTs(pool.refreshedAt)) : deckT("暂无有效目录");
-    const check=pool.sampledAt ? deckT("本池校验 {0}",fmtShortTs(pool.sampledAt)) :
-      pool.checkedAt ? deckT("回执时间 {0}",fmtShortTs(pool.checkedAt)) : '';
+    const last=pool.refreshedAt ? deckT("最近有效目录 {0}",fmtShortTs(pool.refreshedAt,zone)) : deckT("暂无有效目录");
+    const check=pool.sampledAt ? deckT("本池校验 {0}",fmtShortTs(pool.sampledAt,zone)) :
+      pool.checkedAt ? deckT("回执时间 {0}",fmtShortTs(pool.checkedAt,zone)) : '';
     const missing=pool.attempt==='unchecked' && deckT("本次未确认");
     line.append(label(poolName(pool.scope),'strong'),label(value),label([check,last,missing,pool.pending && deckT("待定价 {0} 个 · 已拦截",pool.pending)].filter(Boolean).join(' · ')));
     const issue=reasons[pool.reason] || (pool.checkedAt && !pool.ok ? reasons.price_failed : pool.stale && (pool.refreshedAt ? deckT("目录已过期") : deckT("暂无有效目录")));
@@ -975,6 +1306,7 @@ function maintenanceRow(item,opened,clock) {
   if (item.actions.includes('check')) controls.append(taskButton(item,'check'));
   controls.append(toggle);
   const latest = item.latest?.created || item.backupAt, daily = item.daily;
+  const zone = daily?.timezone || clock?.timezone;
   const detail = label('', 'div','maintenance-time');
   if (id==='prices') {
     renderPriceRow(item,main,more,name,detail,controls,clock);
@@ -982,9 +1314,12 @@ function maintenanceRow(item,opened,clock) {
     return row;
   }
   if (id === 'deck') {
-    if (item.checked) detail.append(label(deckT("上次检查"),'span'),label(fmtShortTs(item.checked),'span'));
+    if (item.checked) detail.append(label(deckT("上次检查"),'span'),label(fmtShortTs(item.checked,zone),'span'));
   } else {
-    if (latest) detail.append(label(deckT("最近备份"),'span'), label(fmtShortTs(latest),'span'));
+    if (latest) {
+      const staggered = item.members?.some(pool=>pool.backupAt > latest);
+      detail.append(label(staggered ? deckT("各池备份 · 最早") : deckT("最近备份")),label(fmtShortTs(latest,zone)));
+    }
   }
   const plan = showSchedule(item,clock);
   main.append(name,plan,detail,controls);
@@ -996,7 +1331,11 @@ function maintenanceRow(item,opened,clock) {
     : phases[daily?.status];
   const setupHint = id==='deck' && ['clock_conflict','clock_window','window_unsupported'].includes(item.reason);
   const dailyReason = scheduledReason(daily?.reason,daily?.status);
-  const warnings = [daily?.backupStale && deckT("每日备份已逾期"), dailyReason, failed && state, !setupHint && reasons[item.reason], !item.healthy && !item.reason && deckT("异常")];
+  const problem = id==='deck' && item.reason==='review' ? deckT("Deck 自动更新已暂停，需人工核对。") : reasons[item.reason];
+  const warnings = [daily?.backupStale && deckT("每日备份已逾期"), dailyReason, failed && state, !setupHint && problem, !item.healthy && !item.reason && deckT("异常")];
+  const pause = pauseNote(daily?.updatePause,zone);
+  if (pause) warnings.push(deckT("自动升级已暂停"));
+  else if (item.members?.some(pool=>pool.updatePause)) warnings.push(deckT("有号池的自动升级已暂停，请展开核对。"));
   const issue = [...new Set(warnings.filter(Boolean))].join(' · ');
   if (issue && item.reason !== 'disabled') {
     const muted = ['unbound','versions','incomplete','schedule_unavailable','window'].includes(item.reason) || (daily?.status==='skipped' && !daily.backupStale && item.healthy && !item.reason);
@@ -1004,41 +1343,54 @@ function maintenanceRow(item,opened,clock) {
   }
   const details = label('', 'div','maintenance-info');
   const facts = [];
-  const blockedRollback = deckT("旧版与当前数据不兼容，不能直接回退。");
+  if (pause) facts.push(pause);
+  const blockedRollback = deckT("旧版未通过兼容性检查，不能直接回退。");
   if (id === 'deck') {
     const blockers = daily?.blockers || (setupHint ? [item.reason] : []);
     facts.push(...blockers.filter(reason=>reason!=='window').map(reason=>reasons[reason]));
-    if (item.checked) facts.push(deckT("上次检查") + ' ' + fmtTs(item.checked));
+    if (item.checked) facts.push(deckT("上次检查") + ' ' + fmtTs(item.checked,'—',zone));
     facts.push(item.reason === 'unbound' ? deckT("请在服务器上启用 Deck 更新服务，才能在这里检查和安装新版。") + ' ' + deckT("参阅发行包中的更新服务指南。") + ' ' + (deckLocale.tag.startsWith('en') ? 'docs/UPDATES_EN.md' : 'docs/UPDATES.md')
       : deckT("只更新 Deck 程序和界面。安装时管理页会短暂断开，账号和账本保留。"));
   } else {
-    if (item.latest) facts.push(deckT("最新备份 · {0} · {1}",item.latest.version,fmtTs(item.latest.created)),
-      item.latest.reused && deckT("已复核并复用"));
-    else if (latest) facts.push(deckT("最近备份")+' '+fmtTs(latest));
-    else if (!latest && !item.members?.length) facts.push(deckT("暂无备份记录"));
-    if (item.actions.includes('rollback')) facts.push(deckT("回退版本 · {0}",item.pointVersion));
-    else if (!item.reason && !item.members?.length) facts.push(item.rollbackReason ? blockedRollback : deckT("暂无回退点"));
+    if (item.latest) {
+      const backup = item.latest;
+      facts.push(deckT("最新备份 · {0} · {1}",versionLabel(backup.version),fmtTs(backup.created,'—',zone)));
+      if (backup.verifiedAt) facts.push((backup.reused ? deckT("已复核并复用") : deckT("新建并验证"))+' '+fmtTs(backup.verifiedAt,'—',zone));
+    } else if (!item.members?.length) facts.push(latest ? deckT("最近备份")+' '+fmtTs(latest,'—',zone) : deckT("暂无备份记录"));
+    if (item.actions.includes('rollback')) facts.push(deckT("回退版本 · {0}",versionLabel(item.pointVersion)));
+    else if (item.rollbackReason) facts.push(blockedRollback);
+    else if (!item.members?.some(pool=>pool.rollbackReason)) {
+      if (item.members?.some(pool=>pool.rollbackVersion)) facts.push(deckT("各池没有共同的回退版本。"));
+      else if (!item.reason && (latest || item.members?.some(pool=>pool.backupAt))) facts.push(deckT("已有备份，当前无法直接回退程序。"));
+    }
   }
   if (facts.length) details.append(label(facts.filter(Boolean).join(' · '),'p'));
-  if (daily?.status) details.append(label([deckT("最近定时任务"), state, dailyReason, runTime(daily,daily.timezone)].filter(Boolean).join(' · '),'p'));
+  if (daily?.status) details.append(label([deckT("最近定时任务"), daily.runVersion && deckT("任务启动版本 {0}",versionLabel(daily.runVersion)), state, dailyReason, runTime(daily,zone)].filter(Boolean).join(' · '),'p'));
   const steps = scheduledSteps(daily?.outcome);
   if (steps) details.append(label(steps,'p'));
   const next = nextTime(clock,id);
   if (next && (daily?.updates || daily?.backups || daily?.checkOnly)) {
-    details.append(label(deckT("下次执行 {0}",next+' '+displayZone(clock.timezone)),'p'));
+    const time = next+' '+displayZone(clock.timezone);
+    details.append(label(daily.backups && !daily.updates ? deckT("下次计划备份 {0}",time) : deckT("下次执行 {0}",time),'p'));
   }
   if (item.members?.length) {
     const members = label('','ul','maintenance-members');
     for (const pool of item.members) {
       const status = scheduledReason(pool.dailyReason,pool.dailyStatus || daily?.status) || reasons[pool.reason] || (!pool.healthy && deckT("异常"));
       const member = label('','li');
-      const backup = pool.backupAt ? deckT("最近备份") + ' ' + fmtShortTs(pool.backupAt) : deckT("暂无备份记录");
-      member.append(label(poolName(pool.scope),'strong'),label(versionLabel(pool.current)),
-        label(pool.rollbackReason ? backup+' · '+blockedRollback : backup));
-      if (pool.verifiedAt) member.append(label([pool.reused ? deckT("已复核并复用") : deckT("新建并验证"),fmtShortTs(pool.verifiedAt)].join(' · '),'span','maintenance-outcome'));
+      const version = pool.backupVersion && pool.backupVersion !== pool.current && versionLabel(pool.backupVersion);
+      const backup = pool.backupAt
+        ? [[deckT("最近备份"),version].filter(Boolean).join(' '),fmtShortTs(pool.backupAt,zone)]
+        : [deckT("暂无备份记录")];
+      const sameMinute = pool.verifiedAt && Math.floor(pool.backupAt/60) === Math.floor(pool.verifiedAt/60);
+      if (sameMinute) backup.push(pool.reused ? deckT("已复核并复用") : deckT("已校验"));
+      if (pool.rollbackReason) backup.push(blockedRollback);
+      else if (pool.rollbackVersion && !item.actions.includes('rollback')) backup.push(deckT("回退版本 · {0}",versionLabel(pool.rollbackVersion)));
+      member.append(label(poolName(pool.scope),'strong'),label(versionLabel(pool.current)),label(backup.join(' · ')));
+      if (pool.verifiedAt && !sameMinute) member.append(label([pool.reused ? deckT("已复核并复用") : deckT("新建并验证"),fmtShortTs(pool.verifiedAt,zone)].join(' · '),'span','maintenance-outcome'));
       const steps = scheduledSteps(pool.outcome);
       if (steps) member.append(label(steps,'span','maintenance-outcome'));
-      const problem = [pool.backupStale && deckT("每日备份已逾期"),status].filter(Boolean).join(' · ');
+      const problem = [pool.backupStale && deckT("每日备份已逾期"),status,pauseNote(pool.updatePause,zone)].filter(Boolean).join(' · ');
       if (problem) member.append(label(problem, 'span', 'maintenance-issue'));
       members.append(member);
     }
@@ -1046,9 +1398,7 @@ function maintenanceRow(item,opened,clock) {
   }
   const manual = label('', 'div','admin-actions');
   if (id !== 'deck') {
-    const rollback=taskButton(item,'rollback');
-    manual.append(taskButton(item,'backup'),rollback);
-    if (rollback.disabled && !item.reason && item.members?.length && !item.members.some(pool=>pool.rollbackReason)) manual.append(label(deckT("暂无回退点")));
+    manual.append(taskButton(item,'backup'),taskButton(item,'rollback'));
   }
   const policy = showPolicy(item);
   more.append(details);
@@ -1212,7 +1562,7 @@ function maintenanceHeader(items,clock,pools,summary) {
   }
   return bar;
 }
-function jobNote(job) {
+function jobNote(job,zone) {
   if (!job) return '';
   const verb=actionName(job.component,job.action);
   const parts = [targetTitle(job), verb, phases[job.result] || phases[job.status]];
@@ -1223,28 +1573,48 @@ function jobNote(job) {
     if (job.status==='failed' && job.completed?.length) parts.push(deckT("已处理 {0}",job.completed.map(poolName).join(', ')));
     if (job.updatesPaused) parts.push(deckT("已暂停本组件的自动升级，请核对各池版本。"));
   }
-  if (job.updated) parts.push(fmtShortTs(job.updated));
+  if (job.updated) parts.push(fmtShortTs(job.updated,zone));
   parts.push(job.component==='deck' && job.action==='upgrade' && job.reason==='changed'
-    ? deckT("更新条件已变化，请重新检查版本。") : reasons[job.reason]);
+    ? deckT("更新条件已变化，请重新检查版本。") : scheduledReason(job.reason,job.status));
   return parts.filter(Boolean).join(' · ');
 }
 let watchingJob=null, reconnects=0;
+function matchesJob(expected, job) {
+  return expected?.id && job?.id===expected.id && job.component===expected.component &&
+    job.scope===expected.scope && job.action===expected.action && Object.hasOwn(phases,job.status);
+}
+function pendingJobNote() {
+  return [targetTitle(watchingJob),actionName(watchingJob.component,watchingJob.action),
+    watchingJob.sending ? deckT("正在提交…")
+      : watchingJob.id ? deckT("结果待核实，请点页内「刷新」核对。勿重载页面或重复提交。")
+        : deckT("结果待核实，请核对当前设置，勿重复提交。")].join(' · ');
+}
+function holdMaintenanceActions() {
+  maint('list').querySelectorAll('button:not(.maintenance-toggle)').forEach(node=>node.disabled=true);
+}
 function drawMaintenance({items,job,deckJob,pools=[],schedule,componentError,dailySummary}) {
   const status = maint('status'), list = maint('list');
   const jobs=[job,deckJob].filter(Boolean).sort((a,b)=>b.updated-a.updated);
   const running=jobs.find(jobRunning);
-  const shown=running || jobs.find(entry=>entry.id===watchingJob) || jobs[0];
-  const note = [componentError && deckT("无法读取组件状态，请检查维护适配器。"), shown ? jobNote(shown) : items.length ? '' : deckT("尚未接入任何组件。")].filter(Boolean).join(' · ');
-  message(status, note, componentError || ['failed','interrupted'].includes(shown?.status));
+  // Never attribute an earlier job's receipt to a submission whose reply was lost.
+  const decision=watchingJob?.notice;
+  const match=!decision && jobs.find(entry=>matchesJob(watchingJob,entry));
+  const unresolved=watchingJob && !decision && !match;
+  const shown=match || running || (!watchingJob && jobs[0]);
+  const note = [componentError && deckT("无法读取组件状态，请检查维护适配器。"),
+    decision && targetTitle(watchingJob), decision && actionName(watchingJob.component,watchingJob.action), decision,
+    unresolved && pendingJobNote(), shown && jobNote(shown,schedule?.timezone),
+    !shown && !unresolved && !items.length && deckT("尚未接入任何组件。")].filter(Boolean).join(' · ');
+  message(status, note, !!(componentError || unresolved || watchingJob?.rejected || ['failed','interrupted'].includes(shown?.status)));
   status.hidden = !note;
   if (running) {
-    watchingJob=running.id;
+    if (!unresolved) watchingJob=running;
     list.querySelectorAll('button').forEach(node=>node.disabled=true);
     list.setAttribute('aria-busy','true');
     pollWhenVisible(refreshMaintenance, 3500);
     return;
   }
-  watchingJob=null;
+  if (match || decision) watchingJob=null;
   list.removeAttribute('aria-busy');
   const opened = new Set([...list.querySelectorAll('.maintenance-toggle[aria-expanded="true"]')].map(toggle => toggle.closest('.maintenance-row').dataset.target));
   const focused = document.activeElement;
@@ -1256,6 +1626,18 @@ function drawMaintenance({items,job,deckJob,pools=[],schedule,componentError,dai
   }
   const hasPlan = schedule || items.some(item=>item.component!=='deck');
   list.replaceChildren(...(hasPlan ? [maintenanceHeader(items,schedule,pools,dailySummary)] : []),...rows);
+  if (unresolved) {
+    // The dashboard only carries the latest receipt. Keep reads and details
+    // available, but never let another submission replace an unknown result.
+    holdMaintenanceActions();
+    const pending=watchingJob;
+    if (!pending.sending && !componentError) status.append(' ',button(deckT("已核对，移除本机提示"),()=>{
+      if (!visibleMaintenance() || maintenanceBusy || watchingJob!==pending) return;
+      watchingJob=null;
+      status.replaceChildren();
+      void refreshMaintenance();
+    }));
+  }
   if (key) {
     const row=rows.find(r=>r.dataset.target===key);
     const next=action && [...(row?.querySelectorAll('button') || [])].find(b=>b.dataset.maintenance===action && !b.disabled);
@@ -1270,17 +1652,21 @@ async function refreshMaintenance() {
   if (!visibleMaintenance() || maintenanceBusy || maint('dialog').open) return;
   stopPolling();
   const epoch = maintenanceEpoch;
+  // Returning to the view can start a read before the previous submission
+  // settles. In that case read once more, without replaying the write.
+  const sending=watchingJob?.sending && watchingJob;
+  const superseded=()=>sending && !sending.sending;
   maintenanceBusy = true;
   try {
     const unbound = !deckOptions.demo && !deckOptions.deckUpdates && !deckOptions.features?.maintenance;
     const payload = unbound ? {items:[{component:'deck',scope:'all',current:deckOptions.version,reason:'unbound',actions:[]}]}
       : await request(null,maintApi);
-    if (maintenanceEpoch===epoch && visibleMaintenance()) {
+    if (maintenanceEpoch===epoch && visibleMaintenance() && !superseded()) {
       reconnects=0;
       drawMaintenance(payload);
     }
   } catch (error) {
-    if (maintenanceEpoch!==epoch) return;
+    if (maintenanceEpoch!==epoch || superseded()) return;
     if (watchingJob && (!error.status || error.status>=500) && reconnects++<7) {
       message(maint('status'),deckT("正在重新连接，稍后查看任务结果…"));
       pollWhenVisible(refreshMaintenance, Math.min(2000*reconnects,10000));
@@ -1288,7 +1674,12 @@ async function refreshMaintenance() {
       maint('list').replaceChildren();
       maintenanceError(error);
     }
-  } finally { if (maintenanceEpoch === epoch) maintenanceBusy = false; }
+  } finally {
+    if (maintenanceEpoch===epoch) {
+      maintenanceBusy=false;
+      if (superseded()) void refreshMaintenance();
+    }
+  }
 }
 function impactText(action,item) {
   const self=item.component==='deck';
@@ -1307,7 +1698,7 @@ function impactText(action,item) {
   return deckT("切换程序可能短暂中断服务。保留当前数据，兼容性检查失败时停止。");
 }
 async function previewMaintenance({component, scope, expected},action,timing) {
-  if (!visibleMaintenance() || maintenanceBusy) return;
+  if (!visibleMaintenance() || maintenanceBusy || watchingJob) return;
   const epoch=maintenanceEpoch;
   const valid=()=>epoch===maintenanceEpoch && visibleMaintenance();
   const data={component,scope,expected,action,...(timing ? {timing} : {})};
@@ -1360,25 +1751,42 @@ async function previewMaintenance({component, scope, expected},action,timing) {
       if (!valid() || maintenanceBusy) return;
       maintenanceBusy=true;
       confirm.disabled=true;
+      confirm.onclick=null;
       dialog.close();
       maint('status').hidden=false;
       message(maint('status'),deckT("正在提交…"));
+      const submitted={component,scope,action,id:preview.jobId,sending:true};
+      watchingJob=submitted;
       try {
         const result=await request({...data,phase:'apply',ticket},maintApi);
-        if (!valid()) return;
-        if (jobRunning(result.job)) drawMaintenance({items:[],job:result.job});
+        submitted.sending=false;
+        if (watchingJob!==submitted) return;
+        // Policy toggles complete synchronously. Older previews omit jobId.
+        const changed=!submitted.id && result.changed===true && !result.job;
+        if (!submitted.id && result.job?.id) submitted.id=result.job.id;
+        if (!changed && !matchesJob(submitted,result.job)) throw new Error();
+        if (changed) submitted.notice=deckT("已保存");
+        if (valid() && jobRunning(result.job)) drawMaintenance({items:[],job:result.job});
         else {
-          watchingJob=result.job?.id || null;
-          maintenanceBusy=false;
+          if (valid()) maintenanceBusy=false;
           await refreshMaintenance();
         }
       } catch (error) {
-        if (valid()) {
+        submitted.sending=false;
+        if (watchingJob!==submitted) return;
+        const rejected=error.status>=400 && error.status<500;
+        if (rejected) {
+          submitted.notice=reasons[error.message] || reasons.unavailable;
+          submitted.rejected=true;
+        }
+        if (!valid()) return void refreshMaintenance();
+        if (rejected) {
+          watchingJob=null;
           maintenanceError(error);
-          if (!error.status || error.status>=500) {
-            watchingJob='pending';
-            pollWhenVisible(refreshMaintenance, 2000);
-          }
+        } else {
+          holdMaintenanceActions();
+          message(maint('status'),pendingJobNote(),true);
+          pollWhenVisible(refreshMaintenance, 2000);
         }
       } finally { if (valid()) maintenanceBusy=false; }
     };

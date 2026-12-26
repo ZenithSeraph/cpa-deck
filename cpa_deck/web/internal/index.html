@@ -10,11 +10,11 @@
   <title>CPA Deck · 管理控制台</title>
   <script>
     // Start the single Access read alongside the page assets. Status waits for verification.
-    if (AbortSignal.timeout) window.opsInitialAccess = fetch('/ops-access', {
+    if (!document.hidden && AbortSignal.timeout) window.opsInitialAccess = fetch('/ops-access', {
       cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(8000)
     }).catch(() => null);
     // Discard a preload if the tab changes visibility before the scripts start.
-    document.addEventListener('visibilitychange', () => { delete window.opsInitialAccess; }, {once:true});
+    document.addEventListener('visibilitychange', () => { delete window.opsInitialAccess; }, {capture:true, once:true});
   </script>
   <link rel="stylesheet" href="./styles.css?v=0.3.0" />
   <link rel="stylesheet" href="./workspace.css?v=0.3.0" />
@@ -145,6 +145,10 @@
       <p>如使用其他登录策略，请同步检查相应的允许规则。撤销权限后还应撤销 Access 会话。</p>
     </details>
     <p class="admin-message" id="page-message" role="status" aria-live="polite">正在读取管理员名单…</p>
+    <div class="admin-filter" hidden>
+      <input type="search" id="admin-search" placeholder="姓名、邮箱、号池或授权操作" aria-label="查找管理员或已授权操作" autocomplete="off" maxlength="254">
+      <span id="admin-matches" role="status"></span>
+    </div>
     <section id="admin-list" class="admin-list" aria-label="管理员名单"></section>
   <dialog id="admin-dialog" aria-labelledby="editor-title">
     <form id="admin-form">
@@ -158,10 +162,11 @@
       <section id="permission-options" aria-labelledby="permission-title" hidden>
         <div class="permission-head">
           <strong id="permission-title">操作权限</strong>
-          <div id="permission-presets"></div>
+          <div id="permission-presets" role="group" aria-labelledby="permission-title"></div>
         </div>
-        <p class="permission-help">默认可查看概览、成员和用量。所有已分配池共用以下权限。</p>
-        <div id="permission-list"></div>
+        <p class="permission-help">已分配池共用权限，默认可查看概览、成员和用量。</p>
+        <div id="permission-list" aria-live="polite"></div>
+        <div id="permission-picker" hidden></div>
         <p id="permission-note" class="permission-help" role="status"></p>
         <details id="permission-delta" hidden>
           <summary></summary>

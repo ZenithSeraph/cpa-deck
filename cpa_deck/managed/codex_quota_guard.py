@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from ..plans import weekly_only
+from ..plans import WINDOW_KEYS, sampled_since, weekly_only
 from . import ops_runtime
 from .settings import current
 
@@ -18,7 +18,6 @@ _LOCKS = {}
 # Keeper's identity mirror is asynchronous. Bridge a successful resume only
 # until its next metadata sync; never use this hint to authorize a write.
 _RESUMED = {}
-WINDOW_KEYS = ("rate_limit.primary_window", "rate_limit.secondary_window")
 
 
 def obsolete_window(plan, key, seconds):
@@ -37,6 +36,12 @@ def main_windows(account):
             yield w
 
 
+def invalid_reset(window):
+    # A missing reset date is supported. A supplied but unreadable date
+    # cannot establish that this is still the current quota period.
+    return bool(window.get("invalidReset"))
+
+
 def exhausted(account, now):
     """True = stop, False = confirmed usable, None = insufficient evidence."""
     windows = list(main_windows(account))
@@ -47,7 +52,9 @@ def exhausted(account, now):
     )
     for window in windows:
         used = window.get("usedPct")
-        if window.get("resetAt") is not None and window["resetAt"] <= now:
+        if invalid_reset(window) or (
+            window.get("resetAt") is not None and window["resetAt"] <= now
+        ):
             ready = False
             continue
         valid = type(used) in (int, float) and 0 <= used <= 1e12
@@ -351,8 +358,19 @@ def _renew_if_due(cfg, row, marker, request, epoch, now):
 def tracked(cfg, rows):
     owned = pauses(cfg["id"])
     result = []
+    # Keep the metadata and the cache in the same one-row-per-identity order.
+    # Two source records for one identity cannot identify a unique credential.
+    by_identity = {}
     for row in rows:
-        marker = owned.get(row["identity"])
+        index = row["identity"]
+        by_identity[index] = None if index in by_identity else row
+    for index, row in by_identity.items():
+        if row is None:
+            result.append(
+                dict(identity=index, name="Codex account", autoPaused=False, ambiguous=True)
+            )
+            continue
+        marker = owned.get(index)
         row["autoPaused"] = bool(marker and marker["binding"] == _binding(cfg, row))
         if row.get("disabled") and not row["autoPaused"]:
             key = (str(cfg["id"]), _digest(row.get("file_name") or ""))
@@ -466,10 +484,12 @@ def _transition(cfg, row, account, stop, request, epoch, now, *, immediate=False
 def reconcile(cfg, rows, accounts, completed, started, request, epoch):
     if not current().features.quota_guard:
         return 0, None
+    if len(rows) != len(accounts):
+        return 1, None
     failed = 0
     next_check = None
     for row, account in zip(rows, accounts):
-        if row["identity"] not in completed or (account.get("refreshedAt") or 0) < int(started):
+        if row["identity"] not in completed or not sampled_since(account, started):
             continue
         now = int(time.time())
         if not now - 120 <= account["refreshedAt"] <= now + 5:

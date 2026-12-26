@@ -117,17 +117,39 @@ class ProviderFormTests(unittest.TestCase):
                         checks.prepare(wrong, "management", json.loads)
 
     def test_minimal_response_and_address_checks(self):
-        for kind, field in (
-            ("chat", "choices"),
-            ("claude", "content"),
-            ("responses", "output"),
-            ("gemini", "candidates"),
+        text = {"type": "text", "text": "synthetic"}
+        output = dict(type="message", role="assistant", content=[dict(text, type="output_text")])
+        for kind, field, valid in (
+            ("chat", "choices", dict(message=dict(content="synthetic"), finish_reason="stop")),
+            ("claude", "content", text),
+            ("responses", "output", output),
+            ("gemini", "candidates", dict(content=dict(parts=[text]), finishReason="STOP")),
         ):
-            data = {"status_code": 200, "body": {field: [{"value": "synthetic text"}]}}
-            self.assertEqual(checks.result(kind, data, (), json.loads)["body"], {})
-            data["body"] = {field: []}
-            with self.assertRaises(ValueError):
-                checks.result(kind, data, (), json.loads)
+            with self.subTest(kind=kind):
+                data = {"status_code": 200, "body": {field: [valid], "error": None}}
+                self.assertEqual(checks.result(kind, data, (), json.loads)["body"], {})
+                for bad in ([], [None], [{}], [valid, None], ["synthetic"]):
+                    data["body"] = {field: bad}
+                    with self.assertRaises(ValueError):
+                        checks.result(kind, data, (), json.loads)
+        for kind, body in (
+            ("responses", {"status": "failed", "output": [output]}),
+            ("responses", {"status": "cancelled", "output": [output]}),
+            ("responses", {"status": "incomplete", "output": [output]}),
+            ("responses", {"output": [dict(output, status="incomplete")]}),
+            ("responses", {"output": [dict(type="reasoning")]}),
+            ("responses", {"output": [dict(output, content=[{"type": "refusal"}])]}),
+            ("responses", {"output": [output], "error": {"message": "private"}}),
+            ("responses", {"output": [output], "incomplete_details": {"reason": "limit"}}),
+            ("chat", {"choices": [dict(message=dict(reasoning_content="hidden"))]}),
+            ("chat", {"choices": [dict(text="reply", finish_reason="content_filter")]}),
+            ("claude", {"content": [dict(type="thinking", thinking="hidden")]}),
+            ("claude", {"content": [text], "stop_reason": "refusal"}),
+            ("gemini", {"candidates": [dict(content=dict(parts=[text]), finishReason="SAFETY")]}),
+            ("gemini", {"candidates": [dict(content=dict(parts=[dict(text, thought=True)]))]}),
+        ):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                checks.result(kind, dict(status_code=200, body=body), (), json.loads)
         data = {"status_code": 200, "body": {"data": [{"id": "model-a", "other": "not sent"}]}}
         self.assertEqual(
             checks.result("models", data, (), json.loads)["body"], {"data": [{"id": "model-a"}]}

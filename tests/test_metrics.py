@@ -100,6 +100,67 @@ class LedgerTests(TestCase):
             self.assertEqual(window["money"]["amountUsd"], count * 0.1)
             self.assertTrue(window["money"]["complete"])
 
+    def test_money_projection_preserves_precision_limits_and_private_fields(self):
+        from decimal import Decimal
+        from math import inf, nan, nextafter
+        from cpa_deck import ledger as billing
+        from cpa_deck.managed import money_usage as money
+
+        template = billing.known()
+        for amount in (
+            0,
+            0.1,
+            -0.0,
+            nextafter(1e30, 0),
+            1e30,
+            "1e30",
+            Decimal("0.123456789123456789"),
+        ):
+            data = dict(template, amountUsd=amount, internal="private")
+            self.assertEqual(money.project(data), dict(template, amountUsd=float(amount)))
+            self.assertEqual(data["internal"], "private")
+        for invalid in (
+            None,
+            False,
+            True,
+            -1,
+            -0.1,
+            nan,
+            inf,
+            nextafter(1e30, inf),
+            10**30 + 1,
+            "NaN",
+            "?",
+            {},
+            [],
+        ):
+            self.assertEqual(money.project(dict(template, amountUsd=invalid)), billing.unknown(0))
+        self.assertEqual(
+            money.project(dict(template, excludedRequests=1)), billing.known(excluded=1)
+        )
+        self.assertEqual(
+            money.project(dict(template, unpricedRequests=True)), billing.known(unpriced=None)
+        )
+        self.assertEqual(money.project(dict(template, currency="GBP")), billing.unknown(0))
+        self.assertEqual(money.project(dict(template, basis="other")), money.unknown(0))
+
+    def test_money_totals_keep_estimates_separate_and_do_not_round_each_addition(self):
+        from cpa_deck import ledger as billing
+        from cpa_deck.managed import money_usage as money
+
+        self.assertEqual(
+            money.aggregate([billing.known(0.1), billing.known(0.2)]), billing.known(0.3)
+        )
+        self.assertEqual(
+            money.aggregate([billing.known(0), billing.unknown(2)]), billing.known(0, 2)
+        )
+        self.assertEqual(money.aggregate([money.known(0), money.unknown(2)]), money.unknown(2))
+        self.assertEqual(money.aggregate([money.known(1), billing.known(1)]), money.unknown())
+        self.assertEqual(money.aggregate([billing.known(1e30)] * 2), billing.unknown(0))
+        self.assertEqual(
+            money.aggregate([billing.known(2), billing.unknown()]), billing.known(2, None)
+        )
+
     def test_partial_missing_and_zero_amounts(self):
         self.add("missing", 1, 5, currency="EUR")
         self.add("missing", 25 * HOUR, 2, model="private-model")
@@ -253,6 +314,39 @@ def item(name, plan="pro-10x", stamp=STAMP, used=50):
 
 
 class QuotaTests(TestCase):
+    def test_ambiguous_cache_metadata_cannot_make_a_previous_sample_current(self):
+        valid = item("x", used=0)
+        other = item("y", used=60)
+        for changes in (
+            dict(refreshed_at="invalid"),
+            dict(refreshed_at=STAMP + 600),
+            dict(refreshedAt=STAMP - 5),
+            dict(authIndex="z"),
+            dict(ok=False),
+            dict(error="unconfirmed"),
+            dict(httpStatusCode=429),
+        ):
+            bad = dict(valid, **changes)
+            for first in (False, True):
+                with self.subTest(changes=changes, first=first):
+                    samples = [bad, valid] if first else [valid, bad]
+                    result = quotas(set("xyz"), [other, *samples], STAMP)
+                    self.assertEqual(result["cachedAccounts"], 1)
+                    self.assertEqual(result["windows"][0]["remainingPct"], 40)
+        same = dict(valid, authIndex="x", refreshedAt="2026-03-01T12:00:00Z")
+        self.assertEqual(quotas({"x"}, [same], STAMP)["cachedAccounts"], 1)
+
+    def test_explicit_quota_flags_must_be_booleans(self):
+        for key in ("allowed", "limitReached"):
+            for bad in ("false", "true", 0, 1, None, {}):
+                with self.subTest(key=key, value=bad):
+                    invalid = item("y", used=0)
+                    invalid["quota"]["quota"][0][key] = bad
+                    result = quotas({"x", "y"}, [item("x", used=70), invalid], STAMP)
+                    self.assertEqual(result["windows"][0]["sampleCount"], 1)
+                    self.assertEqual(result["windows"][0]["remainingPct"], 30)
+        self.assertEqual(quotas({"x"}, [item("x")], STAMP)["windows"][0]["sampleCount"], 1)
+
     def test_subsecond_samples_and_conflicting_mirrors_are_order_independent(self):
         for earlier, later in (
             (STAMP - 0.9, STAMP - 0.1),
@@ -373,6 +467,12 @@ class QuotaTests(TestCase):
             )
             headers = Message()
             headers.add_header("Set-Cookie", "cache_session=synthetic; Path=/; HttpOnly")
+            failed = {"ok": False, "items": [item("a")]}
+            with patch(
+                "cpa_deck.metrics.exchange", side_effect=[({}, headers), (failed, {}), ({}, {})]
+            ) as exchange:
+                self.assertFalse(Keeper(pool).get(STAMP)["sourceAvailable"])
+                self.assertTrue(exchange.call_args.args[1].endswith("/auth/logout"))
             for error in (None, Problem("limited"), Problem("upstream-auth")):
                 replies = [({}, headers), error or ({"items": [item("a")]}, {}), ({}, {})]
                 with patch("cpa_deck.metrics.exchange", side_effect=replies) as exchange:

@@ -410,6 +410,14 @@ class Agent:
                 revoke=expected,
             ),
         )
+        run_version = last.get("runVersion")
+        if run_version:
+            try:
+                feed.version(run_version)
+            except feed.ReleaseError:
+                pass
+            else:
+                row["daily"]["runVersion"] = run_version
         return dict(ok=True, item=row, schedule=clock, job=job)
 
     def ticket(self, actor, request, prefix):
@@ -450,7 +458,9 @@ class Agent:
         if error:
             job.pop("result", None)
         if job.get("scheduled"):
-            state["scheduled"] = m.public_job(job)
+            # The next process can run a different version from the one that
+            # actually performed the scheduled check.
+            state["scheduled"] = dict(m.public_job(job), runVersion=__version__)
         revoked = job.get("scheduled") and error == "forbidden"
         if error and (job.get("activation") or (error == "review" and job["action"] == "upgrade")):
             state["review"] = True
@@ -525,6 +535,12 @@ class Agent:
                 )
                 self.persist(state)
                 if not hook:
+
+                    def before_stop():
+                        # Staging can take minutes. Never borrow a later window,
+                        # even if the clock jumped or the local plan changed.
+                        ensure(window.guard(self.cfg, "deck") == deadline, "window")
+
                     binding = dict(self.binding)
                     if "webHash" in state:
                         binding["webHash"] = state["webHash"]
@@ -535,11 +551,7 @@ class Agent:
                         prepared,
                         release,
                         verify,
-                        **(
-                            {"before_stop": lambda: window.guard(self.cfg, "deck")}
-                            if scheduled and self.managed and window.policy(self.cfg)
-                            else {}
-                        ),
+                        **({"before_stop": before_stop} if scheduled and self.managed else {}),
                     )
                     if updated:
                         state["webHash"] = updated
@@ -623,8 +635,16 @@ class Agent:
                     "window_unsupported",
                 )
             if data["phase"] == "preview":
-                prefix = str(int(time.time())) + "." + secrets.token_hex(16)
-                reply(200, dict(**view, ticket=prefix + "." + self.ticket(actor, request, prefix)))
+                job_id = secrets.token_hex(16)
+                prefix = f"{int(time.time())}.{job_id}"
+                reply(
+                    200,
+                    dict(
+                        **view,
+                        jobId=job_id,
+                        ticket=prefix + "." + self.ticket(actor, request, prefix),
+                    ),
+                )
                 return True
             self.operation(state, actor, action, job_id)
             if action in ("check", "upgrade"):

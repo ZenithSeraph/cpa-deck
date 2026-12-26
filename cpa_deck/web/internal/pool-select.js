@@ -1,12 +1,15 @@
 'use strict';
 let accessRead;
 async function loadAccess() {
+  if (document.hidden) return;
   const status = document.getElementById('accessStatus');
   const list = document.getElementById('authorizedPools');
-  accessRead?.abort();
+  clearAccess();
   const request = accessRead = new AbortController();
-  list.replaceChildren();
-  document.getElementById('globalLink').hidden = true;
+  const timer = setTimeout(() => request.abort(), 8000);
+  let denied = false;
+  status.classList.remove('bad');
+  status.textContent = deckT("正在读取权限…");
   try {
     const response = await fetch('/ops-access', {
       cache: 'no-store', credentials: 'same-origin', redirect: 'manual',
@@ -27,18 +30,17 @@ async function loadAccess() {
       status.replaceChildren(login);
       return;
     }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    denied = response.status === 401 || response.status === 403;
+    if (!response.ok) throw new Error();
     const data = deckLocale.payload(await response.json().catch(() => null));
     if (accessRead !== request) return;
-    if (!data) throw new Error(deckT("权限未确认"));
-    if (data.ok !== true || !['full-admin', 'pool-admin'].includes(data.role) || !Array.isArray(data.pools)) throw new Error(deckT("权限未确认"));
-    document.querySelector('.portal-login-help').hidden = !!data.capabilities?.standalone;
+    if (data?.ok !== true || !['full-admin', 'pool-admin'].includes(data.role) || !Array.isArray(data.pools)) throw new Error();
     const pools = [];
     const seen = new Set();
     for (const pool of data.pools) {
       if (typeof pool?.slug !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(pool.slug) ||
           typeof pool.name !== 'string' || !pool.name.trim() || pool.name.length > 120 ||
-          pool.role !== 'admin' || seen.has(pool.slug)) throw new Error(deckT("权限未确认"));
+          pool.role !== 'admin' || seen.has(pool.slug)) throw new Error();
       seen.add(pool.slug);
       pools.push(pool);
     }
@@ -52,19 +54,27 @@ async function loadAccess() {
     }
     document.getElementById('globalLink').href = deckLocale.link('/ops/');
     document.getElementById('globalLink').hidden = data.role !== 'full-admin';
-    status.classList.remove('bad');
+    document.querySelector('.portal-login-help').hidden = !!data.capabilities?.standalone;
     status.textContent = pools.length ? '' : deckT("没有可管理的号池。");
-  } catch (error) {
+  } catch {
     if (accessRead !== request) return;
-    list.replaceChildren();
-    document.getElementById('globalLink').hidden = true;
-    status.textContent = deckT("无法读取权限：{0}", error.message);
+    clearAccess();
+    const retry = document.createElement('button');
+    retry.className = 'btn btn-ghost';
+    retry.type = 'button';
+    retry.textContent = deckT("重试");
+    retry.onclick = loadAccess;
+    status.textContent = denied ? deckT("当前没有可用的管理权限。") : deckT("暂时无法读取权限。");
+    status.append(' ', retry);
     status.classList.add('bad');
+  } finally {
+    clearTimeout(timer);
   }
 }
 function clearAccess() {
   accessRead?.abort();
   accessRead = null;
+  document.querySelector('.portal-login-help').hidden = true;
   document.getElementById('authorizedPools').replaceChildren();
   document.getElementById('globalLink').hidden = true;
 }
