@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.9.0 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.10.0 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.9.0.tar.gz
-cd cpa-deck-0.9.0
+tar -xzf cpa-deck-0.10.0.tar.gz
+cd cpa-deck-0.10.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.9.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.9.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.9.0
+  --wheel ../cpa_deck-0.10.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.10.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.10.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.9.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.10.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -152,8 +152,20 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 每个新池由服务器分别生成随机的 CPA 管理密钥和 Keeper 登录密码。只有总管理员可从 Deck 进入 CPA、Billing、Keeper 原面板和对应代理。池管理员从 `/ops/pools/` 选择自己的池，在 Deck 内操作。不要公开原生管理端口。独立模式的外部链接仍需目标站点自行鉴权。
 
 - **号池概览** 的池名旁可复制 Base URL。总管理员和获此权限的池管理员可在额度标题旁切换「账号自动启停」，关闭时可选择立即恢复已自动暂停的账号。Deck 只恢复自己暂停的账号，手动停用的账号保持停用。
-- **添加 Codex 账号** 需要 `native` 和 `native_write` 及其依赖。先核对池名，在 OpenAI 完成认证，将浏览器地址栏的本机回调地址粘回原对话框。流程绑定发起人和池，五分钟有效。若结果未确认，先在 Deck 核对账号。不要分享登录链接、回调地址或凭据文件。
 - 中继是 Keeper 容器访问本机 CPA 的桥梁。重启它可能暂时中断同步。正常模型请求直接访问对应池的 CPA。
+
+### 登录上游账号
+
+在**号池概览 → 添加上游账号**确认池名，选择服务并继续。需启用 `native` 和 `native_write` 及其依赖。总管理员与获授「添加上游账号」的本池管理员可用。独立模式仅支持[按池开启 Codex 登录](CONFIGURATION.md)。
+
+| 登录方式 | CPA 支持的服务 | 如何完成 |
+| --- | --- | --- |
+| 浏览器回调 | Codex、Claude、Antigravity、Devin、Google AI Ultra | 在新窗口登录。即使本机页面打不开，也可将地址栏里的完整回调粘回原窗口。一般为 5 分钟，Google AI Ultra 最长 10 分钟。 |
+| 设备码 | Kimi、Kimi.ai、xAI、GitHub Copilot、Meta | 只在官方页面核对或输入设备码，批准后立即返回 Deck 核对状态。无需粘贴回调。 |
+
+服务范围依据 [CPA 8.1.38 的内置入口](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.38/internal/api/handlers/management/auth_files_v8.go)。可用性取决于所装 CPA、网络和账号。Kimi 与 Kimi.ai 请按账号所属站点选择。设备码有时限，最长 30 分钟。请勿分享登录链接、设备码或回调。
+
+同一池同时只能有一次 Deck 登录。页面重载或断线后，原发起人可重选同一服务核对状态，或取消尚未提交的申请。原链接和设备码不会再次显示。关闭页面不能证明登录已取消。CPA 只报告完成或结果不明确时，先核对本池账号，勿重复授权。登录不会自动测试模型。
 
 ### 上游密钥
 
@@ -212,7 +224,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.9.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.10.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

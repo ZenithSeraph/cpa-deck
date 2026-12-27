@@ -195,7 +195,9 @@ function renderGuide() {
   }
   if (!demo) {
     const upstream = [];
-    if (mayAddCodex(pool)) upstream.push(deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。"));
+    if (mayAddCodex(pool)) upstream.push(loginChoices().length > 1
+      ? deckT("在「号池概览」选择「添加上游账号」。按提示粘贴本次回调，或在服务商页面确认设备码。不要分享链接或设备码。")
+      : deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。"));
     if (deckOptions.managed && deckFeature('native') && deckFeature('native_write')) {
       if (deckAllows('providers')) upstream.push(deckT("在「号池概览」打开「供应商 Key」，可以添加供应商或在同组添加一把 Key。"));
       if (deckAllows('accounts')) upstream.push(deckT("在「上游账号」编辑备注和优先级，或启停指定账号。"));

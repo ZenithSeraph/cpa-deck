@@ -1246,7 +1246,7 @@ function mayOpenPoolTool(pool, tool) {
 function poolTools(stack) {
   const button = (name, icon, label) => mayOpenPoolTool(stack.id, name)
     ? `<button type="button" class="btn btn-ghost btn-sm" data-pool-tool="${name}" data-tool-pool="${escapeHtml(stack.id)}">${controlContent(icon,label)}</button>` : '';
-  const links = button('providers','key-round',deckT("供应商 Key")) + button('accounts','list-checks',deckT("上游账号"));
+  const links = (loginChoices().length > 1 ? codexButton(stack) : '') + button('providers','key-round',deckT("供应商 Key")) + button('accounts','list-checks',deckT("上游账号"));
   return links ? `<div class="pool-tools">${links}</div>` : '';
 }
 
@@ -1294,16 +1294,58 @@ document.addEventListener('click', event => {
   if (button) void openPoolTool(button.dataset.toolPool, button.dataset.poolTool);
 });
 
+// Advertised by the managed backend. Older and standalone servers only offer Codex.
+const loginSites = {
+  codex: ['Codex','auth.openai.com'], claude: ['Claude','claude.ai'],
+  antigravity: ['Antigravity','accounts.google.com'], 'google-ultra': ['Google AI Ultra','accounts.google.com'],
+  devin: ['Devin','app.devin.ai'], kimi: ['Kimi','www.kimi.com','kimi.com','auth.kimi.com'],
+  'kimi-ai': ['Kimi.ai','www.kimi.ai','kimi.ai','auth.kimi.ai'], xai: ['xAI','accounts.x.ai','auth.x.ai'],
+  copilot: ['GitHub Copilot','github.com'], meta: ['Meta','auth.meta.com']
+};
+const deviceLogin = provider => ['kimi','kimi-ai','xai','copilot','meta'].includes(provider);
+function loginChoices() {
+  const options = deckOptions.managed && deckOptions.loginProviders;
+  return Array.isArray(options) ? Object.keys(loginSites).filter(key => options.includes(key)) : ['codex'];
+}
+
+function chooseLogin(stack, choices) {
+  const epoch = managementAccessEpoch;
+  const groups = [false,true].map(device => {
+    const label = device ? deckT("设备码") : deckT("浏览器回调");
+    const items = choices.filter(key => deviceLogin(key) === device);
+    return items.length ? `<optgroup label="${escapeHtml(label)}">${items.map(key =>
+      `<option value="${key}">${loginSites[key][0]}</option>`).join('')}</optgroup>` : '';
+  });
+  openModal(deckT("添加上游账号"), stack.name, `<div class="codex-connect"><form autocomplete="off">
+    <label>${deckT("选择登录服务")}<select>${groups.join('')}</select></label>
+    <p aria-live="polite"></p><div><button class="btn btn-primary" type="submit">${deckT("继续")}</button></div>
+    </form></div>`);
+  const form = els.modalBody.querySelector('form');
+  const select = form.querySelector('select');
+  select.onchange = () => {
+    form.querySelector('p').textContent = deviceLogin(select.value)
+      ? deckT("下一步将申请设备码。只在所选服务的授权页核对或输入设备码。")
+      : deckT("登录后，将浏览器跳转到的完整本机地址粘回此处。");
+  };
+  select.onchange();
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (form.isConnected && epoch === managementAccessEpoch && choices.includes(select.value)) {
+      void addCodex(stack.id, select.value);
+    }
+  };
+}
+
 function mayAddCodex(stack) {
   const slug = poolSlugById[stack?.id];
   const enabled=deckOptions.standalone ? deckPool(stack?.id)?.codexLogin===true :
     deckOptions.managed && deckFeature('native') && deckFeature('native_write');
-  return httpsAccess && deckAllows('oauth') && enabled && !!slug && (!scopedAdmin || slug === scopedPoolSlug);
+  return httpsAccess && deckAllows('oauth') && enabled && loginChoices().length > 0 && !!slug && (!scopedAdmin || slug === scopedPoolSlug);
 }
 
 function codexButton(stack, first = false) {
   if (!mayAddCodex(stack)) return '';
-  const label = first ? deckT("添加第一个 Codex 账号") : deckT("添加 Codex 账号");
+  const label = loginChoices().length > 1 ? deckT("添加上游账号") : first ? deckT("添加第一个 Codex 账号") : deckT("添加 Codex 账号");
   return `<button type="button" class="btn ${first ? 'btn-primary' : 'btn-ghost btn-sm'}" data-codex-pool="${escapeHtml(stack.id)}">${controlContent('plus',label)}</button>`;
 }
 
@@ -1313,25 +1355,33 @@ function endCodexLogin(cancel = true) {
   codexFlow = null;
   if (!flow) return;
   clearTimeout(flow.timer);
+  flow.url = flow.code = '';
   const input = flow.root.querySelector('input');
   if (input) input.value = '';
   flow.root.replaceChildren();
-  if (cancel && flow.session && !flow.submitted) void flow.send('cancel').catch(() => {});
+  if (cancel && flow.session && !flow.existing && !flow.submitted) void flow.send('cancel').catch(() => {});
 }
 
-async function addCodex(pool) {
+async function addCodex(pool, provider) {
   const stack = poolById(pool);
   const slug = poolSlugById[pool];
   if (managementAccessBlocked || modalMutationPending || codexFlow || pool !== workspacePool || !mayAddCodex(stack)) return;
-  openModal(deckT("添加 Codex 账号"), stack.name, '<div class="codex-connect" aria-live="polite"></div>');
+  const choices = loginChoices();
+  const multi = choices.length > 1;
+  if (multi && !provider) return chooseLogin(stack, choices);
+  provider ||= choices[0];
+  if (!choices.includes(provider)) return;
+  const device = deviceLogin(provider);
+  openModal(multi ? deckT("添加上游账号") + ' · ' + loginSites[provider][0] : deckT("添加 Codex 账号"), stack.name, '<div class="codex-connect" aria-live="polite"></div>');
   const root = els.modalBody.firstElementChild;
   const flow = {root, pool, submitted:false, send:async (phase, redirect) => {
     const body = {pool,phase};
     if (phase !== 'start') body.session = flow.session;
+    else if (multi) body.provider = provider;
     if (redirect !== undefined) body.redirect = redirect;
     const result = await fetchWithTimeout(`/ops-pool-api/${slug}/codex/connect`, {
       method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', body:JSON.stringify(body)
-    }, 12000);
+    }, device && phase === 'start' ? 50000 : 12000);
     if (!result.ok || result.data?.ok !== true) {
       const error = new Error(result.data?.loginStatus || 'unavailable');
       error.issue = result.data?.callbackIssue;
@@ -1342,7 +1392,8 @@ async function addCodex(pool) {
   codexFlow = flow;
   const active = () => codexFlow === flow && root.isConnected && pool === workspacePool
     && poolSlugById[pool] === slug && !managementAccessBlocked && mayAddCodex(poolById(pool));
-  const unknown = deckT("尚未确认结果，请核对本池账号。不要重复提交回调地址。");
+  const unknown = device ? deckT("未确认登录结果。请先核对本池账号，勿重复授权。")
+    : deckT("尚未确认结果，请核对本池账号。不要重复提交回调地址。");
   const expired = deckT("此链接已过期或不属于本次登录。");
   const waiting = deckT("正在等待 CPA 确认…");
   function message(text) {
@@ -1350,17 +1401,51 @@ async function addCodex(pool) {
     line.textContent = text;
     root.replaceChildren(line);
   }
-  function next(label, callback) {
+  function maintenanceHint() {
+    if (!flow.maintenance) return;
+    const note = document.createElement('p');
+    note.textContent = deckT("自动维护可能中断登录。若未确认完成，请先核对本池账号，勿重复授权。");
+    root.append(note);
+  }
+  function next(label, callback, parent = root, focus = true) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'btn btn-primary';
     button.textContent = label;
     button.onclick = callback;
-    root.append(button);
-    button.focus();
+    parent.append(button);
+    if (focus) button.focus();
+  }
+  function showPendingLogin(note) {
+    if (!active()) return;
+    if (flow.existing && !flow.cancelling) {
+      message(note || deckT("你在本池已有同一服务的登录申请。可核对或取消，原链接和设备码不会再次显示。"));
+      next(deckT("取消本次登录"), cancelUnsent);
+      next(deckT("核对登录状态"), () => status());
+      return;
+    }
+    if (flow.submitted || Date.now() >= flow.deadline) {
+      if (active()) message(unknown);
+      return;
+    }
+    root.innerHTML = `<p>${deckT("只在 {0} 官方授权页使用此设备码。核对账号后再批准，请勿转发。",loginSites[provider][0])}</p>
+      <code class="device-code" dir="ltr"></code>
+      <a class="btn btn-primary" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${deckT("打开 {0} 授权页",loginSites[provider][0])} ↗</a>
+      <p role="status"></p><div class="device-actions"></div>`;
+    maintenanceHint();
+    root.querySelector('code').textContent = flow.code;
+    root.querySelector('a').href = flow.url;
+    root.querySelector('[role=status]').textContent = note || deckT("授权后请立即返回核对。设备码最多还可使用 {0} 分钟。", Math.ceil((flow.deadline-Date.now())/60000));
+    const actions = root.querySelector('.device-actions');
+    next(deckT("取消本次登录"), cancelUnsent, actions, false);
+    next(deckT("核对登录状态"), () => status(), actions, false);
+    root.querySelector('a').focus();
   }
   async function cancelUnsent() {
-    if (!active()) return;
+    if (!active() || flow.cancelling) return;
+    flow.submitted = flow.cancelling = true;
+    clearTimeout(flow.timer);
+    flow.url = flow.code = '';
     message(waiting);
     try {
       const reply = await flow.send('cancel');
@@ -1375,7 +1460,7 @@ async function addCodex(pool) {
     } catch (err) {
       if (!active()) return;
       // A delayed callback may have won the race. Only check its status.
-      if (err.message === 'pending') return status();
+      if (err.message === 'pending' || err.message === 'unknown') return status();
       message(unknown);
       if (err.message !== 'expired') next(deckT("核对登录状态"), () => status());
     }
@@ -1393,18 +1478,25 @@ async function addCodex(pool) {
         return;
       }
       if (reply.loginStatus === 'pending') {
+        if (device && !flow.submitted) return showPendingLogin(deckT("CPA 仍在等待授权。完成后请立即核对状态。"));
         if (tries < 12) flow.timer = setTimeout(() => status(tries+1),Math.min(4000,900+tries*400));
         else next(deckT("核对登录状态"),() => status());
         return;
       }
+      clearTimeout(flow.timer);
+      flow.submitted = true;
+      flow.url = flow.code = '';
       if (reply.loginStatus === 'connected') {
         const canIssue = mayIssueKey(pool);
         message(canIssue ? deckT("账号已添加。可在「成员与密钥」发放 Key。") : deckT("账号已添加。"));
         if (canIssue) next(deckT("去发 Key"), () => { closeModal(); window.workspaceNavigate('members',pool); });
-      } else message(reply.loginStatus === 'failed' ? deckT("授权未完成，请重新发起登录。") : unknown);
+      } else if (reply.loginStatus === 'complete') {
+        message(deckT("CPA 已返回完成，请核对本池账号是否可用。"));
+      } else message(reply.loginStatus === 'failed' ? deckT("授权未完成，请先核对本池账号。") : unknown);
       void load(true);
     } catch (err) {
       if (!active()) return;
+      if (device && !flow.submitted && err.message !== 'expired') return showPendingLogin(unknown);
       message(unknown);
       if (err.message !== 'expired') next(deckT("核对登录状态"), () => status());
     }
@@ -1412,24 +1504,54 @@ async function addCodex(pool) {
   message(deckT("正在为当前号池申请授权链接…"));
   try {
     const reply = await flow.send('start');
-    if (reply.loginStatus !== 'ready' || !/^[a-f0-9]{32}$/.test(reply.loginSession)
-        || !/^https:\/\/auth\.openai\.com\/oauth\/authorize\?/.test(reply.loginUrl)) throw new Error('unavailable');
+    if (!/^[a-f0-9]{32}$/.test(reply.loginSession) || (multi && reply.loginProvider !== provider)) throw new Error('unavailable');
+    if (multi && ['existing','checking'].includes(reply.loginStatus)) {
+      if (!active()) return;
+      flow.session = reply.loginSession;
+      flow.existing = true;
+      if (reply.loginStatus === 'checking') {
+        flow.submitted = true;
+        return status();
+      }
+      return showPendingLogin();
+    }
+    const url = new URL(reply.loginUrl);
+    if (reply.loginStatus !== 'ready' || url.protocol !== 'https:' || url.username || url.password
+        || url.hash || !loginSites[provider].slice(1).includes(url.host)
+        || (provider === 'codex' && (url.pathname !== '/oauth/authorize' || !url.search))) throw new Error('unavailable');
     flow.session = reply.loginSession;
     if (!active()) { void flow.send('cancel').catch(() => {}); return; }
-    root.innerHTML = `<a class="btn btn-primary" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${deckT("打开 OpenAI 授权页")} ↗</a>
+    flow.maintenance = reply.loginMaintenance === true;
+    const seconds = multi ? reply.loginExpiresIn : 300;
+    if (!Number.isInteger(seconds) || seconds <= 0 || seconds > 1800) throw new Error('unavailable');
+    if (device) {
+      if (!/^[a-zA-Z0-9_-]{3,64}$/.test(reply.loginUserCode || '')) throw new Error('unavailable');
+      flow.url = url.href;
+      flow.code = reply.loginUserCode;
+      flow.deadline = Date.now() + seconds*1000;
+      flow.timer = setTimeout(() => {
+        flow.url = flow.code = '';
+        if (active() && !flow.submitted) message(unknown);
+      }, seconds*1000);
+      showPendingLogin();
+      return;
+    }
+    const open = provider === 'codex' ? deckT("打开 OpenAI 授权页") : deckT("打开 {0} 授权页",loginSites[provider][0]);
+    root.innerHTML = `<a class="btn btn-primary" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${open} ↗</a>
       <p>${deckT("在新窗口登录。跳转后即使本机页面打不开，也请复制地址栏中的完整回调地址，粘贴到下方。")}</p>
       <form autocomplete="off">
         <label>${deckT("回调地址")}<input type="text" required autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off" maxlength="8193" placeholder="http://localhost:1455/auth/callback?…"></label>
-        <p>${deckT("仅提交本次登录的回调地址，请勿分享。链接 5 分钟内有效。")}</p>
+        <p>${deckT("仅提交本次登录的回调地址，请勿分享。有效期约 {0} 分钟。", Math.ceil(seconds/60))}</p>
         <p role="alert"></p>
         <div><button class="btn" type="button">${deckT("取消")}</button><button class="btn btn-primary" type="submit">${deckT("确认添加")}</button></div>
       </form>`;
+    maintenanceHint();
     const link = root.querySelector('a');
     link.href = reply.loginUrl;
     link.focus();
     const input = root.querySelector('input');
-    const redirect = new URL(reply.loginUrl).searchParams.get('redirect_uri');
-    if (redirect === 'http://127.0.0.1:1455/auth/callback') input.placeholder = redirect + '?…';
+    const redirect = url.searchParams.get('redirect_uri');
+    if (redirect) input.placeholder = redirect + '?…';
     const submit = root.querySelector('[type=submit]');
     const alert = root.querySelector('[role=alert]');
     function correct(issue) {
@@ -1446,7 +1568,7 @@ async function addCodex(pool) {
       input.focus();
     }
     root.querySelector('[type=button]').onclick = closeModal;
-    flow.timer = setTimeout(() => { if (active() && !flow.submitted) message(expired); },300000);
+    flow.timer = setTimeout(() => { if (active() && !flow.submitted) message(expired); },seconds*1000);
     root.querySelector('form').onsubmit = async event => {
       event.preventDefault();
       if (!active() || flow.submitted) return;
@@ -1867,8 +1989,8 @@ function renderQuotaSummary(stack) {
   }
   if (deckOptions.standalone && deckPool(stack.id)?.keeper === false) return '';
   if (stack.emptyPool && !stack.quotaSummary?.accounts?.length) {
-    const add = codexButton(stack, true);
-    const guide = add ? deckT("授权完成后，请核对账号状态和可用额度。")
+    const add = loginChoices().length > 1 ? "" : codexButton(stack, true);
+    const guide = mayAddCodex(stack) ? deckT("授权完成后，请核对账号状态和可用额度。")
       : mayOpenPoolTool(stack.id, 'providers') && deckAllows('providers')
         ? deckT("可从上方「供应商 Key」添加可用的上游。")
         : deckT("本池暂未配置可用上游。");
@@ -1927,7 +2049,7 @@ function renderQuotaSummary(stack) {
     <div class="quota-title-block">
       <div class="quota-heading"><strong>${title}</strong>${renderQuotaGuard(stack)}</div>
     </div>
-    <div class="quota-tools">${codexButton(stack)}<button ${deckOptions.standalone || !deckAllows('refresh') || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button></div>
+    <div class="quota-tools">${loginChoices().length > 1 ? "" : codexButton(stack)}<button ${deckOptions.standalone || !deckAllows('refresh') || !deckFeature('quota_refresh') ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button></div>
   </div><details class="deck-notes quota-source" data-detail-id="source-${escapeHtml(stack.id)}">
     <summary><span class="quota-capacity ${(capacity.available && !capacity.readyAccounts) || freshness.ok === false ? 'warn' : 'ok'}">${escapeHtml(summary)}</span>${controlIcon('chevron-down')}</summary>
     <dl class="quota-facts">${facts.map(([label,value]) =>

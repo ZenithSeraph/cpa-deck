@@ -10,7 +10,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.9.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
+| Deck 0.10.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Supports `credentials/sync` with just `config_ref` as the reference. Optional read-only access to SQLite `request_events`. |
@@ -77,7 +77,7 @@ Standalone reports `capabilities.standalone=true` and pool-level `links`, `billi
 
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
-The signed-in person’s `permissions` apply to every assigned pool. `GET /ops-api/admins` exposes `permissionOptions` and each admin’s `permissions` to the owner. On Add or Set, submit a list of distinct IDs from those options with the current version. An empty list means read-only. Omitting the field preserves permissions on edits. For compatibility, creating an admin without it grants all supported actions. This includes creation via Set in standalone mode. New clients should always send the selected permissions. Never send it when editing the owner or revoking access. See [permissions](ACCESS_EN.md#4-assign-and-check-a-pool).
+The signed-in person’s `permissions` apply to every assigned pool. `GET /ops-api/admins` exposes `permissionOptions` and each admin’s `permissions` to the owner. On Add or Set, submit a list of distinct IDs from those options with the current version. An empty list means read-only. Omitting the field preserves permissions on edits. When creating an admin, omission uses Daily tasks (13 managed actions or all six standalone actions). Explicitly choose permissions when reassigning a revoked person. New clients should always send the selected permissions. Never send it when editing the owner or revoking access. See [permissions](ACCESS_EN.md#4-assign-and-check-a-pool).
 
 ### Repeat reads and model rankings
 
@@ -89,7 +89,7 @@ The managed UI adds `modelRows=summary` to `compact=2` for per-model rankings. E
 
 ## Verification boundaries
 
-0.9.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
+0.10.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

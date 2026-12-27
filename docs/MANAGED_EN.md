@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.9.0.tar.gz
-cd cpa-deck-0.9.0
+tar -xzf cpa-deck-0.10.0.tar.gz
+cd cpa-deck-0.10.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.9.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.9.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.9.0
+  --wheel ../cpa_deck-0.10.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.10.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.10.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.9.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.10.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -150,8 +150,20 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins choose an assigned pool at `/ops/pools/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
 
 - In **Pool overview**, copy the base URL next to the pool name. The owner and admins with that permission can toggle **Auto-pause & resume** beside the quota heading. When turning it off, they can resume automatically paused accounts immediately. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
-- **Add Codex account** requires `native`, `native_write` and their dependencies. Check the pool, authenticate with OpenAI, then paste the browser's local callback URL into the original dialog. The five-minute flow is bound to the initiating administrator and pool. Check the account in Deck before restarting an unconfirmed sign-in. Keep sign-in links, callback URLs and credential files private.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
+
+### Upstream sign-in
+
+Under **Pool overview → Add upstream account**, check the pool, choose a provider and continue. Enable `native` and `native_write` and their dependencies. The owner and assigned admins with **Add upstream account** can sign in. Standalone sites only support [opt-in Codex sign-in](CONFIGURATION_EN.md).
+
+| Method | CPA providers | How to finish |
+| --- | --- | --- |
+| Browser callback | Codex, Claude, Antigravity, Devin, Google AI Ultra | Use the new window to sign in. Paste the full local callback URL into the original dialog even if the local page fails to load. Most links last five minutes. Google AI Ultra allows up to ten. |
+| Device code | Kimi, Kimi.ai, xAI, GitHub Copilot, Meta | Check or enter the code only on the provider’s site. Approve the account and return to Deck immediately to check the result. No callback is needed. |
+
+These are [CPA 8.1.38’s built-in options](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.38/internal/api/handlers/management/auth_files_v8.go). Availability depends on the installed CPA version, connectivity and account. Choose Kimi or Kimi.ai to match your account. Device codes expire within 30 minutes. Keep authorization links, codes and callbacks private.
+
+Deck allows one sign-in at a time per pool. After a reload or disconnect, the same person can choose that provider again to check the status or cancel an unsubmitted request. Deck never redisplays the original link or code. Closing the page does not confirm cancellation. If CPA reports only completion or the outcome is unclear, check the pool’s accounts before trying again. Sign-in does not send a model test.
 
 ### Provider keys
 
@@ -210,7 +222,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.9.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.10.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

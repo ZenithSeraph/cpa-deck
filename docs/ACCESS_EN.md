@@ -52,7 +52,7 @@ Open `https://deck.example.com/ops/?lang=en#guide`. Confirm **Global admin**, th
 
 ![Owner quick start on an example managed site](images/quick-start-en.png)
 
-**Prepare the pool.** Keep existing working upstreams. For an empty pool with Codex sign-in enabled, open **Pool overview → Add your first Codex account**. Check the pool name, follow the provider sign-in and paste the full local callback URL into the original Deck dialog. Never share that URL. Wait for CPA to confirm. See [Provider keys](MANAGED_EN.md#provider-keys) to add a provider.
+**Prepare the pool.** Skip this step if an upstream already works. On managed sites, open Pool overview and choose [Add upstream account](MANAGED_EN.md#upstream-sign-in) or [Provider keys](MANAGED_EN.md#provider-keys). On standalone sites with Codex sign-in enabled, paste the full local callback URL into the original dialog. Keep links, callbacks and device codes private.
 
 You can copy the address even if the local page fails to load. If parameters are missing or the URL belongs to another sign-in, paste the full address from this attempt in the original dialog. If submission is unconfirmed, check the account in CPA before starting over. Never resend or share the callback.
 
@@ -72,7 +72,7 @@ One set of permissions applies to all pools assigned to a person, now or later. 
 
 | Work | Daily tasks | Optional |
 | --- | --- | --- |
-| Upstream access | [Manage provider keys](MANAGED_EN.md#provider-keys), add Codex accounts, edit and pause accounts | Delete linked accounts |
+| Upstream access | [Manage provider keys](MANAGED_EN.md#provider-keys), [add upstream accounts](MANAGED_EN.md#upstream-sign-in), edit and pause accounts | Delete linked accounts |
 | Models and tests | Fetch the model list, test an entered key, test saved credentials | — |
 | Account quotas | Refresh account quotas, reset account quota | Manage credit protection |
 | Members & keys | Edit member profiles, issue client keys, revoke client keys, reveal existing client keys, set budgets & concurrency | — |
@@ -81,7 +81,7 @@ One set of permissions applies to all pools assigned to a person, now or later. 
 <summary>What these permissions allow</summary>
 
 - **Provider keys** can be viewed, added, edited or deleted. Changes can affect every request in a pool. Fetching models works for both provider keys and linked accounts without generating content. Testing an entered key and testing a saved credential require separate permissions. Either can incur charges.
-- **Upstream accounts** support Codex sign-in in Deck. Operators can edit notes and priorities or enable and disable existing accounts. Overriding an automatic pause also requires credit protection permission. Protected accounts cannot be deleted directly.
+- **Upstream accounts** support OAuth sign-in in Deck. Operators can edit notes and priorities or enable and disable existing accounts. Overriding an automatic pause also requires credit protection permission. Protected accounts cannot be deleted directly.
 - **Quota refreshes** check existing rules for pausing and resuming accounts. A manual reset can spend a reset credit and does not enable a paused account. Disabling credit protection can allow further billable usage.
 - **Member profiles** shared between pools require the owner to edit them. Anyone holding a client key can spend its budget. Revealing a key does not grant access to individual request records. Revocation preserves usage history. To raise the budget for the current period, change only the amount. Switching periods or re-enabling a removed budget starts a new cycle and keeps the ledger history.
 

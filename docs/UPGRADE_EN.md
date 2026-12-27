@@ -6,13 +6,15 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ## Choose the right procedure
 
-**Standalone releases 0.1.0 through 0.6.13, 0.7.1, 0.7.2 and 0.8.0 can upgrade directly to 0.9.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone releases 0.1.0 through 0.6.13, 0.7.1, 0.7.2 and 0.8.0 can upgrade directly to 0.10.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
-### Upgrading to 0.9.0
+### Upgrading to 0.10.0
 
-**Review managed access before switching.** Starting with 0.9.0, managed pool admins work in Deck. Ask them to finish editing and signing in, then use `/ops/pools/`. The old single-pool bookmarks, three native panels and management proxies are now owner-only. Keep the whole management hostname behind Access. The gateway and 17 exported paths stay the same. Reload old tabs and [check allowed and denied operations](ACCESS_EN.md#4-assign-and-check-a-pool).
+0.9.0 is a source tag only. Upgrade directly from 0.8.0. Sites running the 0.9.0 source keep their assignments. **Existing OAuth grants now cover [additional sign-in services](MANAGED_EN.md#upstream-sign-in).** Review the roster before upgrading. Finish sign-ins or confirm cancellation in CPA first. Device codes can remain pending for up to 30 minutes. Closing a window does not confirm cancellation.
+
+**Review managed access before switching.** Managed pool admins work in Deck. Ask them to finish editing and signing in, then use `/ops/pools/`. The old single-pool bookmarks, three native panels and management proxies are now owner-only. Keep the whole management hostname behind Access. The gateway and 17 exported paths stay the same. Reload old tabs and [check allowed and denied operations](ACCESS_EN.md#4-assign-and-check-a-pool).
 
 Installation leaves the roster untouched. Explicit grants keep the actions that Deck still delegates. An unrestricted legacy pool admin can use all 15 Deck actions. The owner handles panel settings, logs, billing administration and system maintenance. Standalone keeps six actions. **Daily tasks** is a preset for new admins and for explicit changes. It does not expand existing grants on upgrade. Use **Administrators → Batch permissions** for selected people.
 
@@ -23,7 +25,7 @@ The 17 actions below used to be assignable through the native panels. Only the o
 
 | Area | Owner only | Pool admins can still do the following when authorized |
 | --- | --- | --- |
-| Sign-in files | Import and export accounts | Add a Codex account in Deck. Ask the owner to handle other OAuth sign-ins in CPA. |
+| Sign-in files | Import and export accounts | Add upstream accounts in Deck using a callback or a device code. |
 | Quota | Set Keeper's automatic refresh or delete quota history | Refresh quota or use an account reset. Deck's background checks continue. |
 | Billing | Reset budget usage, manage subscriptions, configure prices and billing routes | Set a client key's budget or concurrency cap. A change in amount preserves spending. Switching periods or removing and re-enabling the budget starts a new cycle. |
 | History and rankings | Recalculate past charges, reset member statistics, delete billing events, publish rankings | Read pool usage summaries. Viewing a client key does not reveal individual requests. |
@@ -38,7 +40,7 @@ Retained grants cover the actions available in Deck. The owner handles custom en
 
 | Current assignment | Effect of returning to 0.8.0 |
 | --- | --- |
-| Saved in the new format | The old version does not recognize the new grants. This person loses pool admin access. |
+| Saved in the new format by 0.9.0 source or 0.10.0 | The old version does not recognize the new grants. This person loses pool admin access. |
 | Still in a legacy format | Old permissions and panel access can return, possibly only when a paused pool resumes. |
 | Conflicting formats | The new version suspends access for that person. The owner must reselect pools and actions. The old version may still accept the legacy fields. |
 
@@ -78,7 +80,7 @@ Upgrades from versions 0.6.2 through 0.6.13, 0.7.1, 0.7.2 and 0.8.0 preserve exi
 
 [Maintenance windows and reference refresh](SCHEDULES_EN.md) are opt-in. Verify adapters, unique triggers and task state first. Before downgrade, pause new policies and restore the matching configuration, clocks, timers and commands together. Install the new version before editing schedules. The retiming guard is absent from 0.6.0 and 0.6.1.
 
-If the updater is already bound on **0.6.0 through 0.6.13, 0.7.1, 0.7.2 or 0.8.0**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.9.0 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
+If the updater is already bound on **0.6.0 through 0.6.13, 0.7.1, 0.7.2 or 0.8.0**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.10.0 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
 
 The database format, dependency locks and 17 asset names are unchanged. Back up configuration and state and record update modes and next runs. After upgrading, verify the service version, UI and permissions, then check that each task has a single trigger. For rollback restore the old program and matching UI together, preserving later data and task records.
 

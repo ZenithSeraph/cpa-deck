@@ -2913,6 +2913,55 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
 CODEX_LOGINS = codex_login.Logins()
 
 
+def login_near_maintenance(cfg, lifetime):
+    """A local scheduling hint only. Do not start jobs or query the timer service."""
+    from zoneinfo import ZoneInfo
+    from .. import maintenance_window, schedules
+    from .maintenance import Rejected
+
+    if not cfg.features.scheduled_updates and not updates.bound():
+        return False
+    try:
+        zone, times = schedules.managed_clock(cfg)
+        window = maintenance_window.policy(cfg)
+        local = ZoneInfo(zone)
+        now = int(time.time())
+        if window and maintenance_window.fits(
+            window, datetime.fromtimestamp(now, local).strftime("%H:%M:%S"), 0
+        ):
+            return True
+        slots = [value for key, value in times.items() if key in schedules.COMPONENTS]
+        if window:
+            slots.append(window[:5] + ":00")
+        return any(
+            (schedules.next_daily(local, slot, now - 1) or float("inf")) <= now + lifetime
+            for slot in slots
+        )
+    except (OSError, ValueError, KeyError, TypeError, Rejected):
+        # An unavailable schedule is never proof of a clear window.
+        return True
+
+
+def revoked_logins(change, batch):
+    """Invalidate in-flight offers before a removed grant can be re-added."""
+    if not isinstance(change, dict) or not change.get("after"):
+        return []
+    after = change["after"]
+    rows = after.values() if batch else (after,)
+    grants = {}
+    for row in rows:
+        if row.get("globalAdmin") or not row.get("memberId"):
+            continue
+        try:
+            roles, actions = permissions.managed_access(row)
+        except ValueError:
+            roles, actions = {}, ()
+        grants[row["memberId"]] = roles if "oauth" in actions else {}
+    return CODEX_LOGINS.revoke(
+        lambda slug, actor: actor not in grants or grants[actor].get(slug) == "admin"
+    )
+
+
 def pool_cpa_call(cfg):
     def call(path, method, data):
         key = read_env_value(
@@ -6254,6 +6303,10 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
             "loginStatus",
             "loginSession",
             "loginUrl",
+            "loginUserCode",
+            "loginProvider",
+            "loginExpiresIn",
+            "loginMaintenance",
             "resetAvailable",
             "resumed",
             "unconfirmed",
@@ -6570,6 +6623,9 @@ def reload_pool_directory(expected_version):
             if ACTION_STATE["running"]:
                 raise ValueError("service action in progress")
             changed = set(peer_policy.POOLS) ^ set(pools)
+            # Once a pool leaves the active directory no request may be sent to
+            # its old port. Discard its handles even if the pool is re-enabled.
+            CODEX_LOGINS.revoke(lambda slug, actor: slug not in changed)
             for slug in changed:
                 pool_id = (pools.get(slug) or peer_policy.POOLS[slug])["id"]
                 keeper_native.forget_pool(slug)
@@ -6927,6 +6983,8 @@ class Handler(RequestBoundary, LegacyHandler):
                         "publicAliases": PUBLIC.aliases,
                         "publicPools": [x["slug"] for x in pools if PUBLIC.includes(x["slug"])],
                     }
+                    if F.native and F.native_write and permissions.permits(peer, "oauth"):
+                        payload["capabilities"]["loginProviders"] = codex_login.PROVIDERS
                     if (
                         F.native
                         and F.native_write
@@ -7413,7 +7471,7 @@ class Handler(RequestBoundary, LegacyHandler):
             with MUTATION_LOCK:
                 if self._access_role() != "full-admin":
                     raise PermissionError()
-                portal_admin_roster.apply_change(
+                change = portal_admin_roster.apply_change(
                     {
                         **data,
                         "phase": "Apply",
@@ -7421,7 +7479,16 @@ class Handler(RequestBoundary, LegacyHandler):
                     },
                     actor_id,
                 )
-            self._send(200, {"ok": True})
+                cancellations = revoked_logins(change, data.get("action") == "Batch")
+            # The roster has committed. Cancellation is best effort, never a
+            # reason to roll back a revocation or retry the administrator edit.
+            self._send(200, {"ok": True, **({"signInReview": True} if cancellations else {})})
+            # Only this request worker performs cleanup, after the response
+            # has been sent. No new thread, no shared write lock and no retry.
+            for pool, path in cancellations:
+                target = stack_by_id(pool[1])
+                if target and CODEX_LOGINS.scope(target) == pool:
+                    codex_login.cancel_native(pool_cpa_call(target), path)
         except portal_admin_roster.RosterConflict as error:
             self._send(409, {"ok": False, "error": str(error)})
         except PermissionError:
@@ -7584,15 +7651,28 @@ class Handler(RequestBoundary, LegacyHandler):
             )
 
         try:
-            with MUTATION_LOCK:
-                reply = CODEX_LOGINS.perform(cfg, actor, data, authorize, pool_cpa_call(cfg))
-                if reply["loginStatus"] in ("connected", "review"):
-                    invalidate_status_cache()
+            # Device authorization can wait for the upstream. Only dispatching
+            # a pasted code needs to serialize with administrator edits.
+            call = pool_cpa_call(cfg)
+
+            def send(path, method, body):
+                if stack_by_id(cfg["id"]) != cfg:
+                    raise codex_login.Refused("expired")
+                return call(path, method, body)
+
+            with MUTATION_LOCK if data.get("phase") == "callback" else contextlib.nullcontext():
+                reply = CODEX_LOGINS.perform(cfg, actor, data, authorize, send, managed=True)
+            if reply["loginStatus"] == "ready" and login_near_maintenance(
+                CONFIG, reply["loginExpiresIn"]
+            ):
+                reply["loginMaintenance"] = True
+            if reply["loginStatus"] in ("connected", "complete", "review"):
+                invalidate_status_cache()
         except codex_login.Refused as exc:
             body, status = exc.response()
             self._send(status, body)
         except Exception:
-            reason = "unknown" if data.get("phase") == "callback" else "unavailable"
+            reason = "unavailable" if data.get("phase") == "start" else "unknown"
             self._send(503, {"ok": False, "loginStatus": reason})
         else:
             self._send(200, {"ok": True, **reply})

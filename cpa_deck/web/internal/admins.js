@@ -20,7 +20,8 @@ function permissionGroups(managed) {
   return [
     [deckT("上游接入"), {
       providers: [deckT("管理供应商 Key"), deckT("可查看、新增、修改和删除所分配池的供应商 Key。改动可能影响整池请求。")],
-      oauth: [deckT("添加 Codex 账号"), deckT("在 Deck 通过 OAuth 添加账号，登录后提交本次回调。")],
+      oauth: managed ? [deckT("添加上游账号"), deckT("通过 OAuth 添加账号。按服务选择浏览器回调或设备码，无需上传凭据文件。")]
+        : [deckT("添加 Codex 账号"), deckT("在 Deck 通过 OAuth 添加账号，登录后提交本次回调。")],
       accounts: [deckT("编辑和启停账号"), deckT("修改账号备注和优先级，手动停用或启用账号。操作自动暂停的账号还需「设置 Credit 保护」。")],
       deleteAccounts: [deckT("删除已接入账号"), deckT("从当前池移除账号。仍受自动暂停保护的账号不能直接删除。")],
     }],
@@ -95,7 +96,8 @@ function catalogue(managed) {
     Object.entries(entries).map(([key, [text, description]]) => ({
       group, key, text, description,
       terms: [text, key, group, aliases[key] || '',
-        ['providers','models','test','testSaved'].includes(key) ? providerNames : ''
+        key === 'oauth' && managed ? 'OAuth Claude Kimi Kimi.ai xAI Antigravity Devin Google AI Ultra GitHub Copilot Meta' :
+          ['providers','models','test','testSaved'].includes(key) ? providerNames : ''
       ].map(normalize)
     })));
 }
@@ -856,7 +858,8 @@ async function apply(data, status, notice, version = state.version, verify = nul
   try {
     let success = false, uncertain = false;
     try {
-      await request({ ...data, version });
+      const result = await request({ ...data, version });
+      if (result.signInReview) notice += ' ' + deckT("已撤回进行中的登录权限。请核对本池账号，CPA 可能已完成授权。");
       success = true;
     } catch (error) {
       if (epoch !== rosterEpoch || managementAccessBlocked) return;

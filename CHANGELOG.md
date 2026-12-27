@@ -1,6 +1,14 @@
 # Changelog
 
+## 0.10.0
+
+- Managed pool administrators can add upstream accounts in Deck. [Choose a service](docs/MANAGED_EN.md#upstream-sign-in) and follow its browser callback or device code instructions. The existing OAuth permission covers all supported sign-in services. Standalone sign-in remains Codex only.
+- Use the [pool chooser](docs/ACCESS_EN.md#4-assign-and-check-a-pool) for delegated access. Review the daily preset, batch editor and [rollback requirements](docs/UPGRADE_EN.md) before upgrading from 0.8.0. The installer leaves the roster unchanged.
+- Exclude requests without a client identifier from client usage and latency. Check the minimum number of distinct eligible members before publishing a ranking.
+
 ## 0.9.0
+
+Source tag only. Use the 0.10.0 release for these features.
 
 - Manage assigned pools in Deck. The owner retains access to the CPA, Billing and Keeper consoles. For existing managed installations use the [pool chooser](docs/ACCESS_EN.md#4-assign-and-check-a-pool) instead of a saved console URL.
 - Choose a daily role or read-only access, adjust individual actions and review changes for multiple administrators before saving. Upgrading does not rewrite the roster.

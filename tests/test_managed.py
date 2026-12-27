@@ -1800,7 +1800,7 @@ class AccessTests(unittest.TestCase):
             self.assertIn(workspace._preload(), headers["Content-Security-Policy"])
             self.assertIn(b"app.js", page)
         for filename in workspace._FILES:
-            status, headers, raw = asset(filename + "?v=0.9.0")
+            status, headers, raw = asset(filename + "?v=0.10.0")
             self.assertEqual(status, 200)
             self.assertGreater(len(raw), 100)
             self.assertEqual(headers["Vary"], "Accept-Encoding")
@@ -3099,6 +3099,147 @@ class AccessTests(unittest.TestCase):
                 200,
             )
             self.assertEqual(bind.call_args.args[0]["slug"], "ocean")
+
+    def test_sign_in_hint_uses_site_calendar_only(self):
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from cpa_deck import schedules, maintenance_window
+
+        config = replace(cfg, features=replace(cfg.features, scheduled_updates=True))
+        # 23:50 local time. A midnight task is included at exactly ten minutes.
+        now = datetime(2026, 1, 1, 14, 50, tzinfo=timezone.utc).timestamp()
+        with (
+            patch.object(
+                schedules,
+                "managed_clock",
+                return_value=("Asia/Tokyo", {"deck": "00:00:00", "prices": "23:51:00"}),
+            ) as calendar,
+            patch.object(maintenance_window, "policy", return_value="") as window,
+            patch.object(server.time, "time", return_value=now),
+            patch.object(schedules, "run") as commands,
+        ):
+            self.assertFalse(server.login_near_maintenance(config, 599))
+            self.assertTrue(server.login_near_maintenance(config, 600))
+            calendar.return_value = ("Etc/UTC", {"deck": "00:00:00"})
+            self.assertFalse(server.login_near_maintenance(config, 1800))
+            window.return_value = "14:45-15:30"
+            self.assertTrue(server.login_near_maintenance(config, 300))
+            calendar.side_effect = OSError()
+            self.assertTrue(server.login_near_maintenance(config, 300))
+            commands.assert_not_called()
+
+    def test_managed_login_scope_revocation_and_slow_device_start(self):
+        from dataclasses import replace
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from tests.pool_portal import roster
+        from tests.test_codex_login import login_offer, STATE
+
+        person, owner = self.headers(), self.headers("owner")
+        admins = "/ops-api/admins"
+        path = "/ops-pool-api/spruce/codex/connect"
+        start = dict(phase="start", provider="kimi", pool="8317")
+        waiting, resume = Event(), Event()
+        calls = []
+
+        def native(target):
+            def send(url, method, data):
+                slug = target["slug"]
+                calls.append((slug, url, method))
+                if method == "DELETE":
+                    return dict(status="ok", cancelled=True)
+                if slug == "spruce":
+                    waiting.set()
+                    if not resume.wait(4):
+                        raise TimeoutError()
+                    return login_offer("kimi")
+                return login_offer("claude")
+
+            return send
+
+        def change(on, *, batch=False):
+            status, data = self.request(admins, owner)
+            self.assertEqual(status, 200)
+            cmd = (
+                {
+                    "action": "Batch",
+                    "emails": ["single@example.com"],
+                    "add": [],
+                    "remove": ["oauth"],
+                }
+                if batch
+                else {
+                    "action": "Set",
+                    "email": "single@example.com",
+                    "global": False,
+                    "pools": ["spruce"],
+                    "permissions": ["oauth"] if on else [],
+                }
+            )
+            self.assertEqual(
+                self.request(admins, owner, "POST", cmd | dict(version=data["version"]))[0], 200
+            )
+
+        features = replace(cfg.features, native=True, native_write=True, keys=True, billing=True)
+        config = replace(cfg, features=features)
+        with (
+            patch.object(server, "F", features),
+            patch.object(server, "CONFIG", config),
+            patch.object(settings, "_active", config),
+            patch.object(server, "CODEX_LOGINS", server.codex_login.Logins()),
+            patch.object(server, "pool_cpa_call", side_effect=native),
+            roster(self),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+
+            def capabilities():
+                return self.request("/ops-access", person)[1]["capabilities"]
+
+            self.assertNotIn("loginProviders", capabilities())
+            self.assertEqual(self.request(path, person, "POST", start)[0], 403)
+            self.assertFalse(calls)
+            change(True)
+            self.assertEqual(capabilities()["loginProviders"], list(server.codex_login.PROVIDERS))
+            pending = executor.submit(self.request, path, person, "POST", start)
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.assertTrue(server.MUTATION_LOCK.acquire(blocking=False))
+                server.MUTATION_LOCK.release()
+                self.assertEqual(self.request(path, owner, "POST", start)[0], 409)
+                self.assertEqual(
+                    self.request(
+                        path.replace("spruce", "ocean"),
+                        owner,
+                        "POST",
+                        dict(start, pool="8402", provider="claude"),
+                    )[0],
+                    200,
+                )
+                change(False, batch=True)
+                change(True)
+            finally:
+                resume.set()
+            status, denied = pending.result(timeout=3)
+            self.assertGreaterEqual(status, 400)
+            self.assertNotIn("loginUrl", denied)
+            self.assertNotIn("SAMPLE-1", json.dumps(denied))
+            self.assertEqual(
+                calls[-1], ("spruce", "/v8/management/oauth/session?state=" + STATE, "DELETE")
+            )
+            status, offer = self.request(path, person, "POST", start)
+            self.assertEqual(status, 200, offer)
+            self.assertEqual(offer["loginUserCode"], "SAMPLE-1")
+            self.assertEqual(offer["loginProvider"], "kimi")
+            change(False)
+            change(True)
+            before = len(calls)
+            self.assertEqual(
+                [call[0] for call in calls if call[2] == "DELETE"], ["spruce", "spruce"]
+            )
+            check = dict(pool="8317", phase="status", session=offer["loginSession"])
+            self.assertEqual(self.request(path, person, "POST", check)[0], 409)
+            self.assertEqual(len(calls), before)
+            self.assertEqual(len(server.CODEX_LOGINS.sessions), 1)
 
     def test_maintenance_and_account_reset_are_separate_grants(self):
         from dataclasses import replace

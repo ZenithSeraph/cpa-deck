@@ -24,8 +24,8 @@
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.9.0.tar.gz &&
-cd cpa-deck-0.9.0 &&
+tar -xzf cpa-deck-0.10.0.tar.gz &&
+cd cpa-deck-0.10.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -74,7 +74,7 @@ python3 -I -B tools/first_run.py --source
 
 | 选项 | 作用 |
 | --- | --- |
-| 成员、Key 与预算 | 发放 Key、同步 Billing、设置预算。添加 Codex 账号或管理供应商时，再勾选「添加账号与修改官方面板配置」。 |
+| 成员、Key 与预算 | 发放 Key、同步 Billing、设置预算。添加上游账号或管理供应商时，再勾选「添加账号与修改官方面板配置」。 |
 | 管理员分配、主机状态 | 总管理员分配池权限、查看主机指标。启用主机状态还会读取 CPA 日志，生成[分池异常汇总](MANAGED.md#请求异常记录)。 |
 | 额度 | 账号自动启停依赖 Deck 定时通过 Keeper 刷新额度。启用 Banked Reset 后，获授权的池管理员可确认消耗一次重置。 |
 | [组件维护](SCHEDULES.md) | 各组件分别选择备份与升级。刷价和 Deck 自更相互独立。仅开启升级时，无新版不备份。 |
@@ -86,7 +86,7 @@ python3 -I -B tools/first_run.py --source
 ## 3. 检查与使用
 
 1. 在 `/ops/?lang=zh#guide` 核对唯一总管理员与当前池。匿名访问应先进入 Access。
-2. 空池启用账号接入后，使用**号池概览 → 添加第一个 Codex 账号**。登录后将完整的本机回调 URL 粘回原对话框，即使回调页无法加载也可使用该地址。请勿分享回调地址。确认 CPA 显示就绪，或在托管版添加[供应商 Key](MANAGED.md#上游密钥)。
+2. 空池启用账号接入后，托管版在**号池概览**里[添加上游账号](MANAGED.md#登录上游账号)或[供应商 Key](MANAGED.md#上游密钥)。独立版可添加 Codex 账号。回调页面无法加载时，仍可把地址栏中的完整本机地址粘回原对话框。
 3. 开启所需写入权限后，[按池授权并发放 Key](ACCESS.md#4-分配和验收池权限)。交付前核对预算、并发和[客户端配置](ACCESS.md#5-测试客户端)。
 4. 若已启用[日常维护](DAILY.md)或[公开用量](ACCESS.md#6-按需开放用量外页)，分别核对生效范围。
 

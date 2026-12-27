@@ -3779,6 +3779,120 @@ def inspect_pool_rights(browser):
     print("Personal grants, overview and member actions, no implicit writes OK", flush=True)
 
 
+def inspect_managed_logins(browser):
+    """Use the real Deck portal with synthetic CPA offers. Never follow an external URL."""
+    from unittest.mock import Mock, patch
+    from tests import test_managed as fixture
+    from tests.pool_portal import portal
+    from tests.test_codex_login import STATE, DEVICE_PAGES, BROWSER_PAGES, login_offer
+
+    server = fixture.server
+    for english, width in ((False, 1100), (True, 360)):
+        call = Mock()
+        with (
+            portal(browser, english=english) as (page, url, test, api, calls, errors),
+            patch.object(server, "CODEX_LOGINS", server.codex_login.Logins()),
+            patch.object(server, "pool_cpa_call", return_value=call),
+        ):
+            page.set_viewport_size({"width": width, "height": 780})
+            test.restrict("single", "oauth")
+            page.goto(url)
+            start = page.locator("[data-codex-pool]:visible")
+            expect(start).to_be_visible()
+            expect(page.locator("[data-pool-tool]")).to_have_count(0)
+            panel = page.locator(".codex-connect")
+
+            def choose(provider):
+                before = call.call_count
+                start.click()
+                expect(panel.locator("option")).to_have_count(10)
+                panel.locator("select").select_option(provider)
+                assert call.call_count == before
+                offer = login_offer(provider, port=8317)
+                call.return_value = offer
+                panel.locator("[type=submit]").click()
+                link = panel.locator("a")
+                expect(link).to_have_attribute("href", offer["url"])
+                expect(link).to_have_attribute("referrerpolicy", "no-referrer")
+                expect(link).to_have_attribute("rel", "noopener noreferrer")
+                assert call.call_count == before + 1
+                assert panel.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                if english:
+                    english_ui(page)
+
+            for provider in [*BROWSER_PAGES, *DEVICE_PAGES]:
+                choose(provider)
+                if provider in BROWSER_PAGES:
+                    destination = BROWSER_PAGES[provider][1].replace(":8400/", ":8317/")
+                    expect(panel.locator("input")).to_have_attribute(
+                        "placeholder", destination + "?…"
+                    )
+                    panel.locator("input").fill(destination + "?code=sample&state=" + STATE)
+                    call.return_value = dict(status="ok")
+                    panel.locator("[type=submit]").click()
+                    expect(panel.locator("input")).to_have_count(0)
+                    assert call.call_args_list[-2].args[2] == dict(
+                        provider=provider, state=STATE, code="sample"
+                    )
+                else:
+                    expect(panel.locator("input")).to_have_count(0)
+                    expect(panel.locator("code")).to_have_text("SAMPLE-1")
+                    call.return_value = dict(status="wait")
+                    check = panel.locator(".device-actions button").last
+                    check.click()
+                    expect(panel.locator("[role=status]")).to_contain_text("CPA")
+                    expect(panel.locator("code")).to_have_text("SAMPLE-1")
+                    call.return_value = dict(status="ok")
+                    check.click()
+                expect(panel).to_contain_text(
+                    ("unconfirmed" if english else "尚未确认")
+                    if provider == "codex"
+                    else ("completion" if english else "已返回完成")
+                )
+                expect(panel.locator("code,a,input")).to_have_count(0)
+                assert not any(
+                    token in page.evaluate("JSON.stringify([localStorage,sessionStorage])")
+                    for token in (STATE, "SAMPLE-1")
+                )
+                page.locator("#modalClose").click()
+            choose("xai")
+            call.return_value = dict(status="ok", cancelled=True)
+            panel.locator(".device-actions button").first.click()
+            expect(panel).to_contain_text("cancel" if english else "取消")
+            page.locator("#modalClose").click()
+            assert sum(c.args[1] == "DELETE" for c in call.call_args_list) == 1
+            assert sum(c.args[1] == "POST" for c in call.call_args_list) == len(BROWSER_PAGES)
+            # A full reload loses the browser's response. Reopening the same
+            # provider may only check or cancel. It must never redisplay an offer.
+            for provider in ("meta", "google-ultra"):
+                choose(provider)
+                before = call.call_count
+                page.reload()
+                start.click()
+                panel.locator("select").select_option(provider)
+                panel.locator("[type=submit]").click()
+                expect(panel).to_contain_text("already started" if english else "已有同一服务")
+                expect(panel.locator("code,a,input")).to_have_count(0)
+                assert call.call_count == before
+                if provider == "meta":
+                    call.return_value = dict(status="error", error="unknown or expired state")
+                    panel.locator("button").last.click()
+                    expect(panel).to_contain_text("unconfirmed" if english else "未确认登录结果")
+                else:
+                    call.return_value = dict(status="ok", cancelled=True)
+                    panel.locator("button").first.click()
+                    expect(panel).to_contain_text("cancel" if english else "取消")
+                    assert call.call_args.args[1] == "DELETE"
+                assert call.call_count == before + 1
+                page.locator("#modalClose").click()
+            choose("kimi")
+            test.restrict("single")
+            page.evaluate("verifyManagementAccess()")
+            expect(panel).to_have_count(0)
+            expect(start).to_have_count(0)
+            assert not errors, errors
+
+
 def inspect_pool_tools(browser):
     """The existing HTTP gateway supplies proofs. No external provider or user traffic."""
     from tests.pool_portal import portal
@@ -5155,7 +5269,11 @@ def inspect_first_run(browser, screenshots=False):
             )
             if mode == "new":
                 expect(page.locator("ol li")).to_have_count(3)
-                expect(page.locator("ol li").first).to_contain_text("Codex")
+                first = page.locator("ol li").first
+                expect(first).to_contain_text(
+                    "Add upstream account" if lang == "en" else "添加上游账号"
+                )
+                expect(first).to_contain_text("device code" if lang == "en" else "设备码")
             fits(page)
             assert (
                 not errors
@@ -5207,6 +5325,7 @@ def main():
                 with managed_site():
                     inspect_pool_entry(browser)
                     inspect_pool_rights(browser)
+                    inspect_managed_logins(browser)
                     inspect_pool_tools(browser)
         finally:
             browser.close()

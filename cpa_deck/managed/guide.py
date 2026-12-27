@@ -210,8 +210,8 @@ class Guide(setup.Setup):
             "native_write": (
                 t("添加账号与修改官方面板配置", "Add accounts and edit panel settings"),
                 t(
-                    "允许在 Deck 添加 Codex 账号，在 CPA、Keeper 和 Billing 中修改配置。需同时开启「成员、Key 与预算」。",
-                    "Allow Codex sign-in in Deck and changes in the CPA, Keeper and Billing panels. Also enable Members, keys and budgets.",
+                    "允许在 Deck 授权添加上游账号。总管理员还可修改 CPA、Keeper 和 Billing 配置。需同时开启「成员、Key 与预算」。",
+                    "Allow upstream sign-in in Deck. The owner can also change CPA, Keeper and Billing settings. Also enable Members, keys and budgets.",
                 ),
             ),
             "administrators": (
@@ -545,13 +545,13 @@ class Guide(setup.Setup):
                 if fresh:
                     if "native_write" in self.options:
                         account = t(
-                            "在「号池概览」点「添加第一个 Codex 账号」，在 OpenAI 完成授权，再粘贴浏览器地址栏里的完整回调地址。",
-                            "In Pool overview, choose Add the first Codex account. Sign in with OpenAI, then paste the full callback URL from the address bar.",
+                            "在「号池概览」点「添加上游账号」，选择服务并按提示完成浏览器回调或设备码授权。",
+                            "In Pool overview, choose Add upstream account. Select a service and follow the callback or device code instructions.",
                         )
                     else:
                         account = t(
-                            "空池还不能处理模型请求。请在 CPA 添加上游账号，或先启用「成员、Key 与预算」和「添加账号与修改官方面板配置」，再到「号池概览」添加 Codex 账号。",
-                            "An empty pool cannot serve model requests. Add an account in CPA, or enable “Members, keys and budgets” and “Add accounts and edit panel settings” first, then add Codex in Pool overview.",
+                            "空池还不能处理模型请求。请在 CPA 添加上游账号，或先启用「成员、Key 与预算」和「添加账号与修改官方面板配置」，再到「号池概览」添加上游账号。",
+                            "An empty pool cannot serve model requests. Add an account in CPA, or enable “Members, keys and budgets” and “Add accounts and edit panel settings” first, then add an upstream account in Pool overview.",
                         )
                     keys = (
                         t(

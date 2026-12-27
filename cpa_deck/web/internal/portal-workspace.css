@@ -671,7 +671,9 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .codex-connect label,.codex-connect form { display:grid; gap:10px; min-width:0; }
 .codex-connect [role=alert]:empty { display:none; }
 .codex-connect [role=alert] { color:var(--text); }
-.codex-connect input { width:100%; min-width:0; font:inherit; background:var(--bg,#111); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px 12px; }
+.codex-connect .device-code { justify-self:start; overflow-wrap:anywhere; max-width:100%; font:600 1.35rem/1.4 ui-monospace,monospace; letter-spacing:.08em; user-select:all; }
+.codex-connect .device-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+.codex-connect input,.codex-connect select { width:100%; min-width:0; font:inherit; background:var(--bg,#111); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px 12px; }
 @media (max-width:680px) {
   .portal-console .quota-summary-head:has([data-codex-pool]) { grid-template-columns:minmax(0,1fr); }
   .portal-console .quota-tools:has([data-codex-pool]) { justify-content:flex-start; margin-block:6px; }

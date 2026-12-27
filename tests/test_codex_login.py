@@ -389,3 +389,340 @@ class LoginTests(unittest.TestCase):
         with self.assertRaisesRegex(codex_login.Refused, "forbidden"):
             self.run_step("start")
         self.assertFalse(self.logins.sessions)
+
+
+BROWSER_PAGES = {
+    "codex": ("auth.openai.com/oauth/authorize", REDIRECT),
+    "claude": ("claude.ai/oauth/authorize", "http://localhost:54545/callback"),
+    "antigravity": (
+        "accounts.google.com/o/oauth2/v2/auth",
+        "http://localhost:51121/oauth-callback",
+    ),
+    "devin": ("app.devin.ai/auth/cli/continue", "http://127.0.0.1:8400/callback"),
+    "google-ultra": (
+        "accounts.google.com/o/oauth2/v2/auth",
+        "http://127.0.0.1:8787/oauth2callback",
+    ),
+}
+DEVICE_PAGES = {
+    "kimi": "www.kimi.com/code/authorize_device",
+    "kimi-ai": "www.kimi.ai/code/authorize_device",
+    "xai": "accounts.x.ai/oauth2/device",
+    "meta": "auth.meta.com/oauth/device/",
+    "copilot": "github.com/login/device",
+}
+
+
+def login_offer(provider, *, port=8400):
+    if provider in BROWSER_PAGES:
+        endpoint, destination = BROWSER_PAGES[provider]
+        query = dict(
+            state=STATE,
+            redirect_uri=destination.replace(":8400/", f":{port}/"),
+            code_challenge="sample",
+            code_challenge_method="S256",
+        )
+        if provider != "devin":
+            query["response_type"] = "code"
+        return dict(status="ok", state=STATE, url=f"https://{endpoint}?" + urlencode(query))
+    page = DEVICE_PAGES[provider]
+    url = "https://" + page + ("" if provider == "copilot" else "?user_code=SAMPLE-1")
+    return dict(
+        status="ok", state=STATE, flow="device", url=url, user_code="SAMPLE-1", expires_in=600
+    )
+
+
+class ManagedLoginTests(unittest.TestCase):
+    def setUp(self):
+        self.logins = codex_login.Logins()
+        self.grant = Mock(return_value=True)
+        self.calls = Mock()
+
+    def step(self, action, actor="person", config=None, **extra):
+        pool = config or (POOL | dict(port=8400))
+        params = dict(pool=pool["id"], phase=action)
+        if action != "start":
+            params["session"] = self.handle
+        result = self.logins.perform(
+            pool, actor, params | extra, self.grant, self.calls, managed=True
+        )
+        if action == "start":
+            self.handle = result["loginSession"]
+        return result
+
+    def start(self, provider, /, **fields):
+        self.calls.return_value = login_offer(provider) | fields
+        result = self.step("start", provider=provider)
+        self.calls.assert_called_with(
+            f"/v8/management/oauth/auth-url?provider={provider}&is_webui=false", "GET", None
+        )
+        self.assertEqual(result["loginProvider"], provider)
+        self.assertEqual(result["loginStatus"], "ready")
+        self.assertNotIn(STATE, repr(self.logins.sessions))
+        return result
+
+    def test_fixed_providers_and_no_replacement_selection(self):
+        self.assertEqual(set(codex_login.PROVIDERS), BROWSER_PAGES.keys() | DEVICE_PAGES.keys())
+        for provider in ("custom", "xai&proxy=1", "codex ", None, [], {}, False):
+            with self.assertRaises(codex_login.Refused):
+                self.step("start", provider=provider)
+        for key in ("state", "url", "auth_index", "name", "proxy", "domain", "verify", "user_code"):
+            with self.assertRaises(codex_login.Refused):
+                self.step("start", provider="kimi", **{key: "unexpected"})
+        for provider in codex_login.PROVIDERS:
+            with self.assertRaises(codex_login.Refused):
+                self.logins.perform(
+                    POOL,
+                    "person",
+                    dict(pool=POOL["id"], phase="start", provider=provider),
+                    self.grant,
+                    self.calls,
+                )
+        self.calls.assert_not_called()
+
+    def test_five_callback_contracts_and_opaque_status(self):
+        for provider, (_, redirect) in BROWSER_PAGES.items():
+            with self.subTest(provider=provider):
+                result = self.start(provider)
+                self.assertNotIn("loginUserCode", result)
+                self.assertIn(
+                    result["loginExpiresIn"],
+                    (599, 600) if provider == "google-ultra" else (299, 300),
+                )
+                query = "?code=sample%2Bcode&state=" + STATE
+                before = self.calls.call_count
+                for target in (
+                    redirect.replace("http", "https"),
+                    redirect + "/",
+                    redirect.replace(":", ":1", 2),
+                ):
+                    with self.assertRaises(codex_login.Refused):
+                        self.step("callback", redirect=target + query)
+                with self.assertRaises(codex_login.Refused):
+                    self.step("callback", redirect=redirect + query + "#other")
+                with self.assertRaises(codex_login.Refused):
+                    self.step("callback", redirect=redirect + query, provider="codex")
+                self.assertEqual(self.calls.call_count, before)
+                self.calls.return_value = {"status": "ok"}
+                callback = redirect + query + ("#" + STATE if provider == "claude" else "")
+                self.assertEqual(self.step("callback", redirect=callback)["loginStatus"], "pending")
+                self.calls.assert_called_with(
+                    "/v8/management/oauth/callback",
+                    "POST",
+                    dict(provider=provider, state=STATE, code="sample+code"),
+                )
+                with self.assertRaisesRegex(codex_login.Refused, "pending"):
+                    self.step("callback", redirect=callback)
+                self.assertEqual(
+                    self.step("status"),
+                    {"loginStatus": "review" if provider == "codex" else "complete"},
+                )
+
+    def test_reject_untrusted_offers_including_cross_pool_devin(self):
+        for provider in codex_login.PROVIDERS:
+            valid = login_offer(provider)
+            invalid = [
+                dict(url=valid["url"].replace("https://", "http://")),
+                dict(url=valid["url"].replace("https://", "https://elsewhere.invalid/")),
+                dict(url=valid["url"] + "#fragment"),
+                dict(state=""),
+                dict(error="private"),
+                dict(success=False),
+                dict(ok=False),
+                dict(provider="other"),
+                dict(target_auth_id="not-supported"),
+                dict(expires_in=False),
+                dict(expires_in=0),
+            ]
+            if provider in DEVICE_PAGES:
+                invalid += [
+                    dict(flow="callback"),
+                    dict(user_code="invalid value"),
+                    dict(url="https://" + DEVICE_PAGES[provider] + "?user_code=other"),
+                    dict(url="https://" + DEVICE_PAGES[provider] + "?device_code=private"),
+                ]
+            else:
+                invalid += [
+                    dict(flow="device"),
+                    dict(state="unmatchedState"),
+                    dict(url=valid["url"] + "&state=" + STATE),
+                ]
+            if provider == "devin":
+                invalid += [login_offer("devin", port=8401)]
+            for extra in invalid:
+                with (
+                    self.subTest(provider=provider),
+                    self.assertRaisesRegex(codex_login.Refused, "unavailable"),
+                ):
+                    self.start(provider, **extra)
+                self.assertFalse(self.logins.sessions)
+
+    def test_five_device_flows_use_only_bound_status_or_cancel(self):
+        for provider in DEVICE_PAGES:
+            with self.subTest(provider=provider):
+                result = self.start(provider, device_code="private", extra="private")
+                self.assertEqual(result["loginUserCode"], "SAMPLE-1")
+                self.assertNotIn("private", repr(result))
+                self.assertNotIn("SAMPLE-1", str(vars(next(iter(self.logins.sessions.values())))))
+                before = self.calls.call_count
+                for phase, extra in (
+                    ("callback", dict(redirect=CALLBACK)),
+                    ("cancel", dict(actor="other")),
+                    ("status", dict(session="wrong")),
+                    ("status", dict(provider=provider)),
+                    ("status", dict(config=POOL | dict(billingIntroducedAt="new"))),
+                ):
+                    with self.assertRaises(codex_login.Refused):
+                        self.step(phase, **extra)
+                self.assertEqual(self.calls.call_count, before)
+                self.calls.return_value = dict(status="wait")
+                self.assertEqual(self.step("status"), dict(loginStatus="pending"))
+                self.calls.assert_called_with(
+                    "/v8/management/oauth/status?state=" + STATE, "GET", None
+                )
+                self.calls.return_value = dict(
+                    status="ok", saved=True, adopted=True, auth_id="private"
+                )
+                self.assertEqual(self.step("status"), dict(loginStatus="connected"))
+                self.start(provider)
+                self.calls.return_value = dict(status="ok", cancelled=True)
+                self.assertEqual(self.step("cancel"), dict(loginStatus="cancelled"))
+        self.assertNotIn("POST", [item.args[1] for item in self.calls.call_args_list])
+
+    def test_native_time_limits_and_early_expiry(self):
+        for provider, seconds in (
+            ("xai", 1800),
+            ("kimi", 900),
+            ("kimi-ai", 900),
+            ("meta", 900),
+            ("copilot", 1800),
+            ("google-ultra", 600),
+            ("claude", 300),
+        ):
+            with patch.object(codex_login.time, "monotonic", side_effect=[1, 3, 1 + seconds]):
+                self.assertEqual(
+                    self.start(provider, expires_in=3600)["loginExpiresIn"], seconds - 2
+                )
+                with self.assertRaisesRegex(codex_login.Refused, "expired"):
+                    self.step("status")
+        with patch.object(codex_login.time, "monotonic", side_effect=[1, 6]):
+            with self.assertRaisesRegex(codex_login.Refused, "expired"):
+                self.start("xai", expires_in=5)
+        self.assertFalse(self.logins.sessions)
+
+    def test_cancellation_race_or_disconnect_never_replays(self):
+        for reply in (dict(status="ok", cancelled=False), TimeoutError()):
+            self.start("meta")
+            self.calls.side_effect = [reply, dict(status="ok")]
+            count = self.calls.call_count
+            with self.assertRaises((codex_login.Refused, TimeoutError)):
+                self.step("cancel")
+            with self.assertRaisesRegex(codex_login.Refused, "pending"):
+                self.step("cancel")
+            self.assertEqual(self.step("status"), dict(loginStatus="complete"))
+            self.assertEqual(self.calls.call_count, count + 2)
+            self.calls.side_effect = None
+
+    def test_revocation_at_start_and_during_status(self):
+        self.grant.side_effect = [True, True, False]
+        with self.assertRaisesRegex(codex_login.Refused, "forbidden"):
+            self.start("kimi")
+        self.calls.assert_called_with("/v8/management/oauth/session?state=" + STATE, "DELETE", None)
+        self.assertFalse(self.logins.sessions)
+        self.grant.side_effect = None
+        self.start("xai")
+        self.grant.side_effect = [True, True, False]
+        self.calls.return_value = dict(status="ok", saved=True, adopted=True)
+        with self.assertRaisesRegex(codex_login.Refused, "forbidden"):
+            self.step("status")
+        self.assertEqual(len(self.logins.revoke(lambda slug, actor: False)), 1)
+        self.assertFalse(self.logins.revoke(lambda slug, actor: False))
+
+    def test_lost_device_offer_only_original_actor_can_check_or_cancel(self):
+        original = self.start("xai")
+        for actor, provider in (("other", "xai"), ("person", "meta")):
+            with self.assertRaisesRegex(codex_login.Refused, "busy"):
+                self.step("start", actor=actor, provider=provider)
+        recovered = self.step("start", provider="xai")
+        self.assertEqual(
+            recovered,
+            dict(
+                loginStatus="existing", loginSession=original["loginSession"], loginProvider="xai"
+            ),
+        )
+        self.calls.assert_called_once()
+        with self.assertRaisesRegex(codex_login.Refused, "invalid"):
+            self.step("callback", redirect=CALLBACK)
+        self.calls.return_value = dict(status="ok", cancelled=True)
+        self.assertEqual(self.step("cancel"), dict(loginStatus="cancelled"))
+        self.assertFalse(self.logins.sessions)
+
+    def test_reopen_browser_flow_never_reissues_the_offer_or_resubmits(self):
+        for provider, (_, target) in BROWSER_PAGES.items():
+            self.calls.reset_mock()
+            original = self.start(provider)
+            with self.assertRaisesRegex(codex_login.Refused, "busy"):
+                self.step("start", actor="other", provider=provider)
+            info = dict(loginSession=original["loginSession"], loginProvider=provider)
+            self.assertEqual(
+                self.step("start", provider=provider), dict(loginStatus="existing", **info)
+            )
+            self.assertEqual(self.step("status"), dict(loginStatus="awaiting_callback"))
+            self.calls.assert_called_once()
+            self.calls.return_value = dict(status="ok")
+            self.step("callback", redirect=target + "?code=example&state=" + STATE)
+            self.assertEqual(
+                self.step("start", provider=provider), dict(loginStatus="checking", **info)
+            )
+            with self.assertRaisesRegex(codex_login.Refused, "pending"):
+                self.step("cancel")
+            self.step("status")
+            self.assertEqual([c.args[1] for c in self.calls.call_args_list], ["GET", "POST", "GET"])
+
+    def test_offer_delivery_deadlines(self):
+        for provider, limit in (("google-ultra", 8), ("xai", 40)):
+            with patch.object(codex_login.time, "monotonic", side_effect=[1, 1 + limit - 0.01]):
+                self.assertEqual(self.start(provider, expires_in=60)["loginExpiresIn"], 60 - limit)
+            self.calls.return_value = dict(status="ok", cancelled=True)
+            with patch.object(codex_login.time, "monotonic", return_value=1 + limit):
+                self.step("cancel")
+        for elapsed in (40, 44.5):
+            self.calls.reset_mock()
+            with patch.object(codex_login.time, "monotonic", side_effect=[1, 1 + elapsed]):
+                with self.assertRaisesRegex(codex_login.Refused, "expired"):
+                    self.start("xai", expires_in=1800)
+            self.assertEqual([c.args[1] for c in self.calls.call_args_list], ["GET", "DELETE"])
+            self.assertFalse(self.logins.sessions)
+
+    def test_contradictory_result_only_allows_status_checks(self):
+        self.start("kimi")
+        for fields in (
+            dict(ok=False),
+            dict(success=False),
+            dict(provider="kimi-ai"),
+            dict(state="wrong"),
+            dict(cancelled=True),
+            dict(error="private"),
+        ):
+            self.calls.return_value = dict(status="ok", saved=True, adopted=True) | fields
+            with self.assertRaisesRegex(codex_login.Refused, "unknown"):
+                self.step("status")
+        self.calls.return_value = dict(status="error", error="private")
+        self.assertEqual(self.step("status"), dict(loginStatus="failed"))
+        self.assertFalse(self.logins.sessions)
+        self.assertTrue(all(c.args[1] == "GET" for c in self.calls.call_args_list))
+
+    def test_expired_completion_is_not_proof_of_failure(self):
+        self.start("kimi")
+        self.calls.return_value = dict(status="error", error="unknown or expired state")
+        self.assertEqual(self.step("status"), dict(loginStatus="review"))
+        self.assertFalse(self.logins.sessions)
+        for elapsed in (8, 13, 39):
+            with patch.object(codex_login.time, "monotonic", side_effect=[1, 1 + elapsed]):
+                with self.assertRaisesRegex(codex_login.Refused, "expired"):
+                    self.start("google-ultra")
+            self.calls.assert_called_with(
+                "/v8/management/oauth/session?state=" + STATE, "DELETE", None
+            )
+            self.assertFalse(self.logins.sessions)
+        self.assertFalse(self.logins.sessions)
