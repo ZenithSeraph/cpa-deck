@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.10.0.tar.gz
-cd cpa-deck-0.10.0
+tar -xzf cpa-deck-0.10.1.tar.gz
+cd cpa-deck-0.10.1
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.10.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.10.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.10.0
+  --wheel ../cpa_deck-0.10.1-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.10.1-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.10.1
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.10.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.10.1`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -141,6 +141,8 @@ Recheck and restart Deck after changes under `[features]`. Review the gateway an
 | `prices` | Requires a trusted HTTPS `site.price_source`. Use `deck_managed prices` when unbound. [Dedicated refresh](SCHEDULES_EN.md) uses `price-daily` and rejects the old command. |
 | `lifecycle` | Create, edit, enable or disable pools. Requires `host`, `prices` and a private Docker bridge in `site.bridge`. Verify gateways, services and recovery files first. |
 
+Pool diagnostics require owner confirmation. Deck reads the catalog with the first client key in the pool. If the catalog is valid and lists the configured model, Deck may send one request each for a regular answer, a streamed answer and a tool call. These requests can use that key’s budget and upstream quota. Check usage if the outcome is uncertain. Older results retain their original checks. Deck does not revalidate past answers.
+
 Pool administrators may manage one or more assigned, enabled pools. The server checks each action and prevents an edit to a shared profile from affecting an unauthorized pool.
 
 **Lifecycle prerequisites** include a verified reference pool, trusted plugin and panel files, and a JSON-formatted Keeper `compose.yaml` with `services.keeper.image` pinned to an installed `sha256` image ID. Check Docker Compose, `systemd-run`, `socat`, Nginx, ports, private work paths and names `<slug>.service`, `<slug>-relay.service` and `cpa-usage-keeper-<port>`. New pools receive independent secrets. `gateway.disable_fast` and `filter_image_tools` set new-pool defaults. Existing per-pool settings are retained. Operations check registry versions, gateway changes and concurrent jobs. Applying a change can reload Nginx. Leave this off without a full test host.
@@ -169,7 +171,7 @@ Deck allows one sign-in at a time per pool. After a reload or disconnect, the sa
 
 ### Provider keys
 
-Choose a pool and open **Provider keys** in **Pool overview**. To add DeepSeek, select DeepSeek, enter a group name and upstream key, then fetch the models or enter model IDs. Review and save. You can append another key to an existing group. Ask the owner to change models shared by several keys.
+Open **Pool overview → Provider keys** and select a provider such as DeepSeek. Enter the group name and key, then type model IDs or pick them from the fetched list. Picking a model also adds it to the forwarding list when editable. Review additions and removals before saving. You can add a key to an existing group. The owner manages models shared by multiple keys.
 
 | Entry | Model list | Optional test |
 | --- | --- | --- |
@@ -210,7 +212,7 @@ Open **Pool overview → View details**. With `host` and `monitor` enabled, the 
 - Up to 24 incidents with an error in the last day remain visible. An incident that started earlier includes its full counts and carries a label. Backfill never sends alerts for old incidents.
 - “Processed up to” shows approximate progress through a batch. “Checked through” shows the upper time bound of a completed read and advances even without traffic. Recovery stays unconfirmed during backfill, catch-up or read failures.
 - If successive reads fall behind, Deck prioritizes the latest page. A missing overlap marks a gap. Deck never joins incidents or confirms recovery across a gap.
-- A nearby upstream retry delay is a timing clue only. The gateway sample (up to 100 recent POSTs), upstream attempts and CPA responses have different scopes. Do not add them together. A 200 response can still be interrupted during streaming.
+- Upstream events may include retries. When the sample hits its limit or timestamps are incomplete, the count is a lower bound. An overlap with the gateway sample (up to 100 recent POSTs) or CPA responses does not establish the cause. Keep these counts separate. A 200 stream can still be interrupted.
 
 The monitor reads up to 1,024 rows and 1 MiB per pool per pass. It commits the journal cursor, counters and alert transitions together in the existing private operations database. It stores no request text, addresses, headers or account IDs from the journal. Keep this database private and retain it on rollback. Version 0.6.10 ignores the added `observations` table. The public usage page receives no incident or timing data.
 
@@ -224,7 +226,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.10.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.10.1",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

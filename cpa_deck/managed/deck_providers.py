@@ -378,7 +378,13 @@ def _probe(access, doc, tag, data, current):
             (key, access.secret),
             native._parse_json,
         )
-        check(result["status_code"] < 300, 502, "refused")
+        status = result["status_code"]
+        # A provider timeout or server error does not establish that a
+        # billable request was refused. Never offer an automatic replay.
+        if status >= 500 or status == 408:
+            raise Refused(502, "unconfirmed" if testing else "unavailable")
+        check(status != 429, 502, "throttled")
+        check(status < 300, 502, "refused")
         return result["body"]
 
     if testing:

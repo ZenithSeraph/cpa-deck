@@ -34,6 +34,7 @@ PATHS = re.compile(
     r"(?:\.github/workflows/ci\.yml|cpa_deck/(?:managed/)?[a-z_]+\.py|"
     r"cpa_deck/locales/(?:en\.json|language\.js)|"
     r"cpa_deck/web/(?:internal|public)/[a-z-]+\.(?:html|css|js)|"
+    r"cpa_deck/web/shared/ranking\.(?:css|js)|"
     r"deploy/(?:update-contract\.json|compat/(?:pool_registry|management_check)\.py|cpa-deck-managed\.service|managed-stage\.sh|activate\.sh|stage\.sh|credential\.py|cpa-deck\.service|tunnel\.example\.yml)|"
     r"docs/[A-Z_]+\.md|docs/images/(?:coffee|members|(?:setup|console|maintenance)(?:-mobile|-en)?|"
     r"(?:quick-start|pool-guide|pool-admin)(?:-en)?|usage(?:-mobile|-en-mobile)?)\.png|"
@@ -149,7 +150,8 @@ def audit(files):
     )
     private = {"cpa_deck/web/internal/upstream.js", "cpa_deck/web/internal/upstream.css"}
     web = {name for name in files if name.startswith("cpa_deck/web/")}
-    require(len(exported) == 17 and web == exported | private, "unexpected UI assets")
+    shared = {"cpa_deck/web/shared/ranking.js", "cpa_deck/web/shared/ranking.css"}
+    require(len(exported) == 17 and web == exported | private | shared, "unexpected UI assets")
     for path, data in files.items():
         require(path in TOP or PATHS.fullmatch(path), "unexpected path: " + path)
         if path.endswith(".png"):

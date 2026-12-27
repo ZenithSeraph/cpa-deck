@@ -91,6 +91,7 @@ button, select {
 .money-excluded { color: var(--muted); }
 .usage-table-head { flex-wrap: wrap; align-items: baseline; margin-block: 20px 8px; padding-top: 20px; border-top: 1px solid var(--line); }
 .usage-table-head > span { overflow-wrap: anywhere; }
+.rank-note { margin: 0 0 10px; color: var(--muted); font-size: 14px; line-height: 1.5; }
 .usage-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .usage-table th, .usage-table td { padding: 13px 8px; text-align: right; overflow-wrap: anywhere; }
 .usage-table tr { border-bottom: 1px solid var(--line); }

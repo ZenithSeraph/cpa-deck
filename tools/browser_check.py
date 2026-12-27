@@ -76,6 +76,10 @@ def check_heading(page):
     }"""), page.viewport_size
 
 
+def accept_dialog(dialog):
+    dialog.accept()
+
+
 def watch(page, errors):
     page.set_default_timeout(6000)
     page.on("pageerror", lambda exc: errors.append(str(exc)[:120]))
@@ -84,7 +88,7 @@ def watch(page, errors):
         lambda r: errors.append((r.status, urlsplit(r.url).path)) if r.status >= 400 else None,
     )
     page.on("console", lambda msg: errors.append(msg.type) if msg.type == "error" else None)
-    page.on("dialog", lambda dialog: dialog.accept())
+    page.on("dialog", accept_dialog)
 
 
 def screenshot(page, name, save):
@@ -152,7 +156,7 @@ def inspect_account_filters(page):
     expect(rows).to_have_count(12)
     expect(details.locator(".quota-account-credit")).to_have_count(0)
     query = details.locator("input[type=search]")
-    picker = details.locator("select")
+    picker = details.locator("[data-quota-state]")
     query.fill("pLuS")
     expect(rows).to_have_count(8)
     picker.select_option("limited")
@@ -201,23 +205,41 @@ def inspect_account_filters(page):
 
 
 def inspect_large_directory(page):
+    """Paging must not restrict search or redirect a focused control to another member."""
     assert page.evaluate("""() => {
       const dir = memberKeyDirectory.values().next().value;
       for(let n=1;n<=180;n++){
         const id='member-'+n.toString(16).padStart(32,'0');
-        dir.members.push({memberId:id,alias:'test'+n,fullname:'Example',version:1});
-        dir.keys.push({...dir.keys[0],memberId:id,id:n.toString(16).padStart(18,'0')});
+        dir.members.push({memberId:id,alias:'test'+String(n).padStart(3,'0'),fullname:'Example',version:1});
+        dir.keys.push({...dir.keys[0],memberId:id,id:n.toString(16).padStart(18,'0'),maskedKey:'demo…'+n});
       }
       renderMembers(false);
-      return document.querySelectorAll('.member-person').length>=180 &&
-        document.querySelectorAll('[data-member-key]').length<20;
+      return document.querySelectorAll('.member-person').length === 40 &&
+        document.querySelectorAll('[data-member-key]').length < 20;
     }""")
+    picker = page.locator("#memberRange")
+    expect(picker).to_be_visible()
+    assert picker.locator("option").count() >= 5
+    page.locator('#peerMembers [data-page-step="1"]').click()
+    expect(picker).to_be_focused()
+    expect(page.locator(".member-person")).to_have_count(40)
+    picker.select_option(index=4)
     row = page.locator(".member-person").filter(has_text="TEST180").first
     row.locator("summary").click()
     expect(row.locator("[data-member-key]")).to_have_count(1)
+    page.evaluate("""() => {
+      const dir = memberKeyDirectory.values().next().value;
+      dir.members[dir.members.length - 2].fullname = 'Updated';
+      renderMembers(false);
+    }""")
+    expect(row.locator("summary")).to_be_focused()
+    expect(row.locator("[data-member-key]")).to_be_visible()
+    page.locator("#peerSearch").fill("１８０  example")
+    expect(page.locator(".member-person")).to_have_count(1)
+    expect(picker).to_be_hidden()
+    expect(row.locator("[data-member-key]")).to_be_visible()
     page.locator("#peerSearch").fill("test180")
     expect(page.locator(".member-person")).to_have_count(1)
-    expect(row.locator("[data-member-key]")).to_be_visible()
     fits(page)
 
 
@@ -476,6 +498,38 @@ def check_service_history(health, page, *, english):
           && render({catchingUp:true,available:false}).includes(deckT("正在补齐记录"))
           && render({partial:true}).includes(deckT("记录覆盖不完整"));
     }""")
+    # One upstream retry can overlap a request incident. Keep both samples
+    # separate, including at the exact incident boundaries.
+    assert page.evaluate("""() => {
+        const history = {available:true,coverage:'current',cases:[
+          {status:'active',start:101,end:123,failures:3,requests:5,codes:{'503':3,'200':2}}
+        ]};
+        const text = (at, extra={}, events=history) => {
+          const node = document.createElement('div');
+          node.innerHTML = renderHealth({id:'sample',serviceHistory:events,recentHealth:{
+            available:true,windowMinutes:15,errorEvents:1,lastError:{at},...extra
+          }});
+          return node.textContent;
+        };
+        const overlap = deckT("与 {0} 的请求异常同期。上游记录可能含重试，两处数量不能相加，时间重合也不能确定原因。",fmtIncident(101,123));
+        const stamp = deckT("最近一条上游记录 {0}",fmtIncident(104));
+        const partial = deckT("样本内最近一条时间已核实的上游记录 {0}",fmtIncident(104));
+        return [101,104,123].every(at=>text(at).includes(overlap))
+          && [100,124,null,'104'].every(at=>!text(at).includes(overlap))
+          && text(104).includes(stamp)
+          && text(104).includes(deckT("5xx {0} / {1} 次请求",3,5))
+          && !text(104,{}, {...history,available:false}).includes(overlap)
+          && !text(104,{}, {...history,coverage:'stale'}).includes(overlap)
+          && !text(104,{available:false}).includes(stamp)
+          && !text(104,{errorEvents:0,truncated:true}).includes(deckT("近期未记录上游错误"))
+          && text(104,{timeUnverified:true}).includes(partial)
+          && text(104,{truncated:true}).includes(partial)
+          && !text(null,{truncated:true}).includes(partial)
+          && text(104,{timeUnverified:true}).includes("≥ 1")
+          && text(104,{timeUnverified:true}).includes(deckT("· 部分时间待核实"))
+          && !text(104,{errorEvents:0,timeUnverified:true}).includes(deckT("近期未记录上游错误"))
+          && text(104,{truncated:true}).includes("≥ 1");
+    }""")
     criteria = history.locator("details[data-detail-id^=criteria-]")
     expect(criteria.locator("p")).not_to_be_visible()
     criteria.locator("summary").focus()
@@ -506,7 +560,7 @@ def check_stream_timing(page, hours, *, english):
 
 
 def check_usage_recovery(picker):
-    """A partial refresh must never substitute all-model totals for a selection."""
+    """Partial or changing reports must never substitute all-model totals for a selection."""
     picker.evaluate("""el => {
       el.blur();
       const scope = el.closest('[data-usage-scope]');
@@ -522,7 +576,11 @@ def check_usage_recovery(picker):
       const refresh = (summary, entries) => {
         if (scope) {
           stack.keyUsage = {...summary, modelUsage:entries};
-          replaceUsageScope(scope, stack, true);
+          if (document.activeElement === el) {
+            const temp = document.createElement('template');
+            temp.innerHTML = renderKeyUsage(stack);
+            patchUsageScope(scope, temp.content.firstElementChild, true);
+          } else replaceUsageScope(scope, stack, true);
         } else {
           stack.usageSummary = summary;
           stack.modelUsage = entries;
@@ -530,6 +588,22 @@ def check_usage_recovery(picker):
         }
       };
       if (!saved || !totals()) throw Error('missing model or 72h totals');
+      const expected = totals().textContent;
+      const others = models.filter(item => JSON.stringify(item.model) !== saved);
+      const timing = scope?.querySelector('[data-latency]');
+      for (const focused of [true, false]) {
+        if (focused) el.focus();
+        else el.blur();
+        for (const entries of [others, []]) {
+          refresh(original, entries);
+          if (el.value !== saved || el.disabled || note.hidden || totals() || timing?.disabled === false ||
+              (focused && document.activeElement !== el)) throw Error('missing model broadened selection');
+          refresh(original, models);
+          if (el.value !== saved || totals()?.textContent !== expected || !note.hidden || timing?.disabled ||
+              [...el.options].filter(entry => entry.value === saved).length !== 1)
+            throw Error('changed model after recovery');
+        }
+      }
       const partial = {...original, modelsAvailable:false};
       for (const [summary, entries] of [[partial,models], [{available:false},[]], [partial,[]]]) {
         refresh(summary, entries);
@@ -538,13 +612,243 @@ def check_usage_recovery(picker):
       }
       refresh(original, models);
       if (el.value !== saved || !totals() || !note.hidden) throw Error('model not restored');
+      const key = scope ? 'items72h' : 'keyUsage72h';
+      const active = models.find(item => JSON.stringify(item.model)===saved);
+      const expanded = {...active, [key]:Array.from({length:85}, (_,i) => ({
+        label:(i < 45 ? 'Team ' : 'Demo ') + i, usage72h:{...active.usage72h,requests:1}
+      }))};
+      const big = [expanded,...others];
+      const control = name => (scope || document).querySelector(
+        (scope ? '[data-window="usage72h"] ' : '#usageContent ') + '[data-rank-'+name+']');
+      refresh(original,big);
+      const input = control('search');
+      input.value = 'team';
+      input.dispatchEvent(new Event('input'));
+      control('range').selectedIndex = 1;
+      control('range').dispatchEvent(new Event('change'));
+      for (const unavailable of [others, []]) {
+        refresh(original,unavailable);
+        refresh(partial,[]);
+        if (totals() || control('search') || control('rows')) throw Error('old model rows retained');
+        refresh(original,big);
+        if (control('search')?.value!=='team' || control('range').selectedIndex!==1 ||
+            control('rows').children.length!==5) throw Error('lost search on model recovery');
+      }
+      refresh(partial,[]);
+      refresh(original,[{...expanded,[key]:expanded[key].slice(0,12)},...others]);
+      if (control('search')?.value!=='team' || control('rows').children.length!==12)
+        throw Error('ranking page did not clamp');
       refresh(partial, []);
       const message = note.textContent;
       el.value = '';
       el.dispatchEvent(new Event('change', {bubbles:true}));
       if (!totals() || note.textContent === message) throw Error('cannot return to all models');
       refresh(original, models);
-      if (el.value !== '' || !totals() || !note.hidden) throw Error('explicit choice lost');
+      if (el.value !== '' || !totals() || !note.hidden || control('search')?.value)
+        throw Error('explicit choice lost');
+    }""")
+
+
+def check_long_rankings(picker):
+    """Use local labels only, page after sorting, and keep full-window shares."""
+    picker.evaluate("""(el) => {
+      const admin = !!el.closest('[data-usage-scope]');
+      const stack = admin ? poolById(workspacePool) : lastPayload.stacks[0];
+      const data = admin ? stack.keyUsage : stack;
+      const summary = admin ? data : data.usageSummary;
+      const field = admin ? 'items72h' : 'keyUsage72h';
+      const original = data[field], totals = summary.usage72h;
+      const dayField = admin ? 'items24h' : 'keyUsage24h';
+      const dayItems = data[dayField], dayTotals = summary.usage24h;
+      const root = () => document.querySelector(admin ?
+        '[data-usage-scope] [data-window="usage72h"]:not([hidden])' : '#usageContent');
+      const get = selector => root().querySelector(selector);
+      const rows = () => [...root().querySelectorAll('[data-usage-user]')];
+      const paint = () => {
+        if (admin) { renderStacks(lastPayload.cliproxyStacks); applyUsagePeriods(); workspaceRender(lastPayload); }
+        else renderStatus();
+      };
+      const put = (input, value) => {
+        input.value = value;
+        input.dispatchEvent(new Event('input', {bubbles:true}));
+      };
+      const check = (ok, message) => { if (!ok) throw Error('rankings ' + message); };
+      const money = amountUsd => ({amountUsd,available:true,complete:true,basis:'billing-recorded-cost',currency:'USD'});
+      const row = i => ({label:'Example '+String(i+1).padStart(3,'0'), keyId:'not-a-label-'+i,
+        usage72h:{requests:100-i,successRate:100,money:money(81-i)}});
+      const active = () => get('[data-rank-search]');
+      const markup = () => get('[data-total-usd]').dataset.amountUsd;
+      try {
+        data[field] = Array.from({length:40}, (_,i) => row(i));
+        summary.usage72h = {...totals,requests:4860,money:money(3321)};
+        paint();
+        check(!active() && rows().length===40,'small window');
+        data[field] = Array.from({length:81}, (_,i) => row(80-i));
+        paint();
+        const before = markup();
+        const ordered = rows().map(node=>node.dataset.usageUser);
+        check(ordered.length===40 && ordered[0]==='Example 001','first page');
+        get('[data-rank-step="1"]').click();
+        ordered.push(...rows().map(node=>node.dataset.usageUser));
+        const range = get('[data-rank-range]');
+        range.selectedIndex = 2;
+        range.dispatchEvent(new Event('change',{bubbles:true}));
+        ordered.push(...rows().map(node=>node.dataset.usageUser));
+        check(ordered.length===81 && ordered.every((name,i)=>name===row(i).label),'order');
+        const share = get('[data-usage-bar]').getAttribute('data-share-pct');
+        range.focus();
+        data[dayField] = [{label:'Example 081', usage24h:{requests:2, money:money(1)}}];
+        summary.usage24h = {...dayTotals, requests:2, money:money(1)};
+        summary.usage72h.requests++;
+        paint();
+        check(document.activeElement===get('[data-rank-range]') &&
+          get('[data-rank-range]').selectedIndex===2, 'focus on range after refresh');
+        active().focus();
+        put(active(), '０８１ example');
+        check(rows().length===1 && rows()[0].dataset.usageUser==='Example 081' &&
+          get('[data-usage-bar]').getAttribute('data-share-pct')===share && markup()===before,'share');
+        const period = id => [...document.querySelectorAll('[data-usage-period]')].find(button =>
+          button.offsetWidth && button.dataset.usagePeriod===id).click();
+        period('usage24h');
+        const day = document.querySelector(admin ? '[data-usage-scope] [data-window="usage24h"]:not([hidden])' : '#usageContent');
+        check(day.querySelector('[data-rank-search]')?.value==='０８１ example' &&
+          day.querySelector('[data-usage-user]')?.dataset.usageUser==='Example 081', 'compare same label');
+        period('usage72h');
+        check(active()?.value==='０８１ example' && rows().length===1, 'return to previous window');
+        active().focus();
+        data[field][0].usage72h.requests = 8345;
+        summary.usage72h.requests += 8326;
+        paint();
+        check(document.activeElement===active() && active().value==='０８１ example' && rows().length===1 &&
+          rows()[0].textContent.includes(fmtNumber(8345)),'fresh figures while typing');
+        put(active(), 'not-a-label-0');
+        check(!rows().length && get('[data-rank-table]').hidden,'private identifiers');
+        put(active(), '');
+        data[field][0].usage72h.money = {...money(null), available:false, complete:false};
+        paint();
+        get('[data-rank-step="1"]').click();
+        get('[data-rank-step="1"]').click();
+        const bar = () => get('[data-usage-bar]');
+        check(rows()[0].dataset.usageUser==='Example 081' && bar().dataset.state==='unknown' &&
+          !get('[data-usage-fill]') && bar().getAttribute('aria-label'), 'unknown amount on last page');
+        put(active(), '081');
+        for (const item of data[field]) item.usage72h.money = money(0);
+        summary.usage72h.money = money(0);
+        paint();
+        check(bar().dataset.state==='zero' && !get('[data-usage-fill]') &&
+          bar().getAttribute('aria-label'), 'zero total');
+        data[field][0].usage72h.money = money(1);
+        summary.usage72h.money = {...money(2), complete:false};
+        paint();
+        check(bar().dataset.state==='partial' && bar().dataset.sharePct==='50', 'partial total');
+        summary.usage72h.money = money(3321);
+        data[field] = data[field].slice(0,40);
+        paint();
+        check(active()?.value==='081' && rows().length===1,'live window shrinking');
+        put(active(), '');
+        check(rows().length===40 && markup()===before,'clearing');
+      } finally {
+        if (original===undefined) delete data[field];
+        else data[field] = original;
+        summary.usage72h = totals;
+        if (dayItems===undefined) delete data[dayField];
+        else data[dayField] = dayItems;
+        summary.usage24h = dayTotals;
+        active()?.blur();
+        paint();
+      }
+    }""")
+
+
+def check_public_scope(page):
+    """A temporary read failure and a withdrawn public view have different lifetimes."""
+    page.evaluate("""async () => {
+      await loadPromise;
+      const snapshot = lastPayload;
+      const stack = snapshot.stacks[0];
+      const original = window.fetch;
+      async function read(status, body) {
+        window.fetch = async () => new Response(JSON.stringify(body), {status});
+        await loadStatus();
+      }
+      try {
+        const usage = requests => ({available:true,requests,money:{
+          available:true, amountUsd:requests, complete:true, currency:'USD',basis:'billing-recorded-cost'
+        }});
+        const fixture = (requests, full=true) => ({...stack,
+          usageSummary:{available:true,usage72h:usage(requests),usage24h:usage(1)},
+          billingCoverage:{fullWindow72h:full,fullWindow24h:true},
+          keyUsage:[{label:'Day only',usage24h:usage(1)}],
+          keyUsage24h:[{label:'Day only',usage24h:usage(1)}],keyUsage72h:[]
+        });
+        const text = () => els.content.querySelector('.empty')?.textContent;
+        const numbered = Array.from({length:44}, (_,i) => ({label:'#'+(i+1), usage72h:usage(1)}));
+        const sample = {...fixture(44),keyUsage72h:numbered};
+        renderUsage(sample);
+        const rows = [...els.content.querySelectorAll('[data-usage-user]')];
+        if (rows.length!==40 || rows[1].dataset.usageUser!=='#2' || !els.content.querySelector('.rank-note'))
+          throw Error('ambiguous numbered list');
+        const search = () => els.content.querySelector('[data-rank-search]');
+        const choose = period => document.querySelector('[data-usage-period="usage'+period+'h"]').click();
+        const find = query => {
+          const input = search();
+          input.value = query;
+          input.dispatchEvent(new Event('input'));
+        };
+        lastPayload = {...snapshot,stacks:[sample]};
+        try {
+          for (const query of ['#44','44','＃４４','# 44','#4 4','１　２']) {
+            find(query);
+            choose(24);
+            if (search() || els.content.querySelector('[data-usage-user]')?.dataset.usageUser!=='Day only')
+              throw Error('carried a number search');
+            choose(72);
+          }
+          sample.keyUsage24h = numbered.map((row,i) => ({label:'Team '+(i+1),usage24h:usage(1)}));
+          sample.usageSummary.usage24h = usage(44);
+          choose(24);
+          find('12');
+          choose(72);
+          if (search().value) throw Error('carried a numeric name into an anonymous list');
+          choose(24);
+          find('Team 12');
+          choose(72);
+          if (search().value!=='Team 12') throw Error('lost name search');
+          find('');
+        } finally { lastPayload = snapshot; }
+        for (const list of [undefined, null, []]) {
+          renderUsage({...fixture(3),keyUsage72h:list});
+          if (text() !== deckT('本时段有请求，暂不展示使用者明细。') ||
+              els.content.querySelector('[data-usage-user],.rank-tools,.rank-note') ||
+              els.content.textContent.includes('Day only')) throw Error('improper ranking fallback');
+        }
+        renderUsage(fixture(0,false));
+        if (text()!==deckT('已有记录中没有请求，记录未覆盖完整时段。')) throw Error('missed partial history');
+        renderUsage(fixture(0));
+        if (text()!==deckT('{0}没有请求记录。',deckT('近 72 小时'))) throw Error('missed empty period');
+        for (const history of [undefined, {}, {fullWindow72h:null}, {fullWindow72h:'true'}]) {
+          renderUsage({...fixture(0),billingCoverage:history});
+          if (text()!==deckT('当前可见记录中没有匹配的请求。')) throw Error('assumed full coverage');
+        }
+        renderUsage(fixture(false));
+        if (els.content.querySelector('[data-total-requests]')) throw Error('invalid count shown as zero');
+        renderStatus();
+        await read(503, {});
+        if (els.updateStatus.dataset.state !== 'stale' || !lastPayload || !els.updatedAt.textContent ||
+            !els.content.querySelector('[data-usage-user]')) throw Error('lost the last dated snapshot');
+        for (const [code, body] of [[401,{}], [403,{}], [404,{}], [410,{}],
+          [200,{...snapshot, public:false}], [200,{...snapshot, stacks:[stack,stack]}],
+          [200,{...snapshot, stacks:[{...stack, publicSlug:'other'}]}],
+          [200,{...snapshot, stacks:[{...stack, publicPath:'/other/'}]}]]) {
+          await read(code,body);
+          if (lastPayload || selectedModel || els.content.textContent || els.weeklyContent.textContent ||
+              !els.controls.hidden || !els.weekly.hidden || els.updatedAt.textContent ||
+              els.model.options.length !== 1) throw Error('retained a withdrawn public view');
+          await read(200,snapshot);
+          if (!lastPayload || !els.content.querySelector('[data-usage-user]') ||
+              els.controls.hidden || els.error.hidden === false) throw Error('public recovery');
+        }
+      } finally { window.fetch = original; }
     }""")
 
 
@@ -801,6 +1105,7 @@ def inspect_demo(browser, save):
                 check_stream_timing(page, 72, english=False)
             if width == 390:
                 check_usage_recovery(picker)
+                check_long_rankings(picker)
             fits(page)
             for path, ready in [
                 ("members", ".member-person"),
@@ -860,6 +1165,8 @@ def inspect_demo(browser, save):
             expect(page.locator("#usageContent")).not_to_contain_text("30,318")
             if width == 390:
                 check_usage_recovery(page.locator("#usageModel"))
+                check_long_rankings(page.locator("#usageModel"))
+                check_public_scope(page)
                 expect(page.locator("#usageContent")).to_contain_text("30,318")
             fits(page)
             if width in (320, 390, 1440):
@@ -1323,6 +1630,38 @@ def check_model_rows(page):
     )
 
 
+def check_diagnostic_confirmation(page, requests, *, english):
+    """Use only the intercepted owner route. Reading past results never starts a check."""
+    marker = "older check" if english else "旧版检查"
+    earlier, current = page.evaluate("""() => [false, true].map(strict => {
+        const stack = lastPayload.cliproxyStacks[0];
+        const modelCompatibility = {...stack.modelCompatibility, historyScopeVerified:true,
+          historyAvailable:true, lastCheckedAt:1, diagnosticContract:strict ? {validateOutputs:true} : {}};
+        return renderCompatibility({...stack, modelCompatibility});
+    })""")
+    assert marker in earlier and marker not in current
+    count = len(requests)
+    notices = []
+
+    def cancel(dialog):
+        notices.append(dialog.message)
+        dialog.dismiss()
+
+    page.remove_listener("dialog", accept_dialog)
+    page.once("dialog", cancel)
+    page.evaluate("() => triggerDiagnostic(String(lastPayload.cliproxyStacks[0].id))")
+    page.on("dialog", accept_dialog)
+    assert len(notices) == 1 and "Example Lite" in notices[0]
+    assert ("Charges may apply" if english else "可能计费") in notices[0]
+    assert len(requests) == count
+    if not english:
+        page.evaluate("""() => {
+          const pool = String(lastPayload.cliproxyStacks[0].id);
+          return Promise.all([triggerDiagnostic(pool),triggerDiagnostic(pool)]);
+        }""")
+        assert len(requests) == count + 1 and set(requests[-1]) == {"pool", "requestId"}
+
+
 def inspect_managed_language(browser, save=False):
     """Exercise the actual static export with a synthetic managed profile."""
     errors = []
@@ -1340,11 +1679,17 @@ def inspect_managed_language(browser, save=False):
         prefix, patch = __version__.rsplit(".", 1)
         candidate = f"{prefix}.{int(patch) + 1}"
         stale_offer = False
+        automatic_issue = ""
         complete_window = False
+        diagnostic_requests = []
 
         def respond(route):
             url = route.request.url
             path = urlsplit(url).path
+            if url == address + "/ops-api/diagnostics":
+                assert mode == "global" and route.request.method == "POST"
+                diagnostic_requests.append(route.request.post_data_json)
+                return route.fulfill(json={"ok": True})
             if url.startswith(address + "/") and path == "/ops-api/pools":
                 assert mode == "global"
                 rows = [
@@ -1525,6 +1870,18 @@ def inspect_managed_language(browser, save=False):
                         startedAt=1735689597,
                         updated=1735689600,
                     )
+                if automatic_issue:
+                    paused = automatic_issue == "review"
+                    deck["actions"] = [] if paused else ["disable_daily"]
+                    deck.update(healthy=not paused, reason="review" if paused else "")
+                    deck["daily"].update(
+                        updates=not paused,
+                        status="interrupted" if paused else "skipped",
+                        startedAt=1735775992 if paused else 0,
+                        reason=automatic_issue,
+                        updated=1735776000,
+                        lastSuccess={"at": 1735689600, "result": "unchanged"},
+                    )
                 if stale_offer:
                     deck["reason"] = "clock_window"
                     deck["candidate"] = ""
@@ -1535,7 +1892,7 @@ def inspect_managed_language(browser, save=False):
                 schedule = dict(
                     timezone="Etc/UTC",
                     window="",
-                    deckActive=bool(deck_updates),
+                    deckActive=bool(deck_updates or automatic_issue == "busy"),
                     reserve=dict(cpa=15, keeper=20, billing=15, prices=5, deck=15),
                     times=times,
                     suggested={k: t[:5] for k, t in times.items()},
@@ -1941,11 +2298,13 @@ def inspect_managed_language(browser, save=False):
         expect(page.locator("#quotaGuardForm")).to_contain_text("手动停用的账号保持停用")
         expect(page.locator("#quotaGuardForm [name=resume]")).not_to_be_checked()
         page.keyboard.press("Escape")
+        check_diagnostic_confirmation(page, diagnostic_requests, english=False)
         page.set_viewport_size(dict(width=360, height=820))
         page.goto(address + "/ops/?lang=en")
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         check_model_rows(page)
         expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text("Codex · 0/2")
+        check_diagnostic_confirmation(page, diagnostic_requests, english=True)
         expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text(
             "Codex quota limited"
         )
@@ -2084,6 +2443,29 @@ def inspect_managed_language(browser, save=False):
         deck_switch = deck.get_by_role("switch", name="Auto-update · CPA Deck")
         expect(deck_switch).to_be_visible()
         expect(deck_switch).to_have_attribute("aria-checked", "false")
+        automatic_issue = "busy"
+        page.locator("#refreshBtn").click()
+        expect(deck).to_contain_text("Automatic installation is still enabled")
+        expect(deck_switch).to_have_attribute("aria-checked", "true")
+        deck.locator(".maintenance-toggle").click()
+        expect(deck.locator(".maintenance-info")).to_contain_text(
+            "Previous successful scheduled run"
+        )
+        automatic_issue = "review"
+        page.locator("#refreshBtn").click()
+        expect(deck).to_contain_text("Deck auto-update paused")
+        expect(deck.locator(".maintenance-info")).to_contain_text("Interrupted")
+        expect(deck.locator(".maintenance-info")).to_contain_text("Started at")
+        expect(deck.locator(".maintenance-info")).not_to_contain_text("8s")
+        expect(deck).not_to_contain_text("Automatic installation is still enabled")
+        expect(deck_switch).to_have_attribute("aria-checked", "false")
+        expect(deck.locator(".maintenance-info")).to_contain_text(
+            "Previous successful scheduled run"
+        )
+        deck.locator(".maintenance-toggle").click()
+        automatic_issue = ""
+        page.locator("#refreshBtn").click()
+        expect(deck).not_to_contain_text("Previous successful scheduled run")
         deck_switch.click()
         expect(page.locator("#maintenance-impact")).to_contain_text("05:00 UTC")
         page.locator("#maintenance-cancel").click()
@@ -3750,6 +4132,9 @@ def inspect_pool_rights(browser):
 
         actor = test.accounts["single@example.com"]
         for grants in ((), DAILY, DELEGATED, *([key] for key in DELEGATED)):
+            # Finish the previous page before changing the test identity. A
+            # pending limits read can otherwise cause its own access reload.
+            page.goto("about:blank")
             selected = set(grants)
             actor.update(
                 poolRoles={"spruce": "user"}, deckPools=["spruce"], deckActions=list(grants)
@@ -3776,7 +4161,201 @@ def inspect_pool_rights(browser):
         assert not errors, errors
         assert not any(method != "GET" or status != 200 for method, _, status in calls), calls[-5:]
         assert not api.saved and not api.probes
+    # Exercise that live grant change separately, during a real limits GET.
+    with portal(browser) as (page, path, test, api, calls, errors):
+        test.restrict("single", *DAILY)
+        page.goto(path + "#members")
+        expect(page.locator("[data-member-edit]")).to_be_visible()
+
+        def revoke_on_read(route):
+            test.restrict("single")
+            route.fallback()
+
+        page.route("**/keys/limits?*", revoke_on_read, times=1)
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.locator("details.member-person summary").first.click()
+        page.wait_for_function(
+            "() => !!lastPayload && workspaceView === 'members' && operationGrants?.length === 0"
+        )
+        expect(page.locator("[data-member-edit], [data-member-key-budget]")).to_have_count(0)
+        assert not errors and not api.saved and not api.probes
+        assert all(method == "GET" and status == 200 for method, _, status in calls)
+    # A title or public code change invalidates an open secret in this pool.
+    # A change in a second assigned pool must not discard the current draft.
+    from cpa_deck.managed import peer_policy
+
+    for field in ("name", "code"):
+        with portal(browser, "multi") as (page, path, test, api, calls, errors):
+            test.restrict("multi", "keyView")
+            page.goto(path)
+            page.wait_for_function("() => !!lastPayload && !!workspacePool")
+            page.evaluate("workspaceNavigate('members')")
+            page.locator("details.member-person summary").first.click()
+            page.locator("[data-member-key-reveal]").click()
+            secret = page.locator("[name=displaySecret]")
+            expect(secret).to_have_value(api.client)
+            before = len(calls)
+            with patch.dict(peer_policy.POOLS["ocean"], {field: "other"}):
+                assert page.evaluate("() => verifyManagementAccess()")
+                expect(secret).to_have_value(api.client)
+                with patch.dict(peer_policy.POOLS["spruce"], {field: "updated"}):
+                    with page.expect_navigation(wait_until="domcontentloaded"):
+                        page.evaluate("void verifyManagementAccess()")
+                    expect(secret).to_have_count(0)
+            assert not errors and all(m == "GET" for m, _, _ in calls[before:])
     print("Personal grants, overview and member actions, no implicit writes OK", flush=True)
+
+
+def inspect_pool_return(browser):
+    """Exercise background reads and quota actions with a local, synthetic inventory."""
+    from tests.pool_portal import portal
+    from cpa_deck.permissions import DAILY
+
+    with portal(browser) as (page, path, test, api, calls, errors):
+        test.restrict("single", *DAILY)
+        page.goto(path)
+        page.wait_for_function("() => !!lastPayload && !!workspacePool")
+        page.evaluate("""async () => {
+          await loadPromise;
+          clearInterval(workspacePoll);
+          const original = fetchWithTimeout;
+          const base = structuredClone(lastPayload);
+          const reads = [], phases = [];
+          let accounts = [1,2,3], hidden = false, pause = false, release, offline = false;
+          const frame = () => new Promise(r => requestAnimationFrame(r));
+          const change = value => {
+            hidden = value;
+            document.dispatchEvent(new Event('visibilitychange'));
+          };
+          Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden});
+          window.fetchWithTimeout = async (url,options) => {
+            if (url.endsWith('/quota/reset')) {
+              phases.push(JSON.parse(options.body).phase);
+              return {ok:true,data:{resetStatus:'preview',resetAvailable:1,resetTicket:'example'}};
+            }
+            if (!url.includes('/status?')) throw Error('unexpected request');
+            reads.push(url.includes('refresh=1') ? 'force' : 'read');
+            if (pause) {
+              pause = false;
+              await new Promise(r => release=r);
+            }
+            if (offline) throw Error('offline');
+            const data = structuredClone(base);
+            const quota = data.cliproxyStacks[0].quotaSummary;
+            quota.accounts = accounts.map(id => ({
+              ...quota.accounts[0],label:'Example '+id,resetRef:String(id).padStart(64,'0')
+            }));
+            quota.codexAccounts = accounts.length;
+            return {ok:true,data};
+          };
+          const target = id => document.querySelector('[data-reset-account="' + String(id).padStart(64,'0') + '"]');
+          const update = async () => { await load(true); await frame(); };
+          try {
+            // An identical warning can return after a quiet period or a failed read.
+            const warning = {target:scopedPoolId,title:'Example recurring alert',severity:'bad'};
+            const alerted = () => els.alertList.textContent.includes(warning.title);
+            base.alerts = [warning];
+            await update();
+            if (!alerted()) throw Error('missing initial warning');
+            base.alerts = [];
+            await update();
+            if (alerted() || !scopedAlertPanel.hidden) throw Error('stale alert');
+            base.alerts = [warning];
+            await update();
+            if (!alerted() || scopedAlertPanel.hidden) throw Error('lost recurring warning');
+            offline = true;
+            await update();
+            if (!els.syncStatus.classList.contains('bad')) throw Error('failed read');
+            offline = false;
+            await update();
+            if (!alerted() || els.syncStatus.classList.contains('bad')) throw Error('alert after reconnect');
+            document.querySelector('.quota-account-details summary').click();
+            await frame();
+            target(2).focus();
+            accounts = [2,1,3];
+            await update();
+            if (document.activeElement !== target(2)) throw Error('wrong account after reordering');
+            target(2).click();
+            await frame();
+            if (!document.getElementById('reset-apply')) throw Error('no preview');
+            workspaceNavigate('usage',null,false);
+            if (document.getElementById('reset-apply')) throw Error('reset followed navigation');
+            workspaceNavigate('pools',null,false);
+            target(2).focus();
+            target(2).click();
+            await frame();
+            accounts = [1,3];
+            await update();
+            document.getElementById('reset-apply').click();
+            await frame();
+            closeModal();
+            if (phases.join() !== 'preview,preview' || !document.activeElement.matches('summary'))
+              throw Error('missing reset target');
+            accounts = Array.from({length:125}, (_,i)=>i+1);
+            await update();
+            const list = () => document.querySelectorAll('.quota-account-row');
+            const turn = step => document.querySelector('[data-page-step="' + step + '"]');
+            const query = document.querySelector('.quota-account-filters input');
+            const range = document.querySelector('[data-quota-range]');
+            const input = el => el.dispatchEvent(new Event('input',{bubbles:true}));
+            if (list().length !== 40 || target(41) || range.hidden || range.options.length !== 4)
+              throw Error('first quota page');
+            turn(1).click();
+            if (list().length !== 40 || !target(41) || target(40) ||
+                document.activeElement !== range || range.selectedIndex !== 1)
+              throw Error('next quota page');
+            await update();
+            const traffic = reads.length;
+            if (!target(41) || !range.isConnected || range.selectedIndex !== 1)
+              throw Error('quota page lost on refresh');
+            range.selectedIndex = 3;
+            input(range);
+            if (list().length !== 5 || !target(125) || turn(1)) throw Error('last quota page');
+            turn(-1).click();
+            if (!target(81) || list().length !== 40) throw Error('previous quota page');
+            query.value = '125  EXAMPLE';
+            input(query);
+            if (list().length !== 1 || !target(125) || !range.hidden || turn(-1))
+              throw Error('search outside first page');
+            query.value = '';
+            input(query);
+            if (list().length !== 40 || !turn(1) || reads.length !== traffic || !target(1))
+              throw Error('quota filter changed scope or caused a read');
+            range.selectedIndex = 3;
+            input(range);
+            accounts.length = 53;
+            await update();
+            if (list().length !== 13 || !target(53) || range.selectedIndex !== 1)
+              throw Error('quota page not clamped');
+            for (const mode of ['hidden','delayed','coalesced']) {
+              reads.length = 0;
+              pause = true;
+              const before = load();
+              if (mode === 'hidden') { load(true); load(true); }
+              change(true);
+              if (mode === 'hidden') {
+                release();
+                await before;
+                if (reads.join() !== 'read') throw Error('background refresh');
+              }
+              change(false);
+              await accessCheck.promise;
+              await frame();
+              if (mode === 'coalesced') { load(true); load(true); }
+              if (mode !== 'hidden') release();
+              await before;
+              await loadPromise;
+              clearInterval(workspacePoll);
+              const expected = mode === 'delayed' ? 'read,read' : 'read,force';
+              if (reads.join() !== expected) throw Error(mode + ' reads: ' + reads.join());
+            }
+          } finally {
+            delete document.hidden;
+            window.fetchWithTimeout = original;
+          }
+        }""")
+        assert not errors and not api.saved and not api.probes
+        assert all(method == "GET" and status == 200 for method, _, status in calls)
 
 
 def inspect_managed_logins(browser):
@@ -3845,6 +4424,7 @@ def inspect_managed_logins(browser):
 
             for provider in [*BROWSER_PAGES, *DEVICE_PAGES]:
                 choose(provider)
+                before = call.call_count
                 if provider in BROWSER_PAGES:
                     destination = BROWSER_PAGES[provider][1].replace(":8400/", ":8317/")
                     expect(panel.locator("input")).to_have_attribute(
@@ -3854,9 +4434,6 @@ def inspect_managed_logins(browser):
                     call.return_value = dict(status="ok")
                     panel.locator("[type=submit]").click()
                     expect(panel.locator("input")).to_have_count(0)
-                    assert call.call_args_list[-2].args[2] == dict(
-                        provider=provider, state=STATE, code="sample"
-                    )
                 else:
                     expect(panel.locator("input")).to_have_count(0)
                     expect(panel.locator("code")).to_have_text("SAMPLE-1")
@@ -3872,6 +4449,12 @@ def inspect_managed_logins(browser):
                     if provider == "codex"
                     else ("completion" if english else "已返回完成")
                 )
+                if provider in BROWSER_PAGES:
+                    # The field disappears before the status GET is dispatched.
+                    # Only the resulting message confirms the full exchange.
+                    sent = call.call_args_list[before:]
+                    assert [c.args[1] for c in sent] == ["POST", "GET"]
+                    assert sent[0].args[2] == dict(provider=provider, state=STATE, code="sample")
                 expect(panel.locator("code,a,input")).to_have_count(0)
                 assert not any(
                     token in page.evaluate("JSON.stringify([localStorage,sessionStorage])")
@@ -3932,10 +4515,25 @@ def inspect_pool_tools(browser):
         def choose(name):
             control(name).first.click()
 
-        def grant(*actions):
-            test.restrict("single", *actions)
-            page.goto(url)
+        def grant(*actions, live=False):
+            if live:
+                # Let the read-only tab finish its limits read before changing
+                # grants. The app owns this navigation, as it does on revocation.
+                page.wait_for_function(
+                    "() => [...keyLimitsByPool.values()].some(row => row.data) && !keyLimitsRequests.size"
+                )
+                test.restrict("single", *actions)
+                with page.expect_navigation(wait_until="domcontentloaded"):
+                    page.evaluate("void verifyManagementAccess()")
+            else:
+                # Unload the previous case before changing the mock identity.
+                page.goto("about:blank")
+                test.restrict("single", *actions)
+                page.goto(url)
             page.wait_for_function("() => !!lastPayload && !!workspacePool")
+            assert sorted(page.evaluate("operationGrants")) == sorted(actions)
+            if live:
+                page.evaluate("workspaceNavigate('pools')")
             for selector in ("#nativeConsole", "#nativeBilling", "#nativeKeeper"):
                 expect(page.locator(selector)).to_be_hidden()
                 assert not page.locator(selector).get_attribute("href")
@@ -3966,7 +4564,7 @@ def inspect_pool_tools(browser):
             for selector in ("create", "delete", "budget", "reveal"):
                 expect(page.locator(f"[data-member-key-{selector}]")).to_have_count(0)
             before = len(calls)
-            grant(*DAILY)
+            grant(*DAILY, live=True)
             expect(providers).to_be_visible()
             assert not any("upstream" in item[1] for item in calls[before:])
             count = len(api.probes)
@@ -4024,6 +4622,7 @@ def inspect_pool_tools(browser):
             choose("provider-review")
             opened("confirm")
             assert "demo-from-form" not in modal.inner_text()
+            expect(modal.locator(".tool-review code")).to_have_text(api.model)
             choose("confirm")
             opened("close")
             choose("back")
@@ -4140,9 +4739,73 @@ def inspect_pool_tools(browser):
         assert len(api.probes) == before_probes
         close()
         api.groups[api.family].pop()
+        grant(*DAILY)
+        # A short ID can appear after a full page of longer variants.
+        before_probes = len(api.probes)
+        api.model_ids = [f"{api.model}-{i}" for i in range(160)] + [api.model]
+        providers.click()
+        choose("provider-add")
+        kind.select_option("deepseek")
+        key.fill("sample-correctable")
+        choose("fetch-models")
+        choices = control("choose-model")
+        expect(choices).to_have_count(80)
+        choose("more-models")
+        expect(choices.nth(80)).to_be_focused()
+        choose("more-models")
+        expect(choices).to_have_text(api.model_ids)
+        pattern = modal.locator("[name=filterModels]")
+        pattern.fill("does-not-exist")
+        expect(choices).to_have_count(0)
+        pattern.fill(api.model.upper())
+        expect(choices.first).to_have_text(api.model)
+        choose("choose-model")
+        expect(model).to_have_value(api.model)
+        assert len(api.probes) == before_probes + 1
+        # A definite refusal can return to the form. The confirmation ticket
+        # is spent. A server failure must not be presented as a safe retry.
+        failures = len(calls)
+        for i, status in enumerate((401, 429, 503)):
+            api.rejection = status
+            choose("try-model")
+            opened("confirm")
+            assert len(api.probes) == before_probes + 1 + i
+            choose("confirm")
+            opened("close")
+            assert len(api.probes) == before_probes + 2 + i
+            assert api.private not in modal.inner_text()
+            expect(control("confirm")).to_have_count(0)
+            if status < 500:
+                choose("resume-fill")
+                expect(key).to_have_value("sample-correctable")
+                expect(model).to_have_value(api.model)
+                expect(control("confirm")).to_have_count(0)
+            else:
+                expect(control("resume-fill")).to_have_count(0)
+        assert [code for _, _, code in calls[failures:] if code != 200] == [502] * 3
+        assert page.evaluate("""() => [localStorage,sessionStorage].every(
+            storage=>!JSON.stringify(storage).includes('sample-correctable'))""")
+        close()
+        api.rejection = None
+        api.model_ids = [api.model, "example-2"]
+        # Equal counts can hide a replacement. Review the two lists without
+        # disclosing the saved key or losing the draft on cancellation.
+        requests = len(api.probes)
+        providers.click()
+        choose("provider-edit")
+        expect(modal.locator("[name=apiKey]")).to_be_focused()
+        catalog_field = modal.locator("[name=models]")
+        catalog_field.fill("sample-replacement")
+        choose("provider-review")
+        expect(modal.locator(".tool-review code")).to_have_text(["sample-replacement", api.model])
+        expect(modal).not_to_contain_text(api.provider)
+        choose("cancel")
+        expect(control("provider-review")).to_be_focused()
+        expect(catalog_field).to_have_value("sample-replacement")
+        assert len(api.probes) == requests
+        close()
         # Large inventories share model data and filter locally. Editing one
         # credential must keep every other key and the complete model list.
-        grant(*DAILY)
         page.set_viewport_size({"width": 360, "height": 790})
         group = api.groups[api.family][0]
         group["keys"] = [{"api-key": f"example-provider-{n:04}"} for n in range(44)]
@@ -4156,6 +4819,22 @@ def inspect_pool_tools(browser):
         requests = len(api.native)
         choose("more")
         expect(control("provider-edit")).to_have_count(44)
+        expect(control("provider-append")).to_have_count(1)
+        first_new = control("provider-models").nth(40)
+        expect(first_new).to_be_focused()
+        expect(first_new).to_be_in_viewport()
+        last = control("provider-edit").nth(42)
+        last.click()
+        choose("back")
+        expect(last).to_be_focused()
+        expect(last).to_be_in_viewport()
+        # Replacing the configuration must not focus a new key at the old index.
+        last.click()
+        api.generation += 1
+        choose("back")
+        expect(list_filter).to_be_focused()
+        assert len(api.native) == requests + 2
+        requests = len(api.native)
         list_filter.fill("0042")
         expect(control("provider-edit")).to_have_count(1)
         choose("provider-edit")
@@ -4172,6 +4851,21 @@ def inspect_pool_tools(browser):
         choose("back")
         expect(list_filter).to_have_value("0042")
         expect(control("provider-edit")).to_have_count(1)
+        # A filter can hide the group's first credential. Append still has
+        # one entry point, bound to the visible credential's versioned ref.
+        expect(control("provider-append")).to_have_count(1)
+        probes = len(api.probes)
+        choose("provider-append")
+        extra = "example-added-from-filter"
+        modal.locator("[name=apiKey]").fill(extra)
+        choose("provider-review")
+        expect(modal.locator(".tool-review")).to_contain_text("0042")
+        expect(modal).not_to_contain_text(extra)
+        choose("confirm")
+        opened("close")
+        updated_group = api.groups[api.family][0]
+        assert updated_group["keys"] == [*expected_keys, {"api-key": extra}]
+        assert updated_group["models"] == catalog and len(api.probes) == probes
         close()
         api.files.extend(
             dict(
@@ -4181,17 +4875,41 @@ def inspect_pool_tools(browser):
                 auth_index=f"{i:016x}",
                 note=f"Team {i}",
             )
-            for i in range(6)
+            for i in range(88)
         )
         accounts.click()
-        list_filter.fill("team 4")
+        list_filter.fill("demo-4.json team")
         expect(control("account-edit")).to_have_count(1)
         choose("account-edit")
         expect(modal.locator("[name=note]")).to_have_value("Team 4")
         choose("back")
-        expect(list_filter).to_have_value("team 4")
+        expect(list_filter).to_have_value("demo-4.json team")
+        expect(control("account-edit")).to_be_focused()
+        list_filter.fill("demo-4.json  CoDeX   team")
+        expect(control("account-edit")).to_have_count(1)
+        list_filter.fill("")
+        selected = modal.locator(".tool-record").filter(has_text="demo-4.json")
+        edit = selected.locator("[data-tool-action=account-edit]")
+        edit.click()
+        api.files.reverse()
+        choose("back")
+        expect(edit).to_be_focused()
+        expect(edit).to_be_in_viewport()
+        expect(control("account-edit")).to_have_count(40)
+        choose("more")
+        choose("more")
+        expect(selected).to_have_count(1)
+        expect(control("account-edit")).to_have_count(len(api.files))
+        assert sorted(modal.locator(".tool-record strong").all_text_contents()) == sorted(
+            f["name"] for f in api.files
+        )
+        selected.locator("[data-tool-action=account-status]").click()
+        choose("cancel")
+        expect(selected.locator("[data-tool-action=account-status]")).to_be_focused()
         close()
-        assert all(status == 200 for _, _, status in calls), calls[-5:]
+        assert [(m, p, s) for m, p, s in calls if s != 200] == [
+            ("POST", "/ops-pool-api/spruce/upstream", 502)
+        ] * 3
         assert not errors, errors
     print(
         "Managed Deck workspace, account edits, provider forms, confirmations and revocation OK",
@@ -4213,11 +4931,17 @@ def inspect_batch(browser, server, english, errors):
         first,
         email="sky@example.com",
         fullname="Sky",
-        permissions=["reset"],
+        permissions=["reset", "testSaved"],
         suspendedPools=[],
         pools=first["pools"][:1],
     )
-    paused = dict(first, email="sun@example.com", fullname="Sun", permissions=[], pools=[])
+    paused = dict(
+        first,
+        email="sun@example.com",
+        fullname="Sun Test" if english else "测试组",
+        permissions=[],
+        pools=[],
+    )
     revoked = dict(paused, email="dawn@example.com", enabled=False)
     review = dict(paused, email="moon@example.com", needsReview=True)
     state["accounts"].extend([second, paused, revoked, review])
@@ -4243,26 +4967,93 @@ def inspect_batch(browser, server, english, errors):
     page.goto(ORIGIN + "/ops/" + ("?lang=en" if english else "") + "#admins")
     editor = page.locator("#admin-dialog")
     batch = page.locator("#batch-admins")
+    directory = page.locator("#admin-search")
+    by_grant = page.locator(".admin-filter .granted-filter")
+    expect(by_grant.locator("option")).to_have_count(len(DELEGATED) + 1)
+    by_grant.select_option("test")
+    expect(page.locator("#admin-list article:visible")).to_have_count(0)
+    by_grant.select_option("guard")
+    query = "ＢＲＯＯＫ　guard"
+    directory.fill(query)
+    expect(page.locator("#admin-list article:visible")).to_have_count(1)
     batch.click()
     people = editor.locator(".batch-people input")
     match = editor.locator(".batch-search input")
     all_visible = editor.locator(".batch-search button")
+    granted = editor.locator(".batch-search .granted-filter")
+    expect(granted).to_have_value("guard")
     save = editor.locator("#save-admin")
     daily = editor.locator("[data-batch=daily]")
     custom = editor.locator("[data-batch=custom]")
     review = editor.locator(".batch-review")
     expect(people).to_have_count(3)
     expect(save).to_be_disabled()
+    expect(match).to_have_value(query)
+    shown = editor.locator(".batch-people label:visible")
+    expect(shown).to_have_count(1)
+    expect(shown).to_contain_text(MEMBER)
+    expect(shown.locator(".grant-match")).to_contain_text("credit" if english else "Credit")
+    expect(editor.locator(".batch-people input:checked")).to_have_count(0)
+    # A model list is in the same group as testing. A person's name can
+    # contain "test" too. Neither constitutes a testing permission.
+    granted.select_option("")
+    match.fill("test" if english else "测试")
+    expect(shown).to_have_count(2)
+    expect(editor.locator(".batch-people label:visible", has_text=MEMBER)).to_have_count(0)
+    granted.select_option("test")
+    expect(shown).to_have_count(0)
+    expect(all_visible).to_be_disabled()
+    granted.select_option("testSaved")
+    expect(all_visible).to_contain_text("1")
+    expect(granted.locator("option:checked")).to_contain_text("Granted" if english else "已授权")
+    expect(shown).to_have_count(1)
+    expect(shown).to_contain_text(second["email"])
+    all_visible.click()
+    expect(people.nth(1)).to_be_checked()
+    expect(editor.locator(".batch-people input:checked")).to_have_count(1)
+    all_visible.click()
+    granted.select_option("")
+    match.fill("guard models")
+    expect(shown).to_have_count(0)
+    expect(all_visible).to_be_disabled()
+    empty = editor.locator('[role="status"]').filter(
+        has_text="No matching" if english else "没有匹配"
+    )
+    expect(empty).to_be_visible()
+    match.fill("ＳＫＹ reset")
+    expect(shown).to_have_count(1)
+    expect(shown).to_contain_text(second["email"])
     match.fill(second["email"])
     all_visible.click()
     match.fill(first["email"])
     expect(editor.locator("#permission-tally")).to_contain_text(
         "1 outside the filter" if english else "含筛选外 1 人"
     )
+    selected = editor.locator("[data-batch-selected]")
+    selected.click()
+    expect(match).to_be_hidden()
+    expect(shown).to_have_count(1)
+    expect(shown).to_contain_text(second["email"])
+    expect(shown.locator(".grant-match")).to_contain_text("Outside" if english else "不在当前筛选")
+    selected.click()
+    expect(match).to_have_value(first["email"])
+    expect(match).to_be_focused()
+    all_visible.click()
+    selected.click()
+    expect(shown).to_have_count(2)
+    people.first.uncheck()
+    expect(shown).to_have_count(1)
+    expect(people.nth(1)).to_be_focused()
+    people.nth(1).press("Space")
+    expect(match).to_be_focused()
+    expect(selected).to_be_hidden()
+    expect(save).to_be_disabled()
+    assert not writes
     match.press("Escape")
     all_visible.click()
     expect(editor.locator(".batch-people input:checked")).to_have_count(2)
     expect(people.last).not_to_be_checked()
+    expect(all_visible).to_contain_text("2")
     all_visible.click()
     expect(editor.locator(".batch-people input:checked")).to_have_count(0)
     all_visible.click()
@@ -4272,8 +5063,11 @@ def inspect_batch(browser, server, english, errors):
         page.set_viewport_size(dict(width=width, height=668))
         fits(page)
         assert editor.evaluate("el=>el.scrollWidth <= el.clientWidth + 1")
-    save.click()
+    # One rapid gesture must not both reach review and apply the grants.
+    save.dblclick()
     expect(review.locator("article")).to_have_count(2)
+    save.dispatch_event("click", {"detail": 2, "cancelable": True})
+    assert not writes
     expect(review.locator("article").first).to_contain_text("BROOK")
     expect(review.locator("article").first).to_contain_text(
         "credit protection" if english else "Credit 保护"
@@ -4588,6 +5382,154 @@ def inspect_budget_recovery(browser):
             ], errors
             page.close()
     print("Limits refresh on demand and recover without a reload in both access modes", flush=True)
+
+
+def inspect_limits_on_return(browser):
+    """No periodic Billing calls. Refresh an expired open row once, outside any editor."""
+    for writable in (True, False):
+        with site(keys_write=writable, billing_write=writable) as server:
+            server.grant()
+            errors, calls = [], []
+            page = authenticated(browser, server, MEMBER, 390, errors)
+            page.on(
+                "request", lambda r: calls.append(r.method) if "/keys/limits" in r.url else None
+            )
+            page.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+            summary = page.locator(".member-person summary")
+            summary.click()
+            cell = page.locator("[data-key-limit-cell]")
+            expect(cell).to_contain_text("Unlimited concurrency")
+
+            def resume(age, concurrency, wait=True):
+                server.cpa.active[scope(server.cpa.keys[0])]["concurrency_limit"] = concurrency
+                page.evaluate(
+                    """async ([age,wait]) => {
+                  await loadPromise;
+                  Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+                  await refreshVisibleView({type:'visibilitychange'});
+                  for (const item of keyLimitsByPool.values()) item.readAt = Date.now() - age;
+                  delete document.hidden;
+                  await refreshVisibleView({type:'visibilitychange'});
+                  await directoryPromise;
+                  if (wait) await Promise.all([...keyLimitsRequests.values()].map(r=>r.promise));
+                }""",
+                    [age, wait],
+                )
+
+            resume(30000, 8)
+            assert calls == ["GET"]
+            resume(61000, 8)
+            expect(cell).to_contain_text("Concurrency cap 8")
+            resume(900000, 3)
+            expect(cell).to_contain_text("Concurrency cap 3")
+            assert calls == ["GET"] * 3
+            if writable:
+                page.click("[data-member-key-budget]")
+                page.click('[data-limit-view="concurrency"]')
+                field = page.locator("#concurrencyPanel [name=concurrency]")
+                field.fill("7")
+                resume(900000, 12)
+                expect(field).to_have_value("7")
+                assert calls == ["GET"] * 3
+                page.click("#modalClose")
+                expect(cell).to_contain_text("Concurrency cap 12")
+                assert calls == ["GET"] * 4
+
+            def fail_next_status():
+                page.evaluate("""() => {
+              const get = window.fetchWithTimeout;
+              window.fetchWithTimeout = async (url,...rest) => {
+                if (!url.includes('/status?')) return get(url,...rest);
+                window.fetchWithTimeout = get;
+                return {ok:false,status:503};
+              };
+            }""")
+
+            # A failed status on return must not consume the single refresh.
+            fail_next_status()
+            count = len(calls)
+            resume(900000, 5)
+            assert len(calls) == count
+            expect(page.locator("#syncStatus")).to_have_class(re.compile(r"\bbad\b"))
+            page.evaluate("() => load()")
+            expect(cell).to_contain_text("Concurrency cap 5")
+            assert len(calls) == count + 1
+            if writable:
+                # Whether the editor opens before or after the failed status,
+                # closing it must not consume the pending read or change its draft.
+                def edit_member():
+                    page.click("[data-member-edit]")
+                    page.locator("#httpsMemberForm [name=alias]").fill("Unsaved")
+
+                for already_open, limit in ((True, 10), (False, 11)):
+                    count = len(calls)
+                    if already_open:
+                        edit_member()
+                    fail_next_status()
+                    resume(900000, limit)
+                    if not already_open:
+                        edit_member()
+                    expect(page.locator("#httpsMemberForm [name=alias]")).to_have_value("Unsaved")
+                    page.click("#modalClose")
+                    expect(page.locator("#syncStatus")).to_have_class(re.compile(r"\bbad\b"))
+                    assert len(calls) == count
+                    page.evaluate("""async () => {
+                      await load();
+                      await Promise.all([...keyLimitsRequests.values()].map(r=>r.promise));
+                      await load();
+                    }""")
+                    expect(cell).to_contain_text(f"Concurrency cap {limit}")
+                    assert len(calls) == count + 1
+            # The previous GET may still be running at the visibility check.
+            # A late failure warrants one read, never an automatic retry loop.
+            for late in (False, True):
+                page.evaluate(
+                    """async late => {
+                  await loadPromise;
+                  const get = window.fetchWithTimeout;
+                  window.fetchWithTimeout = async (url,...rest) => {
+                    if (!url.includes('/keys/limits?')) return get(url,...rest);
+                    window.fetchWithTimeout = get;
+                    if (late) await new Promise(r => window.releaseLimits = r);
+                    return {ok:false,status:503};
+                  };
+                  const read = loadKeyLimits(workspacePool);
+                  if (!late) await read;
+                }""",
+                    late,
+                )
+                count = len(calls)
+                resume(2000, 6 if late else 4, wait=not late)
+                if late:
+                    assert len(calls) == count
+                    page.evaluate("""async () => {
+                      releaseLimits();
+                      await Promise.all([...keyLimitsRequests.values()].map(r=>r.promise));
+                      await load();
+                    }""")
+                expect(cell).to_contain_text(f"Concurrency cap {6 if late else 4}")
+                page.evaluate("async () => { await load(); await load(true); }")
+                assert len(calls) == count + 1
+            # A failure of the new intent itself is not an invitation to poll.
+            page.evaluate("""() => {
+              const get = window.fetchWithTimeout;
+              window.failedLimitReads = 0;
+              window.fetchWithTimeout = async (url,...rest) => {
+                if (!url.includes('/keys/limits?')) return get(url,...rest);
+                failedLimitReads++;
+                return {ok:false,status:503};
+              };
+            }""")
+            resume(61000, 9)
+            page.evaluate("async () => { await load(); await load(true); await load(); }")
+            assert page.evaluate("failedLimitReads") == 1
+            count = len(calls)
+            summary.click()
+            resume(61000, 9)
+            assert page.evaluate("failedLimitReads") == 1
+            assert len(calls) == count and not errors, (calls, errors)
+            page.close()
+    print("Expired visible limits refreshed after revalidation without changing drafts", flush=True)
 
 
 def inspect_directory_recovery(browser):
@@ -5333,6 +6275,7 @@ def main():
                 inspect_personal_permissions(browser, args.screenshots)
                 inspect_limit_confirmation(browser)
                 inspect_budget_recovery(browser)
+                inspect_limits_on_return(browser)
                 inspect_directory_recovery(browser)
                 inspect_pending_access(browser)
                 inspect_lost_replies(browser)
@@ -5348,6 +6291,7 @@ def main():
                 with managed_site():
                     inspect_pool_entry(browser)
                     inspect_pool_rights(browser)
+                    inspect_pool_return(browser)
                     inspect_managed_logins(browser)
                     inspect_pool_tools(browser)
         finally:

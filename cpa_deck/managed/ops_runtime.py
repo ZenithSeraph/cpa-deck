@@ -12,6 +12,7 @@ import urllib.request
 import uuid
 from contextlib import contextmanager
 
+from . import provider_checks
 from .settings import current
 
 DB_PATH = current().paths.database
@@ -338,6 +339,7 @@ def _diagnostic_contract(cfg, key=None):
         "clientEndToEnd": False,
         "reasoningEffort": "low",
         "catalogModelPresent": None,
+        "validateOutputs": True,
         "plannedGenerationChecks": 3,
         "generationChecksAttempted": 0,
     }
@@ -436,6 +438,106 @@ def _save_job(job):
         )
 
 
+def _diagnostic_output(response, kind):
+    if (
+        not provider_checks.valid_envelope(response)
+        or response.get("status") != "completed"
+        or response.get("incomplete_details")
+    ):
+        return False
+    if kind != "tool":
+        return provider_checks.sample_received("responses", response)
+    output = response.get("output")
+    if not isinstance(output, list) or not all(
+        provider_checks.valid_envelope(item) and item.get("status", "completed") == "completed"
+        for item in output
+    ):
+        return False
+    calls = [item for item in output if item.get("type") != "reasoning"]
+    if (
+        len(calls) != 1
+        or calls[0].get("type") != "function_call"
+        or calls[0].get("name") != "ops_probe"
+    ):
+        return False
+    arguments = calls[0].get("arguments")
+    return isinstance(arguments, str) and json.loads(arguments) == {"value": "OK"}
+
+
+def _blocks(res, deadline):
+    size = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        # Bound each read by the remaining whole-job budget.
+        sock = getattr(getattr(getattr(res, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.settimeout(min(25, remaining))
+        block = res.read1(16384)
+        if time.monotonic() > deadline:
+            raise TimeoutError()
+        if not block:
+            return
+        size += len(block)
+        if size > 2 * 1024 * 1024:
+            raise ValueError("response_too_large")
+        yield block
+
+
+def _event_lines(blocks):
+    """Emit complete SSE lines once, including CRLF split across two reads."""
+    pending = bytearray()
+    cr = False
+    for block in blocks:
+        if cr and block.startswith(b"\n"):
+            block = block[1:]
+        cr = block.endswith(b"\r")
+        lines = block.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+        for line in lines[:-1]:
+            pending.extend(line)
+            yield bytes(pending)
+            pending.clear()
+        pending.extend(lines[-1])
+
+
+def _stream_response(blocks):
+    data = bytearray()
+    event = b""
+    for line in _event_lines(blocks):
+        if line:
+            field, _, value = line.partition(b":")
+            value = value.removeprefix(b" ")
+            if field == b"event":
+                event = value
+                if event in (
+                    b"error",
+                    b"response.failed",
+                    b"response.incomplete",
+                    b"response.cancelled",
+                ):
+                    raise ValueError("stream_failed")
+            elif field == b"data":
+                data.extend(value + b"\n")
+            continue
+        if data:
+            item = json.loads(data)
+            data.clear()
+            if not provider_checks.valid_envelope(item) or item.get("type") in (
+                "error",
+                "response.failed",
+                "response.incomplete",
+                "response.cancelled",
+            ):
+                raise ValueError("stream_failed")
+            if item.get("type") == "response.completed":
+                if event not in (b"", b"message", b"response.completed"):
+                    raise ValueError("stream_not_completed")
+                return item["response"]
+        event = b""
+    raise ValueError("stream_not_completed")
+
+
 def _request(base, key, path, payload, deadline, stream=False):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -449,40 +551,8 @@ def _request(base, key, path, payload, deadline, stream=False):
     # Direct loopback; no environment proxy or response body enters the history.
     opener = loopback_opener()
     with opener.open(req, timeout=min(25, remaining)) as res:
-        raw = bytearray()
-        completed = None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError()
-            # urllib's initial timeout otherwise stays at 25 s for every read,
-            # allowing a final stalled read to overrun the overall deadline.
-            sock = getattr(getattr(getattr(res, "fp", None), "raw", None), "_sock", None)
-            if sock is not None:
-                sock.settimeout(min(25, remaining))
-            # read1 returns after available bytes instead of waiting for a full chunk.
-            block = res.read1(16384)
-            if time.monotonic() > deadline:
-                raise TimeoutError()
-            if not block:
-                break
-            raw.extend(block)
-            if len(raw) > 2 * 1024 * 1024:
-                raise ValueError("response_too_large")
-            if stream:
-                for line in bytes(raw).splitlines():
-                    if line.startswith(b"data: "):
-                        try:
-                            item = json.loads(line[6:])
-                        except ValueError:
-                            continue
-                        if item.get("type") == "response.completed":
-                            completed = item.get("response")
-                if completed is not None:
-                    return completed
-        if stream:
-            raise ValueError("stream_not_completed")
-        return json.loads(raw)
+        blocks = _blocks(res, deadline)
+        return _stream_response(blocks) if stream else json.loads(b"".join(blocks))
 
 
 def _diagnose(job, cfg, read_api_keys):
@@ -528,10 +598,10 @@ def _diagnose(job, cfg, read_api_keys):
             try:
                 if kind == "models":
                     response = _request(base, key, "/models", None, deadline)
-                    items = response.get("data") if isinstance(response, dict) else None
-                    if not isinstance(items, list):
+                    ids = provider_checks.catalog_ids(response)
+                    if ids is None:
                         raise ValueError("invalid_model_directory")
-                    ok = any(item.get("id") == MODEL for item in items if isinstance(item, dict))
+                    ok = MODEL in ids
                     contract["catalogModelPresent"] = ok
                     step.update(
                         status="succeeded" if ok else "failed",
@@ -570,13 +640,7 @@ def _diagnose(job, cfg, read_api_keys):
                     response = _request(
                         base, key, "/responses", payload, deadline, stream=kind == "stream"
                     )
-                    ok = isinstance(response, dict) and response.get("status") == "completed"
-                    if kind == "tool":
-                        ok = ok and any(
-                            item.get("type") == "function_call" and item.get("name") == "ops_probe"
-                            for item in response.get("output", [])
-                            if isinstance(item, dict)
-                        )
+                    ok = _diagnostic_output(response, kind)
                     step.update(
                         status="succeeded" if ok else "failed",
                         reason="completed" if ok else "unexpected_response",

@@ -349,8 +349,8 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
     releaseUsagePanel(previousPool);
   }
   if (codexFlow && (view !== 'pools' || codexFlow.pool !== workspacePool)) closeModal();
-  if (els.modalBody.querySelector('.pool-tool') && (view !== previousView || previousPool !== workspacePool)) closeModal();
-  if (document.getElementById('quotaGuardForm') && (view !== previousView || previousPool !== workspacePool)) closeModal();
+  if ((view !== previousView || previousPool !== workspacePool) &&
+      els.modalBody.querySelector('.pool-tool, #quotaGuardForm, .reset-confirm, .reset-notice')) closeModal();
   pendingSection = section;
   if (window.isAdminView() && workspaceView !== view) {
     window.clearAdminView?.();

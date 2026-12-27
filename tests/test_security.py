@@ -261,13 +261,14 @@ class PublicRefreshTests(unittest.TestCase):
         service = self.service
         enabled = service.state.enabled
         failed = False
-        skipped, recovered, other = Event(), Event(), Event()
+        reading, release, recovered, other = Event(), Event(), Event(), Event()
 
         def once(pool):
             nonlocal failed
             if pool == self.a and not failed:
                 failed = True
-                skipped.set()
+                reading.set()
+                self.assertTrue(release.wait(3))
                 raise sqlite3.OperationalError("database is locked")
             return enabled(pool)
 
@@ -282,8 +283,17 @@ class PublicRefreshTests(unittest.TestCase):
             rounds += 1
             self.assertEqual(seconds, 25)
             if rounds == 1:
-                self.assertTrue(skipped.wait(3))
-                self.assertTrue(other.wait(3))
+                # Another pool must finish while this read is still in flight.
+                # Only advance the simulated 25s tick once the failed job has retired.
+                try:
+                    self.assertTrue(reading.wait(3))
+                    self.assertTrue(other.wait(3))
+                    with service.queue_lock:
+                        first = service.queued[self.a.id]
+                    self.assertIs(service._snapshot_job(self.a), first)
+                finally:
+                    release.set()
+                self.assertIsNone(first.result(timeout=3))
                 self.assertFalse(recovered.is_set())
                 with self.assertRaisesRegex(Problem, "not-ready"):
                     service.public("one")

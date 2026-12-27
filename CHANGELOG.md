@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.1
+
+- Find administrators by name or pool, then filter by the exact permission they already have. Review everyone selected for a batch, including people hidden by the current filter. A double-click on the preview no longer confirms a change.
+- Search 24- and 72-hour rankings by display name and page through the results without changing totals. Keep the selection and filter when a model disappears temporarily. A public page clears its figures when the next read confirms that access has ended.
+- Find members and quota accounts across the full directory while displaying up to 40 entries at a time. Returning to an expanded row rechecks expired limits without replacing an open budget form.
+- Find an exact model ID in long lists, review model changes and add a provider key from a filtered group. A rejected test can return to the current form. Deck never repeats a test automatically.
+- Show recurring alerts after a quiet interval or connection failure. Incomplete timestamps no longer hide confirmed upstream errors or establish recovery.
+- Confirm pool diagnostics before sending potentially billable requests. Reject failed model catalogs, incomplete streams and invalid tool results. Preserve earlier checks with their original validation rules.
+- Stop a managed key change if another edit has changed the order of client keys. The first key can be used for pool diagnostics.
+- See when a scheduled Deck run started and distinguish a skip, failure or interruption from the last confirmed success. Review the [upgrade notes](docs/UPGRADE_EN.md) before switching. Grants and schedules remain unchanged.
+
 ## 0.10.0
 
 - Managed pool administrators can add upstream accounts in Deck. [Choose a service](docs/MANAGED_EN.md#upstream-sign-in) and follow its browser callback or device code instructions. The existing OAuth permission covers all supported sign-in services. Standalone sign-in remains Codex only.

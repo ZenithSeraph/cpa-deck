@@ -18,21 +18,45 @@ const input = (name, extra={}) => el('input',{name, autocomplete:'off', spellche
 const control = (name, title, click, style='') =>
   el('button', {type:'button',class:'btn btn-sm ' + (style || 'btn-ghost'), 'data-tool-action':name, click}, title);
 
-function modelList(items, choose) {
+function modelList(items, choose, preview=false) {
   const output = el('div', {class:'tool-models'});
   const query = input('filterModels', {type:'search', placeholder:deckT("筛选模型"), 'aria-label':deckT("筛选模型")});
   const choices = el('div', {class:'tool-options'});
   const summary = el('small', {'aria-live':'polite'});
+  const lower = items.map(id=>id.toLowerCase());
   function draw() {
-    const value = query.value.trim().toLowerCase();
-    const found = items.filter(name => name.toLowerCase().includes(value));
-    summary.textContent = deckT("{0} / {1} 个模型", found.length, items.length);
-    choices.replaceChildren(...found.slice(0,80).map(name =>
-      choose ? control('choose-model',name,()=>choose(name)) : el('code',{},name)));
-    if (found.length > 80) choices.append(hint(deckT("仅列出前 80 项，请输入模型名筛选。")));
+    const raw = query.value.trim();
+    const value = raw.toLowerCase();
+    const found = value ? items.filter((_,i)=>lower[i].includes(value)) : items;
+    // A short exact ID may come after hundreds of longer variants.
+    if (value) {
+      let exact = found.indexOf(raw);
+      if (exact < 0) exact = found.findIndex(id=>id.toLowerCase() === value);
+      if (exact > 0) found.unshift(...found.splice(exact,1));
+    }
+    choices.replaceChildren();
+    let shown = 0;
+    const more = control('more-models',deckT("显示更多"),()=>append(true));
+    function append(focus=false) {
+      more.remove();
+      const batch = found.slice(shown,shown+80).map(name =>
+        choose ? control('choose-model',name,()=>choose(name)) : el('code',{},name));
+      choices.append(...batch);
+      shown += batch.length;
+      if (shown < found.length) choices.append(more);
+      summary.textContent = value ? deckT("匹配 {0} 个模型，已显示 {1} 个",found.length,shown)
+        : deckT("{0} / {1} 个模型",shown,items.length);
+      if (focus && batch.length) {
+        if (!choose) batch[0].tabIndex = -1;
+        batch[0].focus();
+      }
+    }
+    append();
+    choices.scrollTop = 0;
   }
   if (items.length > 8) output.append(query);
-  output.append(summary, choices);
+  if (!preview || items.length > 8) output.append(summary);
+  output.append(choices);
   query.oninput = draw;
   draw();
   return output;
@@ -49,6 +73,7 @@ const reasons = {
   protected: deckT("该账号正受自动暂停保护。"),
   shared: deckT("涉及共用模型或自定义配置，请由总管理员处理。"),
   refused: deckT("供应商未接受请求。请核对密钥和所选模型。"),
+  throttled: deckT("供应商限制了请求，请核对额度或速率限制。"),
   busy: deckT("本池正在处理其他请求，请稍后再试。"),
   unconfirmed: deckT("结果待核对。请先核实当前状态，不要重复提交。"),
   unavailable: deckT("暂时无法读取，请核对权限和服务状态。"),
@@ -60,29 +85,39 @@ export function show({root, active, slug, pool, tool, key}) {
   root.replaceChildren(body, feedback);
   let busy = false;
   let sequence = 0;
-  function render(...nodes) {
+  function focusRecord(target) {
+    const row = target.closest('.tool-record');
+    const visible = row && row.offsetHeight <= els.modalBody.clientHeight ? row : target;
+    visible.scrollIntoView({block:'center',behavior:'instant'});
+    target.focus({preventScroll:true});
+  }
+  function render(node, target=null) {
     if (!active()) return;
     sequence++;
     feedback.textContent = '';
-    body.replaceChildren(...nodes.filter(Boolean));
+    body.replaceChildren(node);
+    if (target && node.contains(target)) return focusRecord(target);
     els.modalBody.scrollTop = 0;
-    (body.querySelector('input:not([readonly]),select,textarea,button') || els.modalClose).focus({preventScroll:true});
+    const field = node.querySelector(':is(input,textarea,select,button):not(:disabled,[readonly],[hidden] *)');
+    (field || els.modalClose).focus({preventScroll:true});
   }
   // Destructive actions and tests always review the exact selection. The
   // browser never substitutes a fresh ref, a new ticket or another pool.
   function review(title, detail, action, accept, danger=false) {
     if (!active() || busy) return;
     const previous = body.firstElementChild;
+    const trigger = document.activeElement;
     const row = el('div',{class:'tool-review'},
-      el('strong',{},title), hint(detail),
+      el('strong',{},title), typeof detail === 'string' ? hint(detail) : detail,
       line(control('cancel',deckT("取消"),()=>{
-        if (!busy) render(previous);
+        if (!busy) render(previous,trigger);
       }), control('confirm',action,()=>{ if (!busy && row.isConnected) accept(); },danger?'tool-danger':'btn-primary')));
     render(row);
   }
   async function send(action, data, complete, write=false, draft=null) {
     if (busy || !active()) return;
     const turn = sequence;
+    const trigger = document.activeElement;
     busy = true;
     body.inert = true;
     feedback.textContent = deckT("正在处理…");
@@ -97,7 +132,8 @@ export function show({root, active, slug, pool, tool, key}) {
       }, 20000);
       const result = response.data?.result;
       if (!response.ok || !response.data?.ok || !result) {
-        correctable = ['invalid','key','name'].includes(result?.reason);
+        correctable = ['invalid','key','name'].includes(result?.reason) ||
+          (action === 'test' && ['refused','throttled'].includes(result?.reason));
         error = reasons[result?.reason] || (response.status === 403 ? reasons.denied :
           write ? reasons.unconfirmed : reasons.unavailable);
       } else answer = result;
@@ -110,6 +146,8 @@ export function show({root, active, slug, pool, tool, key}) {
     }
     if (!active() || sequence !== turn) return;
     feedback.textContent = '';
+    if (!write && body.contains(trigger) && document.activeElement === document.body)
+      trigger.focus({preventScroll:true});
     if (error) {
       if (write) return outcome(error, correctable ? draft : null);
       feedback.textContent = error;
@@ -147,7 +185,7 @@ export function show({root, active, slug, pool, tool, key}) {
           void send(action,{...args,ticket:preview.ticket},r=>{
             if (r.tested !== true || r.model !== preview.model) return outcome(reasons.unconfirmed);
             outcome(deckT("{0} 的测试请求已成功。",r.model),draft);
-          },true);
+          },true,draft);
         });
     });
   }
@@ -304,7 +342,10 @@ export function show({root, active, slug, pool, tool, key}) {
       deckAllows('models') ? control('fetch-models',deckT("获取模型"),()=>{
         if (!required()) return;
         void send('models',{type:select.value,key:key.value.trim()},result=>{
-          picker.replaceChildren(modelList(result.models,canSelect ? selectModel : null));
+          const catalog = modelList(result.models,canSelect ? selectModel : null);
+          if (result.models.length && edit && !append && !models.readOnly && deckAllows('test'))
+            catalog.prepend(hint(deckT("点选模型会填入测试框并加入转发列表，保存后生效。")));
+          picker.replaceChildren(catalog);
         });
       }) : null,
       deckAllows('test') ? model : null,
@@ -345,10 +386,25 @@ export function show({root, active, slug, pool, tool, key}) {
       const changeText = append ? deckT("在组内新增一把 Key，共用现有模型。")
         : creating ? deckT("新增一把供应商 Key。")
         : secret ? deckT("更换选中的供应商 Key。") : deckT("保留原 Key，更新模型。");
-      const countText = append ? '' : values.models === null ? deckT("保留现有模型。")
-        : deckT("指定模型 {0} 个。",values.models.length);
-      change(action,values,(item ? rowTitle(item) : values.name || current().name) + ' · ' + current().base,
-        changeText + ' ' + countText + ' ' + deckT("保存会影响本池请求分配。"));
+      const summary = el('div',{class:'tool-form'},hint(changeText));
+      if (!append) {
+        if (values.models === null) summary.append(hint(deckT("保留现有模型。")));
+        else {
+          const before = new Set(item?.models);
+          const after = new Set(values.models);
+          const added = values.models.filter(id=>!before.has(id));
+          const removed = (item?.models || []).filter(id=>!after.has(id));
+          const list = (title,ids) => summary.append(el('div',{class:'tool-models'},
+            el('strong',{},title), modelList(ids,null,true)));
+          if (!after.size) summary.append(hint(deckT("转发将使用供应商默认模型。")));
+          if (added.length) list(deckT("新增模型 {0} 个",added.length),added);
+          if (removed.length) list(deckT("移除模型 {0} 个",removed.length),removed);
+          if (after.size && !added.length && !removed.length)
+            list(deckT("调整后的模型顺序"),values.models);
+        }
+      }
+      summary.append(hint(deckT("保存会影响本池请求分配。")));
+      change(action,values,(item ? rowTitle(item) : values.name || current().name) + ' · ' + current().base,summary);
     }
     render(el('div',{class:'tool-form'},
       item ? el('strong',{},rowTitle(item)) : null,
@@ -376,7 +432,7 @@ export function show({root, active, slug, pool, tool, key}) {
     if (fetch) void send('savedModels',{ref:item.ref},result=>picker.replaceChildren(modelList(result.models,select)));
     else if (item.models?.length) picker.append(modelList(item.models,select));
   }
-  function providerRow(item, rows) {
+  function providerRow(item, rows, visibleGroups) {
     const actions = [];
     if (!item.disabled && deckAllows('models'))
       actions.push(control('provider-models',deckT("获取模型"),()=>savedEditor(item,true)));
@@ -385,8 +441,13 @@ export function show({root, active, slug, pool, tool, key}) {
     if (deckAllows('providers')) {
       actions.push(control('provider-reveal',deckT("查看完整 Key"),()=>void send('providerReveal',{ref:item.ref},result=>displaySecret(result,rowTitle(item)))));
       actions.push(control('provider-edit',deckT("编辑"),()=>providerEditor(rows,item)));
-      if (item.position === 1)
+      // Keep one entry per visible group even if the filter hides its first
+      // row. Only the selected credential's ref goes into a write.
+      const group = item.modelGroup;
+      if (Number.isInteger(group) ? !visibleGroups.has(group) : item.position === 1) {
+        visibleGroups.add(group);
         actions.push(control('provider-append',deckT("同组加 Key"),()=>providerEditor(rows,item,true)));
+      }
       actions.push(control('provider-delete',deckT("删除"),()=>change('providerDelete',{ref:item.ref},rowTitle(item),
         item.count === 1 ? deckT("将删除本组最后一把 Key 及其供应商组。")
           : deckT("只删除选中的 Key。同组其他 Key 将保留。"),true)));
@@ -398,7 +459,8 @@ export function show({root, active, slug, pool, tool, key}) {
 
   // Keep the filter only in this dialog. Reopening the list still reads
   // current grants and credentials, including after an edit or a deletion.
-  let filterText = '';
+  const pageSize = 40;
+  let filterText = '', expanded = pageSize, origin = null;
   function inventory() {
     const providers = tool === 'providers';
     if (!canList()) return providerEditor({});
@@ -419,31 +481,63 @@ export function show({root, active, slug, pool, tool, key}) {
       const count = el('small',{role:'status'});
       const searchable = rows.length > 5 || !!filterText;
       const names = new Map(deckOptions.providerForms?.map(t=>[t.id,t.name]));
-      const searchText = row => providers ? [rowTitle(row),names.get(row.type),row.type] :
-        [row.name,row.provider,row.note,accountState(row)];
+      const searchText = row => (providers ? [rowTitle(row),names.get(row.type),row.type] :
+        [row.name,row.provider,row.note,accountState(row)]).join(' ').toLowerCase();
+      // Keep text only for the current authorized response. Rows and controls
+      // are never reused across reads, even when a display name is identical.
+      let index;
       function draw() {
         filterText = filter.value;
-        const query = filterText.trim().toLowerCase();
-        const found = query ? rows.filter(row=>searchText(row).join(' ').toLowerCase().includes(query)) : rows;
+        const words = filterText.toLowerCase().match(/\S+/gu);
+        if (words) index ??= rows.map(searchText);
+        let found = words ? rows.filter((_,i)=>words.every(word=>index[i].includes(word))) : rows;
+        const anchor = origin;
+        origin = null;
+        // A reordered account can now be pages away. Bring that exact record
+        // into this page without rendering the intervening pages or a duplicate.
+        if (anchor && found.length > expanded) {
+          const at = found.findIndex(row=>row.ref === anchor.ref);
+          if (at >= expanded) found = [found[at],...found.slice(0,at),...found.slice(at+1)];
+        }
         items.replaceChildren();
+        const visibleGroups = new Set();
+        let target = null;
         let shown = 0;
         const more = control('more',deckT("显示更多"),()=>appendRows(true));
         function appendRows(focus=false) {
           more.remove();
-          const next = found.slice(shown,shown+40).map(row=>providers ? providerRow(row,result) : accountRow(row));
+          if (focus) expanded += pageSize;
+          const next = found.slice(shown,expanded).map(row=>{
+            const node = providers ? providerRow(row,result,visibleGroups) : accountRow(row);
+            node.addEventListener('click',event=>{
+              const action = event.target.closest('button')?.dataset.toolAction;
+              if (action) origin = {ref:row.ref,action};
+            },true);
+            if (anchor && row.ref === anchor.ref)
+              target = node.querySelector(`[data-tool-action="${anchor.action}"]`);
+            return node;
+          });
           items.append(...next);
           shown += next.length;
           count.textContent = deckT("已显示 {0} / {1} 项",shown,found.length);
           if (shown < found.length) items.append(more);
-          if (focus) next[0]?.querySelector('button')?.focus({preventScroll:true});
+          if (focus && next.length) {
+            next[0].tabIndex = -1;
+            focusRecord(next[0].querySelector('button') || next[0]);
+          }
         }
         appendRows();
-        if (!found.length) items.append(hint(query ? deckT("没有符合条件的记录。") : deckT("暂无可显示的记录。")));
+        if (!found.length) items.append(hint(words ? deckT("没有符合条件的记录。") : deckT("暂无可显示的记录。")));
+        return target;
       }
-      filter.oninput = draw;
-      draw();
+      filter.oninput = () => {
+        expanded = pageSize;
+        origin = null;
+        draw();
+      };
+      const target = draw();
       render(el('div',{class:'tool-form'},line(searchable ? filter : null,add),searchable ? count : null,
-        result.skipped ? hint(deckT("{0} 项自定义或未能确认的配置仅由总管理员处理。",result.skipped)) : null,items));
+        result.skipped ? hint(deckT("{0} 项自定义或未能确认的配置仅由总管理员处理。",result.skipped)) : null,items),target);
     });
   }
   if (tool === 'key') {

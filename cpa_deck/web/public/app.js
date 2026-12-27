@@ -42,6 +42,7 @@ let lastPayload = null;
 let loadPromise = null;
 let selectedPeriod = 'usage24h';
 let selectedModel = '';
+let pendingRank = null;
 let modelOptionsDeferred = false;
 const POLL_MS = 30000;
 let lastReadFinishedAt = 0;
@@ -72,7 +73,7 @@ function isNumber(value) {
 }
 
 let countFormat = new Intl.NumberFormat(deckLocale.tag);
-let labelOrder = new Intl.Collator(deckLocale.tag);
+let labelOrder = new Intl.Collator(deckLocale.tag, {numeric:true});
 
 function fmtNumber(value) {
   return isNumber(value) ? countFormat.format(Number(value)) : '—';
@@ -188,9 +189,12 @@ function syncModelOptions(stack) {
   const hasUsage = stack.usageSummary?.available === true;
   const unavailable = !hasUsage || stack.usageSummary.modelsAvailable === false;
   const entries = unavailable ? [] : modelEntries(stack);
-  els.modelNotice.hidden = !hasUsage || !unavailable;
-  els.modelNotice.textContent = els.modelNotice.hidden ? '' : selectedModel
-    ? deckT("模型明细暂不可用，可切换到「全部模型」。") : deckT("暂时无法按模型筛选，仍可查看全部模型用量。");
+  const waiting = !!selectedModel && !entries.some(item => JSON.stringify(item.model) === selectedModel);
+  els.modelNotice.hidden = !hasUsage || (!unavailable && !waiting);
+  els.modelNotice.textContent = els.modelNotice.hidden ? '' : !unavailable
+    ? deckT("本次统计没有所选模型。可等待下次同步，或选择「全部模型」。")
+    : waiting ? deckT("模型明细暂不可用，可切换到「全部模型」。")
+    : deckT("暂时无法按模型筛选，仍可查看全部模型用量。");
   // Keep the original native select AND its options connected while the
   // picker is active. Removing/re-focusing it can reopen the picker on phones.
   if (document.activeElement === els.model) {
@@ -198,8 +202,6 @@ function syncModelOptions(stack) {
     return;
   }
   modelOptionsDeferred = false;
-  if (!unavailable && !entries.some(item => JSON.stringify(item.model) === selectedModel)) selectedModel = '';
-  const waiting = unavailable && !!selectedModel;
   if (!sectionChanged('models', [hasUsage, unavailable, selectedModel,
     entries.map(item => [item.model, item.label])])) return;
   const retained = waiting ? `<option value="${escapeHtml(selectedModel)}">${escapeHtml(els.model.selectedOptions[0]?.textContent || deckT("未记录模型"))}</option>` : '';
@@ -213,40 +215,53 @@ function syncModelOptions(stack) {
   els.model.title = els.model.selectedOptions[0]?.textContent || deckT("全部模型");
 }
 
-function renderUsage(stack) {
+function renderUsage(stack, change = '') {
   const ready = stack.usageSummary?.available === true && stack.usageSummary.modelsAvailable !== false;
   const model = selectedModel && ready && modelEntries(stack).find(item => JSON.stringify(item.model) === selectedModel);
+  if (!change && selectedModel && !model) pendingRank ||= usageRanking.suspended(usageRanking.capture(els.content));
+  if (selectedModel && !model && stack.usageSummary?.available === true) {
+    // Keep the selection and its notice without rendering the pool's totals.
+    sectionInputs.delete('usage');
+    updateMarkup(els.content, '');
+    return;
+  }
   const source = model || stack;
   const summary = model || stack.usageSummary || {};
   const total = summary[selectedPeriod];
-  const windowItems = selectedPeriod === 'usage72h' ? source.keyUsage72h : source.keyUsage24h;
-  const sourceItems = Array.isArray(windowItems) ? windowItems : source.keyUsage || [];
+  const field = selectedPeriod === 'usage72h' ? 'keyUsage72h' : 'keyUsage24h';
+  // Compact responses may share a list. Never recycle another period's
+  // labels when this window is withheld or a row has no data for it.
+  const windowItems = source[field] === undefined ? source.keyUsage : source[field];
+  const sourceItems = Array.isArray(windowItems) ? windowItems.filter(item => {
+    const usage = item?.[selectedPeriod];
+    return usage && usage.available !== false && Number.isSafeInteger(usage.requests) && usage.requests > 0;
+  }) : [];
+  const history = model?.billingCoverage || stack.billingCoverage;
   if (!sectionChanged('usage', [selectedPeriod, selectedModel, ready, Boolean(selectedModel && !model),
     summary.available, total, sourceItems, model?.label, model?.model,
-    model?.billingCoverage || stack.billingCoverage])) return;
+    history])) return;
   if (summary.available !== true || !total || total.available === false
-      || !isNumber(total.requests)) {
+      || !Number.isSafeInteger(total.requests) || total.requests < 0) {
     updateMarkup(els.content, `<p class="empty">${deckT("用量暂不可用，请稍后刷新。")}</p>`);
     return;
   }
-  if (selectedModel && !model) {
-    updateMarkup(els.content, ready ? `<p class="empty">${deckT("所选模型不在本次统计中，请选择其它模型。")}</p>` : '');
-    return;
-  }
-  const items = sourceItems.slice().sort((a, b) => {
-    const first = a[selectedPeriod] || {};
-    const second = b[selectedPeriod] || {};
-    return (usageMoney(second).amount ?? -1) - (usageMoney(first).amount ?? -1)
-      || Number(second.requests || 0) - Number(first.requests || 0)
-      || labelOrder.compare(a.label || '', b.label || '');
-  });
+  const paged = total.requests > 0 && sourceItems.length > directoryPageSize;
+  const name = item => item.label || deckT("未命名");
   const label = selectedPeriod === 'usage72h' ? deckT("近 72 小时") : deckT("近 24 小时");
   const modelLabel = model?.model === null ? deckT("未记录模型") : model?.label || model?.model || deckT("全部模型");
   const totalMoney = usageMoney(total);
   const amountLabel = totalMoney.recorded ? deckT("记账金额") : deckT("参考金额");
-  const coverage = totalMoney.recorded
-    ? billingCoverageText(model?.billingCoverage || stack.billingCoverage, selectedPeriod === 'usage72h' ? 72 : 24) : '';
-  const rows = items.map(item => {
+  const hours = selectedPeriod === 'usage72h' ? 72 : 24;
+  const coverage = totalMoney.recorded ? billingCoverageText(history, hours) : '';
+  const numbered = total.requests > 0 && sourceItems.some(item => /^#\d+$/.test(item.label));
+  let empty = '';
+  if (total.requests === 0) {
+    const full = totalMoney.recorded && history?.[hours === 72 ? 'fullWindow72h' : 'fullWindow24h'] === true;
+    empty = coverage ? deckT("已有记录中没有请求，记录未覆盖完整时段。")
+      : full ? deckT("{0}没有请求记录。", escapeHtml(label))
+      : deckT("当前可见记录中没有匹配的请求。");
+  } else if (!sourceItems.length) empty = deckT("本时段有请求，暂不展示使用者明细。");
+  const row = item => {
     const usage = item[selectedPeriod] || {};
     const known = usage.available !== false;
     const money = usageMoney(usage);
@@ -269,16 +284,31 @@ function renderUsage(stack) {
         <span class="usage-share" data-usage-share aria-label="${escapeHtml(shareDescription)}">${shareText}</span>
       </div></td>
     </tr>`;
-  }).join('');
+  };
+  const rows = paged || !total.requests ? '' :
+    usageRanking.sorted(sourceItems, selectedPeriod, name).map(entry => row(entry.item)).join('');
+  const previous = usageRanking.capture(els.content) || pendingRank;
+  pendingRank = null;
+  if (change && previous) {
+    previous.page = '0';
+    // A space separates search terms, so "# 12" can match "#12". Numbers
+    // cannot identify the same person if either window assigns local labels.
+    const numberQuery = /^[#\d\s]+$/.test(previous.query.normalize('NFKC'));
+    if (change === 'model' || (numberQuery && (numbered || els.content.querySelector('.rank-note')))) {
+      previous.query = '';
+    }
+  }
   updateMarkup(els.content, `<div class="usage-overview" data-window="${selectedPeriod}">
       <article><span>${deckT("请求")}</span><strong data-total-requests>${fmtNumber(total.requests)}</strong></article>
       <article><span>${amountLabel} · USD</span>${moneyMarkup(total, true)}</article>
     </div>
     <p class="money-note" ${totalMoney.recorded && totalMoney.state === 'complete' && !totalMoney.excluded && !coverage ? 'hidden' : ''}>${totalMoney.recorded ? '' : deckT("按当前模型价格估算，非实际扣费。")}${totalMoney.state === 'partial' ? totalMoney.recorded ? deckT("账本有缺价或质量异常记录，未重新计价。") : deckT("部分请求缺少逐请求明细，金额仅含可可靠计价部分。") : totalMoney.state === 'unknown' ? totalMoney.recorded ? deckT("记账金额暂未确认。") : deckT("当前价格或用量细分不足，参考金额暂未确认。") : ''}${totalMoney.excluded ? ` ${deckT("{0} 个{1}未计入金额。", totalMoney.excluded, totalMoney.recorded ? deckT("异常记录") : deckT("图片请求"))}` : ''}${coverage ? ` <span data-billing-coverage>${escapeHtml(coverage)}</span>` : ''}</p>
-    <div class="usage-table-head"><h2>${deckT("使用者用量")}</h2><span title="${escapeHtml(label)} · ${escapeHtml(modelLabel)}">${deckT("{0}金额占比", totalMoney.recorded ? deckT("记账") : deckT("已计价"))}</span></div>
-    ${total.requests === 0 ? `<p class="empty">${deckT("{0}没有请求记录。", escapeHtml(label))}</p>`
-      : !rows ? `<p class="empty">${deckT("当前没有可展示的使用者用量。")}</p>`
-      : `<div class="usage-table-wrap"><table class="usage-table"><thead><tr><th scope="col">${deckT("使用者")}</th><th scope="col">${deckT("请求")}</th><th scope="col">${deckT("{0}（USD）", amountLabel)}</th><th scope="col">${deckT("金额占比")}</th></tr></thead><tbody>${rows}</tbody></table></div>`}`);
+    <div class="usage-table-head"><h2>${deckT("使用者用量")}</h2><span${empty ? ' hidden' : ''} title="${escapeHtml(label)} · ${escapeHtml(modelLabel)}">${deckT("{0}金额占比", totalMoney.recorded ? deckT("记账") : deckT("已计价"))}</span></div>
+    ${numbered ? `<p class="rank-note">${deckT("编号只在当前榜单内有效，刷新或换时段后可能代表其他人。")}</p>` : ''}
+    ${empty ? `<p class="empty">${empty}</p>`
+      : `${paged ? usageRanking.controls() : ''}<div class="usage-table-wrap" data-rank-table><table class="usage-table"><thead><tr><th scope="col">${deckT("使用者")}</th><th scope="col">${deckT("请求")}</th><th scope="col">${deckT("{0}（USD）", amountLabel)}</th><th scope="col">${deckT("金额占比")}</th></tr></thead><tbody data-rank-rows>${rows}</tbody></table></div>${paged ? usageRanking.navigation() : ''}`}`);
+  usageRanking.retain(previous, els.content);
+  usageRanking.mount(els.content, sourceItems, selectedPeriod, name, row);
 }
 
 function renderStatus() {
@@ -306,6 +336,7 @@ function setPublicReadState(state) {
 
 function clearUnavailablePool() {
   lastPayload = null;
+  pendingRank = null;
   modelOptionsDeferred = false;
   selectedModel = '';
   sectionInputs.clear();
@@ -334,7 +365,7 @@ function showPoolTitle(stack, demo) {
 deckLocale.onChange(() => {
   sectionInputs.clear();
   countFormat = new Intl.NumberFormat(deckLocale.tag);
-  labelOrder = new Intl.Collator(deckLocale.tag);
+  labelOrder = new Intl.Collator(deckLocale.tag, {numeric:true});
   publicPageTitle = document.title;
   publicTime = makePublicTime();
   usagePercentFormatter = new Intl.NumberFormat(deckLocale.tag, { maximumFractionDigits: 1 });
@@ -366,17 +397,21 @@ async function readStatus(interactive) {
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
     const response = await fetch(`/ops-public-api/${publicSlug}/status?compact=1&t=${Date.now()}`,
-      { cache: 'no-store', signal: controller.signal });
-    if (response.status === 404 || response.status === 410) return clearUnavailablePool();
+      { cache: 'no-store', redirect:'manual', signal: controller.signal });
+    // Network failures can retain a dated snapshot. An access denial or a
+    // changed public scope must forget the previous pool, including filters.
+    if (response.type === 'opaqueredirect' || [401,403,404,410].includes(response.status)) {
+      return clearUnavailablePool();
+    }
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const data = await response.json();
-    requireCurrentUi(data);
-    const stack = data.stacks?.[0];
-    if (data.ok !== true || data.public !== true || !Array.isArray(data.stacks) || data.stacks.length !== 1 ||
-        stack?.publicSlug !== publicSlug || stack.publicPath !== `/${publicSlug}/` ||
-        typeof stack.name !== 'string' || !stack.name.trim()) {
-      throw new Error('Pool scope mismatch');
+    const stack = data?.stacks?.[0];
+    if (data?.public !== true || !Array.isArray(data.stacks) || data.stacks.length !== 1 ||
+        stack?.publicSlug !== publicSlug || stack.publicPath !== `/${publicSlug}/`) {
+      return clearUnavailablePool();
     }
+    requireCurrentUi(data);
+    if (data.ok !== true || typeof stack.name !== 'string' || !stack.name.trim()) throw new Error('Invalid snapshot');
     if (!Number.isSafeInteger(data.generatedAt) || data.generatedAt <= 0 ||
         data.generatedAt < (lastPayload?.generatedAt || 0)) throw new Error('Invalid snapshot time');
     // Compare server times so an incorrect device clock cannot mark a fresh snapshot stale.
@@ -413,10 +448,11 @@ async function readStatus(interactive) {
 const filterMotion = matchMedia('(prefers-reduced-motion: no-preference)');
 let filterAnimation;
 filterMotion.addEventListener('change', () => filterAnimation?.cancel());
-function renderFilterChange() {
+function renderFilterChange(change) {
+  pendingRank = null;
   if (!lastPayload) return;
   filterAnimation?.cancel();
-  renderUsage(lastPayload.stacks[0]);
+  renderUsage(lastPayload.stacks[0], change);
   if (filterMotion.matches && !document.hidden) {
     filterAnimation = els.content.animate([{ opacity:.78, transform:'translateY(3px)' }, { opacity:1, transform:'none' }],
       {duration:150, easing:'cubic-bezier(.2,.7,.3,1)'});
@@ -441,13 +477,13 @@ document.addEventListener('click', event => {
   document.querySelectorAll('[data-usage-period]').forEach(item => {
     item.setAttribute('aria-pressed', String(item.dataset.usagePeriod === selectedPeriod));
   });
-  renderFilterChange();
+  renderFilterChange('period');
 });
 els.model.addEventListener('change', () => {
   selectedModel = els.model.value;
   els.model.title = els.model.selectedOptions[0]?.textContent || deckT("全部模型");
-  if (lastPayload?.stacks[0]?.usageSummary?.modelsAvailable === false) syncModelOptions(lastPayload.stacks[0]);
-  renderFilterChange();
+  if (lastPayload) syncModelOptions(lastPayload.stacks[0]);
+  renderFilterChange('model');
 });
 els.model.addEventListener('focusout', () => {
   if (!modelOptionsDeferred) return;

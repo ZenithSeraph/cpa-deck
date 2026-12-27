@@ -5,7 +5,10 @@
 .pool-tool :is(p,small) { margin:0; }
 .pool-tool :is(small,.tool-hint) { color:var(--muted); font-size:13px; }
 .pool-tool .tool-feedback { color:var(--caution); }
-.pool-tool .tool-feedback:not(:empty) { margin-block:12px; }
+.pool-tool .tool-feedback:not(:empty) {
+  position:sticky; bottom:0; margin-top:10px; padding:8px 0;
+  border-top:1px solid var(--line); background:var(--panel);
+}
 .tool-form,.tool-review,.tool-record,.tool-models,.tool-form label { display:grid; gap:12px; min-width:0; }
 .tool-form > strong,.tool-review > strong { font-size:16px; font-weight:600; }
 .tool-form label { gap:6px; font-weight:500; }
@@ -26,6 +29,10 @@
 .tool-record:last-child { border:0; padding-bottom:0; }
 .tool-record strong { font-size:15px; font-weight:550; }
 .tool-record .tool-line { gap:6px; }
+@media (min-width:680px) {
+  .tool-record { grid-template-columns:minmax(0,1fr) fit-content(66%); align-items:center; padding-block:12px; }
+  .tool-record .tool-line { justify-content:flex-end; }
+}
 .tool-record .btn { min-height:32px; padding:5px 10px; font-size:13px; }
 .tool-record [data-tool-action$="-delete"] { color:var(--error); }
 .tool-options { max-height:min(250px,36vh); overflow:auto; align-items:stretch; overscroll-behavior:contain; }

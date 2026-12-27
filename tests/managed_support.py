@@ -1,9 +1,11 @@
-"""Only synthetic data. A managed application is configured once per interpreter."""
+"""Only synthetic data. Each managed fixture gets its own temporary site."""
 
 from dataclasses import replace
 from pathlib import Path
+import importlib
 import json
 import secrets
+import sys
 
 from cpa_deck.managed import settings
 
@@ -75,4 +77,19 @@ ranking=true
     Path(paths.registry).write_text(json.dumps(data), encoding="utf-8")
     cfg = replace(cfg, paths=paths)
     settings.activate(cfg)
+    # The real application starts once per interpreter. Test modules may instead
+    # run in either order, with a new audience and new paths for every fixture.
+    # Rebind import-time settings before starting the next HTTP handler.
+    for name in (
+        "pool_registry",
+        "portal_admin_roster",
+        "ops_runtime",
+        "gateway",
+        "pool_service",
+        "prices",
+        "server",
+    ):
+        module = sys.modules.get(f"cpa_deck.managed.{name}")
+        if module is not None:
+            importlib.reload(module)
     return cfg

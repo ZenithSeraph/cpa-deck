@@ -64,6 +64,7 @@ from . import (
     peer_policy,
     pool_registry,
     portal_admin_roster,
+    provider_checks,
 )
 from . import codex_quota_guard as quota_guard
 from .boundary import RequestBoundary, request_actor
@@ -799,7 +800,8 @@ def key_authorization_status(cfg, api_key):
             response.read(1024)
             return response.status
     except urllib.error.HTTPError as exc:
-        return exc.code
+        with exc:
+            return exc.code
 
 
 def verify_key_state(cfg, expected, target, present):
@@ -808,9 +810,9 @@ def verify_key_state(cfg, expected, target, present):
     deadline = time.monotonic() + 12
     while True:
         actual = cpa_api_keys(cfg)
-        if set(actual) != set(expected):
+        if actual != expected:
             raise RuntimeError("CPA API key list changed concurrently")
-        if set(read_api_keys(cfg["configPath"])) == set(expected):
+        if read_api_keys(cfg["configPath"]) == expected:
             code = key_authorization_status(cfg, target)
             if code == (200 if present else 401):
                 return
@@ -1053,7 +1055,9 @@ def mutate_api_key(
             )
             identity, note = member["canonicalIdentity"], member["fullname"]
         before, _ = cpa_api_key_snapshot(cfg)
-        if set(before) != set(read_api_keys(cfg["configPath"])):
+        # The first configured key is used by diagnostics. A reorder is an
+        # edit too, including when deciding whether rollback is still safe.
+        if before != read_api_keys(cfg["configPath"]):
             raise KeyOperationError(
                 "CPA 当前列表与持久配置不一致，请稍后重试。", request_id, "conflict"
             )
@@ -1101,7 +1105,7 @@ def mutate_api_key(
         attempted = False
         try:
             current, version = cpa_api_key_snapshot(cfg)
-            if set(current) != set(before):
+            if current != before:
                 raise RuntimeError("CPA API key list changed before applying the operation")
             attempted = True
             cpa_management_request(cfg, "PUT", expected, etag=version)
@@ -1129,11 +1133,11 @@ def mutate_api_key(
             if attempted and not precondition_failed:
                 try:
                     current, version = cpa_api_key_snapshot(cfg)
-                    if set(current) == set(expected):
+                    if current == expected:
                         cpa_management_request(cfg, "PUT", before, etag=version)
                         verify_key_state(cfg, before, target, kind != "create")
                         rolled_back = True
-                    elif set(current) == set(before):
+                    elif current == before:
                         verify_key_state(cfg, before, target, kind != "create")
                         rolled_back = True
                 except Exception:
@@ -2245,10 +2249,11 @@ def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline):
                 if status in ("completed", "failed"):
                     (completed if status == "completed" else failed).add(auth_index)
                     pending.discard(auth_index)
-            except urllib.error.HTTPError as e:
-                if e.code != 404:
-                    failed.add(auth_index)
-                    pending.discard(auth_index)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if exc.code != 404:
+                        failed.add(auth_index)
+                        pending.discard(auth_index)
             except Exception:
                 # A transient read error leaves this account pending until the deadline.
                 continue
@@ -3370,15 +3375,19 @@ def recent_upstream_health(data_dir, now=None, limit=300):
         return result
     sampled = rows[:limit]
     result["sampledLines"] = result["sampleSize"] = len(sampled)
-    times = [parse_time_to_epoch(row[0]) for row in sampled]
-    # If the oldest inspected event is still recent, more events may exist in
-    # the window. Counts are then explicitly a lower bound, never a full total.
-    result["truncated"] = len(rows) > limit and (
-        not times or times[-1] is None or times[-1] >= cutoff
-    )
+    # Keeper timestamps use the same formats as quota receipts. Never discard
+    # an invalid suffix or treat an implausible future event as a clean window.
+    times = []
+    for row in rows:
+        raw = row[0]
+        at = quota_timestamp(raw.strip() if isinstance(raw, str) else raw, local=True)
+        times.append(at if at is not None and at <= now + 60 else None)
+    # Arrival order can differ from event time. Inspect the extra row already
+    # read at the boundary without including it in the count or latest event.
+    result["truncated"] = len(rows) > limit and any(at is None or at >= cutoff for at in times[-2:])
     categories = {}
     for row, at in zip(sampled, times):
-        if at is None or at < cutoff or at > now + 60:
+        if at is None or at < cutoff:
             continue
         key, label = classify_upstream_error(row[1], row[2], row[3])
         item = categories.setdefault(key, {"key": key, "label": label, "count": 0})
@@ -3389,13 +3398,21 @@ def recent_upstream_health(data_dir, now=None, limit=300):
     result["categories"] = sorted(
         categories.values(), key=lambda item: (-item["count"], item["key"])
     )
-    result["available"] = all(at is not None for at in times)
-    result["status"] = (
-        ("warn" if result["errorEvents"] else "ok") if result["available"] else "unknown"
-    )
-    if not result["available"]:
-        result["note"] = "部分错误记录时间无法解析，近期事件状态未知。"
-    if result["truncated"]:
+    # A bad timestamp cannot erase another row's confirmed failure. Incomplete
+    # evidence supports a lower bound, never an all-clear.
+    incomplete = any(at is None for at in times)
+    result["available"] = bool(result["errorEvents"]) or not (incomplete or result["truncated"])
+    result["status"] = "unknown"
+    if result["available"]:
+        result["status"] = "warn" if result["errorEvents"] else "ok"
+    if incomplete:
+        result["timeUnverified"] = True
+        result["note"] = (
+            "仅统计时间已核实的事件，数量为下限，可能含重试。"
+            if result["errorEvents"]
+            else "部分错误记录时间无法核实，近期事件状态未知。"
+        )
+    elif result["truncated"]:
         result["note"] = (
             f"仅统计最近 {limit} 条错误记录，窗口计数为下限；含上游重试，不代表最终用户失败率。"
         )
@@ -3530,23 +3547,13 @@ def model_count_probe(url, api_key, *, full_catalog=False):
     if not api_key:
         return {"ok": False, "code": None, "count": 0, "error": "no api key"}
     probe = curl_json_probe(url, api_key, full_catalog=full_catalog)
-    data = probe.get("json") or {}
-    items = data.get("data") if isinstance(data, dict) else None
-    count = len(items) if isinstance(items, list) else 0
+    ids = provider_checks.catalog_ids(probe.get("json")) if probe.get("ok") else None
     return {
-        "ok": probe.get("ok") and count > 0,
+        "ok": bool(ids),
         "code": probe.get("code"),
-        "count": count,
-        "validList": isinstance(items, list),
-        "ids": sorted(
-            {
-                item["id"]
-                for item in (items or [])
-                if isinstance(item, dict) and isinstance(item.get("id"), str)
-            }
-        )
-        if isinstance(items, list)
-        else [],
+        "count": len(ids) if ids else 0,
+        "validList": ids is not None,
+        "ids": sorted(set(ids or [])),
         "error": probe.get("error", ""),
     }
 
@@ -4429,7 +4436,11 @@ def build_alerts(stacks, infrastructure):
                     "category": "upstream",
                     "observedAt": (recent.get("lastError") or {}).get("at"),
                     "title": f"{stack['name']}：近期上游错误事件",
-                    "detail": f"{recent.get('windowMinutes', 15)} 分钟内记录 {recent['errorEvents']} 条（含重试，非最终用户失败数）。",
+                    "detail": (
+                        f"{recent.get('windowMinutes', 15)} 分钟内至少记录 {recent['errorEvents']} 条（含重试，非最终用户失败数）。"
+                        if recent.get("truncated") or recent.get("timeUnverified")
+                        else f"{recent.get('windowMinutes', 15)} 分钟内记录 {recent['errorEvents']} 条（含重试，非最终用户失败数）。"
+                    ),
                 }
             )
         freshness = quota.get("freshness") or {}
@@ -4496,6 +4507,7 @@ def alert_sources(stacks):
             if recent.get("available")
             and not recent.get("errorEvents")
             and not recent.get("truncated")
+            and not recent.get("timeUnverified")
             else None,
         )
     return sources
@@ -5205,22 +5217,32 @@ def public_pool_directory():
     }
 
 
+def _public_pool(pool_slug, directory=None):
+    if directory is None:
+        directory = CLIPROXY_STACKS
+    pool = next((item for item in directory if item.get("code", item["slug"]) == pool_slug), None)
+    if pool is None or not PUBLIC.includes(pool["slug"]):
+        raise ValueError("unknown public pool")
+    return pool
+
+
 def build_public_status_payload(pool_slug=None):
     if pool_slug is None:
         return public_pool_directory()
-    cfg = next(
-        (item for item in CLIPROXY_STACKS if item.get("code", item["slug"]) == pool_slug), None
-    )
-    if cfg is None or not PUBLIC.includes(cfg["slug"]):
-        raise ValueError("unknown public pool")
+    cfg = _public_pool(pool_slug)
     context = get_status_collection(pool=cfg["id"])
     usage = get_pool_usage(cfg, context)
+    stack = public_stack_status({"id": cfg["id"], **usage})
+    # A slow ledger read can overlap a rename, retirement or suspension.
+    # Never redirect the previous public code to a new listing.
+    if stack["publicSlug"] != pool_slug or _public_pool(pool_slug) != cfg:
+        raise ValueError("unknown public pool")
     return {
         "ok": True,
         "public": True,
         "uiRevision": UI_REVISION,
         "generatedAt": context["generatedAt"],
-        "stacks": [public_stack_status({"id": cfg["id"], **usage})],
+        "stacks": [stack],
     }
 
 
@@ -5299,7 +5321,7 @@ def pool_diagnostic_metadata(value, cfg):
     ):
         if value.get(field) in allowed:
             result[field] = value[field]
-    for field in ("catalogModelPresent", "generationAttempted"):
+    for field in ("catalogModelPresent", "generationAttempted", "validateOutputs"):
         if type(value.get(field)) is bool:
             result[field] = value[field]
     for field in ("plannedGenerationChecks", "generationChecksAttempted"):
@@ -5674,6 +5696,7 @@ def pool_business_stack(value, cfg, *, summary=False):
                 "sampleLimit",
                 "sampleSize",
                 "truncated",
+                "timeUnverified",
                 "errorEvents",
                 "status",
             ),
@@ -5928,10 +5951,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, limits)
             return
         if parsed.path in ("/ops-public-api/status", "/ops-public-api/pools"):
-            self._send(200, public_pool_directory())
+            directory = CLIPROXY_STACKS
+            self._send(200, public_pool_directory(), public_directory=directory)
             return
         public_match = re.fullmatch(r"/ops-public-api/([a-z][a-z0-9]{1,19})/status", parsed.path)
         if public_match:
+            directory = CLIPROXY_STACKS
             try:
                 payload = build_public_status_payload(public_match.group(1))
             except ValueError:
@@ -5939,7 +5964,12 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError:
                 self._send(503, {"ok": False, "error": "pool status unavailable"})
             else:
-                self._send(200, payload, compact=parse_qs(parsed.query).get("compact") == ["1"])
+                self._send(
+                    200,
+                    payload,
+                    compact=parse_qs(parsed.query).get("compact") == ["1"],
+                    public_directory=directory,
+                )
             return
         if parsed.path in ("/keys", "/ops-api/keys"):
             qs = parse_qs(parsed.query or "")
@@ -6933,7 +6963,15 @@ class Handler(RequestBoundary, LegacyHandler):
         self._send(200, data, compact=compact, summary=summary)
 
     def _send(
-        self, code, payload, *, compact=False, member_meta=None, summary=False, deck_result=None
+        self,
+        code,
+        payload,
+        *,
+        compact=False,
+        member_meta=None,
+        summary=False,
+        deck_result=None,
+        public_directory=None,
     ):
         cfg = getattr(self, "_pool_scope", None)
         response_scope = getattr(self, "_response_scope", None)
@@ -7042,6 +7080,18 @@ class Handler(RequestBoundary, LegacyHandler):
                 if "guard" not in self._request_grant[2]:
                     stack.pop("quotaGuard", None)
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        # Directory reloads replace the list. Recheck just the requested pool
+        # after encoding, without holding a write lock during a public read.
+        if public_directory is not None and public_directory is not CLIPROXY_STACKS:
+            if "pools" in payload:
+                return self._send(503, {"ok": False, "error": "pool directory changed"})
+            slug = payload["stacks"][0]["publicSlug"]
+            try:
+                unchanged = _public_pool(slug, public_directory) == _public_pool(slug)
+            except ValueError:
+                unchanged = False
+            if not unchanged:
+                return self._send(404, {"ok": False, "error": "unknown public pool"})
         self.send_response(code)
         for name, value in (
             ("Content-Type", "application/json; charset=utf-8"),

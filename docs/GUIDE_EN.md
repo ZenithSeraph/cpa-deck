@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.10.0.tar.gz &&
-cd cpa-deck-0.10.0 &&
+tar -xzf cpa-deck-0.10.1.tar.gz &&
+cd cpa-deck-0.10.1 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -91,6 +91,10 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 
 **What counts.** Deck reads requests with a client key identifier from the Billing ledger. Internal checks without one do not count toward usage, timing or rankings. Past usage from revoked keys stays in pool and model totals. Public rankings include only active keys linked to known members. Multiple keys from one member count once toward the minimum. Deck leaves the original ledger intact.
+
+**Compare usage.** For more than 40 rows, search the full list by display name or jump to a range. Switching between 24 and 72 hours keeps a name search. Public numbers can refer to different people in a new report, so switching periods clears a number search. Totals and shares still cover the entire period for the selected model. If that model disappears from the latest data, the page keeps your selection and filter. Choose **All models** to see overall figures.
+
+The public page may show only totals. “Individual usage is not shown” means the period has recorded requests. If records are incomplete, check again after the next update.
 
 **Latency and errors.** In **Usage**, select a pool, model and 24 or 72 hours, then open **Stream timing**. P50 and P95 use valid positive server measurements from successful streams. The time window follows Billing’s recording time. Responses can precede ledger commits. For errors before billing, see [CPA request history](MANAGED_EN.md#request-history).
 

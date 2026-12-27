@@ -429,6 +429,102 @@ class AgentTests(unittest.TestCase):
         self.assertTrue((self.root / "original").is_dir())
         self.switch.assert_not_called()
 
+    def test_skipped_update_keeps_only_the_last_proven_scheduled_success(self):
+        self.perform("enable_daily")
+        self.assertTrue(self.agent.scheduled())
+        state = self.agent.state()
+        job = state["job"]
+        self.assertTrue(job["scheduled"])
+        self.assertEqual(job["result"], "updated")
+        # A later manual check and incomplete records do not provide evidence
+        # of another scheduled success. Never send raw history to the browser.
+        start = job["created"] - 86400
+        prior = dict(job, created=start, updated=start + 30, id="a" * 32)
+        newer = dict(prior, created=start + 60, updated=start + 90, id="b" * 32)
+        state.update(
+            history=[
+                prior,
+                dict(newer, scheduled=False),
+                dict(newer, status="failed"),
+                dict(newer, reason="busy"),
+                dict(newer, result="unverified"),
+                dict(newer, updated=True),
+                dict(newer, action="check"),
+                dict(newer, updated=job["created"] + 5),
+            ],
+            job=dict(newer, scheduled=False),
+            scheduled=dict(status="skipped", reason="window", updated=job["created"]),
+        )
+        untouched = deepcopy(state)
+        daily = self.agent.view(state)["item"]["daily"]
+        self.assertEqual(state, untouched)
+        self.assertEqual(daily["status"], "skipped")
+        self.assertEqual(daily["lastSuccess"], dict(at=start + 30, result="updated"))
+        self.assertTrue(daily["updates"])
+        state["review"] = True
+        row = self.agent.view(state)["item"]
+        self.assertEqual(row["reason"], "review")
+        self.assertFalse(row["daily"]["updates"])
+        self.assertEqual(row["daily"]["lastSuccess"], daily["lastSuccess"])
+        state["history"] = []
+        self.assertNotIn("lastSuccess", self.agent.view(state)["item"]["daily"])
+        state["job"] = dict(newer, result="available", action="check")
+        self.assertEqual(
+            self.agent.view(state)["item"]["daily"]["lastSuccess"],
+            dict(at=start + 90, result="available"),
+        )
+        state["scheduled"] = dict(status="succeeded", result="unchanged")
+        self.assertNotIn("lastSuccess", self.agent.view(state)["item"]["daily"])
+
+    def test_active_and_interrupted_scheduled_runs_do_not_reuse_yesterdays_receipt(self):
+        start = 1735779600  # 01:00 UTC
+        yesterday = start - 86400
+        with patch.object(a.time, "time", return_value=yesterday):
+            self.perform("enable_check")
+            self.assertTrue(self.agent.scheduled())
+        state = self.agent.state()
+        self.assertEqual(state["scheduled"]["result"], "available")
+        with patch.object(a.time, "time", return_value=start):
+            self.agent.operation(state, self.actor, "check", "e" * 32, scheduled=True)
+        saved = self.agent.file.read_bytes()
+        for busy, phase in ((False, "interrupted"), (True, "running")):
+            with self.subTest(busy=busy), patch.object(a, "held", return_value=busy):
+                data = self.view()
+                self.assertEqual(data["job"]["status"], phase)
+                item = data["item"]
+                daily = item["daily"]
+                self.assertEqual(daily["status"], phase)
+                self.assertEqual(daily["startedAt"], start)
+                self.assertNotIn("runVersion", daily)
+                self.assertNotIn("actor", daily)
+                self.assertFalse(item["actions"])
+                self.assertEqual(daily["reason"], "" if busy else "review")
+                self.assertEqual(daily["checkOnly"], busy)
+                self.assertEqual(daily["lastSuccess"], dict(at=yesterday, result="available"))
+                summary = a.window.summary(
+                    [item], dict(window="00:30-02:30", timezone="Etc/UTC"), start + 60
+                )
+                self.assertEqual(summary["completed"], 0)
+                self.assertEqual(summary["failed"], int(not busy))
+                self.assertNotIn("finishedAt", summary)
+                self.assertNotIn("lastFinishedAt", summary)
+        with patch.object(a, "held", return_value=False):
+            stale = dict(state, history=[], job=dict(state["job"], result="updated"))
+            data = self.agent.view(stale)
+            self.assertNotIn("result", data["job"])
+            self.assertEqual(data["item"]["daily"]["status"], "interrupted")
+            self.assertEqual(data["item"]["daily"]["lastSuccess"]["at"], yesterday)
+            for flag in (False, None, 1, "yes"):
+                manual = dict(state, job=dict(state["job"], scheduled=flag))
+                data = self.agent.view(manual)
+                self.assertEqual(data["job"]["status"], "interrupted")
+                self.assertEqual(data["item"]["daily"]["status"], "available")
+                self.assertEqual(data["item"]["daily"]["startedAt"], yesterday)
+        self.assertEqual(self.agent.file.read_bytes(), saved)
+        self.assertEqual(self.latest.call_count, 1)
+        self.fetch.assert_not_called()
+        self.switch.assert_not_called()
+
     def test_scheduled_window_expiry_is_a_skip_not_a_service_failure(self):
         self.perform("enable_daily")
         with patch.object(a.window, "guard", side_effect=Rejected("window")):

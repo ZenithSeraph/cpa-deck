@@ -202,9 +202,10 @@ let statusRevision = 0;
 let actionMap = new Map();
 let currentKeyPool = null;
 let loadPromise = null;
-let queuedForce = false;
+let queuedStatus = null;
 let keyRequestId = 0;
 let modalReturnFocus = null;
+let modalPoolSlug = '';
 let modalStatusRevision = 0;
 let modalMutationPending = false;
 let currentBudgetKey = null;
@@ -600,7 +601,7 @@ function clearManagementView(message) {
     document.getElementById('overviewTitle').textContent = deckT("管理权限已更新");
     window.workspaceRender = window.workspaceUpdate = window.workspaceNavigate = () => {};
     clearTimeout(operationsTimer);
-    queuedForce = false;
+    queuedStatus = null;
   }
   let state = document.getElementById('opsAccessState');
   if (!state) {
@@ -703,10 +704,16 @@ function verifyManagementAccess() {
       const actorChanged = sessionActor !== null && actor !== sessionActor;
       const optionsChanged = httpsAccess && (JSON.stringify(deckOptions) !== JSON.stringify(data.capabilities || {}) ||
         JSON.stringify(operationGrants) !== JSON.stringify(data.permissions ?? null));
+      // A dialog can still hold a credential or a confirmation for the old
+      // directory. Only a form that spans pools depends on the whole list.
+      const dialogChanged = els.modalBackdrop.classList.contains('open') &&
+        (modalPoolSlug
+          ? JSON.stringify(poolDefinitions[modalPoolSlug]) !== JSON.stringify(scope.entries[modalPoolSlug])
+          : JSON.stringify(poolDefinitions) !== JSON.stringify(scope.entries));
       const renewedGrantChanged = renewalPending && (
         !actor || !sessionActor || JSON.stringify(poolDefinitions) !== JSON.stringify(scope.entries));
       finishSessionRenewal();
-      if (!scope.current || managementAccessBlocked || actorChanged || optionsChanged || renewedGrantChanged) {
+      if (!scope.current || managementAccessBlocked || actorChanged || optionsChanged || dialogChanged || renewedGrantChanged) {
         const target = scope.current && !managementAccessBlocked ? window.location.href : scope.route;
         clearManagementView(deckT("权限范围已变更，正在进入当前获准的管理页。"));
         // Replacing a URL with its own fragment can leave the cleared view in place.
@@ -788,7 +795,19 @@ function applyUsagePeriods(root = document) {
   const scopes = root.matches?.('[data-usage-scope]') ? [root] : root.querySelectorAll('[data-usage-scope]');
   scopes.forEach(scope => {
     const selected = usagePeriods.get(scope.dataset.usageScope) || 'usage24h';
-    scope.querySelectorAll('[data-window]').forEach(panel => { panel.hidden = panel.dataset.window !== selected; });
+    scope.querySelectorAll('[data-window]').forEach(panel => {
+      panel.hidden = panel.dataset.window !== selected;
+      if (panel.hidden || !panel.querySelector('.rank-tools')) return;
+      const stack = poolById(scope.dataset.usageScope);
+      if (!stack) return;
+      const {model, waiting} = modelFilterState(stack);
+      if (waiting) return;
+      const usage = model || stack.keyUsage;
+      const day = selected === 'usage24h';
+      const items = usageRows(usage, model && stack.keyUsage)[day ? 0 : 1];
+      usageRanking.mount(panel, items, selected, usageName,
+        usageRowRenderer(selected, usageMoney(usage[selected]), day ? '' : 'is-72h'));
+    });
     scope.querySelectorAll('[data-usage-period]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.usagePeriod === selected)));
   });
 }
@@ -809,21 +828,20 @@ function modelFilterState(stack) {
   const unavailable = !available || usage.modelsAvailable === false;
   const entries = unavailable ? [] : modelUsageEntries(stack);
   const choice = usageModels.get(id);
-  let selected = choice?.value || '';
+  const selected = choice?.value || '';
   const model = selected ? entries.find(item => JSON.stringify(item.model) === selected) : null;
-  // A failed breakdown cannot tell us whether a model has left the report.
-  if (!unavailable && selected && !model) {
-    usageModels.delete(id);
-    selected = '';
-  }
-  const waiting = unavailable && !!selected;
+  // Reports change as requests leave the window. Only the user may switch
+  // from a single model to totals, including while a native picker is open.
+  const waiting = !!selected && !model;
   const label = waiting ? choice.label : model ? usageModelLabel(model) : deckT("全部模型");
   return {available, unavailable, entries, selected, model, waiting, label};
 }
 
 function usageModelFilter(stack, {available, unavailable, entries, selected, waiting, label}) {
-  const note = !available ? '' : waiting ? deckT("模型明细暂不可用，可切换到「全部模型」。") : unavailable
-    ? deckT("暂时无法按模型筛选，仍可查看全部模型用量。") : '';
+  const note = !available ? '' : waiting && !unavailable
+    ? deckT("本次统计没有所选模型。可等待下次同步，或选择「全部模型」。")
+    : waiting ? deckT("模型明细暂不可用，可切换到「全部模型」。")
+    : unavailable ? deckT("暂时无法按模型筛选，仍可查看全部模型用量。") : '';
   return `<div class="usage-model-toolbar">
     <label class="usage-model-filter"><span>${deckT("模型")}</span><select data-usage-model aria-label="${deckT("{0} 用量模型", escapeHtml(stack.name || stack.id))}" title="${escapeHtml(label)}"${!available || (!entries.length && !waiting) ? ' disabled' : ''}>
       <option value=""${selected === '' ? ' selected' : ''}>${deckT("全部模型")}</option>
@@ -868,17 +886,36 @@ function patchUsageScope(scope, next, preserveControl = false, refreshOptions = 
     note.textContent = nextNote.textContent;
     note.hidden = nextNote.hidden;
   }
+  const rankings = (preserveControl || refreshOptions) && captureRankings(scope);
   const keep = '.key-usage-head, .usage-model-toolbar';
   [...scope.children].filter(child => !child.matches(keep)).forEach(child => child.remove());
-  scope.append(...[...next.children].filter(child => !child.matches(keep)));
-  if (preserveControl && select && nextSelect && ![...nextSelect.options].some(option => option.value === select.value)) {
-    [...scope.children].filter(child => !child.matches(keep)).forEach(child => child.remove());
-    const message = document.createElement('p');
-    message.className = 'empty';
-    message.textContent = deckT("所选模型已不在当前统计范围，结束选择后将显示全部模型。");
-    scope.append(message);
-  }
+  if (preserveControl && select && nextSelect && select.value !== nextSelect.value) {
+    // A mobile picker may report its new value before dispatching change.
+    if (timing) timing.disabled = true;
+    select.title = select.selectedOptions[0]?.textContent || '';
+  } else scope.append(...[...next.children].filter(child => !child.matches(keep)));
+  if (rankings) restoreRankings(rankings, scope);
   applyUsagePeriods(scope);
+}
+
+function captureRankings(root) {
+  const scope = root.matches('[data-usage-scope]') ? root : root.querySelector('[data-usage-scope]');
+  if (!scope) return null;
+  const id = scope.dataset.usageScope;
+  const period = usagePeriods.get(id) || 'usage24h';
+  const choice = usageModels.get(id);
+  const panel = scope.querySelector(`[data-window="${period}"]`);
+  const state = panel ? usageRanking.capture(panel) : choice?.pendingRank;
+  return state && {period, choice, state};
+}
+
+function restoreRankings(rankings, root) {
+  if (!rankings) return;
+  const {period, choice, state} = rankings;
+  const panel = root.querySelector(`[data-window="${period}"]`);
+  // The selection object is discarded on a model or access change.
+  if (choice) choice.pendingRank = panel ? null : usageRanking.suspended(state);
+  if (panel) usageRanking.retain(state, panel);
 }
 
 function renderStackMarkup(container, rows) {
@@ -918,8 +955,10 @@ function renderStackMarkup(container, rows) {
         lastMarkup.delete(card);
       } else {
         if (card) {
+          const rankings = captureRankings(card);
           if (anchor === card) anchor = fresh;
           card.replaceWith(fresh);
+          restoreRankings(rankings, fresh);
         }
         card = fresh;
         lastMarkup.set(card,markup);
@@ -1040,8 +1079,8 @@ function usageMoney(usage) {
     recorded, excluded, state: known ? money.complete === true ? 'complete' : 'partial' : 'unknown' };
 }
 
-function usageMoneyLabel(usage) {
-  return usageMoney(usage).recorded ? deckT("记账金额") : deckT("参考金额");
+function usageMoneyLabel(money) {
+  return money.recorded ? deckT("记账金额") : deckT("参考金额");
 }
 
 function billingCoverageText(coverage, hours = null) {
@@ -1063,40 +1102,32 @@ function fmtUsageMoney(usage) {
   return `$${usageMoneyFormatter.format(amount)}`;
 }
 
-function usageMoneyMarkup(usage) {
-  const money = usageMoney(usage);
+function usageMoneyMarkup(money, amountText) {
   const partial = money.recorded
     ? `<small class="usage-money-partial" title="${deckT("账本有缺价或质量异常记录；显示 Billing 已记录金额，不重新计价")}">${deckT("记账异常")}</small>`
     : `<small class="usage-money-partial" title="${deckT("部分请求缺少逐请求计价明细；金额只包含可可靠计价的部分")}">${deckT("部分估算")}</small>`;
   const excluded = money.recorded
     ? `<small class="usage-money-excluded" title="${deckT("部分账本记录不可读取或无有效金额")}">${deckT("异常记录未计入")}</small>`
     : `<small class="usage-money-excluded" title="${deckT("图片输入缺少文本和图片 Token 拆分，因此未计入金额")}">${deckT("图片未计入")}</small>`;
-  return `<span data-usage-amount data-money-state="${money.state}" data-amount-usd="${money.amount === null ? '' : money.amount}">${escapeHtml(fmtUsageMoney(usage))}</span>${money.state === 'partial' ? partial : ''}${money.excluded ? excluded : ''}`;
+  return `<span data-usage-amount data-money-state="${money.state}" data-amount-usd="${money.amount === null ? '' : money.amount}">${escapeHtml(amountText)}</span>${money.state === 'partial' ? partial : ''}${money.excluded ? excluded : ''}`;
 }
 
 function usageWindowText(usage) {
   if (usage?.available === false || usage?.requests == null) return deckT("用量尚未确认");
   const money = usageMoney(usage);
-  return deckT("{0} 请求 · {1} {2}{3}{4}", fmtNumber(usage.requests), fmtUsageMoney(usage), usageMoneyLabel(usage), money.state === 'partial' ? money.recorded ? deckT("（记账异常）") : deckT("（部分估算）") : '', money.excluded ? deckT("（{0} 个{1}未计入）", money.excluded, money.recorded ? deckT("异常记录") : deckT("图片请求")) : '');
+  return deckT("{0} 请求 · {1} {2}{3}{4}", fmtNumber(usage.requests), fmtUsageMoney(usage), usageMoneyLabel(money), money.state === 'partial' ? money.recorded ? deckT("（记账异常）") : deckT("（部分估算）") : '', money.excluded ? deckT("（{0} 个{1}未计入）", money.excluded, money.recorded ? deckT("异常记录") : deckT("图片请求")) : '');
 }
 
 function usageRateText(usage) {
   return usage.successRate == null ? '--' : `${usage.successRate}%`;
 }
 
-function sortedUsageItems(items, key) {
-  return [...(items || [])].sort((a, b) => {
-    const au = usageWindow(a, key, key === 'usage24h' ? 24 : 72);
-    const bu = usageWindow(b, key, key === 'usage24h' ? 24 : 72);
-    return (usageMoney(bu).amount ?? -1) - (usageMoney(au).amount ?? -1)
-      || Number(bu.requests || 0) - Number(au.requests || 0)
-      || labelOrder.compare(a.label || a.displayKey || '', b.label || b.displayKey || '');
-  });
+function usageName(item) {
+  return item.label || item.displayKey || '--';
 }
 
-function renderUsageWindowColumn(items, key, label, totalUsage, trackClass = '', modelSelected = false) {
-  const totalMoney = usageMoney(totalUsage);
-  const rows = totalUsage?.requests === 0 ? '' : sortedUsageItems(items, key).map(item => {
+function usageRowRenderer(key, totalMoney, trackClass) {
+  return item => {
     const usage = usageWindow(item, key, key === 'usage24h' ? 24 : 72);
     const money = usageMoney(usage);
     const width = money.amount !== null && totalMoney.amount !== null
@@ -1109,23 +1140,32 @@ function renderUsageWindowColumn(items, key, label, totalUsage, trackClass = '',
     const requestsText = fmtNumber(usage.requests);
     const amountText = fmtUsageMoney(usage);
     const wideValues = requestsText.length > 7 || amountText.length > 12;
-    const name = item.label || item.displayKey || '--';
-    const shareDescription = width === null ? deckT("{0}占比暂未确认", usageMoneyLabel(totalUsage))
+    const name = usageName(item);
+    const shareDescription = barState === 'zero' ? deckT("当前窗口{0}为零，暂无占比", usageMoneyLabel(totalMoney))
+      : width === null ? deckT("{0}占比暂未确认", usageMoneyLabel(totalMoney))
       : deckT("占本窗口{0} {1}", totalMoney.recorded ? deckT("已记账金额") : deckT("已计价参考金额"), width > 0 && width < 0.1 ? deckT("不足 0.1%") : fmtPercent(width));
     return `<div class="usage-column-row${wideValues ? ' is-wide' : ''}" data-usage-user="${escapeHtml(name)}">
       <div class="usage-column-meta">
         <strong title="${escapeHtml(name)}">${escapeHtml(name)}${item.active === false || item.deleted ? `<small class="history-key">${deckT("历史")}</small>` : ''}</strong>
-        <span class="usage-row-values"><span class="usage-requests">${requestsText} <small>${usage.requests === 1 ? deckT("次请求") : deckT("请求")}</small></span><span class="usage-amount">${usageMoneyMarkup(usage)} <small>USD</small></span><span class="usage-rate">${escapeHtml(usageRateText(usage))} <small>${deckT("成功")}</small></span></span>
+        <span class="usage-row-values"><span class="usage-requests">${requestsText} <small>${usage.requests === 1 ? deckT("次请求") : deckT("请求")}</small></span><span class="usage-amount">${usageMoneyMarkup(money, amountText)} <small>USD</small></span><span class="usage-rate">${escapeHtml(usageRateText(usage))} <small>${deckT("成功")}</small></span></span>
       </div>
       <div class="usage-bar-track ${trackClass}${barState === 'unknown' ? ' usage-money-unknown' : ''}" data-usage-bar="${escapeHtml(name)}" data-share-pct="${width === null ? '' : width}" data-state="${barState}" role="img" aria-label="${escapeHtml(name)}${deckT("：")}${escapeHtml(shareDescription)}">${width === null ? '' : `<i data-usage-fill style="width:${width}%"></i>`}</div>
     </div>`;
-  }).join('');
+  };
+}
+
+function renderUsageWindowColumn(items, key, label, totalUsage, trackClass = '', modelSelected = false) {
+  const totalMoney = usageMoney(totalUsage);
+  const paged = items.length > directoryPageSize;
+  const row = usageRowRenderer(key, totalMoney, trackClass);
+  const rows = totalUsage?.requests === 0 || paged ? '' :
+    usageRanking.sorted(items, key, usageName).map(entry => row(entry.item)).join('');
   return `<section class="usage-window-column" data-window="${key}">
     <div class="usage-window-column-head">
       <strong>${escapeHtml(label)}</strong>
       <span data-total-usd data-money-state="${totalMoney.state}" data-amount-usd="${totalMoney.amount === null ? '' : totalMoney.amount}">${escapeHtml(usageWindowText(totalUsage || {}))}</span>
     </div>
-    ${totalUsage?.requests === 0 || !items.length ? `<p class="usage-empty-message">${totalUsage?.requests === 0 ? deckT("{0}{1}没有请求记录。", modelSelected ? deckT("该模型在") : '', escapeHtml(label)) : deckT("当前没有可展示的 API Key 用量记录。")}</p>` : `<div class="usage-column-list" tabindex="0" role="region" aria-label="${deckT("{0} API Key 用量", escapeHtml(label))}">${rows}</div>`}
+    ${totalUsage?.requests === 0 || !items.length ? `<p class="usage-empty-message">${totalUsage?.requests === 0 ? deckT("{0}{1}没有请求记录。", modelSelected ? deckT("该模型在") : '', escapeHtml(label)) : deckT("当前没有可展示的 API Key 用量记录。")}</p>` : `${paged ? usageRanking.controls() : ''}<div class="usage-column-list" data-rank-rows data-rank-table tabindex="0" role="region" aria-label="${deckT("{0} API Key 用量", escapeHtml(label))}">${rows}</div>${paged ? usageRanking.navigation() : ''}`}
   </section>`;
 }
 
@@ -1262,7 +1302,7 @@ async function openPoolTool(pool, tool, key) {
     poolSlugById[pool] === slug && mayOpenPoolTool(pool, tool);
   if (!current() || (tool === 'key' ? source !== 'members' : source !== 'pools')) return;
   const title = tool === 'key' ? deckT("查看完整 Key") : tool === 'accounts' ? deckT("上游账号") : deckT("供应商 Key");
-  openModal(title, poolDefinitions[slug].name, `<div class="pool-tool"><p role="status">${deckT("正在读取…")}</p></div>`);
+  openModal(title, poolDefinitions[slug].name, `<div class="pool-tool"><p role="status">${deckT("正在读取…")}</p></div>`, pool);
   const root = els.modalBody.firstElementChild;
   const active = () => root.isConnected && current();
   try {
@@ -1646,8 +1686,10 @@ async function openAccountReset(button) {
   const send = body => fetchWithTimeout(endpoint, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ref, ...body})
   }, 55000);
-  const notice = text => openModal(title, identity, `<p class="modal-note guard-result" role="status">${escapeHtml(text)}</p>`);
-  const active = () => epoch === managementAccessEpoch && !managementAccessBlocked;
+  const notice = text => openModal(title, identity, `<p class="modal-note guard-result reset-notice" role="status">${escapeHtml(text)}</p>`);
+  const active = () => epoch === managementAccessEpoch && !managementAccessBlocked &&
+    workspaceView === 'pools' && workspacePool === String(stack.id) && poolSlugById[stack.id] === slug && mayReset(stack);
+  if (!active()) return;
   notice(deckT("正在核对这个账号的可用次数…"));
   const pending = els.modalBody.firstElementChild;
   let preview;
@@ -1676,7 +1718,9 @@ async function openAccountReset(button) {
   const apply = document.getElementById('reset-apply');
   cancel.onclick = closeModal;
   apply.onclick = async () => {
-    if (!active() || modalMutationPending || apply.disabled) return;
+    if (!active() || !apply.isConnected || modalMutationPending || apply.disabled) return;
+    if (!poolById(stack.id)?.quotaSummary?.accounts?.some(row => row.resetRef === ref))
+      return notice(resetResults.changed);
     apply.disabled = cancel.disabled = modalMutationPending = els.modalClose.disabled = true;
     apply.textContent = deckT("正在提交…");
     let reply;
@@ -1728,13 +1772,14 @@ function renderQuotaAccounts(stack, quota) {
   const filters = accounts.length < 5 ? '' : `<div class="quota-account-filters" data-slug="${escapeHtml(stack.publicSlug)}">
     <input type="search" autocomplete="off" spellcheck="false" maxlength="120"
       placeholder="${deckT("搜索账号或套餐")}" aria-label="${deckT("搜索账号或套餐")}">
-    ${accounts.some(a => a.capacityStatus || a.autoPaused) ? `<select aria-label="${deckT("额度状态")}">
+    ${accounts.some(a => a.capacityStatus || a.autoPaused) ? `<select data-quota-state aria-label="${deckT("额度状态")}">
       <option value="">${deckT("全部状态")}</option>
       <option value="ready">${deckT("预计可用")}</option>
       <option value="limited">${deckT("受限")}</option>
       <option value="stale">${deckT("缓存已过期")}</option>
       <option value="unknown">${deckT("未知")}</option>
     </select>` : ''}
+    <select data-quota-range hidden aria-label="${deckT("显示账号范围")}"></select>
     <output aria-live="polite"></output>
   </div>`;
   return `<details class="quota-account-details" data-quota-pool="${escapeHtml(stack.id)}" data-detail-id="quota-${escapeHtml(stack.id)}">
@@ -1779,6 +1824,31 @@ function quotaAccountRows(stack, accounts) {
   }).join('');
 }
 
+// Both directories search their entire source, but lay out just the chosen
+// range. Keep only numeric choices beside the filters, never the records.
+function directoryPage(rows, range) {
+  if (!range) return {items:rows,controls:''};
+  const {pages, page, start, end} = directoryRange(range, rows.length);
+  if (pages < 2) return {items:rows,controls:''};
+  const step = (by,text) => `<button type="button" class="btn btn-ghost btn-sm" data-page-step="${by}">${text}</button>`;
+  const controls = `<div class="directory-controls">
+    ${page ? step(-1,deckT("上一页")) : ''}
+    <span>${fmtNumber(page+1)} / ${fmtNumber(pages)}</span>
+    ${end < rows.length ? step(1,deckT("下一页")) : ''}
+  </div>`;
+  return {items:rows.slice(start,end),controls};
+}
+
+function turnDirectoryPage(range,button) {
+  if (!button.isConnected || !range || range.hidden) return;
+  const next = range.selectedIndex + Number(button.dataset.pageStep);
+  if (next < 0 || next >= range.options.length) return;
+  range.selectedIndex = next;
+  range.dispatchEvent(new Event('input',{bubbles:true}));
+  range.focus({preventScroll:true});
+  range.closest('.quota-account-filters,.member-toolbar').scrollIntoView({block:'start',behavior:'instant'});
+}
+
 function updateQuotaAccounts(details) {
   const list = details.querySelector('.quota-account-list');
   const id = details.dataset.quotaPool;
@@ -1789,16 +1859,21 @@ function updateQuotaAccounts(details) {
   const stack = poolById(id);
   const accounts = visibleQuotaAccounts(stack, stack?.quotaSummary);
   const filters = details.querySelector('.quota-account-filters');
-  const query = filters?.querySelector('input').value.trim().toLowerCase();
-  const state = filters?.querySelector('select')?.value;
-  const rows = accounts.filter(account => (!state || quotaAccountState(account) === state) &&
-    (!query || [account.label, account.planLabel, account.plan].join(' ').toLowerCase().includes(query)));
+  const words = filters?.querySelector('input').value.toLowerCase().match(/\S+/gu);
+  const state = filters?.querySelector('[data-quota-state]')?.value;
+  const rows = !state && !words ? accounts : accounts.filter(account => {
+    if (state && quotaAccountState(account) !== state) return false;
+    if (!words) return true;
+    const text = [account.label, account.planLabel, account.plan].join(' ').toLowerCase();
+    return words.every(word=>text.includes(word));
+  });
   if (filters) {
     const output = filters.querySelector('output');
     const count = `${fmtNumber(rows.length)} / ${fmtNumber(accounts.length)}`;
     if (output.textContent !== count) output.textContent = count;
   }
-  setMarkup(list, rows.length ? quotaAccountRows(stack, rows)
+  const page = directoryPage(rows,filters?.querySelector('[data-quota-range]'));
+  setMarkup(list, rows.length ? quotaAccountRows(stack,page.items) + page.controls
     : `<p class="quota-status-line">${deckT("没有匹配的账号。")}</p>`);
 }
 
@@ -1806,7 +1881,17 @@ els.stackList.addEventListener('toggle', event => {
   if (event.target.matches('[data-quota-pool]')) updateQuotaAccounts(event.target);
 }, true);
 els.stackList.addEventListener('input', event => {
-  if (event.target.closest('.quota-account-filters')) updateQuotaAccounts(event.target.closest('[data-quota-pool]'));
+  const filters = event.target.closest('.quota-account-filters');
+  if (!filters) return;
+  if (!event.target.matches('[data-quota-range]')) filters.querySelector('[data-quota-range]').selectedIndex = 0;
+  updateQuotaAccounts(filters.closest('[data-quota-pool]'));
+});
+els.stackList.addEventListener('click', event => {
+  const button = event.target.closest('[data-page-step]');
+  if (!button?.isConnected) return;
+  const details = button.closest('[data-quota-pool]');
+  const range = details.querySelector('[data-quota-range]');
+  turnDirectoryPage(range,button);
 });
 
 function showQuotaGuard(stack) {
@@ -2094,6 +2179,8 @@ function usageRows(usage, directory) {
 // Keep only scroll positions and the disclosure state when leaving the ranking.
 // Switching pools can rebuild it from the current snapshot without another fetch.
 function releaseUsagePanel(id) {
+  const choice = usageModels.get(String(id));
+  if (choice) choice.pendingRank = null;
   const card = document.getElementById('pool-' + id);
   const panel = card?.querySelector('[data-pool-content="usage"]');
   if (!panel?.firstElementChild) return;
@@ -2210,17 +2297,51 @@ async function showStreamTiming(button) {
   }
 }
 
-function openModal(title, subtitle, html) {
+// A status update can reorder cards or remove an account. Never transfer
+// keyboard focus to whichever action happens to occupy the old position.
+function rememberFocus(previous) {
+  const cardId = previous?.closest('.stack-row')?.id;
+  const detailId = previous?.closest('[data-detail-id]')?.dataset.detailId;
+  const memberId = previous?.closest('[data-member-row]')?.dataset.memberRow;
+  return () => {
+    if (previous?.isConnected) return previous;
+    let root;
+    if (memberId && workspaceView === 'members') {
+      root = [...document.querySelectorAll('#peerMembers [data-member-row]')].find(
+        node => node.dataset.memberRow === memberId);
+      if (!root) return document.getElementById('peerSearch');
+    } else {
+      if (!cardId || previous.matches('[data-usage-model]')) return null;
+      const card = document.getElementById(cardId);
+      if (!card || card.hidden || !els.stackList.contains(card)) return null;
+      root = detailId ? [...card.querySelectorAll('[data-detail-id]')].find(
+        node => node.dataset.detailId === detailId) : card;
+      if (!root) return null;
+    }
+    const fields = Object.keys(previous.dataset);
+    if (fields.length) {
+      const matches = [...root.querySelectorAll(previous.localName)].filter(node =>
+        fields.length === Object.keys(node.dataset).length &&
+        fields.every(key => node.dataset[key] === previous.dataset[key]));
+      if (matches.length === 1) return matches[0];
+    }
+    return memberId || detailId ? root.querySelector(':scope > summary') : null;
+  };
+}
+
+function openModal(title, subtitle, html, pool) {
   if (managementAccessBlocked) return;
   endCodexLogin();
   if (typeof clearSensitiveMemberData === 'function') clearSensitiveMemberData();
   if (!els.modalBackdrop.classList.contains('open')) {
-    modalReturnFocus = document.activeElement;
+    modalReturnFocus = rememberFocus(document.activeElement);
     modalStatusRevision = statusRevision;
   }
+  const target = pool ?? (['pools', 'usage'].includes(workspaceView) ? workspacePool : currentKeyPool);
   els.modalTitle.textContent = title || deckT("Key 管理");
   els.modalSubtitle.textContent = subtitle || '';
   els.modalBody.innerHTML = html || '';
+  modalPoolSlug = scopedPoolSlug || (!els.modalBody.querySelector('#keyCreatePool') && poolSlugById[target]) || '';
   els.modalBody.scrollTop = 0;
   els.modalBackdrop.classList.add('open');
   els.modalBackdrop.setAttribute('aria-hidden', 'false');
@@ -2249,10 +2370,13 @@ function closeModal() {
   document.querySelector('.shell').inert = false;
   document.body.classList.remove('modal-open');
   // The member list defers directory reconciliation while an editor owns the form.
-  if (workspaceView === 'members' && !managementAccessBlocked && modalStatusRevision !== statusRevision) {
-    window.refreshMemberUsage?.();
+  if (workspaceView === 'members' && !managementAccessBlocked) {
+    if (modalStatusRevision !== statusRevision) window.refreshMemberUsage?.();
+    window.resumeMemberLimits?.();
   }
-  (modalReturnFocus?.isConnected ? modalReturnFocus : els.refreshBtn).focus();
+  const target = modalReturnFocus?.();
+  modalReturnFocus = null;
+  (target || els.refreshBtn).focus();
 }
 
 function poolById(poolId) {
@@ -3120,7 +3244,9 @@ function renderPendingKeyOperations() {
   const budgetRows = budgetOperations.filter(item => matches(item.payload.pool)).map(pendingRow).join('');
   const remoteRows = remote.filter(item => matches(item.pool) && !['succeeded', 'failed', 'conflict'].includes(item.status)
     && ![...keyOperations,...budgetOperations,...legacyPending].some(local => local.requestId === item.requestId)).map(item => `<div class="pending-key-row"><div><strong>${deckT("{0} · Key 变更{1}", escapeHtml(poolById(item.pool)?.name || item.pool), item.status === 'running' ? deckT("执行中") : deckT("待核对"))}</strong><span>${[item.requestId && escapeHtml(item.requestId), fmtShortTs(item.startedAt)].filter(Boolean).join(" · ")}</span><p>${escapeHtml(operationsPayload.keyOperationsHelp || deckT("请从提交该操作的浏览器继续核对；保留原请求编号。"))}</p></div></div>`).join('');
-  els.pendingKeyList.innerHTML = localRows + budgetRows + oldRows + remoteRows + (operationsPayload?.keyOperationsAvailable === false ? `<p class="data-unavailable operations-empty">${deckT("Key 操作记录暂不可读，无法确认是否有待处理变更。")}</p>` : '');
+  const warning = operationsPayload?.keyOperationsAvailable === false
+    ? `<p class="data-unavailable operations-empty">${deckT("Key 操作记录暂不可读，无法确认是否有待处理变更。")}</p>` : '';
+  setMarkup(els.pendingKeyList, localRows + budgetRows + oldRows + remoteRows + warning);
 }
 
 function renderOperations(data, read = 0) {
@@ -3135,7 +3261,7 @@ function renderOperations(data, read = 0) {
   }
   if (data.ok === false) {
     els.operationsStatus.textContent = data.error || deckT("操作记录暂不可读");
-    if (!operationsPayload) els.operationJobs.innerHTML = `<p class="operations-empty data-unavailable">${deckT("暂时无法确认任务及历史记录，请等待下次同步。")}</p>`;
+    if (!operationsPayload) setMarkup(els.operationJobs, `<p class="operations-empty data-unavailable">${deckT("暂时无法确认任务及历史记录，请等待下次同步。")}</p>`);
     operationsPayload = { ...(operationsPayload || {}), ...Object.fromEntries(['keyOperations', 'keyOperationsAvailable', 'keyOperationsUnresolved', 'keyOperationsHelp'].filter(key => key in data).map(key => [key, data[key]])) };
     renderPendingKeyOperations();
     return;
@@ -3171,8 +3297,9 @@ function renderOperations(data, read = 0) {
     const recordedScope = contract && (contract.version ?? contract.contractVersion) === 1
       && String(contract.pool) === String(job.pool) && contract.scope === 'server-pool-loopback'
       && contract.clientEndToEnd === false && typeof contract.model === 'string';
+    const earlierCheck = recordedScope && contract.validateOutputs !== true;
     const diagnosticContext = diagnostic
-      ? `<small>${recordedScope ? deckT("{0} · 服务器本池接口", escapeHtml(contract.model)) : deckT("历史记录未标注模型或检查范围")}</small>` : '';
+      ? `<small>${recordedScope ? deckT("{0} · 服务器本池接口", escapeHtml(contract.model)) : deckT("历史记录未标注模型或检查范围")}${earlierCheck ? deckT("（旧版检查，未核对回复和工具参数）") : ''}</small>` : '';
     return `<details class="operation-job ${state.tone}" data-job-id="${escapeHtml(job.id)}" ${opened.has(String(job.id)) || !historical ? 'open' : ''}><summary><span class="status-dot ${state.tone}"></span><span class="operation-job-title"><strong>${escapeHtml(poolById(job.pool)?.name || job.pool || (scopedAdmin ? scopedPoolName : deckT("服务器")))} · ${escapeHtml(diagnostic ? deckT("接口检查") : job.title || deckT("服务操作"))}</strong><small>${historical ? deckT("检查时间") : deckT("开始时间")} ${fmtShortTs(historical ? job.updatedAt || job.createdAt : job.createdAt)}</small>${diagnosticContext}</span><span class="operation-state ${state.tone}">${historical ? deckT("当时") : ''}${label}${!historical && steps.length ? ` · ${completed}/${steps.length}` : ''}</span>${controlIcon('chevron-down')}</summary><ol class="operation-steps">${steps.map(step => { const stepState = operationStatus(step.status); return `<li><span class="operation-state ${stepState.tone}">${stepState.label}</span><div><strong>${escapeHtml(step.label || deckT("检查"))}</strong>${step.detail ? `<p>${escapeHtml(operationDetail(step.detail))}</p>` : ''}</div></li>`; }).join('') || `<li class="operations-empty">${escapeHtml(job.summary || (scopedAdmin ? deckT("暂未提供分步记录。") : deckT("服务器尚未提供分步记录。")))}</li>`}</ol><p class="operation-id">${deckT("任务 {0}", escapeHtml(job.id))}</p></details>`;
   };
   setMarkup(els.operationJobs, running.map(job => renderJob(job)).join(''));
@@ -3200,7 +3327,7 @@ function renderOperations(data, read = 0) {
 }
 
 function loadOperations() {
-  if (managementAccessBlocked) return Promise.resolve(null);
+  if (managementAccessBlocked || statusPaused()) return Promise.resolve(null);
   if (operationsPromise) return operationsPromise;
   const read = ++operationsRead;
   operationsPromise = (async () => {
@@ -3228,16 +3355,21 @@ function renderCompatibility(stack) {
   const historyLabel = card.historyAvailable === false ? deckT("实测记录暂不可读")
     : card.historyScopeVerified === true && card.lastCheckedAt ? deckT("上次检查 {0}", fmtShortTs(card.lastCheckedAt))
       : deckT("当前模型尚未实测");
+  const historyNote = card.diagnosticContract?.validateOutputs === true
+    ? deckT("（检查当时的结果）") : deckT("（旧版检查，未核对回复和工具参数）");
   const diagnosticButton = `<button class="btn btn-ghost btn-sm" type="button" data-diagnostic="${escapeHtml(stack.id)}" ${running ? 'disabled aria-busy="true"' : ''} title="${deckT("手动检查本池服务器接口的模型目录、普通请求、流式输出与工具调用")}">${controlContent('activity', running ? deckT("检查中") : deckT("检查接口"))}</button>`;
   const noHistory = card.historyAvailable === false ? deckT("实测历史暂不可用，请稍后同步确认。")
     : card.legacyHistoryAvailable ? deckT("旧检查保留在历史记录中，尚不能对应到当前模型和范围。")
       : deckT("点击「检查接口」后显示本池服务器的检查结果。");
-  return `<div class="model-compatibility"><div class="compatibility-head"><div><span class="eyebrow">${deckT("接口检查")}</span><h4>${escapeHtml(card.model || deckT("未指定模型"))}</h4></div>${diagnosticButton}</div><p class="compatibility-source">${advertised} · ${historyLabel}${card.historyScopeVerified === true && card.lastCheckedAt ? deckT("（检查当时的结果）") : ''}</p>${checks.length ? `<div class="compatibility-checks">${checks.map(check => { const state = operationStatus(check.status); return `<span class="compatibility-check ${state.tone}" title="${escapeHtml(operationDetail(check.detail))}"><i class="status-dot ${state.tone}"></i>${escapeHtml(check.label)} <b>${state.label}</b></span>`; }).join('')}</div>` : ''}<details class="deck-notes" data-detail-id="checks-${escapeHtml(stack.id)}"><summary>${deckT("最多 3 次检查，会消耗本池用量{0}", controlIcon('chevron-down'))}</summary>${checks.length ? '' : `<p class="compatibility-empty">${noHistory}</p>`}<p>${deckT("先确认目录收录，再用上方模型做低推理强度检查。缺少该模型时跳过，不切换到高价模型。")}</p><p>${deckT("检查仅覆盖本池服务器接口。查看历史记录不会调用模型。")}</p></details></div>`;
+  return `<div class="model-compatibility"><div class="compatibility-head"><div><span class="eyebrow">${deckT("接口检查")}</span><h4>${escapeHtml(card.model || deckT("未指定模型"))}</h4></div>${diagnosticButton}</div><p class="compatibility-source">${advertised} · ${historyLabel}${card.historyScopeVerified === true && card.lastCheckedAt ? historyNote : ''}</p>${checks.length ? `<div class="compatibility-checks">${checks.map(check => { const state = operationStatus(check.status); return `<span class="compatibility-check ${state.tone}" title="${escapeHtml(operationDetail(check.detail))}"><i class="status-dot ${state.tone}"></i>${escapeHtml(check.label)} <b>${state.label}</b></span>`; }).join('')}</div>` : ''}<details class="deck-notes" data-detail-id="checks-${escapeHtml(stack.id)}"><summary>${deckT("最多 3 次检查，会消耗本池用量{0}", controlIcon('chevron-down'))}</summary>${checks.length ? '' : `<p class="compatibility-empty">${noHistory}</p>`}<p>${deckT("先确认目录收录，再用上方模型做低推理强度检查。缺少该模型时跳过，不切换到高价模型。")}</p><p>${deckT("检查仅覆盖本池服务器接口。查看历史记录不会调用模型。")}</p></details></div>`;
 }
 
 async function triggerDiagnostic(pool) {
   if (!deckAllows('diagnostics')) return;
-  if (!poolById(pool) || pendingDiagnostics.has(pool)) return;
+  const stack = poolById(pool);
+  const model = stack?.modelCompatibility?.model;
+  if (!stack || !model || pendingDiagnostics.has(pool)) return;
+  if (!window.confirm(deckT("检查 {0} 的 {1}？将用本池配置的第一把 Key，最多发起 3 次生成请求，可能计费。", stack.name, model))) return;
   pendingDiagnostics.add(pool);
   if (!diagnosticRequestIds.has(pool)) diagnosticRequestIds.set(pool, newRequestId());
   document.querySelectorAll('[data-diagnostic]').forEach(button => { if (button.dataset.diagnostic === pool) { button.disabled = true; updateControl(button, 'activity', deckT("提交中"), true); } });
@@ -3422,11 +3554,27 @@ function renderHealth(stack) {
     const minutes = fmtNumber(upstream.windowMinutes || 15);
     const reasons = (upstream.categories || []).filter(item => item.count > 0)
       .map(item => `${item.label} ${fmtNumber(item.count)}`).join(' · ');
-    metric('upstream-health', deckT("上游错误事件"), upstream.available ? fmtNumber(count) : '—',
-      !upstream.available ? deckT("暂时无法读取") : `${deckT("近")} ` + minutes + ` ${deckT("分钟")}` +
-        (upstream.truncated ? ` ${deckT("· 采样已达上限")}` : ''), count ? 'warn' : '');
-    notes.push(`<div><b>${deckT("上游事件")}</b><p>${escapeHtml(reasons || (upstream.available ? deckT("近期未记录上游错误") : deckT("暂无数据")))}</p>
-      <p>${escapeHtml(upstream.note || deckT("事件可能包含重试，不能据此推算最终失败率。"))}</p></div>`);
+    const caveat = upstream.timeUnverified ? deckT("· 部分时间待核实")
+      : upstream.truncated ? deckT("· 采样已达上限") : '';
+    const sampled = upstream.available && (!caveat || count > 0);
+    const value = sampled ? (caveat ? '≥ ' : '') + fmtNumber(count) : '—';
+    const windowText = upstream.available || caveat
+      ? [deckT("近"),minutes,deckT("分钟"),caveat].filter(Boolean).join(' ') : deckT("暂时无法读取");
+    metric('upstream-health', deckT("上游错误事件"), value, windowText, count && sampled ? 'warn' : '');
+    const at = upstream.lastError?.at;
+    const stamp = sampled && count && Number.isSafeInteger(at) && at > 0 ? fmtIncident(at) : '';
+    const time = !stamp ? '' : caveat
+      ? deckT("样本内最近一条时间已核实的上游记录 {0}",stamp)
+      : deckT("最近一条上游记录 {0}",stamp);
+    const history = stack.serviceHistory;
+    const match = time && history?.available && (!history.coverage || history.coverage === 'current') &&
+      history.cases?.find(item=>item.start <= at && at <= item.end);
+    const note = match
+      ? deckT("与 {0} 的请求异常同期。上游记录可能含重试，两处数量不能相加，时间重合也不能确定原因。",fmtIncident(match.start,match.end))
+      : upstream.note || deckT("事件可能包含重试，不能据此推算最终失败率。");
+    const detail = sampled ? reasons || (!count && deckT("近期未记录上游错误")) : deckT("暂无数据");
+    notes.push(`<div><b>${deckT("上游事件")}</b><p>${escapeHtml([time,detail].filter(Boolean).join(' · '))}</p>
+      <p>${escapeHtml(note)}</p></div>`);
   }
   if (price) {
     const health = priceHealth(price);
@@ -3524,9 +3672,9 @@ function renderAlerts(alerts) {
     scopedAlertPanel.hidden = !alerts.length;
   }
   if (!alerts.length) {
-    els.alertList.innerHTML = `<div class="quiet-state">
+    setMarkup(els.alertList, `<div class="quiet-state">
       <strong>${deckT("暂无告警")}</strong>
-    </div>`;
+    </div>`);
     return;
   }
 
@@ -3640,17 +3788,18 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
   }
 }
 
+function statusPaused() {
+  return document.hidden || (accessCheck && document.body.classList.contains('access-pending'));
+}
+
 function load(force = false) {
-  if (loadPromise) {
-    if (force) queuedForce = true;
-    return loadPromise;
-  }
-  loadPromise = readStatus(force).finally(() => {
+  if (force) queuedStatus = 'force';
+  if (loadPromise || statusPaused()) return loadPromise || Promise.resolve();
+  const refresh = queuedStatus === 'force';
+  queuedStatus = null;
+  loadPromise = readStatus(refresh).finally(() => {
     loadPromise = null;
-    if (queuedForce) {
-      queuedForce = false;
-      return load(true);
-    }
+    if (queuedStatus && !managementAccessBlocked) return load();
   });
   return loadPromise;
 }
@@ -3675,7 +3824,10 @@ async function readStatus(force = false) {
     requireCurrentUi(data);
     if (data.unchanged && since && data.snapshotId === since && data.snapshotId === lastPayload?.snapshotId && data.role === lastPayload.role
         && (!scopedAdmin || (data.scope?.pool === scopedPoolId && data.scope.name === scopedPoolName))) {
+      window.resumeMemberLimits?.('deferred');
       if (data.operations) renderOperations(data.operations, read);
+      else if (!operationsTimer && (pendingDiagnostics.size ||
+        operationsPayload?.jobs?.some(job => ['queued', 'running'].includes(job.status)))) void loadOperations();
       return;
     }
     if (data.unchanged || (!scopedAdmin && data.role !== 'full-admin') || (scopedAdmin && (data.role !== 'pool-admin' || data.scope?.pool !== scopedPoolId ||
@@ -3701,10 +3853,7 @@ async function readStatus(force = false) {
     const openDetails = new Set([...els.stackList.querySelectorAll('details[open][data-detail-id]')].map(item => item.dataset.detailId));
     const usageScroll = new Map([...els.stackList.querySelectorAll('[data-usage-scope]')].map(scope => [scope.dataset.usageScope, [...scope.querySelectorAll('.usage-column-list')].map(list => list.scrollTop)]));
     const focused = document.activeElement;
-    const focusIndex = [...els.stackList.querySelectorAll('button, a, summary, select, [tabindex="0"]')].indexOf(focused);
-    const focusedUsageScope = focused.closest?.('[data-usage-scope]')?.dataset.usageScope;
-    const focusedModel = focused.matches?.('[data-usage-model]');
-    const focusedPeriod = focused.dataset?.usagePeriod;
+    const restore = els.stackList.contains(focused) ? rememberFocus(focused) : null;
     lastPayload = data;
     statusRevision++;
     restoreLanguageFilters(data.cliproxyStacks || []);
@@ -3722,19 +3871,11 @@ async function readStatus(force = false) {
     applyUsagePeriods();
     els.stackList.querySelectorAll('[data-usage-scope]').forEach(scope => scope.querySelectorAll('.usage-column-list').forEach((list, index) => { list.scrollTop = usageScroll.get(scope.dataset.usageScope)?.[index] || 0; }));
     els.stackList.querySelectorAll('details[data-detail-id]').forEach(item => { item.open = openDetails.has(item.dataset.detailId); });
-    if (focused.closest?.('.quota-account-filters') && focused.isConnected) {
-      focused.focus({preventScroll:true});
-    } else if (!focusedModel && focusedUsageScope && focusedPeriod) {
-      const scope = [...els.stackList.querySelectorAll('[data-usage-scope]')].find(item => item.dataset.usageScope === focusedUsageScope);
-      const target = [...(scope?.querySelectorAll('[data-usage-period]') || [])].find(button => button.dataset.usagePeriod === focusedPeriod);
-      target?.focus({ preventScroll: true });
-    } else if (!focusedModel && focusIndex >= 0 && !focused.isConnected) {
-      const target = els.stackList.querySelectorAll('button, a, summary, select, [tabindex="0"]')[focusIndex];
-      if (!target?.matches('[data-usage-model]')) target?.focus({ preventScroll: true });
-    }
     els.syncStatus.className = 'sync-status';
     els.syncStatus.textContent = deckT("已同步 · {0}", fmtShortTs(data.generatedAt));
     window.workspaceRender?.(data);
+    window.resumeMemberLimits?.('deferred');
+    if (restore && document.activeElement === document.body) restore()?.focus({preventScroll:true});
   } catch (err) {
     if (managementAccessBlocked || renewalPending || err?.name === 'ManagementAccessChanged') return;
     const isAbort = err?.name === 'AbortError' || /timeout|aborted/i.test(String(err?.message || ''));
@@ -3742,7 +3883,7 @@ async function readStatus(force = false) {
       ? deckT("状态读取超过 {0} 秒，已停止本次请求；面板会保留上一轮数据。", Math.round(timeoutMs / 1000))
       : (err.message || deckT("未知错误"));
     const stale = lastPayload ? `<p>${deckT("当前仍显示上一轮成功读取的数据。")}</p>` : '';
-    els.alertList.innerHTML = `<div class="alert-row bad"><span class="status-dot bad"></span><div><strong>${deckT("状态加载失败")}</strong><p>${escapeHtml(detail)}</p>${stale}</div></div>`;
+    setMarkup(els.alertList, `<div class="alert-row bad"><span class="status-dot bad"></span><div><strong>${deckT("状态加载失败")}</strong><p>${escapeHtml(detail)}</p>${stale}</div></div>`);
     if (scopedAdmin) {
       scopedAlertPanel.hidden = false;
     }
@@ -3750,8 +3891,8 @@ async function readStatus(force = false) {
     els.syncStatus.className = 'sync-status bad';
     if (workspaceView === 'guide' || workspaceView === 'members') window.workspaceUpdate?.();
     if (!lastPayload) {
-      els.overviewGrid.innerHTML = `<div class="empty">${escapeHtml(scopedAdmin ? deckT("暂时无法获取 {0} 状态，请稍后同步。", scopedPoolName) : deckT("暂时无法获取服务状态，不能据此判断服务器是否异常。"))}</div>`;
-      els.stackList.innerHTML = `<div class="empty">${deckT("号池数据尚未读取，请点击右上角刷新。")}</div>`;
+      setMarkup(els.overviewGrid, `<div class="empty">${escapeHtml(scopedAdmin ? deckT("暂时无法获取 {0} 状态，请稍后同步。", scopedPoolName) : deckT("暂时无法获取服务状态，不能据此判断服务器是否异常。"))}</div>`);
+      setMarkup(els.stackList, `<div class="empty">${deckT("号池数据尚未读取，请点击右上角刷新。")}</div>`);
       setMarkup(document.getElementById('peerMembers'), `<p class="operations-empty" role="alert">${deckT("成员加载失败，请点击右上角刷新。")}</p>`);
     }
   } finally {
@@ -3905,7 +4046,13 @@ document.addEventListener('click', event => {
   if (periodButton) {
     if (periodButton.getAttribute('aria-pressed') === 'true') return;
     const scope = periodButton.closest('[data-usage-scope]');
-    usagePeriods.set(scope.dataset.usageScope, periodButton.dataset.usagePeriod);
+    const period = periodButton.dataset.usagePeriod;
+    const choice = usageModels.get(scope.dataset.usageScope);
+    if (choice) choice.pendingRank = null;
+    const query = scope.querySelector('[data-window]:not([hidden]) [data-rank-search]')?.value || '';
+    const panel = scope.querySelector(`[data-window="${period}"]`);
+    if (panel) usageRanking.retain({query}, panel);
+    usagePeriods.set(scope.dataset.usageScope, period);
     applyUsagePeriods(scope);
     revealView(scope.querySelector('[data-window]:not([hidden])'));
     return;
@@ -4017,6 +4164,7 @@ async function refreshVisibleView(event) {
   }
   if (document.hidden) {
     clearTimeout(operationsTimer);
+    operationsTimer = null;
     stopViewAnimation();
     return;
   }
@@ -4030,7 +4178,14 @@ async function refreshVisibleView(event) {
     if (workspaceStarted && workspacePoll === null) workspacePoll = setInterval(refreshVisibleView, 15000);
     if (!verified || window.isAdminView()) return;
   }
-  void load();
+  // An earlier request may still be in flight. Read once under the verified
+  // access on return without upgrading a normal read or dropping a manual one.
+  if (returning && loadPromise) queuedStatus ||= 'resume';
+  const reading = load();
+  if (returning) {
+    await reading;
+    window.resumeMemberLimits?.('return');
+  }
 }
 // A history restore must start a fresh session before showing a prior operator's data.
 window.addEventListener('pagehide', event => {

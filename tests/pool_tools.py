@@ -57,7 +57,8 @@ class PoolTools:
         ]
         self.after_read = None
         self.before_transfer = None
-        self.reject_upstream = False
+        self.rejection = None
+        self.model_ids = [self.model, "example-2"]
         self.mismatch = False
 
     @property
@@ -116,13 +117,13 @@ class PoolTools:
             self.before_transfer()
         before_send()
         self.probes.append((request["method"], request["url"]))
-        if self.reject_upstream:
-            return {"status_code": 429, "body": {"error": self.private}}
+        if self.rejection is not None:
+            return {"status_code": self.rejection, "body": {"error": self.private}}
         if request["method"] == "GET":
             if "googleapis" in request["url"]:
                 reply = {"models": [{"name": "models/example"}]}
             else:
-                reply = {"data": [{"id": self.model}, {"id": "example-2"}]}
+                reply = {"data": [{"id": model} for model in self.model_ids]}
         elif "anthropic" in request["url"]:
             reply = {"content": [{"type": "text", "text": self.generated}]}
         elif "googleapis" in request["url"]:

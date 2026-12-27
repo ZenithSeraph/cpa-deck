@@ -1926,16 +1926,22 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(self.deck_command(dict(action="test", **raw))[0], 403)
             self.assertEqual(self.deck_command(dict(action="savedModels", ref=item["ref"]))[0], 403)
             args = dict(action="savedTest", ref=item["ref"], model=tools.model)
-            received = self.deck_command(args)[1]["result"]
-            before = len(tools.probes)
-            tools.reject_upstream = True
-            args["ticket"] = received["ticket"]
-            status, error = self.deck_command(args)
-            self.assertEqual(status, 502)
-            self.assertNotIn(tools.private, json.dumps(error))
-            self.assertEqual(self.deck_command(args)[0], 409)
-            self.assertEqual(len(tools.probes), before + 1)
-            tools.reject_upstream = False
+            for tools.rejection, reason in (
+                (401, "refused"),
+                (429, "throttled"),
+                (408, "unconfirmed"),
+                (503, "unconfirmed"),
+            ):
+                received = self.deck_command(args)[1]["result"]
+                before = len(tools.probes)
+                confirm = dict(args, ticket=received["ticket"])
+                status, error = self.deck_command(confirm)
+                self.assertEqual(status, 502)
+                self.assertEqual(error["result"], {"reason": reason})
+                self.assertNotIn(tools.private, json.dumps(error))
+                self.assertEqual(self.deck_command(confirm)[0], 409)
+                self.assertEqual(len(tools.probes), before + 1)
+            tools.rejection = None
             self.restrict("single", "models")
             for kind in deck_providers.TYPES:
                 code, reply = self.deck_command(dict(action="models", type=kind, key=raw["key"]))
@@ -4001,14 +4007,17 @@ class AccessTests(unittest.TestCase):
             server1.server_close()
             t.join(2)
 
-    def test_public_scope_is_separate(self):
-        h = {
+    def _public_headers(self):
+        return {
             "Host": cfg.site.public_host,
             "X-Ops-Proxy-Proof": self.proofs["X-Ops-Proxy-Proof"],
             "X-Forwarded-Host": cfg.site.public_host,
             "X-Forwarded-Proto": "https",
             "X-Real-IP": "192.0.2.1",
         }
+
+    def test_public_scope_is_separate(self):
+        h = self._public_headers()
         code, out = self.request("/ops-public-api/pools", h)
         self.assertEqual(code, 200)
         self.assertEqual([p["publicSlug"] for p in out["pools"]], ["spruce"])
@@ -4016,6 +4025,69 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.request("/ops-public-api/ocean/status", h)[0], 404)
         self.assertEqual(self.request("/ops-public-api/pools", h, "POST", {})[0], 404)
         self.assertEqual(self.request("/ops-api/admins", h)[0], 403)
+
+    def test_public_directory_reload_before_sending(self):
+        encode = json.dumps
+
+        def serialize(value, **kwargs):
+            raw = encode(value, **kwargs)
+            if isinstance(value, dict) and "pools" in value:
+                server.CLIPROXY_STACKS = []
+            return raw
+
+        headers = self._public_headers()
+        with (
+            patch.object(server, "CLIPROXY_STACKS", [server.stack_by_id("8317")]),
+            patch.object(server.json, "dumps", serialize),
+        ):
+            code, body = self.request("/ops-public-api/pools", headers)
+            self.assertEqual(code, 503)
+            self.assertNotIn("pools", body)
+        self.assertEqual(self.request("/ops-public-api/pools", headers)[0], 200)
+
+    def test_public_pool_change_while_collecting(self):
+        headers = self._public_headers()
+        current = server.stack_by_id("8317")
+        renamed = dict(current, name="Brook", code="brook", publicPath="/brook/")
+        path = "/ops-public-api/spruce/status?compact=1"
+
+        encode = json.dumps
+        for phase in ("usage", "encode"):
+            for change, after in (
+                ("renamed", [renamed]),
+                ("disabled", []),
+                ("unrelated", [dict(current)]),
+            ):
+                with self.subTest(phase=phase, change=change):
+
+                    def read(*args):
+                        if phase == "usage":
+                            server.CLIPROXY_STACKS = after
+                        return {}
+
+                    def serialize(value, **kwargs):
+                        raw = encode(value, **kwargs)
+                        if phase == "encode" and isinstance(value, dict) and value.get("public"):
+                            server.CLIPROXY_STACKS = after
+                        return raw
+
+                    with (
+                        patch.object(server, "CLIPROXY_STACKS", [current]),
+                        patch.object(server, "get_pool_usage", side_effect=read),
+                        patch.object(server.json, "dumps", serialize),
+                    ):
+                        code, body = self.request(path, headers)
+                        if change == "unrelated":
+                            self.assertEqual(code, 200)
+                            self.assertEqual(body["stacks"][0]["publicSlug"], "spruce")
+                            continue
+                        self.assertEqual(code, 404)
+                        self.assertNotIn("stacks", body)
+                        self.assertNotIn("brook", str(body).lower())
+                        if change == "renamed":
+                            code, body = self.request(path.replace("spruce", "brook"), headers)
+                            self.assertEqual(code, 200)
+                            self.assertEqual(body["stacks"][0]["publicSlug"], "brook")
 
 
 class MixedSubscriptions(unittest.TestCase):
@@ -5248,6 +5320,47 @@ class ManagementContractTests(unittest.TestCase):
             calls.clear()
             self.assertEqual(prices.reference_only(lambda: None)["status"], "incomplete")
             self.assertFalse([m for _, m, _ in calls if m != "GET"])
+
+    def test_failed_model_catalog_cannot_pass_startup_or_price_coverage(self):
+        from types import SimpleNamespace
+
+        from cpa_deck.managed import pool_service, prices
+
+        pool = SimpleNamespace(port=8317, slug="example")
+        for catalog in (
+            {"status": "failed", "data": []},
+            {"error": "unavailable", "data": [{"id": "sample"}]},
+            {"success": False, "data": []},
+            {"data": [{"id": " "}]},
+            {"data": [None]},
+        ):
+            with self.subTest(catalog=catalog):
+                with patch.object(
+                    pool_service, "_request", side_effect=[["sample-client"], catalog]
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "CPA 模型目录"):
+                        pool_service._check_keys(pool, "example")
+
+                def serve(port, method, path, credential):
+                    self.assertEqual(method, "GET")
+                    return {
+                        self.billing + "/prices?include_custom=true": [],
+                        self.clients: ["sample-client"],
+                        "/v1/models": catalog,
+                    }[path]
+
+                with self.assertRaisesRegex(prices.RefreshError, "invalid_model_catalog"):
+                    prices.sync_usd_prices(
+                        pool.port,
+                        catalog_ok=True,
+                        requester=serve,
+                        read_credential=lambda _: "example",
+                    )
+        for data in ([], [{"id": "sample", "status": "inactive"}]):
+            with patch.object(
+                pool_service, "_request", side_effect=[["sample-client"], {"data": data}]
+            ):
+                pool_service._check_keys(pool, "example")
 
     def test_price_refresh_uses_a_caller_for_models_and_management_for_policy(self):
         from cpa_deck.managed import prices

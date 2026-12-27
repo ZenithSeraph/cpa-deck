@@ -1,5 +1,9 @@
 /* HTTPS member and Key controls share the existing Ops modal and request flow. */
 const expandedMembers = new Set();
+const deferredLimitChecks = new Set();
+// Cached HTML and the main script can come from the previous release.
+// In that case show the full searchable list and load keys on expansion.
+const memberRange = typeof directoryPage === 'function' ? document.getElementById('memberRange') : null;
 let searchFrame;
 const memberKeyDirectory = new Map();
 let directoryScope = '';
@@ -57,6 +61,11 @@ function clearKeyDirectory() {
   directoryPromise = null;
   setRefreshBusy('members',false);
   expandedMembers.clear();
+  deferredLimitChecks.clear();
+  if (memberRange) {
+    directoryPage([],memberRange);
+    delete memberRange.dataset.pool;
+  }
   updateCreateKeyControl();
 }
 
@@ -218,7 +227,19 @@ window.activateMembers = function () {
   void loadKeyDirectory();
   renderPendingKeyOperations();
   renderMembers(false);
+  resumeMemberLimits();
 };
+
+// Returning to expanded rows is a fresh read intent. Ordinary status ticks
+// still leave an existing limits snapshot alone. A directory read replaces
+// its own cache when it finishes, and editors keep their original version.
+function resumeMemberLimits(reason = 'open') {
+  if (typeof statusPaused !== 'function' || (reason === 'deferred' && !deferredLimitChecks.size)) return;
+  if (statusPaused() || workspaceView !== 'members' || memberScope()?.context !== directoryScope) return;
+  const waiting = new Set(deferredLimitChecks);
+  deferredLimitChecks.clear();
+  if (expandedMembers.size) loadVisibleBudgets(document.getElementById('peerMembers'), reason, waiting);
+}
 
 window.refreshMemberUsage = function () {
   const panel = document.querySelector('[data-workspace-section="members"]');
@@ -347,7 +368,10 @@ function memberKeyRows(member, keys) {
   }).join('');
 }
 
-function loadVisibleBudgets(root, opened = false) {
+function loadVisibleBudgets(root, reason = 'render', waiting = null) {
+  if (workspaceView !== 'members' || document.hidden || managementAccessBlocked || !root.isConnected) return;
+  const editing = els.modalBackdrop.classList.contains('open');
+  if (editing && !waiting) return;
   const seen = new Set();
   for (const cell of root.querySelectorAll('details[open] [data-key-limit-pool]')) {
     const pool = cell.dataset.keyLimitPool;
@@ -355,7 +379,17 @@ function loadVisibleBudgets(root, opened = false) {
     seen.add(pool);
     if (memberKeyDirectory.get(poolSlugById[pool])?.stale || directoryReads.has(poolSlugById[pool])) continue;
     if (deckOptions.standalone && deckPool(pool)?.billing === false) continue;
-    if (!keyLimitsByPool.has(pool) || (opened && limitsExpired(pool))) void loadKeyLimits(pool);
+    const cached = keyLimitsByPool.get(pool);
+    const returning = reason === 'return' || waiting?.has(pool);
+    const expired = (returning || reason === 'open') && limitsExpired(pool);
+    if (cached && !expired && !(returning && cached.error)) continue;
+    // An editor and a failed status may overlap. Keep a single pending read
+    // until both clear. Starting a new GET consumes it, even on failure.
+    if (waiting && (editing || els.syncStatus.classList.contains('bad') || (returning && keyLimitsRequests.has(pool)))) {
+      deferredLimitChecks.add(pool);
+      continue;
+    }
+    void loadKeyLimits(pool);
   }
 }
 
@@ -368,7 +402,12 @@ function renderMembers(updateWorkspace = true) {
     else expandedMembers.delete(member.dataset.memberRow);
   });
   const search = (document.getElementById('peerSearch')?.value || '').normalize('NFKC').trim().toLocaleLowerCase();
+  const words = search.split(/\s+/u);
   const pool = selectedMemberPool();
+  if (memberRange && memberRange.dataset.pool !== pool) {
+    memberRange.dataset.pool = pool;
+    memberRange.selectedIndex = 0;
+  }
   const visiblePools = memberScope().pools.filter(stack => !pool || stack.publicSlug === pool);
   const failed = visiblePools.filter(stack => {
     const data = memberKeyDirectory.get(stack.publicSlug);
@@ -392,13 +431,16 @@ function renderMembers(updateWorkspace = true) {
     if (search) {
       const text = [member.alias,memberFullname(member),hints.get(member),
         ...keys.flatMap(key=>[key.maskedKey,poolDefinitions[key.slug].name])].filter(Boolean).join(' ');
-      if (!text.normalize('NFKC').toLocaleLowerCase().includes(search)) continue;
+      const normalized = text.normalize('NFKC').toLocaleLowerCase();
+      if (!words.every(word=>normalized.includes(word))) continue;
     }
     shown.push({identifier, member, keys});
   }
   shown.sort((a,b) => labelOrder.compare(a.member.alias,b.member.alias));
-  const deferDetails = shown.length > 40 || shown.some(row => row.keys.length > 40);
-  const markup = shown.map(({identifier,member,keys}) => {
+  const keyCount = shown.reduce((count,row)=>count+row.keys.length,0);
+  const deferDetails = !memberRange || Math.max(shown.length,keyCount) > directoryPageSize;
+  const page = memberRange ? directoryPage(shown,memberRange) : {items:shown,controls:''};
+  const markup = page.items.map(({identifier,member,keys}) => {
     const lazy = deferDetails && !expandedMembers.has(identifier);
     const editable = deckAllows('members') && deckFeature('members') && member.memberId && member.canEditMember === true;
     const hint = hints.get(member);
@@ -435,11 +477,14 @@ function renderMembers(updateWorkspace = true) {
     : deckOptions.standalone && !deckOptions.demo ? deckT("暂无 Key。当前仅可读取，请在 CPA 中创建。")
     : deckT("当前范围没有 CPA Key");
   const contents = warning + (markup || (empty ? `<p class="operations-empty member-empty" role="status">${empty}</p>` : ''));
-  setMarkup(target, contents);
+  const focused = document.activeElement;
+  const restore = target.contains(focused) ? window.rememberFocus?.(focused) : null;
+  setMarkup(target, contents + page.controls);
+  if (restore && document.activeElement === document.body) restore()?.focus({preventScroll:true});
   if (expandedMembers.size) loadVisibleBudgets(target);
   const status = loading ? deckT("加载中…")
     : failed.length && failed.length === visiblePools.length ? deckT("成员读取失败")
-    : deckT("{0} 位成员 · {1} 把 Key", shown.length, shown.reduce((count,row)=>count+row.keys.length,0));
+    : deckT("{0} 位成员 · {1} 把 Key", shown.length, keyCount);
   if (document.getElementById('peerStatus').textContent !== status) document.getElementById('peerStatus').textContent = status;
   if (updateWorkspace !== false) window.workspaceUpdate?.();
 }
@@ -547,7 +592,9 @@ function openMemberKeyCreate(slug, memberId = '') {
 }
 
 document.getElementById('createCpaKey').addEventListener('click', () => openMemberKeyCreate(selectedMemberPool()));
+memberRange?.addEventListener('input', () => renderMembers(false));
 document.getElementById('peerSearch')?.addEventListener('input', () => {
+  if (memberRange) memberRange.selectedIndex = 0;
   cancelAnimationFrame(searchFrame);
   searchFrame = requestAnimationFrame(() => {
     if (workspaceView === 'members' && !managementAccessBlocked) renderMembers(false);
@@ -570,6 +617,8 @@ document.getElementById('peerPoolFilter')?.addEventListener('change', () => {
 updateControl(document.getElementById('createCpaKey'),'key-round',deckT("新建 CPA Key"));
 
 document.addEventListener('click', event => {
+  const step = event.target.closest('#peerMembers [data-page-step]');
+  if (step) return turnDirectoryPage(memberRange,step);
   if (event.target.closest('[data-member-directory-refresh]')) {
     event.preventDefault();
     void refreshSelectedDirectory(true);
@@ -622,7 +671,7 @@ document.addEventListener('toggle', event => {
       setMarkup(section, memberKeyRows(row,keys) || `<p class="member-section-empty">${deckT("当前范围没有 CPA Key")}</p>`);
       section.removeAttribute('data-load-keys');
     }
-    loadVisibleBudgets(member, opened);
+    loadVisibleBudgets(member, opened ? 'open' : 'render');
   } else expandedMembers.delete(member.dataset.memberRow);
 }, true);
 document.addEventListener('submit', event => {

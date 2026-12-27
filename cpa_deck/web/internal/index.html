@@ -192,12 +192,13 @@
         <label class="member-search">
           <span class="sr-only">搜索成员与密钥</span>
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
-          <input id="peerSearch" type="search" placeholder="搜索成员或 Key" title="搜索简称、姓名或 Key" autocomplete="off">
+          <input id="peerSearch" type="search" placeholder="搜索成员或尾号" title="按简称、姓名或 Key 尾号查找，无需粘贴完整 Key" autocomplete="off" spellcheck="false" maxlength="160">
         </label>
         <label class="member-pool" data-global-view>
           <select id="peerPoolFilter" aria-label="成员号池筛选"></select>
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </label>
+        <select id="memberRange" aria-label="显示成员范围" hidden></select>
         <button class="btn btn-primary" id="createCpaKey" type="button" disabled><span>新建 CPA Key</span></button>
       </div>
       <div class="pending-key-list" id="pendingKeyList"></div>

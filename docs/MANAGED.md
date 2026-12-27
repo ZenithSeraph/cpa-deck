@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.10.0 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.10.1 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.10.0.tar.gz
-cd cpa-deck-0.10.0
+tar -xzf cpa-deck-0.10.1.tar.gz
+cd cpa-deck-0.10.1
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.10.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.10.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.10.0
+  --wheel ../cpa_deck-0.10.1-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.10.1-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.10.1
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.10.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.10.1`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -143,6 +143,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 | `prices` | 需指定可信的 HTTPS `site.price_source`。未绑定时可用 `deck_managed prices`。接管[独立刷价](SCHEDULES.md)后只保留 `price-daily` 入口，旧命令会拒绝执行 |
 | `lifecycle` | 建池、编辑、启用或停用池。依赖 `host`、`prices` 和私有 Docker 网桥 `site.bridge`。先核实网关、服务和恢复材料 |
 
+整池诊断须由总管理员确认。Deck 使用当前池的第一把下游 Key 读取目录，只有目录有效且包含指定模型时才会继续。普通回答、流式回答和工具调用各最多发送一次，可能消耗该 Key 的预算和上游额度。若结果不明，先核对用量。旧版记录保留当时的结果，未按新版规则重新检查回答内容。
+
 池管理员只能操作已获授权、仍启用的池。一个身份可以管理多个池。一个成员跨池共享时，受限管理员不能借修改其公共资料影响未授权池。配置中的功能开关决定服务器能接受的请求，浏览器隐藏按钮只是为了简化操作。
 
 **生命周期的额外要求**　已有至少一个验收过的参考池，插件与原生页面是本机可信文件，Keeper 的 `compose.yaml` 使用 JSON 格式且 `services.keeper.image` 为已安装的 `sha256` 镜像 ID。需要 Docker Compose、`systemd-run`、`socat`、Nginx 以及可用的端口和受保护的工作目录。检查 `<slug>.service`、`<slug>-relay.service` 和 `cpa-usage-keeper-<port>` 命名。新池使用独立凭据。`gateway.disable_fast` 与 `filter_image_tools` 用于新池配置，既有池保留各自的设置。池变更会检查目录版本、网关漂移与并行任务，应用后可能重载 Nginx。没有完整测试主机时保持关闭。
@@ -171,7 +173,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ### 上游密钥
 
-选择目标池，在 Deck 的**号池概览**打开**供应商 Key**。例如添加 DeepSeek，选择 DeepSeek，填写组名和上游 Key，获取模型或手填模型 ID 后核对并保存。已有组可以追加 Key。多把 Key 共用的转发模型由总管理员维护。先确认改动范围，避免影响组内其他人。
+在目标池的**号池概览 → 供应商 Key**选择服务，例如 DeepSeek。填写组名和上游 Key，再手填模型 ID 或从列表中点选。转发列表可编辑时，点选的模型会加入列表。保存前核对新增和移除的模型。已有组可以**同组加 Key**，多把 Key 共用的模型由总管理员维护。
 
 | 入口 | 模型列表来源 | 可选测试 |
 | --- | --- | --- |
@@ -212,7 +214,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 - 近 24 小时保留最近 24 起异常。跨窗口事件展示整起计数并标注。首次补读历史不会为旧事件补发告警。
 - “已处理到约”表示分页进度，“已核对至”表示本次读完的时间上界。无流量时也会推进。补齐、追赶或读取失败期间，恢复状态待核实。
 - 若连续多轮读速跟不上日志增长，Deck 优先处理最新一页。与上次位置衔接不上时会标出缺口，不跨缺口合并异常或判定恢复。
-- 同期上游建议的等待时间仅供对照。网关最近最多 100 次 POST、上游尝试和 CPA 响应的范围不同，不能相加。返回 200 后仍可能发生流式中断。
+- 上游事件可能包括重试。采样达到上限或时间不全时，只能确认错误数的下限。即使时间重合，也不能把它与网关最近 100 次以内的 POST 或 CPA 响应数相加，或据此认定故障原因。返回 200 后仍可能发生流式中断。
 
 每轮每池最多处理 1,024 行、读取 1 MiB。日志游标、计数和告警变化在原有私有操作库内一起提交，不保存日志里的请求正文、地址、请求头或账号标识。操作库应当保密，回退时保留。0.6.10 会忽略新增的 `observations` 表。公开用量页不接收异常记录和耗时数据。
 
@@ -226,7 +228,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.10.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.10.1",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

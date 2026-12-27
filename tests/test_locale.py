@@ -98,6 +98,8 @@ class LanguageTests(TestCase):
             ("public", "app.js", ["index.html", "app.js"]),
         ):
             labels = Labels()
+            if entry == "app.js":
+                files.append("../shared/ranking.js")
             for file in files:
                 source = (WEB / area / file).read_text(encoding="utf8")
                 if file.endswith(".html"):

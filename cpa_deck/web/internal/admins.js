@@ -10,6 +10,7 @@ const pageMessage = document.querySelector('#page-message');
 const formMessage = document.querySelector('#form-message');
 const directorySearch = document.getElementById('admin-search');
 const matchCount = document.getElementById('admin-matches');
+let directoryGrant;
 let rosterEpoch = 0;
 let state;
 let current;
@@ -95,7 +96,7 @@ function catalogue(managed) {
   return permissionGroups(managed).flatMap(([group, entries]) =>
     Object.entries(entries).map(([key, [text, description]]) => ({
       group, key, text, description,
-      terms: [text, key, group, aliases[key] || '',
+      terms: [text, key, aliases[key] || '',
         key === 'oauth' && managed ? 'OAuth Claude Kimi Kimi.ai xAI Antigravity Devin Google AI Ultra GitHub Copilot Meta' :
           ['providers','models','test','testSaved'].includes(key) ? providerNames : ''
       ].map(normalize)
@@ -143,7 +144,7 @@ function actionPicker(actions, allowed, change) {
     open.dataset.grant = action.key;
     open.append(label(action.text), status(action.key));
     item.append(box, open);
-    return {item, key: action.key, group: action.group, terms: action.terms};
+    return {item, key: action.key, group: action.group, terms: [...action.terms, normalize(action.group)]};
   });
   function search() {
     detail.hidden = true;
@@ -441,6 +442,55 @@ function button(text, callback) {
 }
 
 
+// This picker only narrows the roster. Its value never enters a grant draft.
+function grantedFilter(actions, current) {
+  const select = document.createElement('select');
+  select.className = 'granted-filter';
+  select.setAttribute('aria-label', deckT("按已有权限筛选"));
+  select.append(new Option(deckT("不限已有权限"), ''));
+  let group;
+  for (const action of actions) {
+    if (group?.label !== action.group) {
+      group = document.createElement('optgroup');
+      group.label = action.group;
+      select.append(group);
+    }
+    group.append(new Option(deckT("已授权 · {0}", action.text), action.key, false, current === action.key));
+  }
+  select.hidden = select.options.length < 2;
+  return select;
+}
+
+// Never infer an exact grant from a name, pool or permission group.
+function filterAdmins(rows, query, required) {
+  const parts = query ? query.split(/\s+/).map(word => [word, normalize(word)]) : [];
+  let total = 0;
+  for (const {row, fields, grants, match} of rows) {
+    // After matching the person and pool, any remaining words must describe
+    // one granted action. Never join fragments of two unrelated permissions.
+    const words = parts.filter(([word]) => !fields.some(field => field.includes(word))).map(([,term]) => term);
+    const found = words.length && words.every(Boolean) ? grants.filter(action => matchesAction(action.terms, words)) : [];
+    const exact = required && grants.find(action => action.key === required);
+    row.hidden = !!((required && !exact) || (words.length && !found.length));
+    if (exact && !found.includes(exact)) found.unshift(exact);
+    match.hidden = row.hidden || (!query && !exact);
+    match.textContent = match.hidden ? '' : found.length
+      ? deckT("已授权 · {0}", found.map(action => action.text).join(deckT("、")))
+      : deckT("匹配人员或号池信息");
+    if (!row.hidden) total++;
+  }
+  return total;
+}
+
+function eligibleAdmin(account) {
+  return account.enabled && !account.owner && !account.needsReview && !account.global &&
+    (account.pools.length || retainedPools(account).length);
+}
+
+function adminFields(account, name, scope) {
+  return [name, account.alias, account.email, scope].filter(Boolean).map(fold);
+}
+
 // A batch never assigns pools, reactivates an account or copies another person's rights.
 const batchButton = button(deckT("批量授权"), openBatch);
 batchButton.id = 'batch-admins';
@@ -451,6 +501,17 @@ batchArea.hidden = true;
 formMessage.before(batchArea);
 const saveLabel = save.textContent;
 let batchStep;
+
+// A short dialog may leave a confirmation exactly beneath the preview button.
+// The second click of a mouse double-click or touch double-tap is not consent.
+function requireSeparateClick(button) {
+  button.addEventListener('click', event => {
+    if (event.detail > 1) event.preventDefault();
+  });
+  button.addEventListener('keydown', event => {
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+  });
+}
 
 function closeBatch() {
   if (!batchStep) return;
@@ -482,8 +543,10 @@ function openBatch() {
   const people = label('', 'div', 'batch-people');
   const query = document.createElement('input');
   query.type = 'search';
-  query.placeholder = deckT("筛选姓名、邮箱或号池");
-  query.setAttribute('aria-label', query.placeholder);
+  query.placeholder = directorySearch.placeholder;
+  query.setAttribute('aria-label', directorySearch.getAttribute('aria-label') || query.placeholder);
+  query.maxLength = 254;
+  query.value = directorySearch.value;
   query.autocomplete = 'off';
   query.onkeydown = event => {
     if (event.isComposing) return;
@@ -495,10 +558,9 @@ function openBatch() {
     }
   };
   const poolNames = new Map(snapshot.pools.map(pool => [pool.id, poolLabel(pool)]));
+  const byKey = new Map(available.map(action => [action.key, action]));
   const recipients = snapshot.accounts.filter(account =>
-    account.enabled && !account.owner && !account.needsReview && !account.global &&
-    (account.pools.length || retainedPools(account).length) &&
-    validSelection(account.permissions)
+    eligibleAdmin(account) && validSelection(account.permissions)
   ).map(account => {
     const names = [
       ...account.pools.map(pool => poolNames.get(pool) || pool),
@@ -508,13 +570,27 @@ function openBatch() {
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = account.email;
-    box.onchange = update;
+    box.onchange = () => {
+      if (!selectedOnly) return update();
+      // In the selected list an unchecked row disappears. Keep the keyboard
+      // on another selected person, or on the filter when the list empties.
+      const checked = recipients.filter(item => item.box.checked);
+      if (!checked.length) return showSelected.click();
+      row.hidden = true;
+      update();
+      const next = checked.find(item => row.compareDocumentPosition(item.row) & Node.DOCUMENT_POSITION_FOLLOWING);
+      (next || checked[checked.length - 1]).box.focus();
+    };
     const row = label('', 'label');
     const info = label(title);
-    info.append(label(names + ' · ' + describeGrants(account.permissions), 'small'));
+    const scope = names + ' · ' + describeGrants(account.permissions);
+    const match = label('', 'small', 'grant-match');
+    info.append(label(scope, 'small'), match);
     row.append(box, info);
     people.append(row);
-    return {account, title, names, box, row};
+    const fields = adminFields(account, account.fullname, scope);
+    const grants = account.permissions.map(key => byKey.get(key));
+    return {account, title, names, box, row, fields, grants, match};
   });
   if (!recipients.length) {
     form.classList.remove('batch-mode');
@@ -590,7 +666,20 @@ function openBatch() {
     update();
   });
   const search = label('', 'div', 'batch-search');
-  search.append(query, chooseAll);
+  const granted = grantedFilter(available, directoryGrant?.value);
+  search.append(query, granted, chooseAll);
+  const empty = label(deckT("没有匹配的管理员。"), 'p', 'permission-help');
+  empty.setAttribute('role', 'status');
+  const heading = label('', 'div', 'batch-heading');
+  const headingText = label('', 'strong');
+  let selectedOnly = false;
+  const showSelected = button('', () => {
+    selectedOnly = !selectedOnly;
+    filterPeople();
+    if (!selectedOnly) query.focus();
+  });
+  showSelected.dataset.batchSelected = '';
+  heading.append(headingText, showSelected);
   const formView = label('', 'div', 'batch-fields');
   const review = label('', 'div', 'batch-review');
   const back = button(deckT("返回修改"), () => {
@@ -600,26 +689,41 @@ function openBatch() {
     review.replaceChildren();
     batchStep = preview;
     update();
-    query.focus();
+    (selectedOnly ? showSelected : query).focus();
   });
-  formView.append(label(deckT("选择池管理员"), 'strong'), search, people,
+  formView.append(heading, search, empty, people,
     label(deckT("调整操作权限"), 'strong'), shortcuts,
     how, groupFilter, actions);
   function filterPeople() {
-    const term = fold(query.value.trim());
-    for (const {row, account, names, title} of recipients) {
-      row.hidden = !fold([title, account.alias, names].join(' ')).includes(term);
+    search.hidden = selectedOnly;
+    if (selectedOnly) {
+      for (const {row, box, match} of recipients) {
+        if (row.hidden && box.checked) {
+          match.hidden = false;
+          match.textContent = deckT("不在当前筛选结果中");
+        }
+        row.hidden = !box.checked;
+      }
+      empty.hidden = true;
+    } else {
+      empty.hidden = !!filterAdmins(recipients, fold(query.value).trim(), granted.value);
     }
+    people.hidden = !empty.hidden;
+    people.scrollTop = 0;
     update();
   }
   function update() {
     const selected = recipients.filter(item => item.box.checked);
     const hidden = selected.filter(item => item.row.hidden).length;
     const count = changes().length;
+    headingText.textContent = selectedOnly ? deckT("已选 {0} 人", selected.length) : deckT("选择池管理员");
+    showSelected.hidden = !selected.length;
+    showSelected.textContent = selectedOnly ? deckT("返回筛选") : deckT("查看已选（{0}）", selected.length);
     const visible = visibleActive();
     chooseAll.disabled = !visible.length;
-    chooseAll.textContent = visible.length && visible.every(item => item.box.checked)
-      ? deckT("取消选择可见的在用管理员") : deckT("选择可见的在用管理员");
+    const all = visible.length && visible.every(item => item.box.checked);
+    chooseAll.textContent = all ? deckT("取消全选（{0}）", visible.length) : deckT("全选在用（{0}）", visible.length);
+    chooseAll.title = all ? deckT("取消选择可见的在用管理员") : deckT("选择可见的在用管理员");
     groupFilter.hidden = mode !== 'custom';
     if (mode === 'custom') groupFilter.options[1].text = deckT("已调整") + ' (' + count + ')';
     for (const b of shortcuts.children) b.setAttribute('aria-pressed', String(b.dataset.batch === mode));
@@ -697,13 +801,13 @@ function openBatch() {
   }
   batchStep = preview;
   filterChoices();
-  query.oninput = filterPeople;
+  query.oninput = granted.onchange = filterPeople;
   review.hidden = true;
   review.tabIndex = -1;
   batchArea.replaceChildren(formView, review);
   batchArea.hidden = false;
   tally.hidden = false;
-  update();
+  filterPeople();
   editor.showModal();
   window.addEventListener('resize', keepFocusVisible);
   editor.scrollTop = 0;
@@ -716,7 +820,7 @@ function poolLabel(pool) {
   return pool.name + (duplicate ? ' · ' + (pool.slug || pool.id) : '') + paused;
 }
 
-function drawRoster() {
+function drawRoster(required) {
   const editable = deckFeature('administrators') && !deckOptions.demo;
   if (!editable && !deckOptions.demo) {
     document.getElementById('admin-intro').textContent = deckT("管理员名单只读。请在托管配置中开启管理员分配。");
@@ -725,8 +829,11 @@ function drawRoster() {
   const permissions = Array.isArray(state.permissionOptions) ? state.permissionOptions : [];
   const actionsByKey = new Map(catalogue(permissions.includes('providers'))
     .filter(action => permissions.includes(action.key)).map(action => [action.key, action]));
+  directoryGrant?.remove();
+  directoryGrant = grantedFilter(actionsByKey.values(), required);
+  directorySearch.after(directoryGrant);
   batchButton.hidden = !editable || state.batchPermissions !== true || !Array.isArray(state.dailyPermissions) ||
-    !state.accounts.some(account => account.enabled && !account.owner && (account.pools.length || retainedPools(account).length));
+    !state.accounts.some(eligibleAdmin);
   const rows = state.accounts.map(account => {
     const row = label('', 'article', 'admin-row');
     const person = label('', 'div');
@@ -748,11 +855,11 @@ function drawRoster() {
         () => openEditor(account)));
     }
     if (editable && account.enabled && !account.owner) actions.append(button(deckT("撤销权限"), () => revoke(account)));
-    const grants = account.enabled && !account.owner && Array.isArray(account.permissions)
+    const grants = eligibleAdmin(account) && Array.isArray(account.permissions)
       ? account.permissions.map(key => actionsByKey.get(key)).filter(Boolean) : [];
     const match = label('', 'small');
     match.hidden = true;
-    const fields = [name, account.alias, account.email, scope.textContent].filter(Boolean).map(fold);
+    const fields = adminFields(account, name, scope.textContent);
     scope.append(match);
     row.append(person, scope, actions);
     return {row, fields, grants, match};
@@ -760,22 +867,11 @@ function drawRoster() {
   list.replaceChildren(...rows.map(({row}) => row));
   directorySearch.parentElement.hidden = !state.accounts.some(account => !account.owner);
   if (directorySearch.parentElement.hidden) directorySearch.value = '';
-  directorySearch.oninput = () => {
+  directorySearch.oninput = directoryGrant.onchange = () => {
     const query = fold(directorySearch.value).trim();
-    const parts = query ? query.split(/\s+/).map(word => [word, normalize(word)]) : [];
-    let total = 0;
-    for (const {row, fields, grants, match} of rows) {
-      // After matching the person and pool, any remaining words must describe
-      // one granted action. Never join fragments of two unrelated permissions.
-      const words = parts.filter(([word]) => !fields.some(field => field.includes(word))).map(([,term]) => term);
-      const found = words.length && words.every(Boolean) ? grants.filter(action => matchesAction(action.terms, words)) : [];
-      match.hidden = !found.length;
-      match.textContent = found.length ? deckT("已授权 · {0}", found.map(action => action.text).join(deckT("、"))) : '';
-      row.hidden = !!words.length && !found.length;
-      if (!row.hidden) total++;
-    }
+    const total = filterAdmins(rows, query, directoryGrant.value);
     list.hidden = !total;
-    matchCount.textContent = !query ? '' : total ? deckT("匹配 {0} 人", total) : deckT("没有匹配的管理员。");
+    matchCount.textContent = !query && !directoryGrant.value ? '' : total ? deckT("匹配 {0} 人", total) : deckT("没有匹配的管理员。");
   };
   directorySearch.oninput();
 }
@@ -784,19 +880,21 @@ function resetRoster() {
   batchButton.hidden = true;
   state = current = editorVersion = null;
   list.replaceChildren();
+  directoryGrant?.remove();
+  directoryGrant = null;
   directorySearch.oninput = null;
   directorySearch.parentElement.hidden = add.disabled = true;
   matchCount.textContent = directorySearch.value = '';
 }
 
-async function load(filter = '') {
+async function load(filter = '', required = '') {
   const epoch = rosterEpoch;
   try {
     const latest = await request();
     if (epoch !== rosterEpoch || managementAccessBlocked || workspaceView !== 'admins') return false;
     state = latest;
     directorySearch.value = filter;
-    drawRoster();
+    drawRoster(required);
     add.hidden = !deckFeature('administrators') || !!deckOptions.demo;
     add.disabled = add.hidden;
     message(pageMessage, state.accounts.length ? '' : deckT("暂无管理员记录。"));
@@ -925,9 +1023,10 @@ editor.addEventListener('cancel', event => { if (saving) event.preventDefault();
 // Older bundles still listen for submit. This editor requires a click or
 // keyboard activation of Save, never an Enter press in a profile field.
 save.type = 'button';
+requireSeparateClick(save);
 form.addEventListener('submit', event => event.preventDefault());
-save.addEventListener('click', () => {
-  if (saving || !editor.open || !state || managementAccessBlocked) return;
+save.addEventListener('click', event => {
+  if (event.defaultPrevented || saving || !editor.open || !state || managementAccessBlocked) return;
   if (batchStep) return batchStep();
   if (!form.reportValidity()) return;
   const email = current?.email || field.email.value.trim();
@@ -1249,6 +1348,7 @@ async function submitPool() {
 
 registryAdd.addEventListener('click', () => openPool('create'));
 registryCancel.addEventListener('click', () => registryDialog.close());
+requireSeparateClick(registryConfirm);
 registryDialog.addEventListener('cancel', event => { if (submitting) event.preventDefault(); });
 registryForm.addEventListener('submit', event => {
   event.preventDefault();
@@ -1270,9 +1370,10 @@ export function activate() {
   if (reading || saving || editor.open) return reading;
   // Only retain the filter on an ordinary refresh in the same access scope.
   const filter = directorySearch.value;
+  const required = directoryGrant?.value;
   resetRoster();
   message(pageMessage, deckT("正在读取管理员名单…"));
-  const pending = load(filter);
+  const pending = load(filter, required);
   reading = pending;
   return pending.finally(() => { if (reading === pending) reading = null; });
 }
@@ -1364,11 +1465,13 @@ function duration(seconds) {
 }
 function runTime(receipt, zone) {
   const {startedAt:start,updated:end,status} = receipt || {};
+  if (status === 'running' || status === 'interrupted')
+    return start ? deckT("开始于 {0}",fmtTs(start,'—',zone)) : '';
   if (!end) return '';
   if (!zone) return fmtShortTs(end);
   try {
     const fmt = deckLocale.dateTime({month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:zone});
-    if (!start || end<start || ['running','interrupted'].includes(status)) return fmt.format(end*1000);
+    if (!start || end<start) return fmt.format(end*1000);
     const elapsed = end===start ? deckT("不到 1 秒") : duration(end-start);
     return fmt.formatRange(start*1000,end*1000)+' · '+elapsed;
   } catch { return fmtShortTs(end, zone); }
@@ -1632,6 +1735,11 @@ function maintenanceRow(item,opened,clock) {
   const dailyReason = scheduledReason(daily?.reason,daily?.status);
   const problem = id==='deck' && item.reason==='review' ? deckT("Deck 自动更新已暂停，需人工核对。") : reasons[item.reason];
   const warnings = [daily?.backupStale && deckT("每日备份已逾期"), dailyReason, failed && state, !setupHint && problem, !item.healthy && !item.reason && deckT("异常")];
+  if (id==='deck' && (failed || daily?.status==='skipped')) {
+    if (!dailyReason) warnings.push(state);
+    if (item.healthy && !item.reason && !daily.blockers?.length && daily.updates && !daily.checkOnly)
+      warnings.push(deckT("自动安装仍开启，下次仍需通过检查。"));
+  }
   const pause = pauseNote(daily?.updatePause,zone);
   if (pause) warnings.push(deckT("自动升级已暂停"));
   else if (item.members?.some(pool=>pool.updatePause)) warnings.push(deckT("有号池的自动升级已暂停，请展开核对。"));
@@ -1648,6 +1756,9 @@ function maintenanceRow(item,opened,clock) {
     const blockers = daily?.blockers || (setupHint ? [item.reason] : []);
     facts.push(...blockers.filter(reason=>reason!=='window').map(reason=>reasons[reason]));
     if (item.checked) facts.push(deckT("上次检查") + ' ' + fmtTs(item.checked,'—',zone));
+    const prior = daily?.lastSuccess;
+    if (prior?.at && phases[prior.result])
+      facts.push(deckT("上一次成功的定时任务 {0} · {1}",fmtTs(prior.at,'—',zone),phases[prior.result]));
     facts.push(item.reason === 'unbound' ? deckT("请在服务器上启用 Deck 更新服务，才能在这里检查和安装新版。") + ' ' + deckT("参阅发行包中的更新服务指南。") + ' ' + (deckLocale.tag.startsWith('en') ? 'docs/UPDATES_EN.md' : 'docs/UPDATES.md')
       : deckT("只更新 Deck 程序和界面。安装时管理页会短暂断开，账号和账本保留。"));
   } else {

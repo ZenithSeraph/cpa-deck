@@ -16,7 +16,7 @@ import bcrypt
 import yaml
 
 from ..cpa_api import BILLING, KEYS, PLUGINS, active_billing
-from . import storage
+from . import provider_checks, storage
 from .pool_registry import active_pools, validate_registry
 from .settings import current
 
@@ -527,9 +527,7 @@ def _check_keys(p, management):
             "Billing 初始化密钥回读不一致",
         )
     models = _request(p.port, "/v1/models", key=keys[0], read_json=True)
-    _require(
-        isinstance(models, dict) and isinstance(models.get("data"), list), "CPA 模型目录读取失败"
-    )
+    _require(provider_checks.catalog_ids(models) is not None, "CPA 模型目录读取失败")
 
 
 def health(pool):

@@ -587,8 +587,16 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 @media (max-width:640px) {
   .quota-account-filters :is(input,select) { font-size:16px; min-height:44px; }
   .quota-account-filters input { flex-basis:100%; max-width:100%; }
-  .quota-account-filters select { flex:1; }
+  .quota-account-filters select { flex:1 0 auto; }
 }
+.member-toolbar:has(#memberRange:not([hidden])) { flex-wrap:wrap; }
+.member-toolbar:has(#memberRange:not([hidden])) .member-search { flex:1 1 180px; }
+.member-toolbar #memberRange { width:auto; max-width:100%; appearance:auto; padding:0 8px; }
+.directory-controls {
+  display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:8px 16px;
+  margin-top:8px; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums;
+}
+.directory-controls .btn { min-height:40px; }
 .portal-console .quota-account-list { gap:0; margin-top:3px; container-type:inline-size; }
 .portal-console .quota-account-row {
   grid-template-columns:minmax(0,1.05fr) minmax(0,1.75fr) minmax(104px,auto);

@@ -203,6 +203,46 @@ def day_number(now, zone):
     return (datetime.fromtimestamp(now, ZoneInfo(zone)).date() - date(1970, 1, 1)).days
 
 
+def prior_scheduled_success(state, last):
+    """Keep the previous confirmed run distinct from pending work and manual checks."""
+    if last.get("status") not in ("running", "failed", "interrupted", "skipped"):
+        return None
+    before = last.get("created") or last.get("updated")
+    if type(before) is not int or not 0 < before <= time.time():
+        return None
+    history = state.get("history")
+    jobs = history[-12:] if isinstance(history, list) else []
+    # A midnight skip can leave the previous successful operation in job.
+    jobs.append(state.get("job"))
+    # A new scheduled job does not replace the last receipt until it finishes.
+    # That receipt can outlive the bounded history of manual operations.
+    receipt = state.get("scheduled")
+    if isinstance(receipt, dict) and receipt is not last:
+        jobs.append({"scheduled": True, **receipt})
+    latest = None
+    for job in jobs:
+        if not isinstance(job, dict) or job.get("scheduled") is not True:
+            continue
+        if last.get("id") and last["id"] == job.get("id"):
+            continue
+        start, end = job.get("created"), job.get("updated")
+        result, action = job.get("result"), job.get("action")
+        if (
+            job.get("component") == "deck"
+            and job.get("scope") == "all"
+            and job.get("status") == "succeeded"
+            and not job.get("reason")
+            and action in ("check", "upgrade")
+            and result in ("unchanged", "available" if action == "check" else "updated")
+            and type(start) is int
+            and type(end) is int
+            and 0 < start <= end < before
+            and (not latest or end > latest["at"])
+        ):
+            latest = dict(at=end, result=result)
+    return latest
+
+
 class Agent:
     def __init__(self, path, binding, cfg):
         self.path, self.binding, self.cfg = path, binding, cfg
@@ -312,8 +352,10 @@ class Agent:
         previous = state.get("job")
         job = m.public_job(previous)
         running = job and job["status"] == "running"
-        if running and not locked and not held(self.folder):
-            job = dict(job, status="interrupted", reason="review")
+        if running:
+            job.pop("result", None)
+            if not locked and not held(self.folder):
+                job.update(status="interrupted", reason="review")
         problem = ""
         try:
             # Progress reads only need the durable receipt during long activations.
@@ -384,6 +426,16 @@ class Agent:
             [__version__, self.binding, self.config_hash, state, times, candidate, blockers]
         )
         last = state.get("scheduled", {})
+        # Project the in-flight attempt only when it is explicitly scheduled.
+        # Do not copy a result or version from yesterday or write a receipt here.
+        if (
+            running
+            and previous.get("scheduled") is True
+            and job.get("component") == "deck"
+            and job.get("scope") == "all"
+            and job.get("action") in ("check", "upgrade")
+        ):
+            last = job
         row = dict(
             component="deck",
             scope="all",
@@ -410,6 +462,8 @@ class Agent:
                 revoke=expected,
             ),
         )
+        if previous_success := prior_scheduled_success(state, last):
+            row["daily"]["lastSuccess"] = previous_success
         run_version = last.get("runVersion")
         if run_version:
             try:

@@ -10,7 +10,8 @@
 .admin-list { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) max-content; column-gap: 14px; }
 .admin-list:empty { display: none; }
 .admin-filter { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 0 0 12px; }
-.admin-filter input { width: min(100%, 24rem); min-width: 0; padding: 9px 12px; color: var(--text); background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; }
+.admin-filter input, .admin-filter select { width: min(100%, 24rem); min-width: 0; padding: 9px 12px; color: var(--text); background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; }
+.admin-filter select { width:auto; max-width:100%; cursor:pointer; }
 #admin-matches { font-size: 13px; color: var(--muted); }
 #admin-matches:empty { display: none; }
 .admin-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; gap: 14px; padding: 18px 20px; }
@@ -87,7 +88,12 @@
 #admin-form .batch-people label { display: flex; align-items: center; gap: 10px; cursor: pointer; padding: 9px 0; }
 .batch-editor small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
 .batch-search, .batch-shortcuts { display: flex; align-items: center; gap: 6px; }
-.batch-editor .batch-search input { min-width: 0; }
+.batch-search { flex-wrap:wrap; }
+.batch-editor .batch-search input { flex: 1 1 10rem; min-width: 0; }
+#admin-form .batch-search .granted-filter { flex: 1 1 17rem; min-width:0; max-width:100%; cursor:pointer; }
+.batch-heading { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; min-height:36px; gap:6px; }
+.batch-people .grant-match { color:var(--text); }
+.batch-people label span { min-width:0; overflow-wrap:anywhere; }
 .batch-shortcuts { flex-wrap: wrap; }
 .permission-group { display: block; padding: 9px 0 5px; color: var(--muted); font-size: 12px; }
 #admin-form .batch-choice { grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 10px; padding: 4px 0; font-size: 14px; }
@@ -105,8 +111,7 @@
 .batch-review summary { cursor: pointer; padding-block: 5px; text-decoration: underline; text-underline-offset: 3px; }
 .batch-choices .permission-help { padding-block: 8px; }
 @media (max-width: 540px) {
-  .batch-search { flex-wrap: wrap; }
-  .batch-search .btn { min-height: 38px; }
+  #admin-form .batch-search .granted-filter, .batch-search .btn { flex-basis: 100%; min-height: 38px; }
 }
 
 .permission-detail { display: grid; gap: 8px; margin-top: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; }

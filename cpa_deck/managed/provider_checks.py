@@ -298,7 +298,7 @@ def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _sample_received(kind, payload):
+def sample_received(kind, payload):
     """Require a text sample from the fixed prompt, not just an HTTP success."""
     if payload.get("status", "completed") != "completed" or payload.get("incomplete_details"):
         return False
@@ -366,6 +366,27 @@ def reports_failure(payload):
     return status in _FAILURES or re.fullmatch(r"[45][0-9]{2}", status) is not None
 
 
+def valid_envelope(payload):
+    return (
+        isinstance(payload, dict) and payload.get("error") is None and not reports_failure(payload)
+    )
+
+
+def catalog_ids(payload, *, limit=None):
+    """Accept a valid empty pool, but never a failed or malformed catalog."""
+    if not valid_envelope(payload) or not isinstance(payload.get("data"), list):
+        return None
+    if limit is not None and len(payload["data"]) > limit:
+        return None
+    ids = []
+    for row in payload["data"]:
+        name = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return None
+        ids.append(name)
+    return ids
+
+
 def result(kind, envelope, secrets, parse):
     """CPAMC needs model IDs or the test outcome, never headers or generated text."""
     status = envelope.get("status_code") if isinstance(envelope, dict) else None
@@ -378,11 +399,7 @@ def result(kind, envelope, secrets, parse):
     payload = envelope.get("body")
     if isinstance(payload, str):
         payload = parse(payload.encode())
-    if (
-        not isinstance(payload, dict)
-        or payload.get("error") is not None
-        or reports_failure(payload)
-    ):
+    if not valid_envelope(payload):
         raise ValueError
     if kind.endswith("models"):
         field, identifier = ("models", "name") if kind == "gemini-models" else ("data", "id")
@@ -400,6 +417,6 @@ def result(kind, envelope, secrets, parse):
                 raise ValueError
             values.append({identifier: name})
         result["body"] = {field: values}
-    elif not _sample_received(kind, payload):
+    elif not sample_received(kind, payload):
         raise ValueError
     return result

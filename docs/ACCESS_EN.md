@@ -91,7 +91,9 @@ Managed pool admins work in Deck. Even with every action enabled, they cannot op
 
 **Standalone mode** includes all six supported actions in Daily tasks. They cover Codex sign-in, account resets, member profiles, issuing and revoking client keys, and budget and concurrency limits. The site must also enable the corresponding features. Separately hosted panels enforce their own permissions.
 
-**Batch permissions** changes only the actions of the people you select. It keeps identities and pool assignments intact. Choose **By action** to keep, grant or remove individual permissions. **Set to daily tasks** replaces the selected people's current permissions, including read-only and custom choices. Filtering by pool only helps find people. An action granted to someone managing Spruce and Ocean applies to both pools.
+**Batch permissions** changes only the actions of the people you select. It keeps identities and pool assignments intact. Choose **By action** to keep, grant or remove individual permissions. **Set to daily tasks** replaces the selected people's current permissions, including read-only and custom choices.
+
+Search by name, pool and action together. Choose an action under **Any current permission** to see exactly who has it. **Select active** selects only the matches with at least one enabled pool. Changing the filter keeps your selections. Use **View selected** to check the full list, then review each person's changes. An action granted to someone managing Spruce and Ocean applies to both pools.
 
 Review additions, removals and retained assignments for each person before saving. A paused pool will use the new permissions when reactivated. Removing every action leaves read-only access. Revoke the assignment separately to remove access. If the roster or pool list changes, reload and review again. Check the latest list before resubmitting an unconfirmed save.
 

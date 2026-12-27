@@ -12,6 +12,7 @@ import urllib.parse
 from pathlib import Path
 
 from ..cpa_api import BILLING, BILLING_CONFIG, KEYS, PLUGINS, active_billing
+from . import provider_checks
 from .pool_registry import active_pools
 from .maintenance import Rejected
 from .settings import current
@@ -438,17 +439,10 @@ def sync_usd_prices(
     if not keys:
         raise RefreshError("caller_key_unavailable")
     catalog = requester(port, "GET", "/v1/models", keys[0])
-    data = catalog.get("data") if isinstance(catalog, dict) else None
-    if (
-        not isinstance(data, list)
-        or len(data) > MAX_MODELS
-        or any(
-            not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
-            for row in data
-        )
-    ):
+    ids = provider_checks.catalog_ids(catalog, limit=MAX_MODELS)
+    if ids is None:
         raise RefreshError("invalid_model_catalog")
-    models = list(dict.fromkeys(row["id"] for row in data))
+    models = list(dict.fromkeys(ids))
     result["advertisedModels"] = len(models)
     if models:
         query = urllib.parse.urlencode(

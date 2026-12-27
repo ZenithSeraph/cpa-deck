@@ -2398,10 +2398,8 @@ button:disabled { cursor: default; opacity: .6; }
   .usage-column-meta .usage-row-values > span:first-child { text-align: left; }
   .archive-list { padding: 0; }
 }
-@media (max-width: 380px) {
-  .usage-row-values > span > small:last-child { display: block; }
-}
 @media (max-width: 480px) {
+  .usage-row-values > span > small:last-child { display: block; }
   .overview-card { grid-template-rows: auto minmax(36px, auto) 1fr; row-gap: 8px; padding: 14px; }
   .overview-card > strong, .overview-primary > strong, .overview-card .overview-text { min-height: 36px; font-size: 21px; }
   .stack-main { gap: 14px; }

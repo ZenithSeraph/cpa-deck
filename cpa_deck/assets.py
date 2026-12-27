@@ -40,7 +40,10 @@ def language_script(area, name):
     phrases = {k: v for section in sections for k, v in catalog[section].items()}
     runtime = (LOCALES / "language.js").read_text(encoding="utf-8")
     encoded = json.dumps(phrases, ensure_ascii=False, separators=(",", ":"))
-    return runtime.replace("/* ENGLISH */ {}", encoded).encode("utf-8") + b"\n"
+    script = runtime.replace("/* ENGLISH */ {}", encoded).encode("utf-8") + b"\n"
+    if name == "app.js":
+        script += (WEB / "shared" / "ranking.js").read_bytes() + b"\n"
+    return script
 
 
 def asset_bytes(area, name):
@@ -52,6 +55,8 @@ def asset_bytes(area, name):
         )
     if name in {"app.js", "pool-select.js", "admins.js", "upstream.js"}:
         return language_script(area, name) + source
+    if name == "styles.css":
+        return source + b"\n" + (WEB / "shared" / "ranking.css").read_bytes()
     return source
 
 

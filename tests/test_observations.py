@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from cpa_deck.managed import settings
 from tests.managed_support import configure
@@ -46,6 +48,264 @@ def line(at, index, code=200, *, message=None, unit=UNIT):
     ).encode()
 
 
+class KeyReadback(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.base / "local.json"
+        self.cfg = server.stack_by_id("spruce") | {"configPath": str(self.path)}
+        self.enterContext(patch.object(server, "KEY_META_PATH", str(self.base / "metadata.json")))
+        self.enterContext(patch.object(server, "stack_by_id", return_value=self.cfg))
+        self.enterContext(patch.object(server, "emit_event"))
+        self.enterContext(patch.object(ops, "KEYS_CHANGED"))
+        self.enterContext(patch.object(server, "BILLING_MEMBERSHIP_STATE", {}))
+        self.keys = ["demo-first", "demo-second"]
+        self.put(self.keys)
+        self.calls = []
+        self.writes = []
+
+    def put(self, keys):
+        self.path.write_text(
+            json.dumps({"config-version": 8, "access": {"api-keys": keys}}), encoding="utf-8"
+        )
+
+    def native(self, cfg, method="GET", data=None, *, etag=None):
+        if method == "GET":
+            self.calls.append(method)
+            return {
+                "api-keys": server.read_api_keys(self.path),
+                "_configEtag": '"' + format(len(self.calls), "064x") + '"',
+            }
+        self.assertEqual(method, "PUT")
+        self.assertEqual(etag, '"' + format(len(self.calls), "064x") + '"')
+        self.writes.append(method)
+        self.put(data)
+        return {}
+
+    def test_issue_revoke_and_replay_preserve_order(self):
+        with (
+            patch.object(server, "cpa_management_request", side_effect=self.native),
+            patch.object(server, "key_authorization_status", side_effect=[200, 401]),
+        ):
+
+            def create():
+                return server.create_api_key("8317", "Example", "", request_id="create-demo")
+
+            first = create()
+            self.assertEqual(create()["keyId"], first["keyId"])
+            self.assertEqual(server.read_api_keys(self.path), [*self.keys, first["apiKey"]])
+            for i in range(2):
+                result = server.delete_api_key("8317", first["keyId"], "delete-demo")
+                self.assertEqual(result["replayed"], bool(i))
+            self.assertEqual(server.read_api_keys(self.path), self.keys)
+            with self.assertRaises(server.KeyOperationError):
+                create()
+        self.assertEqual(len(self.writes), 2)
+
+    def test_reordered_before_write_leaves_the_new_first_key_alone(self):
+        def change(*args, **kwargs):
+            if len(self.calls) == 1:
+                self.put(self.keys[::-1])
+            return self.native(*args, **kwargs)
+
+        with (
+            patch.object(server, "cpa_management_request", side_effect=change),
+            patch.object(server, "key_authorization_status", return_value=200),
+        ):
+            with self.assertRaises(server.KeyOperationError) as error:
+                server.create_api_key("8317", "Example", "", request_id="order-demo")
+            self.assertEqual(error.exception.status, "failed")
+        self.assertEqual(self.writes, [])
+        self.assertEqual(server.read_api_keys(self.path), self.keys[::-1])
+
+    def test_reordered_after_write_does_not_trigger_a_second_write(self):
+        def delayed(*args, **kwargs):
+            result = self.native(*args, **kwargs)
+            if self.writes and not result:
+                self.put(server.read_api_keys(self.path)[::-1])
+                raise TimeoutError
+            return result
+
+        with (
+            patch.object(server, "cpa_management_request", side_effect=delayed),
+            patch.object(server, "key_authorization_status", return_value=401),
+        ):
+            for _ in range(2):
+                with self.assertRaises(server.KeyOperationError) as error:
+                    server.create_api_key("8317", "Example", "", request_id="lost-demo")
+                self.assertEqual(error.exception.status, "reconcile_required")
+        self.assertEqual(self.writes, ["PUT"])
+        self.assertEqual(server.read_api_keys(self.path)[1:], self.keys[::-1])
+
+    def test_error_responses_are_closed_on_key_and_quota_reads(self):
+        for code in (401, 404, 503):
+            body = io.BytesIO()
+            err = HTTPError("http://127.0.0.1:8317/", code, "demo", {}, body)
+            if code == 401:
+                with patch.object(ops, "loopback_opener") as opener:
+                    opener.return_value.open.side_effect = err
+                    self.assertEqual(
+                        server.key_authorization_status(self.cfg, "example-client"), code
+                    )
+            else:
+                with (
+                    patch.object(
+                        server,
+                        "post_json_with_cookies",
+                        side_effect=[err, {"status": "completed", "authIndex": "example"}],
+                    ),
+                    patch.object(server.time, "sleep"),
+                ):
+                    reply = server.poll_quota_refresh_tasks(
+                        None, "local", ["example"], time.time() + 5
+                    )
+                    self.assertEqual(reply["completed"], int(code == 404))
+            self.assertTrue(body.closed)
+
+
+class PoolDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(ops, "MODEL", "example-model"))
+        self.enterContext(patch.object(ops, "_save_job"))
+        self.enterContext(patch.object(ops, "emit_event"))
+        self.catalog = {"data": [{"id": ops.MODEL, "status": "inactive"}]}
+        self.answer = {
+            "status": "completed",
+            "error": None,
+            "output": [
+                {"type": "reasoning"},
+                {"type": "message", "content": [{"type": "output_text", "text": "example reply"}]},
+            ],
+        }
+        self.call = {"type": "function_call", "name": "ops_probe", "arguments": '{"value":"OK"}'}
+        self.tool = {"status": "completed", "output": [{"type": "reasoning"}, self.call]}
+
+    def check(self, replies, *, keys=("example-client",)):
+        pool = {"id": "8317", "configPath": "demo", "port": 8317}
+        job = {"id": "a" * 32, "pool": pool["id"], "steps": []}
+        with patch.object(ops, "_request", side_effect=replies) as send:
+            ops._diagnose(job, pool, lambda _: keys)
+        self.assertEqual(len(job["steps"]), 4)
+        self.assertEqual(send.call_count, len(replies))
+        self.assertEqual(
+            job["diagnosticContract"]["generationChecksAttempted"], max(0, len(replies) - 1)
+        )
+        for marker in ("example-client", "example reply", "example error"):
+            self.assertNotIn(marker, json.dumps(job))
+        return job
+
+    def test_failed_directory_stops_before_generation_and_is_not_a_healthy_pool(self):
+        for invalid in (
+            {"status": "failed"},
+            {"success": False},
+            {"error": {"message": "example error"}},
+            {"data": [None]},
+            {"data": [{"id": " "}]},
+            {"data": [{"id": ops.MODEL}, {}]},
+        ):
+            with self.subTest(invalid=invalid):
+                payload = self.catalog | invalid
+                with patch.object(
+                    server,
+                    "curl_json_probe",
+                    return_value={"ok": True, "code": 200, "json": payload},
+                ):
+                    health = server.model_count_probe("demo", "example-client")
+                self.assertFalse(health["ok"])
+                self.assertFalse(health["validList"])
+                self.assertEqual(health["ids"], [])
+                job = self.check([payload])
+                self.assertEqual(job["status"], "failed")
+                self.assertIsNone(job["diagnosticContract"]["catalogModelPresent"])
+                self.assertEqual(
+                    [s["status"] for s in job["steps"]], ["failed", "skipped", "skipped", "skipped"]
+                )
+        with patch.object(
+            server, "curl_json_probe", return_value={"ok": True, "code": 200, "json": {"data": []}}
+        ):
+            self.assertTrue(server.model_count_probe("demo", "example-client")["validList"])
+        self.assertFalse(self.check([{"data": []}])["diagnosticContract"]["catalogModelPresent"])
+        self.assertFalse(any(s["generationAttempted"] for s in self.check([], keys=[])["steps"]))
+
+    def test_completed_must_include_answer_and_expected_tool_call(self):
+        normal = [self.catalog, self.answer, self.answer, self.tool]
+        self.assertEqual(self.check(normal)["status"], "succeeded")
+        for reply in (
+            {"error": {"message": "example error"}},
+            {"success": False},
+            {"incomplete_details": {"reason": "limit"}},
+            {"output": []},
+            {"output": [{"type": "reasoning"}]},
+            {"output": [{"type": "message", "content": [{"type": "refusal"}]}]},
+        ):
+            job = self.check([self.catalog, self.answer | reply, self.answer | reply, self.tool])
+            self.assertEqual(
+                [s["status"] for s in job["steps"]], ["succeeded", "failed", "failed", "succeeded"]
+            )
+            self.assertEqual(job["status"], "failed")
+        for fields in (
+            {"name": "other"},
+            {"status": "failed"},
+            {"arguments": None},
+            {"arguments": "{}"},
+            {"arguments": '{"value":"wrong"}'},
+            {"arguments": '{"value":"OK","extra":1}'},
+        ):
+            job = self.check(normal[:3] + [self.tool | {"output": [self.call | fields]}])
+            self.assertEqual(job["status"], "failed")
+            self.assertEqual(job["steps"][-1]["status"], "failed")
+
+    def test_stream_accepts_split_events_without_rescanning_or_replaying(self):
+        event = json.dumps({"type": "response.completed", "response": self.answer}).encode()
+        partial = b'data: {"type":"response.output_text.delta","delta":"x"}\r\n\r\n'
+
+        def read(parts):
+            with patch.object(ops, "loopback_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.read1.side_effect = [*parts, b""]
+                result = ops._request(
+                    "http://127.0.0.1:8317/v1",
+                    "example-client",
+                    "/responses",
+                    {},
+                    time.monotonic() + 10,
+                    True,
+                )
+                opener.return_value.open.assert_called_once()
+                return result
+
+        raw = partial * 20 + b"data:" + event + b"\r\n\r\n"
+        self.assertEqual(read([raw[i : i + 7] for i in range(0, len(raw), 7)]), self.answer)
+        self.assertEqual(read([b"data: " + event + b"\n\n"]), self.answer)
+        with patch.object(json, "loads", wraps=json.loads) as parse:
+            self.assertEqual(read([partial] * 64 + [b"data: " + event + b"\n\n"]), self.answer)
+            self.assertEqual(parse.call_count, 65)
+        self.assertEqual(
+            read([b"event: response.completed\r", b"\ndata: " + event + b"\r\n\r\n"]), self.answer
+        )
+        self.assertEqual(
+            read(
+                [
+                    b'data: {"type":"response.completed",\ndata: "response":'
+                    + json.dumps(self.answer).encode()
+                    + b"}\n\n"
+                ]
+            ),
+            self.answer,
+        )
+        for bad in (
+            b'data: {"type":"response.failed"}\n\n',
+            b'data: {"type":"error"}\n\n',
+            b"event: error\n",
+            b'data: {"type":"response.completed","error":"example error","response":{}}\n\n',
+        ):
+            with self.assertRaises(ValueError):
+                read([bad + b"data: " + event + b"\n\n"])
+        with self.assertRaises(ValueError):
+            read([partial])
+        with self.assertRaises(ValueError):
+            read([b"x" * 16384] * 129)
+
+
 class Observations(unittest.TestCase):
     def setUp(self):
         self.pool = server.stack_by_id("spruce")
@@ -54,6 +314,35 @@ class Observations(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(ops, "DB_PATH", str(Path(tmp) / "history.db")))
         self.enterContext(patch.object(ops, "_ready_path", None))
+
+    def test_old_diagnostic_is_identifiable_and_not_rewritten_or_retried(self):
+        with patch.object(ops, "MODEL", "example-model"), patch.object(ops, "_request") as send:
+            pool = str(self.pool["id"])
+            fresh = ops._diagnostic_contract(self.pool)
+            previous = {k: v for k, v in fresh.items() if k != "validateOutputs"}
+            for contract, strict in ((previous, False), (fresh, True)):
+                payload = json.dumps(
+                    dict(diagnosticContract=contract, steps=[], id="a" * 32, updatedAt=self.now)
+                )
+                with ops.db() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO jobs VALUES (?,?,?,?,?,?,?)",
+                        ("a" * 32, "once", pool, "succeeded", self.now, self.now, payload),
+                    )
+                history = ops.compatibility(pool, {"ids": [ops.MODEL], "ok": True})
+                self.assertTrue(history["historyScopeVerified"])
+                self.assertIs(history["diagnosticContract"].get("validateOutputs", False), strict)
+                self.assertIs(
+                    server.pool_diagnostic_metadata(contract, self.pool).get(
+                        "validateOutputs", False
+                    ),
+                    strict,
+                )
+                with ops.db() as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT payload FROM jobs").fetchone()[0], payload
+                    )
+            send.assert_not_called()
 
     def run_page(self, lines, now=None, more=False):
         with patch.object(inc, "journal", return_value=(lines, more)) as read:
@@ -628,6 +917,85 @@ class Observations(unittest.TestCase):
 
     def stack(self, **kw):
         return {"id": self.pool["id"], "name": self.pool["name"], "checks": [], **kw}
+
+    def recent_errors(self, *stamps, limit=3):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        db = sqlite3.connect(Path(root) / "app.db")
+        try:
+            with db:
+                db.execute(
+                    "CREATE TABLE error_events (id INTEGER PRIMARY KEY, timestamp, status_code, code, body)"
+                )
+                db.executemany(
+                    "INSERT INTO error_events(timestamp,status_code,code,body)"
+                    " VALUES (?,502,'error','private-sample')",
+                    ((t,) for t in stamps),
+                )
+        finally:
+            db.close()
+        recent = server.recent_upstream_health(root, self.now, limit)
+        self.assertNotIn("private-sample", json.dumps(recent))
+        return recent
+
+    def test_diagnostic_time_must_be_verified_before_clearing_an_alert(self):
+        def observe(recent):
+            stack = self.stack(recentHealth=recent, serviceHistory={"confirmedAt": self.now})
+            ops._observe_alerts(
+                server.build_alerts([stack], []), sources=server.alert_sources([stack])
+            )
+            return [e["status"] for e in ops.snapshot()["events"]]
+
+        self.assertEqual(observe(self.recent_errors(self.now - 90)), ["active"])
+        old = datetime.fromtimestamp(self.now - 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        for bad in (None, old + "INVALID", old + "+06:60", self.now + 61):
+            with self.subTest(bad=bad):
+                sample = self.recent_errors(bad)
+                self.assertFalse(sample["available"])
+                self.assertEqual(sample["status"], "unknown")
+                self.assertEqual(observe(sample), ["active"])
+        # A valid recent row just outside the sample can be out of timestamp order.
+        limited = self.recent_errors(self.now - 2, self.now - 950, self.now - 940, self.now - 920)
+        self.assertTrue(limited["truncated"])
+        self.assertEqual(limited["errorEvents"], 0)
+        self.assertEqual(observe(limited), ["active"])
+        self.assertEqual(observe(self.recent_errors(self.now - 901)), ["resolved", "active"])
+
+    def test_diagnostic_time_window_and_sampling_limit(self):
+        at = datetime.fromtimestamp(self.now - 20, timezone.utc)
+        stamp = at.strftime("%Y-%m-%d %H:%M:%S")
+        local = datetime.fromtimestamp(self.now - 30).isoformat()
+        valid = self.recent_errors(
+            self.now - 900, local, stamp + ".123456789Z", at.isoformat(), limit=4
+        )
+        self.assertTrue(valid["available"])
+        self.assertFalse(valid["truncated"])
+        self.assertEqual(valid["errorEvents"], 4)
+        self.assertEqual(valid["lastError"]["at"], self.now - 20)
+        capped = self.recent_errors(*(self.now - i for i in (1000, 90, 50, 10)))
+        self.assertTrue(capped["available"])
+        self.assertTrue(capped["truncated"])
+        self.assertEqual(capped["sampleSize"], 3)
+        self.assertEqual(capped["errorEvents"], 3)
+        alerts = server.build_alerts([self.stack(recentHealth=capped)], [])
+        self.assertIn("至少", alerts[0]["detail"])
+
+    def test_verified_errors_still_alert_when_another_timestamp_is_invalid(self):
+        for values in (
+            (self.now - 70, None, self.now - 50, self.now - 10),
+            (self.now - 50, self.now - 10, "unusable"),
+        ):
+            sample = self.recent_errors(*values)
+            stack = self.stack(recentHealth=sample, serviceHistory={"confirmedAt": self.now})
+            alerts = server.build_alerts([stack], [])
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]["observedAt"], self.now - 10)
+            self.assertIn("至少记录 2 条", alerts[0]["detail"])
+            self.assertIsNone(server.alert_sources([stack])[stack["id"]]["upstream"])
+            projected = server.pool_business_stack(stack, self.pool)["recentHealth"]
+            self.assertTrue(projected["timeUnverified"])
+            self.assertEqual(projected["status"], "warn")
+            self.assertEqual(projected["errorEvents"], 2)
+            self.assertNotIn("unusable", json.dumps(projected))
 
     def test_pool_rename_loss_of_evidence_and_positive_recovery(self):
         def observe(stack):
