@@ -163,6 +163,8 @@ Under **Pool overview → Add upstream account**, check the pool, choose a provi
 
 These are [CPA 8.1.38’s built-in options](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.38/internal/api/handlers/management/auth_files_v8.go). Availability depends on the installed CPA version, connectivity and account. Choose Kimi or Kimi.ai to match your account. Device codes expire within 30 minutes. Keep authorization links, codes and callbacks private.
 
+**Google AI Ultra** requires the owner to set `client-id`, `client-secret` and `client-version` under `oauth.providers.google-ultra` in the pool’s [CPA configuration](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.38/config.example.yaml#L1440-L1445). CPA cannot issue a link if any of the three is missing. Paste only the callback URL into Deck. Keep the client settings private.
+
 Deck allows one sign-in at a time per pool. After a reload or disconnect, the same person can choose that provider again to check the status or cancel an unsubmitted request. Deck never redisplays the original link or code. Closing the page does not confirm cancellation. If CPA reports only completion or the outcome is unclear, check the pool’s accounts before trying again. Sign-in does not send a model test.
 
 ### Provider keys

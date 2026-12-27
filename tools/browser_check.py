@@ -3802,12 +3802,35 @@ def inspect_managed_logins(browser):
             expect(page.locator("[data-pool-tool]")).to_have_count(0)
             panel = page.locator(".codex-connect")
 
-            def choose(provider):
+            client_hint = "client ID, secret and version" if english else "客户端 ID、密钥和版本"
+
+            def select_service(provider):
                 before = call.call_count
                 start.click()
                 expect(panel.locator("option")).to_have_count(10)
-                panel.locator("select").select_option(provider)
+                picker = panel.locator("select")
+                picker.select_option("google-ultra")
+                expect(panel.locator("p")).to_contain_text(client_hint)
+                picker.select_option(provider)
+                if provider != "google-ultra":
+                    expect(panel.locator("p")).not_to_contain_text(client_hint)
                 assert call.call_count == before
+
+            # A rejected start does not identify the cause. Show the setup
+            # requirement without forwarding any details from the provider.
+            select_service("google-ultra")
+            call.return_value = dict(status="error", error="internal-only-detail")
+            panel.locator("[type=submit]").click()
+            expect(panel).to_contain_text("could not start" if english else "暂时无法发起授权")
+            expect(panel).to_contain_text(client_hint)
+            expect(panel).not_to_contain_text("internal-only-detail")
+            expect(panel.locator("a,code,input")).to_have_count(0)
+            call.assert_called_once()
+            page.locator("#modalClose").click()
+
+            def choose(provider):
+                before = call.call_count
+                select_service(provider)
                 offer = login_offer(provider, port=8317)
                 call.return_value = offer
                 panel.locator("[type=submit]").click()

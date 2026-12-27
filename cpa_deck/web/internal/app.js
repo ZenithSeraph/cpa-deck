@@ -1308,6 +1308,11 @@ function loginChoices() {
   return Array.isArray(options) ? Object.keys(loginSites).filter(key => options.includes(key)) : ['codex'];
 }
 
+function signInHint(provider, message) {
+  if (provider !== 'google-ultra') return message;
+  return message + ' ' + deckT("Google AI Ultra 需要总管理员在本池 CPA 配置客户端 ID、密钥和版本。请勿将这些信息粘贴到 Deck。");
+}
+
 function chooseLogin(stack, choices) {
   const epoch = managementAccessEpoch;
   const groups = [false,true].map(device => {
@@ -1323,9 +1328,10 @@ function chooseLogin(stack, choices) {
   const form = els.modalBody.querySelector('form');
   const select = form.querySelector('select');
   select.onchange = () => {
-    form.querySelector('p').textContent = deviceLogin(select.value)
+    const instructions = deviceLogin(select.value)
       ? deckT("下一步将申请设备码。只在所选服务的授权页核对或输入设备码。")
       : deckT("登录后，将浏览器跳转到的完整本机地址粘回此处。");
+    form.querySelector('p').textContent = signInHint(select.value, instructions);
   };
   select.onchange();
   form.onsubmit = event => {
@@ -1592,7 +1598,7 @@ async function addCodex(pool, provider) {
   } catch (err) {
     if (active()) message(err.message === 'busy'
       ? deckT("当前池已有登录正在进行，请完成它或等链接过期后再试。")
-      : deckT("暂时无法发起授权，请核对权限和本池 CPA 状态。"));
+      : signInHint(provider, deckT("暂时无法发起授权，请核对权限和本池 CPA 状态。")));
   }
 }
 

@@ -165,6 +165,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 服务范围依据 [CPA 8.1.38 的内置入口](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.38/internal/api/handlers/management/auth_files_v8.go)。可用性取决于所装 CPA、网络和账号。Kimi 与 Kimi.ai 请按账号所属站点选择。设备码有时限，最长 30 分钟。请勿分享登录链接、设备码或回调。
 
+**Google AI Ultra** 需要总管理员先按 [CPA 配置示例](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.38/config.example.yaml#L1440-L1445)，在本池 CPA 的 `oauth.providers.google-ultra` 下设置 `client-id`、`client-secret` 和 `client-version`。缺少任何一项，CPA 都不会生成登录链接。池管理员只需提交本次回调地址，切勿粘贴客户端配置。
+
 同一池同时只能有一次 Deck 登录。页面重载或断线后，原发起人可重选同一服务核对状态，或取消尚未提交的申请。原链接和设备码不会再次显示。关闭页面不能证明登录已取消。CPA 只报告完成或结果不明确时，先核对本池账号，勿重复授权。登录不会自动测试模型。
 
 ### 上游密钥

@@ -331,6 +331,7 @@
     "选择登录服务": "Sign-in service",
     "继续": "Continue",
     "下一步将申请设备码。只在所选服务的授权页核对或输入设备码。": "Continue to request a device code. Check or enter it only on the selected provider’s sign-in page.",
+    "Google AI Ultra 需要总管理员在本池 CPA 配置客户端 ID、密钥和版本。请勿将这些信息粘贴到 Deck。": "For Google AI Ultra, the owner must configure the client ID, secret and version in this pool’s CPA. Do not paste these values into Deck.",
     "登录后，将浏览器跳转到的完整本机地址粘回此处。": "After signing in, paste the full local callback URL here.",
     "未确认登录结果。请先核对本池账号，勿重复授权。": "Sign-in is unconfirmed. Check this pool’s accounts before authorizing again.",
     "只在 {0} 官方授权页使用此设备码。核对账号后再批准，请勿转发。": "Use this code only on the official {0} sign-in page. Check the account before approval. Keep the code private.",
