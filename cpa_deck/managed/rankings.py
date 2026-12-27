@@ -151,10 +151,7 @@ def summarize_key_usage_stats(
         active = key in active_set if active_api_keys is not None else None
         deleted = not active if active is not None else None
         if active and meta_item:
-            meta_item = member_identity.linked_note(meta, meta_item) or {
-                **meta_item,
-                "memberId": None,
-            }
+            meta_item = member_identity.current_note(meta, meta_item)
         items.append(
             {
                 "keyId": kid,

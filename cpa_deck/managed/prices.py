@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from ..cpa_api import BILLING, BILLING_CONFIG, KEYS, PLUGINS, active_billing
+from ..cpa_api import BILLING, BILLING_CONFIG, KEYS, PLUGINS, active_billing, read_reply
 from . import provider_checks
 from .pool_registry import active_pools
 from .maintenance import Rejected
@@ -49,9 +49,14 @@ def utcnow():
 
 
 def safe_error(error):
-    text = "{}: {}".format(type(error).__name__, error)
-    text = re.sub(r"(?i)(?:bearer\s+|sk-)[A-Za-z0-9_.-]+", "[REDACTED]", text)
-    return text[:240]
+    # HTTP and file errors can contain arbitrary response bytes, paths or credentials.
+    # The separate reason field already identifies locally classified failures.
+    name = type(error).__name__
+    if isinstance(error, OSError) and type(error.errno) is int:
+        return f"{name}: errno {error.errno}"
+    if isinstance(error, json.JSONDecodeError):
+        return f"{name}: line {error.lineno}, column {error.colno}"
+    return name
 
 
 def timestamp(value):
@@ -121,7 +126,7 @@ def request(port, method, route, secret):
             headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
         )
         response = connection.getresponse()
-        raw = response.read(MAX_BODY + 1)
+        raw = read_reply(response, MAX_BODY)
         if response.status != 200:
             raise RefreshError("native_http_" + str(response.status))
         if len(raw) > MAX_BODY:
@@ -322,7 +327,7 @@ def price_request(port, method, route, secret, body=None):
         try:
             connection.request(method, route, body=data, headers=headers)
             response = connection.getresponse()
-            raw = response.read(2 * 1024 * 1024 + 1)
+            raw = read_reply(response, 2 * 1024 * 1024)
             last_status = response.status
             if response.status in (404, 503) and method == "GET" and attempt + 1 < attempts:
                 time.sleep(0.5)

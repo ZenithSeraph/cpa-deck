@@ -950,7 +950,8 @@ class ActivationTests(unittest.TestCase):
 
     def link(self, path, expected):
         self.assertEqual(path, self.root / "managed-current")
-        self.assertEqual(self.active, expected)
+        if self.active != expected:
+            raise Rejected("changed")
 
     def change(self, path, before, after):
         self.link(path, before)
@@ -1017,6 +1018,36 @@ class ActivationTests(unittest.TestCase):
                 db.execute("SELECT value FROM events ORDER BY value").fetchall(), [(1,), (2,)]
             )
 
+    def test_failure_after_pointer_replace_restores_the_pair_before_restart(self):
+        # The atomic rename can succeed and the directory fsync can still fail.
+        change = self.change
+        transitions = []
+
+        def interrupted(path, before, after):
+            change(path, before, after)
+            transitions.append(after)
+            if after == self.new:
+                raise OSError("directory sync failed")
+
+        started = []
+
+        def command(tool, action, *args):
+            if action == "start":
+                started.append((self.active, install.web_hash(self.web)))
+
+        self.run.side_effect = command
+        with (
+            patch.object(self, "change", interrupted),
+            patch.object(install, "snapshot"),
+            patch.object(install, "ready"),
+            self.assertRaisesRegex(Rejected, "restored"),
+        ):
+            self.activate()
+        self.assertEqual(transitions, [self.new, self.old])
+        self.assertEqual(started, [(self.old, self.before)])
+        self.assertEqual(self.active, self.old)
+        self.assertEqual(install.web_hash(self.draft), self.after)
+
     def test_missing_snapshot_or_failed_stop_attempts_restart_on_old_release(self):
         with (
             patch.object(install, "snapshot", side_effect=Rejected("no_backup")),
@@ -1055,6 +1086,12 @@ class ActivationTests(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, "unhealthy"):
                 install.ready(self.cfg.site, self.new.name)
             self.assertEqual(conn.close.call_count, 2)
+            original = response.read.return_value
+            for value in (b"[]", b"null", original.ljust(1025)):
+                response.read.return_value = value
+                with self.subTest(size=len(value)), self.assertRaisesRegex(Rejected, "unhealthy"):
+                    install.ready(self.cfg.site, __version__)
+            self.assertEqual(conn.close.call_count, 5)
 
     @unittest.skipUnless(os.name == "posix", "Linux release pointers")
     def test_real_pointer_atomic_replace_rejects_drift(self):

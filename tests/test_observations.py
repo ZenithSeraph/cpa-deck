@@ -48,6 +48,69 @@ def line(at, index, code=200, *, message=None, unit=UNIT):
     ).encode()
 
 
+class MonitorTests(unittest.TestCase):
+    def test_monitor_marks_started_only_after_start_succeeds(self):
+        with (
+            patch.object(ops, "_monitor_started", False),
+            patch.object(ops, "threading") as threads,
+        ):
+            start = threads.Thread.return_value.start
+            start.side_effect = [RuntimeError("thread unavailable"), None]
+            with self.assertRaises(RuntimeError):
+                ops.start_monitor(None, None)
+            self.assertFalse(ops._monitor_started)
+            ops.start_monitor(None, None)
+            ops.start_monitor(None, None)
+            self.assertTrue(ops._monitor_started)
+            self.assertEqual(start.call_count, 2)
+
+    def test_key_wakeup_does_not_repeat_status_or_emit_duplicate_failures(self):
+        elapsed = 0
+        wakeups = iter([5, 60, 120])
+        events = []
+
+        class StopMonitor(BaseException):
+            pass
+
+        def wait(seconds):
+            nonlocal elapsed
+            due = next(wakeups, None)
+            if due is None:
+                raise StopMonitor
+            self.assertEqual(elapsed + seconds, 60 if elapsed < 60 else 120)
+            elapsed = due
+
+        def record(kind, target, status, detail):
+            self.assertEqual((kind, target), ("monitor", "ops-monitor"))
+            self.assertNotIn("private", repr(detail))
+            events.append((elapsed, status))
+            if len(events) == 1:
+                raise OSError
+
+        with (
+            patch.object(ops, "_monitor_started", False),
+            patch.object(ops, "threading") as threads,
+            patch.object(ops, "KEYS_CHANGED") as signal,
+            patch.object(ops, "time") as clock,
+            patch.object(ops, "emit_event", side_effect=record),
+        ):
+            clock.monotonic.side_effect = lambda: elapsed
+            signal.wait.side_effect = wait
+            status = unittest.mock.Mock()
+            keys = unittest.mock.Mock(side_effect=[ValueError("private"), ValueError(), None, None])
+            collect = unittest.mock.Mock(side_effect=[None, OSError("private"), None])
+            ops.start_monitor(status, keys, collect)
+            ops.start_monitor(status, keys, collect)
+            threads.Thread.return_value.start.assert_called_once()
+            self.assertEqual(threads.Thread.call_count, 1)
+            with self.assertRaises(StopMonitor):
+                threads.Thread.call_args.kwargs["target"]()
+            self.assertEqual((status.call_count, keys.call_count, collect.call_count), (3, 4, 3))
+            self.assertEqual(
+                events, [(0, "failed"), (60, "resolved"), (60, "failed"), (120, "resolved")]
+            )
+
+
 class KeyReadback(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))

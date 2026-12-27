@@ -9,6 +9,7 @@ from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
 
 import jwt
 
+from .cpa_api import read_reply
 from .config import check, email
 
 
@@ -32,8 +33,9 @@ def parse(raw):
 def fetch(issuer):
     client = build_opener(ProxyHandler({}), RefuseRedirects())
     with client.open(issuer + "/cdn-cgi/access/certs", timeout=4) as response:
-        raw = response.read(131073)
-        check(response.status == 200 and len(raw) <= 131072)
+        check(response.status == 200)
+        raw = read_reply(response, 131072)
+        check(len(raw) <= 131072)
         return parse(raw)["keys"]
 
 

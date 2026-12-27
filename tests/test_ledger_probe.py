@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,71 @@ class ProbeTests(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.policy = dict(allow_unpriced_models=False, codex_fast_mode_billing=True)
+
+    def test_preflight_runs_an_isolated_interpreter_only_after_trust_check(self):
+        with (
+            patch.object(probe, "SYSTEM_PYTHON", sys.executable),
+            patch.object(settings, "trusted", return_value=SimpleNamespace(st_mode=0o755)) as trust,
+            patch.object(subprocess, "run", wraps=subprocess.run) as run,
+        ):
+            probe.check_interpreter()
+            trust.assert_called_once_with(Path(sys.executable).resolve())
+            self.assertEqual(run.call_args.args[0][:5], [sys.executable, "-I", "-S", "-B", "-c"])
+            trust.return_value.st_mode = 0o750
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                probe.check_interpreter()
+            self.assertEqual(run.call_count, 1)
+
+    def test_worker_pipe_requires_unprivileged_process_and_exact_booleans(self):
+        key = "k" * 43
+
+        def check(uid, data):
+            stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(data).encode()))
+            with (
+                patch.object(worker, "os", SimpleNamespace(geteuid=lambda: uid)),
+                patch.object(sys, "argv", ["probe", "--isolated", "installed"]),
+                patch.object(sys, "stdin", stdin),
+                patch("builtins.print") as log,
+            ):
+                result = worker.main()
+                self.assertNotIn(key, str(log.call_args_list))
+                return result
+
+        payload = dict(key=key, policy=self.policy)
+        with patch.object(worker, "sandbox") as launch:
+            self.assertEqual(check(0, payload), 2)
+            for bad in (
+                dict(self.policy, allow_unpriced_models=0),
+                {},
+                dict(self.policy, extra=True),
+            ):
+                self.assertEqual(check(1001, dict(payload, policy=bad)), 1)
+            self.assertEqual(check(1001, dict(payload, key="")), 1)
+            launch.assert_not_called()
+            self.assertEqual(check(1001, payload), 0)
+            launch.assert_called_once_with("installed", key, self.policy)
+
+    def test_worker_rejects_partial_or_oversized_management_replies_and_closes(self):
+        with patch.object(worker.http.client, "HTTPConnection") as client:
+            connection = client.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            limit = 2 * 1024 * 1024
+            response.read.return_value = b"{}" + b" " * (limit - 2)
+            self.assertEqual(worker.get("/check", "demo"), {})
+            client.assert_called_once_with("127.0.0.1", worker.PORT, timeout=3)
+            connection.request.assert_called_once_with(
+                "GET", "/check", headers={"Authorization": "Bearer demo"}
+            )
+            response.read.assert_called_once_with(limit + 1)
+            response.read.return_value += b" "
+            with self.assertRaisesRegex(RuntimeError, "management-response"):
+                worker.get("/check", "demo")
+            response.status = 206
+            with self.assertRaisesRegex(RuntimeError, "management"):
+                worker.get("/check", "demo")
+            self.assertEqual(connection.close.call_count, 3)
+            self.assertEqual(response.read.call_count, 2)
 
     def test_archive_starts_without_venv_site_packages_or_import_path(self):
         archive = self.root / "probe.pyz"

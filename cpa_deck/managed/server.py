@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import base64
 import secrets
 import select
 import shutil
@@ -33,6 +32,8 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from .. import __version__, updates, timing, permissions
 from ..cpa_api import (
+    read_reply,
+    response_etag,
     BILLING as KEY_BILLING_BASE,
     BILLING_CONFIG,
     KEYS,
@@ -83,6 +84,7 @@ from .rankings import (
     sorted_usage_items_for_window,
     summarize_key_usage_stats,
     unknown_usage_window,
+    usage_window_from_stat,
 )
 
 CONFIG = current()
@@ -571,26 +573,54 @@ def save_key_meta(data):
         Path(tmp).unlink(missing_ok=True)
 
 
-def key_meta_for(pool_id, api_key, meta=None):
-    meta = meta if meta is not None else load_key_meta()
+def key_note(meta, pool_id, kid):
     pool_meta = meta.get(str(pool_id), {}) if isinstance(meta, dict) else {}
-    note = pool_meta.get(key_id(api_key), {}) if isinstance(pool_meta, dict) else {}
+    note = pool_meta.get(kid) if isinstance(pool_meta, dict) else None
     return member_identity.current_note(meta, note)
+
+
+def key_meta_for(pool_id, api_key, meta=None):
+    return key_note(load_key_meta() if meta is None else meta, pool_id, key_id(api_key))
+
+
+def directory_usage(cfg, keys, usage):
+    """Reuse the status snapshot, or read key totals without rebuilding rankings."""
+    if usage is not None:
+        return usage.get("ok"), {item.get("keyId"): item for item in usage.get("items", [])}
+    cutoffs = usage_window_cutoffs()
+    scopes = {billing_scope(key): kid for kid, key in keys}
+    ledger = billing_usage.read_usage(
+        cfg.get("billingDataFile"),
+        scopes,
+        cutoffs,
+        now=datetime.fromisoformat(cutoffs[24]) + timedelta(hours=24),
+        include_models=False,
+    )
+    if ledger.get("available") is not True:
+        return False, {}
+    stats = ledger["stats"]
+    return True, {
+        kid: {
+            "usage24h": usage_window_from_stat(stats[kid], 24),
+            "usage72h": usage_window_from_stat(stats[kid], 72),
+        }
+        for kid in scopes.values()
+        if kid in stats
+    }
 
 
 def key_directory_for_stack(cfg, api_keys=None, usage=None, meta=None):
     if api_keys is None:
         api_keys = read_api_keys(cfg["configPath"])
+    keys = [(key_id(key), key) for key in api_keys]
+    if not keys:
+        return []
     meta = meta if meta is not None else load_key_meta()
-    if usage is None:
-        usage = usage_key_summary(
-            cfg["keeperDataDir"], api_keys, cfg["id"], meta=meta, include_models=False
-        )
-    usage_by_id = {item.get("keyId"): item for item in usage.get("items", [])}
+    available, usage_by_id = directory_usage(cfg, keys, usage)
+    missing = empty_usage_window if available else unknown_usage_window
     items = []
-    for api_key in api_keys:
-        kid = key_id(api_key)
-        note = key_meta_for(cfg["id"], api_key, meta)
+    for kid, api_key in keys:
+        note = key_note(meta, cfg["id"], kid)
         stat = usage_by_id.get(kid, {})
         items.append(
             {
@@ -603,10 +633,8 @@ def key_directory_for_stack(cfg, api_keys=None, usage=None, meta=None):
                 "memberVersion": note.get("memberVersion"),
                 "createdAt": note.get("createdAt"),
                 "maskedKey": mask_key(api_key),
-                "usage24h": stat.get("usage24h")
-                or (empty_usage_window(24) if usage.get("ok") else unknown_usage_window(24)),
-                "usage72h": stat.get("usage72h")
-                or (empty_usage_window(72) if usage.get("ok") else unknown_usage_window(72)),
+                "usage24h": stat.get("usage24h") or missing(24),
+                "usage72h": stat.get("usage72h") or missing(72),
             }
         )
     return sorted_usage_items_for_window(items, "usage24h")
@@ -754,8 +782,8 @@ def cpa_management_request(cfg, method="GET", keys=None, *, etag=None):
     opener = ops_runtime.loopback_opener()
     try:
         with gate.attempt("cpa", cfg["port"]), opener.open(request, timeout=8) as response:
-            raw = response.read(2 * 1024 * 1024 + 1)
-            version = response.headers.get("ETag")
+            raw = read_reply(response, 2 * 1024 * 1024)
+            version = response_etag(response.headers)
     except urllib.error.HTTPError as exc:
         exc.close()
         raise
@@ -842,8 +870,9 @@ def key_operation_response(cfg, operation, keys, replayed):
         "keyId": operation["keyId"],
         "restartRequired": False,
     }
+    meta = load_key_meta()
     if kind == "create":
-        current_meta = key_meta_for(cfg["id"], target)
+        current_meta = key_meta_for(cfg["id"], target, meta)
         result.update(
             {
                 "identity": operation["identity"],
@@ -867,43 +896,55 @@ def key_operation_response(cfg, operation, keys, replayed):
         )
     # Status enrichment failure must never turn a committed operation into a retry.
     try:
-        result["keys"] = key_directory_for_stack(cfg, api_keys=keys)
+        result["keys"] = key_directory_for_stack(cfg, api_keys=keys, meta=meta)
     except Exception:
         result["keys"] = []
     return result
 
 
-def prepare_member_identity(payload, pool_id, scope=None, proposed=None):
+def prepare_member_identity(payload, pool_id, scope=None, proposed=None, *, meta=None):
     cfg = stack_by_id(pool_id)
-    if not cfg or not isinstance(payload, dict):
+    if not cfg or not isinstance(payload, dict) or (scope and stack_by_id(scope) != cfg):
         raise ValueError("Explicit member selection is required")
     with MUTATION_LOCK:
-        meta = load_key_meta(strict=True)
-        visible = member_identity.visible_ids(meta, cfg["id"]) if scope else None
-        member = member_identity.selection(
+        if meta is None:
+            meta = load_key_meta(strict=True)
+        return member_identity.selection(
             meta,
             mode=payload.get("memberMode"),
             member_id=payload.get("memberId"),
             alias_value=payload.get("alias"),
             fullname_value=payload.get("fullname"),
-            visible_ids=visible,
+            visible_ids=member_identity.linked_ids(meta, cfg["id"]) if scope else None,
             proposed=proposed,
         )
-        return member
 
 
-def member_key_matches(pool_id, kid, member_id):
-    meta = load_key_meta(strict=True)
-    return meta.get(str(stack_by_id(pool_id)["id"]), {}).get(kid, {}).get("memberId") == member_id
+def member_key_matches(pool_id, kid, member_id, *, meta=None):
+    cfg = stack_by_id(pool_id)
+    if not cfg or not member_identity.valid_id(member_id):
+        return False
+    if meta is None:
+        meta = load_key_meta(strict=True)
+    note = meta.get(cfg["id"], {}).get(kid)
+    return (
+        member_identity.link_id(note) == member_id
+        and member_identity.active_member(meta, member_id) is not None
+    )
 
 
 def member_key_ids(pool_id, member_id):
     cfg = stack_by_id(pool_id)
+    if not cfg or not member_identity.valid_id(member_id):
+        return set()
     meta = load_key_meta(strict=True)
+    if member_identity.active_member(meta, member_id) is None:
+        return set()
+    notes = meta.get(cfg["id"], {})
     return {
-        key_id(key)
-        for key in cpa_api_keys(cfg)
-        if meta.get(cfg["id"], {}).get(key_id(key), {}).get("memberId") == member_id
+        kid
+        for kid in map(key_id, cpa_api_keys(cfg))
+        if member_identity.link_id(notes.get(kid)) == member_id
     }
 
 
@@ -912,42 +953,46 @@ def registered_pool_ids():
     return (str(pool["port"]) for pool in peer_policy.REGISTRY["pools"])
 
 
-def member_directory(pool_id=None, *, meta=None):
+def member_directory(pool_id=None, *, meta=None, allow_shared_edits=False):
     meta = meta if meta is not None else load_key_meta(strict=True)
     active = {cfg["id"] for cfg in CLIPROXY_STACKS}
+    shared = set()
     if pool_id is None:
-        allowed = set().union(*(member_identity.visible_ids(meta, pid) for pid in active))
-        shared = set()
+        allowed = set().union(*(member_identity.linked_ids(meta, pid) for pid in active))
     else:
         pool_id = str(pool_id)
         if pool_id not in active:
             return []
-        allowed = member_identity.visible_ids(meta, pool_id)
-        shared = set()
-        for pid in registered_pool_ids():
-            if pid != pool_id:
-                shared.update(allowed.intersection(member_identity.visible_ids(meta, pid)))
+        allowed = set(member_identity.linked_ids(meta, pool_id))
+        if not allow_shared_edits:
+            for pid in registered_pool_ids():
+                if pid != pool_id:
+                    shared.update(allowed.intersection(member_identity.linked_ids(meta, pid)))
     return [
         {**member_identity.public_member(member), "canEditMember": identifier not in shared}
-        for identifier, member in meta.get("_members", {}).items()
-        if identifier in allowed
+        for identifier in meta.get("_members", {})
+        if identifier in allowed and (member := member_identity.active_member(meta, identifier))
     ]
-
-
-def member_edit_capabilities(scope, meta):
-    return {
-        member["memberId"]: member["canEditMember"] for member in member_directory(scope, meta=meta)
-    }
 
 
 def prepare_member_edit(member_id, alias, fullname, scope=None):
     with MUTATION_LOCK:
         meta = load_key_meta(strict=True)
-        current = meta.get("_members", {}).get(member_id)
+        current = member_identity.active_member(meta, member_id)
         if not current:
             raise ValueError("The authorized member does not exist")
-        if scope and not member_edit_capabilities(stack_by_id(scope)["id"], meta).get(member_id):
-            raise ValueError("Global administrator access is required for this member")
+        if scope:
+            cfg = stack_by_id(scope)
+            if (
+                not cfg
+                or member_id not in member_identity.linked_ids(meta, cfg["id"])
+                or any(
+                    member_id in member_identity.linked_ids(meta, pid)
+                    for pid in registered_pool_ids()
+                    if pid != cfg["id"]
+                )
+            ):
+                raise ValueError("Global administrator access is required for this member")
         after = {
             **current,
             "alias": member_identity.alias(alias),
@@ -969,11 +1014,7 @@ def commit_member_edit(edit):
         meta["_members"][old["memberId"]] = new
         for pid in registered_pool_ids():
             for item in meta.get(pid, {}).values():
-                if (
-                    isinstance(item, dict)
-                    and item.get("memberId") == old["memberId"]
-                    and not item.get("deletedAt")
-                ):
+                if member_identity.link_id(item) == old["memberId"]:
                     item.update(member_identity.key_fields(new))
         save_key_meta(meta)
         invalidate_status_cache()
@@ -1051,9 +1092,10 @@ def mutate_api_key(
         member = None
         if kind == "create" and member_payload is not None:
             member = prepare_member_identity(
-                member_payload, cfg["id"], member_scope, member_proposal
+                member_payload, cfg["id"], member_scope, member_proposal, meta=meta
             )
-            identity, note = member["canonicalIdentity"], member["fullname"]
+            identity = member_identity.label(member.get("canonicalIdentity"), "identity", 48)
+            note = member["fullname"]
         before, _ = cpa_api_key_snapshot(cfg)
         # The first configured key is used by diagnostics. A reorder is an
         # edit too, including when deciding whether rollback is still safe.
@@ -1162,7 +1204,7 @@ def mutate_api_key(
                 original.setdefault("_operations", {})[request_id] = operation
                 if rolled_back and member and member_payload.get("memberMode") == "new":
                     bound = any(
-                        member["memberId"] in member_identity.visible_ids(original, pid)
+                        member["memberId"] in member_identity.linked_ids(original, pid)
                         for pid in registered_pool_ids()
                     )
                     if not bound and original.get("_members", {}).get(member["memberId"]) == member:
@@ -1283,7 +1325,7 @@ def billing_request(cfg, method, path, body=None):
     )
     opener = ops_runtime.loopback_opener()
     with gate.attempt("cpa", cfg["port"]), opener.open(request, timeout=8) as response:
-        raw = response.read(2 * 1024 * 1024 + 1)
+        raw = read_reply(response, 2 * 1024 * 1024)
     if len(raw) > 2 * 1024 * 1024:
         raise RuntimeError("billing response too large")
     result = json.loads(raw.decode("utf-8"))
@@ -1959,7 +2001,7 @@ def post_json_with_cookies(opener, url, payload=None, timeout=8, method="POST"):
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     with opener.open(req, timeout=timeout) as resp:
         limit = 8 * 1024 * 1024
-        raw = resp.read(limit + 1)
+        raw = read_reply(resp, limit)
         if len(raw) > limit:
             raise RuntimeError("Keeper response too large")
         if not raw:
@@ -2228,12 +2270,14 @@ def quota_task_status(payload, expected):
     return status
 
 
-def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline):
+def poll_quota_refresh_tasks(opener, api_base, auth_indexes, deadline, *, check_pool=None):
     pending = set(auth_indexes)
     completed = set()
     failed = set()
     while pending and time.time() < deadline:
         for auth_index in list(pending):
+            if check_pool:
+                check_pool()
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
@@ -2327,7 +2371,16 @@ def update_quota_guard(data, authorize=None):
     return 200, {"ok": True, "pool": cfg["id"], **change}
 
 
-def perform_quota_refresh(cfg):
+def perform_quota_refresh(cfg, *, expected_state=None):
+    def check_pool():
+        # Disabling a pool drops this state. A later re-enable on the same port
+        # must not let an earlier task continue issuing requests for the new run.
+        if expected_state is not None:
+            with QUOTA_REFRESH_LOCK:
+                if QUOTA_REFRESH_STATE.get(cfg["id"]) is not expected_state:
+                    raise RuntimeError("quota refresh superseded")
+
+    check_pool()
     started_at = time.time()
     deadline = started_at + QUOTA_REFRESH_TIMEOUT_SEC
     auth_rows = quota_codex_accounts(cfg)
@@ -2350,9 +2403,12 @@ def perform_quota_refresh(cfg):
         return result
 
     def request(action, target):
+        check_pool()
         return codex_credential_request(cfg, action, target)
 
+    check_pool()
     quota_guard.prepare(cfg, auth_rows, request, parse_time_to_epoch)
+    check_pool()
     remaining = deadline - time.time()
     if remaining <= 0:
         raise TimeoutError("quota refresh deadline exceeded before login")
@@ -2360,6 +2416,7 @@ def perform_quota_refresh(cfg):
         remaining = deadline - time.time()
         if remaining <= 0:
             raise TimeoutError("quota refresh deadline exceeded before enqueue")
+        check_pool()
         refresh_resp = post_json_with_cookies(
             opener,
             api_base + "/quota/refresh",
@@ -2374,6 +2431,7 @@ def perform_quota_refresh(cfg):
                 api_base,
                 poll_targets,
                 deadline,
+                check_pool=check_pool,
             )
             completed = poll_result["completedIndexes"]
             result.update(
@@ -2390,6 +2448,7 @@ def perform_quota_refresh(cfg):
         if remaining <= 0:
             result.update({"ok": False, "status": "timeout"})
             return result
+        check_pool()
         summary = read_quota_cache_summary(
             cfg, auth_rows, opener, api_base, timeout=min(12, remaining)
         )
@@ -2415,6 +2474,7 @@ def perform_quota_refresh(cfg):
             and fresh_accounts >= result["accountCount"]
         )
         result["status"] = "ok" if result["ok"] else ("pending" if result["pending"] else "partial")
+    check_pool()
     errors, reset = quota_guard.reconcile(
         cfg, auth_rows, summary["accounts"], completed, started_at, request, parse_time_to_epoch
     )
@@ -2505,13 +2565,12 @@ def start_quota_refresh(cfg, trigger="manual", *, expected_state=None):
         return False, snapshot_quota_refresh_state(cfg["id"])
     now = int(time.time())
     with QUOTA_REFRESH_LOCK:
-        state = quota_state_for(cfg["id"])
-        if (
-            not stack_by_id(cfg["id"])
-            or state.get("refreshing")
-            or expected_state is not None
-            and state is not expected_state
+        if stack_by_id(cfg["id"]) is not cfg or (
+            expected_state is not None and QUOTA_REFRESH_STATE.get(cfg["id"]) is not expected_state
         ):
+            return False, {}
+        state = quota_state_for(cfg["id"])
+        if state.get("refreshing"):
             return False, dict(state)
         state.update(
             {
@@ -2530,7 +2589,7 @@ def start_quota_refresh(cfg, trigger="manual", *, expected_state=None):
     def worker():
         result = error = None
         try:
-            result = perform_quota_refresh(cfg)
+            result = perform_quota_refresh(cfg, expected_state=state)
         except Exception as exc:
             error = exc
         finish_quota_refresh(cfg["id"], now, trigger, result, error, expected_state=state)
@@ -2618,20 +2677,20 @@ def start_quota_scheduler():
     with QUOTA_REFRESH_LOCK:
         if QUOTA_SCHEDULER_STARTED:
             return
+        threading.Thread(target=quota_scheduler_loop, daemon=True).start()
         QUOTA_SCHEDULER_STARTED = True
-    threading.Thread(target=quota_scheduler_loop, daemon=True).start()
 
 
 def quota_reset_credit_count(quota):
     if not isinstance(quota, dict):
         return None
     value = quota.get("rateLimitResetCreditsAvailableCount")
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except Exception:
-        return None
+    # Accept older numeric encodings, but keep the same range as banked.choices().
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}", value.strip()):
+        value = int(value)
+    if type(value) is float and value.is_integer() and 0 <= value <= 1000:
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 1000 else None
 
 
 def quota_plan(quota, rows):
@@ -3184,6 +3243,7 @@ def usage_key_summary(
         now=now,
         introduced_at=cfg.get("billingIntroducedAt") if cfg else None,
         retention_days=retention,
+        include_models=include_models,
     )
     coverage = public_billing_coverage(ledger.get("coverage"))
     if ledger.get("available") is not True:
@@ -3516,7 +3576,7 @@ def curl_json_probe(url, api_key=None, *, full_catalog=False):
                 "json": None,
                 "error": "model metadata HTTP " + str(code),
             }
-        body = response.read(1024 * 1024 + 1)
+        body = read_reply(response, 1024 * 1024)
         if len(body) > 1024 * 1024:
             return {
                 "ok": False,
@@ -3558,36 +3618,16 @@ def model_count_probe(url, api_key, *, full_catalog=False):
     }
 
 
-def websocket_probe(url, api_key):
-    if not api_key:
-        return {"ok": False, "code": None, "error": "no api key"}
-    try:
-        parsed = urlparse(url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 80
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-        request = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {base64.b64encode(secrets.token_bytes(16)).decode('ascii')}\r\n"
-            "Sec-WebSocket-Version: 13\r\n"
-            f"Authorization: Bearer {api_key}\r\n"
-            "\r\n"
-        )
-        with socket.create_connection((host, port), timeout=TIMEOUT) as sock:
-            sock.settimeout(TIMEOUT)
-            sock.sendall(request.encode("ascii"))
-            response = sock.recv(2048).decode("latin-1", errors="replace")
-        status_line = response.splitlines()[0] if response else ""
-        parts = status_line.split()
-        code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
-        return {"ok": code == 101, "code": code, "statusLine": status_line}
-    except Exception as e:
-        return {"ok": False, "code": None, "error": str(e)}
+def websocket_probe(*, tcp, has_key):
+    # A raw WebSocket handshake followed by socket close is logged by CPA as an
+    # abnormal provider disconnect. Treat API port + key presence as the passive
+    # readiness signal and leave active WS testing to manual diagnostics.
+    return {
+        "ok": bool(has_key and tcp.get("ok")),
+        "code": None,
+        "skipped": True,
+        "detail": "passive check",
+    }
 
 
 def parse_meminfo():
@@ -4124,15 +4164,7 @@ def build_cliproxy_stack(
     # warnings, which makes the ops panel report noise generated by itself.
     api_guard = {"ok": bool(api_keys), "code": None, "skipped": True}
     models = model_count_probe(cfg["apiExternalUrl"] + "/models", probe_key)
-    # A raw WebSocket handshake followed by socket close is logged by CPA as an
-    # abnormal provider disconnect. Treat API port + key presence as the passive
-    # readiness signal and leave active WS testing to manual diagnostics.
-    ws = {
-        "ok": bool(probe_key and tcp.get("ok")),
-        "code": None,
-        "skipped": True,
-        "detail": "passive check",
-    }
+    ws = websocket_probe(tcp=tcp, has_key=bool(probe_key))
     # Do not probe management endpoints without a key. CPA counts those probes as
     # failed management auth attempts and can temporarily ban localhost/relay,
     # which then breaks Usage Keeper metadata and quota refresh.
@@ -5769,6 +5801,8 @@ def pool_limit_row(value):
 
 
 def run_action(action_key):
+    from .maintenance import allowed
+
     with ACTION_LOCK:
         spec = ACTION_DEFS.get(action_key)
         if not spec or ACTION_STATE["running"]:
@@ -5792,12 +5826,45 @@ def run_action(action_key):
         {"title": spec["title"], "detail": "已接受动作，等待维护锁并执行：" + action_key},
     )
 
+    actor = request_actor.get()
+
+    def finish(ok, code, output):
+        finished = int(time.time())
+        with ACTION_LOCK:
+            ACTION_STATE["running"] = False
+            ACTION_STATE["finishedAt"] = finished
+            ACTION_STATE["code"] = code
+            ACTION_STATE["ok"] = ok
+            ACTION_STATE["log"] += output.strip() or "(无输出)"
+            ACTION_STATE["log"] += f"\n\n[{time.strftime('%F %T')}] 执行结束。"
+            ACTION_HISTORY.append(
+                {
+                    "name": action_key,
+                    "title": spec["title"],
+                    "startedAt": ACTION_STATE["startedAt"],
+                    "finishedAt": finished,
+                    "ok": ok,
+                    "code": code,
+                }
+            )
+            del ACTION_HISTORY[:-8]
+        invalidate_status_cache()
+        emit_event(
+            "service_action",
+            spec.get("scope"),
+            "succeeded" if ok else "failed",
+            {"title": spec["title"], "detail": "{}；退出码 {}".format(action_key, code)},
+        )
+
     def worker():
         ok = False
         code = None
         output = ""
         try:
             with MUTATION_LOCK:
+                if not actor or not allowed(actor):
+                    output = "Action no longer authorized"
+                    return
                 proc = subprocess.run(
                     spec["cmd"], capture_output=True, text=True, timeout=ACTION_TIMEOUT
                 )
@@ -5805,36 +5872,15 @@ def run_action(action_key):
             output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
             ok = proc.returncode == 0
         except Exception as e:
-            output = f"ERROR: {e}\n"
+            output = f"ERROR: {type(e).__name__}\n"
         finally:
-            finished = int(time.time())
-            with ACTION_LOCK:
-                ACTION_STATE["running"] = False
-                ACTION_STATE["finishedAt"] = finished
-                ACTION_STATE["code"] = code
-                ACTION_STATE["ok"] = ok
-                ACTION_STATE["log"] += output.strip() or "(无输出)"
-                ACTION_STATE["log"] += f"\n\n[{time.strftime('%F %T')}] 执行结束。"
-                ACTION_HISTORY.append(
-                    {
-                        "name": action_key,
-                        "title": spec["title"],
-                        "startedAt": ACTION_STATE["startedAt"],
-                        "finishedAt": finished,
-                        "ok": ok,
-                        "code": code,
-                    }
-                )
-                del ACTION_HISTORY[:-8]
-            invalidate_status_cache()
-            emit_event(
-                "service_action",
-                spec.get("scope"),
-                "succeeded" if ok else "failed",
-                {"title": spec["title"], "detail": "{}；退出码 {}".format(action_key, code)},
-            )
+            finish(ok, code, output)
 
-    threading.Thread(target=worker, daemon=True).start()
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except (RuntimeError, OSError) as exc:
+        finish(False, None, "Action worker unavailable")
+        raise RuntimeError("action worker unavailable") from exc
     return True
 
 
@@ -5980,24 +6026,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 meta = load_key_meta(strict=True)
-                keys = key_directory_for_stack(cfg, meta=meta)
-                members = member_directory(meta=meta)
+                view = qs.get("view")
+                # The owner can pick an existing member from another pool when issuing.
+                # A per-pool inventory must not cache that whole list for every pool.
+                directory = view == ["directory"]
+                result = {
+                    "ok": True,
+                    "pool": cfg["id"],
+                    "poolName": cfg["name"],
+                    "members": member_directory(
+                        cfg["id"] if directory else None, meta=meta, allow_shared_edits=True
+                    ),
+                }
+                if directory:
+                    result["view"] = "directory"
+                if view != ["members"]:
+                    result["keys"] = key_directory_for_stack(cfg, meta=meta)
             except Exception as exc:
                 self._send(
                     503,
                     {"ok": False, "error": "Key 数据暂不可读取", "errorClass": type(exc).__name__},
                 )
                 return
-            self._send(
-                200,
-                {
-                    "ok": True,
-                    "pool": cfg["id"],
-                    "poolName": cfg["name"],
-                    "keys": keys,
-                    "members": members,
-                },
-            )
+            self._send(200, result)
             return
         if parsed.path == "/ops-api/operations":
             self._send(200, {"ok": True, **operations_snapshot()})
@@ -6106,10 +6157,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path in ("/action", "/ops-api/action"):
             action = data.get("action")
-            if action not in ACTION_DEFS:
+            if not isinstance(action, str) or action not in ACTION_DEFS:
                 self._send(400, {"ok": False, "error": "unknown action"})
                 return
-            started = run_action(action)
+            try:
+                started = run_action(action)
+            except RuntimeError:
+                self._send(
+                    503,
+                    {
+                        "ok": False,
+                        "error": "action worker unavailable",
+                        "repair": snapshot_action_state(),
+                    },
+                )
+                return
             if not started:
                 self._send(
                     409,
@@ -6429,17 +6491,18 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
             result["keys"] = [pool_limit_row(row) for row in pool_rows(payload["keys"])]
         else:
             result["keys"] = [pool_key_row(row) for row in pool_rows(payload["keys"])]
-    if payload.get("_includeMembers") is True or isinstance(payload.get("members"), list):
-        result["members"] = member_directory(cfg["id"], meta=member_meta)
-    if isinstance(payload.get("member"), dict):
-        result["member"] = next(
-            (
-                item
-                for item in member_directory(cfg["id"], meta=member_meta)
-                if item["memberId"] == payload["member"].get("memberId")
-            ),
-            None,
-        )
+    include_members = payload.get("_includeMembers") is True or isinstance(
+        payload.get("members"), list
+    )
+    member = payload.get("member")
+    if include_members or isinstance(member, dict):
+        directory = member_directory(cfg["id"], meta=member_meta)
+        if include_members:
+            result["members"] = directory
+        if isinstance(member, dict):
+            result["member"] = next(
+                (item for item in directory if item["memberId"] == member.get("memberId")), None
+            )
     if isinstance(payload.get("refresh"), dict):
         result["refresh"] = pool_quota_refresh(payload["refresh"], cfg)
     if isinstance(payload.get("job"), dict):
@@ -6728,9 +6791,9 @@ def pool_management_change(data, actor=""):
         return 400, {"ok": False, "error": str(error)}
     preview = data["phase"] == "preview"
     confirmation = {}
+    if not actor:
+        return 403, {"ok": False, "error": "需要全局管理员权限"}
     if editing:
-        if not actor:
-            return 403, {"ok": False, "error": "需要全局管理员权限"}
         previous = next(p for p in registry["pools"] if p["slug"] == pool["slug"])
         old_code = previous.get("code", previous["slug"])
         retire = old_code if old_code != data["code"] else ""
@@ -6749,11 +6812,11 @@ def pool_management_change(data, actor=""):
             or not hmac.compare_digest(ticket, data["ticket"])
         ):
             return 409, {"ok": False, "error": "请重新预览号池变更"}
-        data = {**payload, "phase": data["phase"], "actor": actor}
+        data = {**payload, "phase": data["phase"]}
         confirmation = dict(ticket=ticket, expires=expires, retire=retire)
     result = subprocess.run(
         CONFIG.command("pool-worker", "preview" if preview else "submit"),
-        input=json.dumps(data),
+        input=json.dumps({**data, "actor": actor}),
         text=True,
         encoding="utf-8",
         stdout=subprocess.PIPE,
@@ -7196,9 +7259,12 @@ class Handler(RequestBoundary, LegacyHandler):
             return
         try:
             location = PORTAL_AUTH.passkey_management_url(PORTAL_HOST)
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             self._send(502, {"ok": False, "error": "Cloudflare 通行密钥管理暂不可用，请稍后重试"})
             return
+        # The external lookup can outlive this grant or its session.
+        if not peer_policy.admin_pools(self._principal()):
+            return self._deny_request()
         self.send_response(302)
         self.send_header("Location", location)
         self.send_header("Cache-Control", "no-store")
@@ -8048,16 +8114,10 @@ class Handler(RequestBoundary, LegacyHandler):
                     # Keep private metadata separate from the response. Project
                     # keys and people from one snapshot, even during a slow read.
                     meta = load_key_meta(strict=True)
-                    self._send(
-                        200,
-                        {
-                            "ok": True,
-                            "pool": cfg["id"],
-                            "keys": key_directory_for_stack(cfg, meta=meta),
-                            "_includeMembers": True,
-                        },
-                        member_meta=meta,
-                    )
+                    result = {"ok": True, "pool": cfg["id"], "_includeMembers": True}
+                    if parse_qs(parsed.query).get("view") != ["members"]:
+                        result["keys"] = key_directory_for_stack(cfg, meta=meta)
+                    self._send(200, result, member_meta=meta)
                 elif suffix == "keys/limits":
                     self._send(200, get_key_limits(cfg["id"]))
                 elif suffix == "models" and self._access_role() == "full-admin" and F.native:

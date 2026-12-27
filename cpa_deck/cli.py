@@ -2,11 +2,12 @@
 
 import argparse
 from pathlib import Path
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import os
 import sqlite3
 import sys
 import uvicorn
+from .cpa_api import read_reply
 from . import __version__
 from .config import ConfigError, load, port
 from .state import State, Problem
@@ -65,13 +66,14 @@ def main():
             serve(application(config), config.port)
             return
         if args.command == "verify":
-            import json
+            from .auth import parse
 
             conn = HTTPConnection("127.0.0.1", config.port, timeout=4)
             try:
                 conn.request("GET", "/ops-access", headers={"Host": config.admin_host})
                 resp = conn.getresponse()
-                data = json.loads(resp.read(4096))
+                raw = read_reply(resp, 4096)
+                data = parse(raw) if len(raw) <= 4096 else {}
                 if (
                     resp.status != 401
                     or data.get("code") != "access"
@@ -112,7 +114,7 @@ def main():
         if args.command == "resolve":
             state.resolve(args.reviewed)
         print("OK", args.command, __version__)
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, Problem) as exc:
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, sqlite3.Error, Problem) as exc:
         # Never echo parser input or exception bodies containing configuration values.
         detail = str(exc) if type(exc) in (Problem, ConfigError) else type(exc).__name__
         sys.exit("Deck check failed: " + detail)

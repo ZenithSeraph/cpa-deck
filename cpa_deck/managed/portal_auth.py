@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from ..cpa_api import read_reply
 from .. import permissions
 
 _ISSUER = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com")
@@ -191,7 +192,9 @@ class PortalAuth:
             or location.fragment
         ):
             raise ValueError("Unexpected Access login origin")
-        query = parse_qs(location.query, strict_parsing=True, max_num_fields=12)
+        query = parse_qs(
+            location.query, keep_blank_values=True, strict_parsing=True, max_num_fields=12
+        )
         for field in ("kid", "meta"):
             values = query.get(field, [])
             if len(values) != 1 or not values[0] or len(values[0]) > 8192:
@@ -248,7 +251,9 @@ class PortalAuth:
 
     def _fetch_keys(self):
         with self._opener.open(self._jwks_url, timeout=4) as response:
-            raw = response.read(_MAX_JSON_BYTES + 1)
+            if response.status != 200:
+                raise ValueError("Incomplete signing key response")
+            raw = read_reply(response, _MAX_JSON_BYTES)
         if len(raw) > _MAX_JSON_BYTES:
             raise ValueError("Oversized signing key response")
         entries = _decode_object(raw).get("keys")

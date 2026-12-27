@@ -16,7 +16,7 @@ from email.policy import default as email_policy
 from functools import partial
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from ..cpa_api import API_CALL, BILLING, BILLING_CONFIG, PLUGINS
+from ..cpa_api import API_CALL, BILLING, BILLING_CONFIG, PLUGINS, read_reply, response_etag
 from .. import permissions
 from . import codex_quota_guard, peer_policy, provider_checks
 from . import native_panel_config as panel_config
@@ -841,21 +841,25 @@ def _read_body(handler):
 
 
 def _multipart(raw, content_type, uploads=None):
-    if any(c in content_type for c in "\r\n") or len(content_type) > 256:
+    if (
+        not content_type.isascii()
+        or any(c in content_type for c in "\r\n")
+        or len(content_type) > 256
+    ):
         raise NativeError(400, "Invalid multipart Content-Type")
     message = BytesParser(policy=email_policy).parsebytes(
         b"Content-Type: " + content_type.encode("ascii") + b"\r\nMIME-Version: 1.0\r\n\r\n" + raw
     )
     if not message.is_multipart() or message.defects:
         raise NativeError(400, "Valid multipart upload required")
-    count = 0
+    names = []
     for part in message.iter_parts():
         filename = part.get_filename()
         if not filename or part.is_multipart():
             raise NativeError(400, "Only credential JSON file parts are permitted")
         _filename(filename)
-        if uploads is not None:
-            uploads.append(filename)
+        if filename in names or len(names) >= 100:
+            raise NativeError(400, "Upload up to 100 distinct credential files")
         content = part.get_payload(decode=True)
         if content is None:
             raise NativeError(400, "Invalid credential file")
@@ -863,9 +867,11 @@ def _multipart(raw, content_type, uploads=None):
         if not isinstance(document, dict):
             raise NativeError(400, "Credential JSON object required")
         _guard_values(document, auth=True)
-        count += 1
-    if count < 1 or count > 100:
+        names.append(filename)
+    if not names:
         raise NativeError(400, "Upload one to 100 credential files")
+    if uploads is not None:
+        uploads.extend(names)
     return raw
 
 
@@ -1421,7 +1427,7 @@ def _exchange(method, target, body, content_type, upstream_secret, headers, *, u
 
     try:
         with gate.attempt("cpa", upstream_port) as complete:
-            status, fields, raw = _send_local_request(
+            return _send_local_request(
                 method,
                 target,
                 body,
@@ -1429,15 +1435,14 @@ def _exchange(method, target, body, content_type, upstream_secret, headers, *, u
                 upstream_secret,
                 headers,
                 upstream_port=upstream_port,
+                report=complete,
             )
-            complete(status, fields)
-            return status, fields, raw
     except PausedConnection:
         raise NativeError(503, "请核对本池管理认证或等待限流解除") from None
 
 
 def _send_local_request(
-    method, target, body, content_type, upstream_secret, headers, *, upstream_port
+    method, target, body, content_type, upstream_secret, headers, *, upstream_port, report
 ):
     # The network destination is constant; redirects and env HTTP proxies are
     # intentionally unsupported. The selected pool supplies the management secret.
@@ -1462,9 +1467,14 @@ def _send_local_request(
             outgoing["X-Quota-Reset-ID"] = reset_id
         connection.request(method, target, body=body if body else None, headers=outgoing)
         response = connection.getresponse()
-        raw = response.read(MAX_RESPONSE + 1)
+        # A refused credential or a throttle still counts if the body is truncated.
+        # Keep case-insensitive HTTP header lookup for Retry-After.
+        report(response.status, response.headers)
+        raw = read_reply(response, MAX_RESPONSE)
         if len(raw) > MAX_RESPONSE:
             raise NativeError(502, "Pool management response is too large")
+        if len(response.headers.get_all("ETag", [])) > 1:
+            raise NativeError(502, "Ambiguous configuration version")
         return response.status, dict(response.getheaders()), raw
     except (OSError, http.client.HTTPException):
         raise NativeError(502, "Pool management is temporarily unavailable") from None
@@ -1476,8 +1486,8 @@ def _missing_config_field(raw):
     if len(raw) > 256:
         return False
     try:
-        return json.loads(raw) == {"error": "not_found"}
-    except (ValueError, UnicodeError):
+        return _parse_json(raw) == {"error": "not_found"}
+    except NativeError:
         return False
 
 
@@ -1550,7 +1560,7 @@ def _provider_snapshot(handler, forward):
     status, headers, raw = forward("GET", "/v8/management/config", b"")
     if status != 200:
         raise NativeError(503, "Current pool configuration unavailable")
-    tag = next((v for k, v in headers.items() if k.lower() == "etag"), "")
+    tag = response_etag(headers)
     supplied = handler.headers.get_all("If-Match", [])
     if not re.fullmatch(r'"[0-9a-f]{64}"', tag or "") or supplied and supplied != [tag]:
         raise NativeError(412, "配置已更新，请重新加载后再保存")
@@ -1758,7 +1768,7 @@ def portal_request(handler, secret, cfg):
     if not full and method != "GET":
         if suffix == "/config.yaml":
             status, headers, current = forward("GET", handler.path, b"")
-            etag = next((v for k, v in headers.items() if k.lower() == "etag"), None)
+            etag = response_etag(headers)
             if status != 200 or not etag or handler.headers.get_all("If-Match", []) != [etag]:
                 raise NativeError(412, "配置已更新，请重新加载后再保存")
             body = _pool_source(body, current, granted)

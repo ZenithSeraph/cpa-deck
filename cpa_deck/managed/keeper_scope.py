@@ -6,6 +6,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import parse_qsl, urlencode
 
+from ..cpa_api import read_reply
+
 MAX_RESPONSE = 8 * 1024 * 1024
 HEADERS = {"X-CPA-Usage-Keeper-Request": "fetch", "User-Agent": "CPA-Ops-Keeper/2.0"}
 # Keeper validates business fields. Login and upstream selection stay server-side.
@@ -239,7 +241,7 @@ def call(opener, url, method="GET", payload=None, *, timeout=10):
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with opener.open(request, timeout=timeout) as response:
-            raw = response.read(MAX_RESPONSE + 1)
+            raw = read_reply(response, MAX_RESPONSE)
         if len(raw) > MAX_RESPONSE:
             raise KeeperViewError(502, "Keeper response too large")
         return json.loads(raw) if raw else {}

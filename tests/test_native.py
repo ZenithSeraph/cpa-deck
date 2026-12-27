@@ -1,11 +1,48 @@
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPResponse, IncompleteRead
+from io import BytesIO
 import json
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
-from cpa_deck.native import BILLING, KEYS, Native, scope, key_id
+from cpa_deck.cpa_api import read_reply
+from cpa_deck.native import BILLING, KEYS, Native, exchange, scope, key_id
 from cpa_deck.state import Problem
 from tests.support import site, rid, MEMBER
+
+
+class ReplyTests(TestCase):
+    def response(self, framing, body, status=200):
+        socket = Mock()
+        socket.makefile.return_value = BytesIO(
+            f"HTTP/1.1 {status} test\r\n".encode() + framing + b"\r\n\r\n" + body
+        )
+        response = self.enterContext(HTTPResponse(socket))
+        response.begin()
+        return response
+
+    def test_valid_json_prefix_is_not_a_complete_management_reply(self):
+        for framing, status in ((b"Content-Length: 20", 200), (b"Content-Length: 2", 206)):
+            with self.subTest(code=status):
+                with self.assertRaises(OSError):
+                    read_reply(self.response(framing, b"{}", status), 32)
+        with self.assertRaises(IncompleteRead):
+            read_reply(self.response(b"Transfer-Encoding: chunked", b"2\r\n{}\r\n"), 32)
+        with patch("cpa_deck.native.HTTPConnection") as client:
+            connection = client.return_value
+            connection.getresponse.return_value = self.response(b"Content-Length: 5", b"[]")
+            with self.assertRaises(OSError):
+                exchange(8001, KEYS, {}, "PUT", [])
+            connection.request.assert_called_once()
+            connection.close.assert_called_once()
+
+    def test_read_limit_preserves_overflow_byte_and_complete_replies(self):
+        for framing in (b"Content-Length: 2", b"Connection: close"):
+            self.assertEqual(read_reply(self.response(framing, b"{}"), 2), b"{}")
+        chunked = self.response(b"Transfer-Encoding: chunked", b"2\r\n{}\r\n0\r\n\r\n")
+        self.assertEqual(read_reply(chunked, 2), b"{}")
+        self.assertEqual(read_reply(self.response(b"Content-Length: 4", b"null"), 2), b"nul")
+        self.assertEqual(read_reply(self.response(b"Content-Length: 0", b"", 204), 2), b"")
 
 
 class ClientTests(TestCase):

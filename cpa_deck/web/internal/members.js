@@ -102,21 +102,31 @@ function memberRevision(source, rows) {
   // Managed status already carries these fields, in usage order. Changing
   // traffic alone must not invalidate the member or limits cache.
   if (source.apiKeysAvailable === false || !Array.isArray(rows)) return '';
-  return JSON.stringify(rows.map(k => [k.id,k.memberId,k.memberVersion,k.alias,k.fullname]).sort());
+  const identities = rows.map(k => [k.id,k.memberId,k.memberVersion,k.alias,k.fullname]);
+  identities.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return JSON.stringify(identities);
 }
 
 async function readDirectoryEntry(stack, observed) {
   const slug = stack.publicSlug, pool = String(stack.id);
   const revision = statusRevision;
   try {
-    const response = await fetchWithTimeout(`${apiBase}/keys?pool=${encodeURIComponent(pool)}`, {cache:'no-store'}, 10000);
+    const local = deckOptions.managed && !scopedAdmin;
+    const url = `${apiBase}/keys?pool=${encodeURIComponent(pool)}${local ? '&view=directory' : ''}`;
+    const response = await fetchWithTimeout(url, {cache:'no-store'}, 10000);
     const data = response.data;
     if (!response.ok || data?.ok !== true || !Array.isArray(data.keys) || !Array.isArray(data.members) ||
         (data.pool !== undefined && String(data.pool) !== pool)) throw new Error(deckT("Key 数据暂不可读取"));
+    const keys = currentMemberKeys(data.keys);
+    let members = data.members;
+    if (local && data.view !== 'directory') {
+      // Older managed hosts return the whole site, including other pools' profiles.
+      const linked = new Set(keys.map(key => key.memberId));
+      members = members.filter(member => linked.has(member?.memberId));
+    }
     return {slug,pool,revision,observed,membersVersion:memberRevision(data,data.keys),
       configVersion:data.configVersion,writePending:data.writePending === true,
-      observedCount:stack.apiKeyCount,keys:currentMemberKeys(data.keys),
-      members:data.members.map(safeMember).filter(Boolean),error:''};
+      observedCount:stack.apiKeyCount,keys,members:members.map(safeMember).filter(Boolean),error:''};
   } catch {
     return {slug,pool,revision,observed,keys:[],members:[],error:deckT("Key 数据暂不可读取")};
   }
@@ -330,10 +340,13 @@ function memberInventory() {
 }
 
 function memberKeyRows(member, keys) {
-  const slugs = [...new Set(keys.map(key => key.slug))];
-  return slugs.map(slug => {
+  const grouped = new Map();
+  for (const key of keys) {
+    if (!grouped.has(key.slug)) grouped.set(key.slug, []);
+    grouped.get(key.slug).push(key);
+  }
+  return [...grouped].map(([slug, values]) => {
     const pool = poolDefinitions[slug];
-    const values = keys.filter(key => key.slug === slug);
     const usage = !deckOptions.standalone || pool.ledger !== false;
     const limits = !deckOptions.standalone || pool.billing !== false;
     const stale = memberKeyDirectory.get(slug)?.stale || directoryReads.has(slug);
@@ -500,7 +513,7 @@ async function openHttpsMember(member) {
   const currentView = () => request === keyRequestId && !modalMutationPending &&
     workspaceView === 'members' && selected === selectedMemberPool() && scope.context === memberScope()?.context;
   try {
-    const response = await fetchWithTimeout(`${apiBase}/keys?pool=${encodeURIComponent(poolId)}`,
+    const response = await fetchWithTimeout(`${apiBase}/keys?pool=${encodeURIComponent(poolId)}${deckOptions.managed ? '&view=members' : ''}`,
       {cache:'no-store'}, 10000);
     if (!currentView()) return;
     if (!response.ok || response.data?.ok !== true || !Array.isArray(response.data.members) ||

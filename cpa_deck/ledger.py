@@ -229,7 +229,93 @@ def _read_query(cutoff24):
     )
 
 
-def read_usage(path, scope_map, cutoffs, *, now, introduced_at=None, retention_days=None):
+def _model_stat(row):
+    model = row["model"]
+    if not isinstance(model, str):
+        raise ValueError("invalid ledger model")
+    if row["invalid_tokens"] or row["invalid_failed"]:
+        raise ValueError("invalid ledger tokens")
+    stat = {"last_seen": _iso(row["last_seen"])}
+    for window in _WINDOWS:
+        count = row[window.requests]
+        failed = row[window.failures]
+        tokens = row[window.total_tokens]
+        if any(type(value) is not int or value < 0 for value in (count, failed, tokens)):
+            raise ValueError("invalid ledger counters")
+        if failed > count:
+            raise ValueError("invalid failed count")
+        stat[window.requests] = count
+        stat[window.successes] = count - failed
+        stat[window.failures] = failed
+        stat[window.total_tokens] = tokens
+        invalid, issues = row[window.invalid], row[window.issues]
+        stat[window.money] = (
+            unknown(issues)
+            if count and invalid == count
+            else known(row[window.amount], issues, issues == 0)
+        )
+    return stat
+
+
+def _key_total(members):
+    # A single model already has exact totals for both periods. Keep the
+    # mutable money fields independent of the per-model view.
+    if len(members) == 1:
+        total = members[0].copy()
+        for window in _WINDOWS:
+            total[window.money] = total[window.money].copy()
+        return total
+    total = {"last_seen": max(row["last_seen"] for row in members)}
+    for window in _WINDOWS:
+        for name in (
+            window.requests,
+            window.successes,
+            window.failures,
+            window.total_tokens,
+        ):
+            total[name] = sum(row[name] for row in members)
+        # An empty window is not a priced zero for another model's requests.
+        total[window.money] = _aggregate_money(
+            row[window.money] for row in members if row[window.requests]
+        )
+    return total
+
+
+def _project_usage(rows, scope_map, include_models, deadline):
+    # Keep the same validated key/model groups in both views. Finish one
+    # key at a time so totals-only reads can release its model rows immediately.
+    groups, historical = {}, {}
+    for index, row in enumerate(rows):
+        rows[index] = None
+        if index % 128 == 0 and time.monotonic() >= deadline:
+            raise TimeoutError()
+        scope = row["scope"]
+        if not isinstance(scope, str) or len(scope) > 512:
+            raise ValueError("invalid ledger scope")
+        key = scope_map.get(scope)
+        if not isinstance(key, str) or not key:
+            key = "billing-history:" + hashlib.sha256(scope.encode("utf-8")).hexdigest()
+            historical[key] = {"display_key": "Historical Key", "key_alias": "Historical Key"}
+        groups.setdefault(key, []).append(row)
+    model_stats, totals = {}, {}
+    processed = 0
+    for key, members in groups.items():
+        for index, row in enumerate(members):
+            if processed % 128 == 0 and time.monotonic() >= deadline:
+                raise TimeoutError()
+            processed += 1
+            stat = _model_stat(row)
+            members[index] = stat
+            if include_models:
+                model_stats.setdefault(row["model"], {})[key] = stat
+        totals[key] = _key_total(members)
+        members.clear()
+    return totals, model_stats, historical
+
+
+def read_usage(
+    path, scope_map, cutoffs, *, now, introduced_at=None, retention_days=None, include_models=True
+):
     """Aggregate existing ledger values in fixed half-open 24/72-hour windows."""
     result = {
         "available": False,
@@ -270,64 +356,7 @@ def read_usage(path, scope_map, cutoffs, *, now, introduced_at=None, retention_d
         if len(rows) > MAX_GROUPS:
             result["diagnostics"]["reason"] = "group-limit"
             return result
-        model_stats, stats, historical = {}, {}, {}
-        for index, row in enumerate(rows):
-            # Release each raw row as its validated projection replaces it.
-            # The read transaction already ended before this CPU-bound pass.
-            rows[index] = None
-            if index % 128 == 0 and time.monotonic() >= deadline:
-                raise TimeoutError()
-            scope = row["scope"]
-            if not isinstance(scope, str) or len(scope) > 512:
-                raise ValueError("invalid ledger scope")
-            key = scope_map.get(scope)
-            if not isinstance(key, str) or not key:
-                key = "billing-history:" + hashlib.sha256(scope.encode("utf-8")).hexdigest()
-                historical[key] = {"display_key": "Historical Key", "key_alias": "Historical Key"}
-            model = row["model"]
-            if not isinstance(model, str):
-                raise ValueError("invalid ledger model")
-            if row["invalid_tokens"] or row["invalid_failed"]:
-                raise ValueError("invalid ledger tokens")
-            stat = {"last_seen": _iso(row["last_seen"])}
-            for window in _WINDOWS:
-                count = row[window.requests]
-                failed = row[window.failures]
-                tokens = row[window.total_tokens]
-                if any(type(value) is not int or value < 0 for value in (count, failed, tokens)):
-                    raise ValueError("invalid ledger counters")
-                if failed > count:
-                    raise ValueError("invalid failed count")
-                stat[window.requests] = count
-                stat[window.successes] = count - failed
-                stat[window.failures] = failed
-                stat[window.total_tokens] = tokens
-                invalid, issues = row[window.invalid], row[window.issues]
-                stat[window.money] = (
-                    unknown(issues)
-                    if count and invalid == count
-                    else known(row[window.amount], issues, issues == 0)
-                )
-            model_stats.setdefault(model, {})[key] = stat
-            stats.setdefault(key, []).append(stat)
-        totals = {}
-        for index, (key, members) in enumerate(stats.items()):
-            if index % 128 == 0 and time.monotonic() >= deadline:
-                raise TimeoutError()
-            total = {"last_seen": max(row["last_seen"] for row in members)}
-            for window in _WINDOWS:
-                for name in (
-                    window.requests,
-                    window.successes,
-                    window.failures,
-                    window.total_tokens,
-                ):
-                    total[name] = sum(row[name] for row in members)
-                # An empty window is not a priced zero for another model's requests.
-                total[window.money] = _aggregate_money(
-                    row[window.money] for row in members if row[window.requests]
-                )
-            totals[key] = total
+        totals, model_stats, historical = _project_usage(rows, scope_map, include_models, deadline)
         if time.monotonic() >= deadline:
             raise TimeoutError()
         result.update(

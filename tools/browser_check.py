@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 import sys
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.sync_api import sync_playwright, expect
 
@@ -301,12 +301,17 @@ def inspect_directory_order(page):
         version, canEditMember:true});
       const key = version => ({...profile(version), memberVersion:version, id:'c'.repeat(18)});
       const requests = [];
-      let unblock, slow, version=1, held=false;
+      let unblock, slow, version=1, held=false, removed=false;
+      const views = [];
       fetchWithTimeout = async url => {
-        const pool = new URL(url, location.href).searchParams.get('pool');
+        const params = new URL(url, location.href).searchParams;
+        const pool = params.get('pool');
         requests.push(pool);
         const value = pool === a.id ? version : 1;
-        const data = {ok:true, pool, members:[profile(value)], keys:pool===a.id?[key(value)]:[],
+        views.push(params.get('view'));
+        if (params.get('view') === 'members') return {ok:true,data:{ok:true,pool,members:[profile(version)]}};
+        // Old managed servers returned a site-wide profile list for every pool.
+        const data = {ok:true, pool, members:removed ? [] : [profile(value)], keys:pool===a.id&&!removed?[key(value)]:[],
           memberRevision:'v'+value, writePending:held, configVersion:'d'.repeat(64)};
         if (slow === pool) {
           slow = null;
@@ -360,6 +365,22 @@ def inspect_directory_order(page):
         choose(b.publicSlug);
         check(!memberInventory().get(memberId).canEditMember, 'borrowed edit grant');
         b.unavailable=false;
+        check(views.every(view => view === 'directory'), 'inventory needs only local members');
+        check(!memberKeyDirectory.get(b.publicSlug).members.length, 'cached an unrelated profile');
+        choose('');
+        await openKeyManager(b.id,{memberId});
+        check(views.at(-1)==='members' &&
+          document.querySelector('#keyCreateForm select[name="memberChoice"]')?.value===memberId,
+          'owner cannot pick an existing member from another pool');
+        closeModal();
+        await directoryPromise;
+        removed=true;
+        Object.assign(a,{keyDirectory:[],apiKeyCount:0});
+        statusRevision++;
+        await loadKeyDirectory(true,false,a.id);
+        check(!memberInventory().has(memberId), 'another pool revived a removed member');
+        removed=false;
+        Object.assign(a,{keyDirectory:[key(version)],apiKeyCount:1});
 
         deckOptions={standalone:true};
         deckPool(a.id).writable=true;
@@ -1655,10 +1676,15 @@ def check_diagnostic_confirmation(page, requests, *, english):
     assert ("Charges may apply" if english else "可能计费") in notices[0]
     assert len(requests) == count
     if not english:
-        page.evaluate("""() => {
+        # A late acknowledgement must not take the operator back to the pool page.
+        result = page.evaluate("""async() => {
           const pool = String(lastPayload.cliproxyStacks[0].id);
-          return Promise.all([triggerDiagnostic(pool),triggerDiagnostic(pool)]);
+          const attempts = [triggerDiagnostic(pool),triggerDiagnostic(pool)];
+          window.workspaceNavigate('guide');
+          await Promise.all(attempts);
+          return [workspaceView, pendingDiagnostics.size, diagnosticRequestIds.size];
         }""")
+        assert result == ["guide", 0, 0]
         assert len(requests) == count + 1 and set(requests[-1]) == {"pool", "requestId"}
 
 
@@ -1689,7 +1715,13 @@ def inspect_managed_language(browser, save=False):
             if url == address + "/ops-api/diagnostics":
                 assert mode == "global" and route.request.method == "POST"
                 diagnostic_requests.append(route.request.post_data_json)
-                return route.fulfill(json={"ok": True})
+                job = dict(
+                    id="demo-check",
+                    pool=diagnostic_requests[-1]["pool"],
+                    kind="diagnostic",
+                    status="queued",
+                )
+                return route.fulfill(status=202, json={"ok": True, "job": job})
             if url.startswith(address + "/") and path == "/ops-api/pools":
                 assert mode == "global"
                 rows = [
@@ -2087,10 +2119,26 @@ def inspect_managed_language(browser, save=False):
                 file = path.rsplit("/", 1)[-1] or "index.html"
                 return route.fulfill(path=Path(target, "internal", file))
             if path.startswith("/ops-"):
-                # The demo supplies standalone sample data. Apply the managed
-                # ranking view locally after checking the actual browser query.
-                reply = route.fetch(url=url.replace("&modelRows=summary", ""))
-                assert reply.ok
+                # Check managed queries before mapping them to the standalone demo.
+                parts = urlsplit(url)
+                query = parse_qs(parts.query, keep_blank_values=True)
+                sample = query.copy()
+                if path.endswith("/status"):
+                    assert query["compact"] == ["2"]
+                    assert sample.pop("modelRows", None) == (
+                        None if mode == "standalone" else ["summary"]
+                    )
+                if path.endswith("/keys"):
+                    view = sample.pop("view", None)
+                    if mode == "standalone":
+                        assert view is None
+                    else:
+                        inventory = ["directory"] if mode == "global" else None
+                        assert view in (inventory, ["members"])
+                reply = route.fetch(
+                    url=parts._replace(query=urlencode(sample, doseq=True)).geturl()
+                )
+                assert reply.ok, (path, reply.status, sorted(query))
                 data = reply.json()
                 if path == "/ops-access":
                     data["pools"] = [pool for pool in data["pools"] if pool["slug"] in names]
@@ -2128,6 +2176,12 @@ def inspect_managed_language(browser, save=False):
                     # A managed portal leaves operator-provided names verbatim.
                     for person in [*data["keys"], *data["members"]]:
                         person["fullname"] = "Example " + person["alias"]
+                    if view == ["members"]:
+                        del data["keys"]
+                    elif view == ["directory"]:
+                        linked = {key.get("memberId") for key in data["keys"]}
+                        data["members"] = [p for p in data["members"] if p["memberId"] in linked]
+                        data["view"] = "directory"
                 if path.endswith("/keys/limits"):
                     for row in data["keys"]:
                         row.update(
@@ -2144,9 +2198,6 @@ def inspect_managed_language(browser, save=False):
                     )
                     data["keys"].append(dict(keyId="f" * 18, state="unavailable", version=None))
                 if path.endswith("/status"):
-                    query = parse_qs(urlsplit(url).query)
-                    assert query["compact"] == ["2"]
-                    assert query.get("modelRows") == (None if mode == "standalone" else ["summary"])
                     if mode != "standalone":
                         from cpa_deck.managed.rankings import compact_status_rankings
 

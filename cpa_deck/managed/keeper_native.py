@@ -7,6 +7,7 @@ import threading
 import urllib.request
 from urllib.parse import urlsplit
 
+from ..cpa_api import read_reply
 from . import keeper_scope, ops_runtime
 
 JSON = "application/json; charset=utf-8"
@@ -133,7 +134,7 @@ def _asset(cfg, path, prefix):
         mime = _MIME[match[1]]
     opener = ops_runtime.loopback_opener()
     with opener.open(base + "/" + path, timeout=5) as response:
-        raw = response.read(8 * 1024 * 1024 + 1)
+        raw = read_reply(response, 8 * 1024 * 1024)
     if len(raw) > 8 * 1024 * 1024:
         raise ValueError("Keeper asset too large")
     if not path:
@@ -211,7 +212,7 @@ def fetch(cfg, prefix, path, query, factory, payload=None, *, method="GET", auth
             try:
                 with opener.open(request, timeout=10) as response:
                     mime = response.headers.get_content_type()
-                    raw = response.read(keeper_scope.MAX_RESPONSE + 1)
+                    raw = read_reply(response, keeper_scope.MAX_RESPONSE)
             except (OSError, http.client.HTTPException) as exc:
                 raise keeper_scope.KeeperViewError(404, "头像暂不可用") from exc
         if mime not in (

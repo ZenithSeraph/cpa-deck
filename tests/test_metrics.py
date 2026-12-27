@@ -1,6 +1,6 @@
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 import json
 from pathlib import Path
@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from cpa_deck.config import Pool
-from cpa_deck.ledger import _epoch_ns
+from cpa_deck.ledger import _epoch_ns, read_usage
 from cpa_deck.metrics import Keeper, ledger, management_usage, publication, quotas
 from cpa_deck.native import scope, key_id
 from cpa_deck.state import Problem
@@ -112,6 +112,50 @@ class LedgerTests(TestCase):
             self.db.execute("SELECT count(*) FROM request_events").fetchone()[0],
             before + len(invalid),
         )
+
+    def test_totals_only_match_detailed_windows_and_validate_unmapped_rows(self):
+        self.add("one", HOUR, amount=0)
+        self.add("one", 24 * HOUR, model="other", amount=0.20001)
+        self.add("one", 72 * HOUR, model="older", amount=None, fail=1)
+        self.add("one", 72 * HOUR + 1, amount=100)
+        self.add("two", 26 * HOUR, amount=None)
+        self.add("retired", HOUR, amount=1)
+        scopes = {scope(key): key_id(key) for key in ("one", "two", "idle")}
+        cutoffs = {h: NOW - timedelta(hours=h) for h in (24, 72)}
+
+        def totals():
+            return read_usage(self.path, scopes, cutoffs, now=NOW, include_models=False)
+
+        detailed = read_usage(self.path, scopes, cutoffs, now=NOW)
+        reduced = totals()
+        self.assertTrue(reduced["available"])
+        self.assertEqual(len(detailed["modelStats"]), 3)
+        self.assertEqual(reduced["modelStats"], {})
+        for field in ("stats", "coverage", "historicalKeys"):
+            self.assertEqual(detailed[field], reduced[field])
+        self.assertEqual(reduced["diagnostics"]["groups"], 5)
+        self.assertEqual(reduced["stats"][key_id("one")]["requests_24h"], 2)
+        self.assertEqual(reduced["stats"][key_id("one")]["requests_72h"], 3)
+        self.assertFalse(reduced["stats"][key_id("two")]["money_72h"]["available"])
+        with patch("cpa_deck.ledger.MAX_GROUPS", 4):
+            self.assertEqual(totals()["diagnostics"]["reason"], "group-limit")
+        self.add("retired", HOUR, tokens=-1)
+        bad = totals()
+        self.assertFalse(bad["available"])
+        self.assertEqual(bad["stats"], {})
+        self.assertEqual(bad["diagnostics"]["reason"], "invalid-ledger")
+
+    def test_one_model_totals_do_not_alias_the_model_or_its_money(self):
+        self.add("one", 26 * HOUR, amount=None)
+        response = self.read("one")
+        per_model = response["modelStats"]["example-lite"][key_id("one")]
+        total = response["stats"][key_id("one")]
+        self.assertEqual(total, per_model)
+        self.assertIsNot(total, per_model)
+        for period in ("money_24h", "money_72h"):
+            self.assertIsNot(total[period], per_model[period])
+        self.assertEqual(total["money_24h"]["amountUsd"], 0)
+        self.assertIsNone(total["money_72h"]["amountUsd"])
 
     def test_exact_windows_and_coverage(self):
         for ago in (0, 1, 24 * HOUR, 24 * HOUR + 1, 72 * HOUR, 72 * HOUR + 1, -1):

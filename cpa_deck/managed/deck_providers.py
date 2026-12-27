@@ -4,6 +4,7 @@ import copy
 import json
 import re
 
+from ..cpa_api import response_etag
 from . import native_management as native, provider_checks as probes
 from .deck_upstream import Refused, check, model_id, text
 
@@ -32,7 +33,7 @@ def catalogue():
 
 def _snapshot(access):
     doc, headers = access.local(CONFIG)
-    tag = next((v for k, v in headers.items() if k.lower() == "etag"), "")
+    tag = response_etag(headers)
     check(
         isinstance(doc.get("api-keys", {}), dict)
         and isinstance(tag, str)

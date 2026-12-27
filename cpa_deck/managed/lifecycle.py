@@ -1,6 +1,5 @@
 """Ops pool lifecycle. Only the authenticated global Ops endpoint can submit a job."""
 
-import fcntl
 import http.client
 import json
 import os
@@ -64,6 +63,8 @@ def encode(value):
 
 
 def lock(stack, path):
+    import fcntl
+
     path = Path(path)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     fd = stack.enter_context(path.open("ab"))
@@ -205,10 +206,11 @@ def plan(data):
     check(data["version"] == registry.registry_version(old), "号池目录已更新，请刷新后重试")
     action = data["action"]
     new, pool = registry.plan_request(old, data)
-    if action == "edit":
-        from .maintenance import allowed
+    from .maintenance import allowed
 
-        check(data.get("actor") and allowed(data["actor"]), "需要全局管理员权限")
+    # The worker runs separately and may start after ownership changed.
+    check(data.get("actor") and allowed(data["actor"]), "需要全局管理员权限")
+    if action == "edit":
         current(old)
         idle()
         return old, new, pool
@@ -314,9 +316,16 @@ def submit(data):
                 *CONFIG.command("pool-worker", "run", job["id"]),
                 timeout=6,
             )
-        except Exception:
-            record(job, "failed", "无法启动号池任务")
-            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            # A lost acknowledgement does not stop the independent worker.
+            # Never overwrite its result or reopen the queue on a timeout.
+            latest = json.loads(JOB.read_bytes())
+            if latest.get("id") != job["id"]:
+                raise
+            if latest["status"] == "queued" and not isinstance(exc, subprocess.TimeoutExpired):
+                record(job, "failed", "无法启动号池任务")
+                raise
+            job = latest
         return {k: v for k, v in job.items() if k != "request"}
 
 

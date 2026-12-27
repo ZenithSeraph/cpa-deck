@@ -34,6 +34,27 @@ def valid_id(value):
     return isinstance(value, str) and MEMBER_ID.fullmatch(value) is not None
 
 
+def active_member(meta, member_id):
+    """A stored name or an obsolete key note cannot establish current membership."""
+    registry = meta.get("_members")
+    if not isinstance(registry, dict) or not valid_id(member_id):
+        return None
+    member = registry.get(member_id)
+    if (
+        not isinstance(member, dict)
+        or member.get("memberId") != member_id
+        or member.get("deletedAt")
+        or type(member.get("version")) is not int
+        or member["version"] < 1
+        or not isinstance(member.get("alias"), str)
+        or not member["alias"].strip()
+        or not isinstance(member.get("fullname"), str)
+        or not member["fullname"].strip()
+    ):
+        return None
+    return member
+
+
 def selection(
     meta,
     *,
@@ -52,16 +73,12 @@ def selection(
     if not isinstance(members, dict):
         raise ValueError("Member metadata requires reconciliation")
     if mode == "existing":
-        if (
-            not valid_id(member_id)
-            or member_id not in members
-            or (visible_ids is not None and member_id not in visible_ids)
-        ):
+        member = active_member(meta, member_id)
+        if not member or (visible_ids is not None and member_id not in visible_ids):
             raise ValueError("The authorized member does not exist")
-        member = copy.deepcopy(members[member_id])
         if member["alias"] != alias_text or member["fullname"] != full:
             raise ValueError("Member attributes changed; refresh before editing")
-        return member
+        return copy.deepcopy(member)
     if member_id:
         raise ValueError("A new member cannot select an existing identifier")
     if proposed is not None:
@@ -96,13 +113,18 @@ def install(meta, member):
     registry[member["memberId"]] = copy.deepcopy(member)
 
 
-def visible_ids(meta, pool_id):
-    entries = meta.get(str(pool_id), {})
-    return {
-        row["memberId"]
-        for row in entries.values()
-        if isinstance(row, dict) and valid_id(row.get("memberId")) and not row.get("deletedAt")
-    }
+def link_id(note):
+    if isinstance(note, dict) and not note.get("deletedAt"):
+        return note.get("memberId")
+    return None
+
+
+def linked_ids(meta, pool_id):
+    """Keep paused pools in scope for shared profiles, even during rollback."""
+    for row in meta.get(str(pool_id), {}).values():
+        identifier = link_id(row)
+        if valid_id(identifier):
+            yield identifier
 
 
 def public_member(member):
@@ -118,17 +140,13 @@ def key_fields(member):
     }
 
 
-def linked_note(meta, note):
-    """Only a live key link to a current member can establish participation."""
-    if not note or note.get("deletedAt") or not valid_id(note.get("memberId")):
-        return None
-    member_id = note["memberId"]
-    member = meta.get("_members", {}).get(member_id)
-    if not member or member.get("memberId") != member_id or member.get("deletedAt"):
-        return None
-    return {**note, **key_fields(member), "memberVersion": member["version"]}
-
-
 def current_note(meta, note):
-    """Keep the stored label for old notes without a live profile."""
-    return linked_note(meta, note) or note
+    """Resolve only current links. Historical rankings read the original note directly."""
+    if not isinstance(note, dict) or note.get("deletedAt"):
+        return {}
+    if note.get("memberId") is None and note.get("memberVersion") is None:
+        return note  # Older keys may have a standalone label without a profile.
+    member = active_member(meta, note.get("memberId"))
+    if member is None:
+        return {}
+    return {**note, **key_fields(member), "memberVersion": member["version"]}

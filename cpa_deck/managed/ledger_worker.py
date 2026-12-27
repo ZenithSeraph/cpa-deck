@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from ..cpa_api import BILLING_CONFIG, PLUGINS, active_billing
+from ..cpa_api import BILLING_CONFIG, PLUGINS, active_billing, read_reply
 
 NAME = "cpa-key-billing"
 PORT = 17899
@@ -34,7 +34,7 @@ def get(path, key):
         res = c.getresponse()
         require(res.status == 200, "management")
         limit = 2 * 1024 * 1024
-        raw = res.read(limit + 1)
+        raw = read_reply(res, limit)
         require(len(raw) <= limit, "management-response")
         return json.loads(raw)
     finally:

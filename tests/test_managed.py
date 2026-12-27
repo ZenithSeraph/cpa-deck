@@ -349,6 +349,98 @@ class SettingsTests(unittest.TestCase):
                 with self.assertRaises(life.Conflict):
                     life.change(request)
 
+    def test_pool_start_timeout_never_overwrites_the_worker_or_frees_a_live_queue(self):
+        from subprocess import TimeoutExpired
+        from cpa_deck.managed import lifecycle as life
+
+        with (
+            TemporaryDirectory() as root,
+            patch.object(life, "STATE", Path(root)),
+            patch.object(life, "JOB", Path(root) / "job.json") as path,
+            patch.object(life, "atomic", lambda p, b: p.write_bytes(b)),
+            patch.object(life, "lock"),
+            patch.object(life, "command") as command,
+        ):
+            request = {"action": "disable", "slug": "ocean"}
+            for status in ("queued", "running", "succeeded", "failed"):
+                with self.subTest(status=status):
+                    path.unlink(missing_ok=True)
+
+                    def lost(*args, **kwargs):
+                        if status != "queued":
+                            life.record(json.loads(path.read_bytes()), status, "worker")
+                        raise TimeoutExpired("systemd-run", 6)
+
+                    command.side_effect = lost
+                    result = life.submit(request)
+                    self.assertEqual(result["status"], status)
+                    self.assertNotIn("request", result)
+                    saved = json.loads(path.read_bytes())
+                    self.assertEqual(saved["status"], status)
+                    self.assertEqual(saved["id"], result["id"])
+                    if status in ("queued", "running"):
+                        with self.assertRaises(life.Conflict):
+                            life.submit(request)
+            self.assertEqual(command.call_count, 4)
+            command.side_effect = FileNotFoundError
+            with self.assertRaises(FileNotFoundError):
+                life.submit(request)
+            self.assertEqual(json.loads(path.read_bytes())["status"], "failed")
+
+    def test_pool_worker_rechecks_owner_for_each_action(self):
+        from cpa_deck.managed import lifecycle as life, pool_registry as reg
+
+        data = reg.load_registry()
+        paused, _ = reg.plan_change(data, "disable", "ocean")
+        for action, slug, directory in (
+            ("create", "ridge", data),
+            ("disable", "ocean", data),
+            ("enable", "ocean", paused),
+            ("edit", "spruce", data),
+        ):
+            changes = (
+                dict(displayName="North", code="brook", summary="") if action == "edit" else {}
+            )
+            request = dict(
+                action=action,
+                slug=slug,
+                actor="former",
+                version=reg.registry_version(directory),
+                **changes,
+            )
+            with (
+                self.subTest(action=action),
+                patch.object(reg, "load_registry", return_value=directory),
+                patch("cpa_deck.managed.maintenance.allowed", return_value=False) as allowed,
+                patch.object(life, "current") as gateway,
+                patch.object(life.service, "preflight") as service,
+            ):
+                with self.assertRaises(life.Conflict):
+                    life.change(request)
+                allowed.assert_called_once_with("former")
+                gateway.assert_not_called()
+                service.assert_not_called()
+
+    def test_pool_submission_binds_the_server_side_owner(self):
+        from types import SimpleNamespace
+
+        data = dict(
+            action="disable",
+            slug="ocean",
+            phase="preview",
+            version=server.pool_registry.registry_version(server.peer_policy.REGISTRY),
+        )
+        with patch.object(server.subprocess, "run") as worker:
+            self.assertEqual(server.pool_management_change(data)[0], 403)
+            self.assertEqual(
+                server.pool_management_change(dict(data, actor="other"), "owner")[0], 400
+            )
+            worker.assert_not_called()
+            worker.return_value = SimpleNamespace(returncode=0, stdout='{"ok":true,"message":"ok"}')
+            self.assertEqual(server.pool_management_change(data, "owner")[0], 200)
+            self.assertEqual(json.loads(worker.call_args.kwargs["input"])["actor"], "owner")
+            self.assertNotIn("actor", data)
+
     def test_registry_and_rendering(self):
         from cpa_deck.managed import gateway, pool_registry as reg
 
@@ -715,9 +807,57 @@ class RankingTests(unittest.TestCase):
             data = server.build_cliproxy_stack(stack)
             read.assert_called_once()
             self.assertEqual(data["keyDirectory"][0]["usage72h"]["requests"], 2)
-        with patch.object(server, "usage_key_summary", return_value=readings) as read:
-            server.key_directory_for_stack(stack, api_keys=["alpha"], meta={})
-            self.assertFalse(read.call_args.kwargs["include_models"])
+
+    def test_direct_key_directory_reads_only_totals_and_matches_the_full_snapshot(self):
+        stack = server.CLIPROXY_STACKS[0]
+        keys = ["alpha", "idle"]
+        readings = report()
+        expected = server.key_directory_for_stack(stack, keys, readings, {})
+        item = next(row for row in expected if row["id"] == server.key_id("alpha"))
+        self.assertEqual(item["usage72h"]["requests"], 2)
+        scope = server.billing_scope("alpha")
+
+        def ledger(path, scopes, cutoffs, **kwargs):
+            self.assertEqual(path, stack["billingDataFile"])
+            self.assertEqual(set(scopes), {scope, server.billing_scope("idle")})
+            self.assertEqual(set(cutoffs), {24, 72})
+            self.assertFalse(kwargs["include_models"])
+            return {
+                "available": True,
+                "stats": {
+                    scopes[scope]: {
+                        f"{field}_{hours}h": value
+                        for hours in (24, 72)
+                        for field, value in (
+                            ("requests", 2),
+                            ("successes", 2),
+                            ("total_tokens", 40),
+                            ("money", server.billing_usage.known(1)),
+                        )
+                    }
+                },
+            }
+
+        with (
+            patch.object(server, "sqlite_connect_ro") as keeper,
+            patch.object(server, "billing_request") as http,
+            patch.object(server, "summarize_key_usage_stats") as rank,
+            patch.object(server.billing_usage, "read_usage", side_effect=ledger) as read,
+        ):
+            self.assertEqual(server.key_directory_for_stack(stack, keys, meta={}), expected)
+            self.assertEqual(server.key_directory_for_stack(stack, [], meta={}), [])
+            self.assertEqual(server.key_directory_for_stack(stack, keys, readings, {}), expected)
+            read.assert_called_once()
+            http.assert_not_called()
+            keeper.assert_not_called()
+            rank.assert_not_called()
+
+    def test_unavailable_usage_in_key_directory_is_not_a_zero(self):
+        stack = server.CLIPROXY_STACKS[0]
+        with patch.object(server.billing_usage, "read_usage", return_value={"available": False}):
+            row = server.key_directory_for_stack(stack, ["idle"], meta={})[0]
+        for hours in (24, 72):
+            self.assertEqual(row[f"usage{hours}h"], server.unknown_usage_window(hours))
 
 
 class AccessTests(unittest.TestCase):
@@ -815,6 +955,37 @@ class AccessTests(unittest.TestCase):
             return res.status, json.loads(raw) if raw else dict(res.getheaders())
         finally:
             conn.close()
+
+    def test_passkey_redirect_rechecks_access_after_the_lookup(self):
+        path = "/ops-api/account-security"
+        link = "https://accounts.example.com/passkey"
+        headers = self.headers("single")
+        with patch.object(server.PORTAL_AUTH, "passkey_management_url", return_value=link) as get:
+            status, response = self.request(path, headers)
+            self.assertEqual(status, 302)
+            self.assertEqual(response["Location"], link)
+            self.assertEqual(response["Cache-Control"], "no-store")
+
+            def revoke(_):
+                self.accounts["single@example.com"]["enabled"] = False
+                return link
+
+            get.side_effect = revoke
+            status, response = self.request(path, headers)
+            self.assertEqual(status, 403)
+            self.assertNotIn("Location", response)
+            self.assertEqual(self.request(path, headers)[0], 403)
+            self.assertEqual(get.call_count, 2)
+
+    def test_passkey_incomplete_upstream_reply_is_a_controlled_error(self):
+        with patch.object(
+            server.PORTAL_AUTH,
+            "passkey_management_url",
+            side_effect=http.client.IncompleteRead(b""),
+        ):
+            status, response = self.request("/ops-api/account-security", self.headers())
+        self.assertEqual(status, 502)
+        self.assertFalse(response["ok"])
 
     def test_language_stays_within_the_authorized_redirect(self):
         for user, prefix in [
@@ -2507,6 +2678,106 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(code, 403)
             self.assertNotIn("latency", data)
 
+    def test_directory_is_local_and_member_picker_avoids_the_ledger(self):
+        identity = server.member_identity
+        first, second, shared = [
+            identity.selection({}, mode="new", alias_value=label, fullname_value="Example")
+            for label in ("alpha", "other", "both")
+        ]
+        a, b = secrets.token_hex(22), secrets.token_hex(22)
+        meta = {
+            "8317": {
+                server.key_id(a): identity.key_fields(first),
+                server.key_id(b): identity.key_fields(shared),
+            },
+            "8402": {"other": identity.key_fields(second), "shared": identity.key_fields(shared)},
+        }
+        for person in (first, second, shared):
+            identity.install(meta, person)
+        local = {"alpha": True, "both": True}
+        all_members = {**local, "other": True}
+        scoped = {**local, "both": False}
+
+        def verify(path, actor, view, expected):
+            status, reply = self.request(path + "?pool=8317" + view, self.headers(actor))
+            self.assertEqual(status, 200)
+            self.assertEqual({m["alias"]: m["canEditMember"] for m in reply["members"]}, expected)
+            self.assertEqual("keys" in reply, view != "&view=members")
+            self.assertNotIn("_members", reply)
+            self.assertNotIn(a, str(reply))
+            return reply
+
+        owner = "/ops-api/keys"
+        delegated = "/ops-pool-api/spruce/keys"
+        with (
+            patch.object(server, "load_key_meta", return_value=meta),
+            patch.object(server, "read_api_keys", return_value=[a, b]) as keys,
+            patch.object(
+                server.billing_usage, "read_usage", return_value={"available": False}
+            ) as ledger,
+        ):
+            verify(owner, "owner", "&view=members", all_members)
+            verify(delegated, "single", "&view=members", scoped)
+            self.assertEqual(
+                self.request(owner + "?pool=8317&view=members", self.headers())[0], 403
+            )
+            keys.assert_not_called()
+            ledger.assert_not_called()
+            inventory = verify(owner, "owner", "&view=directory", local)
+            self.assertEqual(inventory["view"], "directory")
+            self.assertEqual(len(inventory["keys"]), 2)
+            verify(owner, "owner", "", all_members)
+            verify(delegated, "single", "&view=directory", scoped)
+            self.assertEqual(ledger.call_count, 3)
+
+    def test_stale_member_cannot_be_selected_for_issue_or_edit_after_directory_read(self):
+        member = server.member_identity.selection(
+            {}, mode="new", alias_value="oak", fullname_value="Example Person"
+        )
+        mid = member["memberId"]
+        key = secrets.token_hex(22)
+        meta = {
+            "_members": {mid: member},
+            "8317": {server.key_id(key): server.member_identity.key_fields(member)},
+        }
+        self.restrict("single", "issue", "members")
+        with (
+            patch.object(server, "load_key_meta", side_effect=lambda **kw: deepcopy(meta)),
+            patch.object(server, "read_api_keys", return_value=[key]),
+            patch.object(server.billing_usage, "read_usage", return_value={"available": False}),
+            patch.object(server, "save_key_meta") as save,
+            patch.object(server, "cpa_api_key_snapshot") as native,
+            patch.object(server, "cpa_management_request") as send,
+        ):
+            prefix = "/ops-pool-api/spruce/"
+            status, reply = self.request(prefix + "keys", self.headers())
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["keys"][0]["memberId"], mid)
+            member["deletedAt"] = 123
+            for base, user in ((prefix, "single"), ("/ops-api/", "owner")):
+                headers = self.headers(user)
+                status, fresh = self.request(base + "keys?pool=8317", headers)
+                self.assertEqual(status, 200)
+                self.assertIsNone(fresh["keys"][0]["memberId"])
+                self.assertEqual(fresh["members"], [])
+                for route, change in (
+                    ("members/update", dict(expectedVersion=1, alias="new")),
+                    ("keys/create", dict(memberMode="existing", alias="oak")),
+                ):
+                    data = dict(
+                        requestId=secrets.token_hex(12),
+                        pool="8317",
+                        memberId=mid,
+                        fullname="Example Person",
+                        **change,
+                    )
+                    code, result = self.request(base + route, headers, "POST", data)
+                    self.assertEqual(code, 400, (base, route, result))
+                    self.assertNotIn(key, str(result))
+            save.assert_not_called()
+            native.assert_not_called()
+            send.assert_not_called()
+
     def test_key_and_member_lists_share_one_snapshot_without_sharing_other_pools(self):
         identity = server.member_identity
         member = identity.selection({}, mode="new", alias_value="alpha", fullname_value="Example")
@@ -2535,7 +2806,7 @@ class AccessTests(unittest.TestCase):
                 patch.object(
                     server, "load_key_meta", side_effect=lambda **kw: deepcopy(meta)
                 ) as read,
-                patch.object(server, "usage_key_summary", side_effect=edit),
+                patch.object(server.billing_usage, "read_usage", side_effect=edit),
             ):
                 for name, revision in (("alpha", 1), ("beta", 2)):
                     read.reset_mock()
@@ -4091,6 +4362,49 @@ class AccessTests(unittest.TestCase):
 
 
 class MixedSubscriptions(unittest.TestCase):
+    def test_refresh_does_not_follow_a_disabled_and_reenabled_pool(self):
+        from contextlib import nullcontext
+
+        pool = server.stack_by_id("8317")
+        with (
+            patch.object(server, "QUOTA_REFRESH_STATE", {}),
+            patch.object(server, "QUOTA_REFRESH_ENABLED", True),
+            patch.object(server, "CLIPROXY_STACKS", [pool]),
+            patch.object(server, "invalidate_status_cache"),
+            patch.object(server, "emit_event"),
+            patch.object(server.threading, "Thread") as thread,
+            patch.object(server, "quota_codex_accounts") as accounts,
+            patch.object(server.quota_guard, "prepare"),
+            patch.object(server, "usage_keeper_session", return_value=nullcontext((None, "local"))),
+            patch.object(server, "post_json_with_cookies") as send,
+            patch.object(server, "read_quota_cache_summary") as cache,
+            patch.object(server.quota_guard, "reconcile") as guard,
+        ):
+
+            def replace_pool():
+                server.QUOTA_REFRESH_STATE.pop(pool["id"])
+                server.CLIPROXY_STACKS[:] = [dict(pool)]
+
+            self.assertTrue(server.start_quota_refresh(pool)[0])
+            replace_pool()
+            thread.call_args.kwargs["target"]()
+            accounts.assert_not_called()
+            self.assertFalse(server.start_quota_refresh(pool)[0])
+            self.assertEqual(server.QUOTA_REFRESH_STATE, {})
+
+            def enqueue(*args, **kwargs):
+                replace_pool()
+                return dict(tasks=[dict(authIndex="demo")])
+
+            accounts.return_value = [dict(identity="demo", autoPaused=False)]
+            send.side_effect = enqueue
+            self.assertTrue(server.start_quota_refresh(server.CLIPROXY_STACKS[0])[0])
+            thread.call_args.kwargs["target"]()
+            send.assert_called_once()
+            cache.assert_not_called()
+            guard.assert_not_called()
+            self.assertEqual(server.QUOTA_REFRESH_STATE, {})
+
     def test_quota_failure_keeps_retry_mode_without_the_transport_message(self):
         from urllib.error import HTTPError
 
@@ -4778,6 +5092,108 @@ class MemberConsistencyTests(unittest.TestCase):
             "plans": {},
         }
 
+    def test_key_lookup_requires_a_live_relationship_with_a_known_member(self):
+        pool = self.a["id"]
+        with patch.object(server, "cpa_api_keys", return_value=[self.key]) as read:
+            self.assertTrue(server.member_key_matches(pool, self.kid, self.mid))
+            self.assertEqual(server.member_key_ids(pool, self.mid), {self.kid})
+            self.assertFalse(server.member_key_matches(pool, "unknown", None))
+            self.meta[pool][self.kid]["deletedAt"] = 1
+            self.assertFalse(server.member_key_matches(pool, self.kid, self.mid))
+            self.assertEqual(server.member_key_ids(pool, self.mid), set())
+            self.meta[pool][self.kid].pop("deletedAt")
+            self.meta["_members"].clear()
+            self.assertFalse(server.member_key_matches(pool, self.kid, self.mid))
+            self.assertEqual(server.member_key_ids(pool, self.mid), set())
+            read.reset_mock()
+            self.assertFalse(server.member_key_matches("missing", self.kid, self.mid))
+            self.assertEqual(server.member_key_ids("missing", self.mid), set())
+            read.assert_not_called()
+
+    def test_member_reads_and_writes_reject_the_same_stale_profiles(self):
+        pool = self.a["id"]
+        self.meta[self.b["id"]].clear()
+        payload = dict(
+            memberMode="existing", memberId=self.mid, alias="alpha", fullname="Example Member"
+        )
+        before = self.limit()["version"]
+        for bad in (
+            None,
+            dict(self.member, deletedAt=5),
+            dict(self.member, memberId="member-" + "f" * 32),
+            dict(self.member, version=True),
+            dict(self.member, version=0),
+            dict(self.member, fullname=None),
+        ):
+            with self.subTest(profile=bad), patch.object(server, "cpa_api_keys") as read:
+                self.meta["_members"] = {} if bad is None else {self.mid: bad}
+                previous = deepcopy(self.meta)
+                self.assertFalse(server.member_key_matches(pool, self.kid, self.mid))
+                self.assertEqual(server.member_key_ids(pool, self.mid), set())
+                read.assert_not_called()
+                row = server.key_directory_for_stack(self.a, [self.key], {}, self.meta)[0]
+                for field in ("memberId", "alias", "fullname", "memberVersion"):
+                    self.assertIsNone(row[field])
+                self.assertNotEqual(self.limit()["version"], before)
+                for scope in (pool, None):
+                    self.assertEqual(server.member_directory(scope), [])
+                    with self.assertRaises(ValueError):
+                        server.prepare_member_identity(payload, pool, scope)
+                    with self.assertRaises(ValueError):
+                        server.prepare_member_edit(self.mid, "beta", "Example Member", scope)
+                self.assertEqual(self.meta, previous)
+        self.save.assert_not_called()
+
+    def test_reappearing_key_does_not_revive_its_prior_member(self):
+        pool = self.a["id"]
+        stored = self.meta[pool][self.kid]
+        stored.update(memberVersion=1, deletedAt=1)
+        original = deepcopy(self.meta)
+        from cpa_deck.managed.rankings import summarize_key_usage_stats
+
+        def summary(active):
+            return summarize_key_usage_stats(
+                {}, {self.key: {"requests_72h": 1}}, active, pool, self.meta, {24: 0, 72: 0}
+            )["items"][0]
+
+        row = server.key_directory_for_stack(self.a, [self.key], {}, self.meta)[0]
+        self.assertEqual(server.member_directory(pool), [])
+        self.assertIsNone(row["memberId"])
+        self.assertIsNone(row["memberVersion"])
+        self.assertFalse(row["note"])
+        self.assertEqual(row["label"], server.mask_key(self.key))
+        self.assertEqual(summary([self.key])["label"], row["label"])
+        self.assertEqual(summary([])["label"], "ALPHA")
+        self.assertEqual(self.meta, original)
+        for markers in ({}, {"memberId": None, "memberVersion": None}):
+            self.meta[pool][self.kid] = {"identity": "Legacy", "note": "Old label", **markers}
+            row = server.key_directory_for_stack(self.a, [self.key], {}, self.meta)[0]
+            self.assertEqual((row["label"], row["note"]), ("Legacy", "Old label"))
+            self.assertIsNone(row["memberId"])
+        self.save.assert_not_called()
+
+    def test_scoped_member_edit_checks_only_the_target_and_its_links(self):
+        pool = self.a["id"]
+        self.meta[self.b["id"]].clear()
+        with patch.object(server, "member_directory", side_effect=AssertionError):
+            edit = server.prepare_member_edit(self.mid, "beta", "Example Member", pool)
+            self.assertEqual(edit["after"]["version"], 2)
+            for scope in (self.b["id"], "missing"):
+                with self.assertRaises(ValueError):
+                    server.prepare_member_edit(self.mid, "beta", "Example Member", scope)
+        self.save.assert_not_called()
+
+    def test_cached_reset_count_is_a_nonnegative_count_and_never_a_boolean(self):
+        for value, count in [(0, 0), (2, 2), ("4", 4), ("0", 0), (4.0, 4)]:
+            self.assertEqual(
+                server.quota_reset_credit_count(dict(rateLimitResetCreditsAvailableCount=value)),
+                count,
+            )
+        for value in (None, True, False, -1, 0.5, "-2", "2.5", "unknown", {}, 1001):
+            with self.subTest(value=value):
+                row = dict(rateLimitResetCreditsAvailableCount=value)
+                self.assertIsNone(server.quota_reset_credit_count(row))
+
     def change_name(self, value):
         server.commit_member_edit(server.prepare_member_edit(self.mid, value, "Example Member"))
 
@@ -4880,6 +5296,137 @@ class MemberConsistencyTests(unittest.TestCase):
             self.change_name("cedar")
             self.assertTrue(server.mutate_key_limit(*params)["replayed"])
             send.assert_called_once()
+
+
+class QuotaSchedulerTests(unittest.TestCase):
+    def test_reenabled_pool_stops_an_in_progress_credential_sequence(self):
+        pool = server.stack_by_id("8317")
+        state = {}
+        replacement = {}
+        target = {"auth_index": "sample"}
+
+        def change_during_prepare(cfg, accounts, request, epoch):
+            request("list", target)
+            server.QUOTA_REFRESH_STATE[pool["id"]] = replacement
+            # A successful read must not authorize the next operation on a new run.
+            request("status", {**target, "disabled": True})
+
+        with (
+            patch.object(server, "QUOTA_REFRESH_STATE", {pool["id"]: state}),
+            patch.object(server, "quota_codex_accounts", return_value=[{"identity": "sample"}]),
+            patch.object(server.quota_guard, "prepare", side_effect=change_during_prepare),
+            patch.object(server, "codex_credential_request") as send,
+            patch.object(server, "usage_keeper_session") as login,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "superseded"):
+                server.perform_quota_refresh(pool, expected_state=state)
+            send.assert_called_once_with(pool, "list", target)
+            login.assert_not_called()
+            self.assertEqual(replacement, {})
+
+    def test_failed_header_scan_does_not_prevent_the_other_pool_refreshing(self):
+        from types import SimpleNamespace
+
+        first, second = server.CLIPROXY_STACKS
+        with (
+            patch.object(server, "QUOTA_REFRESH_STATE", {}),
+            patch.object(server, "QUOTA_REFRESH_ENABLED", True),
+            patch.object(server, "F", SimpleNamespace(quota_guard=True)),
+            patch.object(server, "time") as clock,
+            patch.object(server, "emit_event"),
+            patch.object(server, "invalidate_status_cache"),
+            patch.object(server.quota_guard, "header_hit", side_effect=[OSError(), True]),
+            patch.object(server.quota_guard, "policy", return_value={"enabled": True}),
+            patch.object(server, "start_quota_refresh") as launch,
+        ):
+            clock.time.return_value = 1000
+            clock.sleep.side_effect = StopIteration
+            a, b = (server.quota_state_for(p["id"]) for p in (first, second))
+            for state in (a, b):
+                state.update(lastAttemptAt=970, nextRefreshAt=1100)
+            with self.assertRaises(StopIteration):
+                server.quota_scheduler_loop()
+            launch.assert_called_once_with(second, "quota-header", expected_state=b)
+            self.assertEqual(a["retryMode"], "backoff")
+            self.assertEqual(b["failureCount"], 0)
+
+    def test_scheduler_allows_retry_after_thread_start_failure(self):
+        with (
+            patch.object(server, "QUOTA_SCHEDULER_STARTED", False),
+            patch.object(server, "threading") as threads,
+        ):
+            start = threads.Thread.return_value.start
+            start.side_effect = [RuntimeError("thread unavailable"), None]
+            with self.assertRaises(RuntimeError):
+                server.start_quota_scheduler()
+            self.assertFalse(server.QUOTA_SCHEDULER_STARTED)
+            server.start_quota_scheduler()
+            server.start_quota_scheduler()
+            self.assertTrue(server.QUOTA_SCHEDULER_STARTED)
+            self.assertEqual(start.call_count, 2)
+
+
+class ServiceActionTests(unittest.TestCase):
+    def setUp(self):
+        from cpa_deck.managed import maintenance
+
+        self.enterContext(
+            patch.object(server, "ACTION_DEFS", {"demo": dict(title="Demo", cmd=["example"])})
+        )
+        self.enterContext(patch.object(server, "ACTION_STATE", dict(running=False)))
+        self.enterContext(patch.object(server, "ACTION_HISTORY", []))
+        self.enterContext(patch.object(server, "invalidate_status_cache"))
+        self.enterContext(patch.object(server, "emit_event"))
+        self.owner = self.enterContext(patch.object(maintenance, "allowed", return_value=True))
+        self.worker = self.enterContext(patch.object(server.threading, "Thread"))
+        self.command = self.enterContext(patch.object(server.subprocess, "run"))
+        token = server.request_actor.set("demo-owner")
+        self.addCleanup(server.request_actor.reset, token)
+
+    def post(self, action):
+        handler = object.__new__(server.LegacyHandler)
+        handler.path = "/ops-api/action"
+        handler._access_role = lambda: "full-admin"
+        handler._read_json_body = lambda: {"action": action}
+        received = []
+        handler._send = lambda status, body: received.append((status, body))
+        handler.do_POST()
+        self.assertEqual(len(received), 1)
+        return received[0]
+
+    def test_failed_thread_start_releases_busy_flag_and_allows_retry(self):
+        self.worker.return_value.start.side_effect = RuntimeError("synthetic")
+        status, body = self.post("demo")
+        self.assertEqual(status, 503)
+        self.assertFalse(body["repair"]["running"])
+        self.assertFalse(body["repair"]["history"][-1]["ok"])
+        self.assertNotIn("synthetic", str(body))
+        self.command.assert_not_called()
+        self.worker.return_value.start.side_effect = None
+        self.command.return_value.returncode = 0
+        self.command.return_value.stdout = "done"
+        self.command.return_value.stderr = ""
+        self.assertEqual(self.post("demo")[0], 200)
+        self.assertEqual(self.post("demo")[0], 409)
+        self.worker.call_args.kwargs["target"]()
+        self.command.assert_called_once()
+        self.assertTrue(server.snapshot_action_state()["ok"])
+
+    def test_owner_rechecked_before_starting_a_queued_command(self):
+        self.assertEqual(self.post("demo")[0], 200)
+        self.owner.return_value = False
+        self.worker.call_args.kwargs["target"]()
+        self.command.assert_not_called()
+        self.owner.assert_called_with("demo-owner")
+        state = server.snapshot_action_state()
+        self.assertFalse(state["running"])
+        self.assertFalse(state["ok"])
+
+    def test_malformed_action_is_rejected_before_queueing(self):
+        for action in ([], {}, None, False, "missing"):
+            with self.subTest(action=action):
+                self.assertEqual(self.post(action)[0], 400)
+        self.worker.assert_not_called()
 
 
 class RecoveryTests(unittest.TestCase):
@@ -5077,6 +5624,73 @@ class RecoveryTests(unittest.TestCase):
 
 
 class LoopbackClientTests(unittest.TestCase):
+    def test_reference_price_write_requires_a_complete_reply_and_never_replays(self):
+        from unittest.mock import Mock
+        from cpa_deck.managed import prices
+
+        port = prices.POOLS[0][1]
+        for remaining in (0, 1):
+            reply = Mock(status=200, length=remaining)
+            reply.read.return_value = b"{}"
+            with (
+                self.subTest(remaining=remaining),
+                patch.object(prices.http.client, "HTTPConnection") as factory,
+            ):
+                client = factory.return_value
+                client.getresponse.return_value = reply
+                args = (port, "POST", prices.BASE + "/refresh", "example")
+                if remaining:
+                    with self.assertRaises(OSError):
+                        prices.request(*args)
+                else:
+                    self.assertEqual(prices.request(*args), {})
+                factory.assert_called_once_with("127.0.0.1", port, timeout=45)
+                client.request.assert_called_once()
+                client.close.assert_called_once()
+
+    def test_local_model_catalog_checks_origin_tls_and_response_length(self):
+        from io import BytesIO
+
+        origin = "https://api.example.com"
+        path = "/example/v1"
+        url = origin + path + "/models"
+        body = b'{"data":[{"id":"small"}]}'
+        with (
+            patch.object(server, "USER_API_ORIGIN", origin),
+            patch.object(server, "CLIPROXY_STACKS", [{"apiExternalUrl": origin + path}]),
+            patch.object(server.socket, "create_connection") as dial,
+            patch.object(server.ssl, "create_default_context") as context,
+        ):
+            for other in (url + "?x", url + "/more", url.replace("api.", "external.")):
+                self.assertFalse(server.model_count_probe(other, "example")["ok"])
+            dial.assert_not_called()
+            wrap = context.return_value.wrap_socket
+            for extra in (0, 1):
+                wrap.return_value.makefile.return_value = BytesIO(
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(body) + extra}\r\n\r\n".encode()
+                    + body
+                )
+                result = server.model_count_probe(url, "example", full_catalog=True)
+                self.assertEqual(result["ids"], [] if extra else ["small"])
+                self.assertEqual(result["ok"], not extra)
+                dial.assert_called_once_with(("127.0.0.1", 443), timeout=server.TIMEOUT)
+                wrap.assert_called_once_with(dial.return_value, server_hostname="api.example.com")
+                dial.reset_mock()
+                wrap.reset_mock()
+            wrap.side_effect = OSError()
+            self.assertFalse(server.model_count_probe(url, "example")["ok"])
+            dial.return_value.close.assert_called_once()
+
+    def test_websocket_readiness_does_not_send_a_handshake(self):
+        with patch.object(server.socket, "create_connection") as dial:
+            for tcp in (False, True):
+                for key in (False, True):
+                    result = server.websocket_probe(tcp={"ok": tcp}, has_key=key)
+                    self.assertIs(result["ok"], tcp and key)
+                    self.assertTrue(result["skipped"])
+                    self.assertIsNone(result["code"])
+            dial.assert_not_called()
+
     @staticmethod
     def response(req, status=200, body=b"{}", **headers):
         from email.message import Message
@@ -5089,6 +5703,62 @@ class LoopbackClientTests(unittest.TestCase):
         reply = addinfourl(BytesIO(body), message, req.full_url, status)
         reply.msg = "Test"
         return reply
+
+    def test_native_gate_observes_headers_even_if_the_body_is_incomplete(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+        from cpa_deck.managed import native_management as native, upstream
+
+        def send():
+            return native._exchange(
+                "GET",
+                "/v8/management/config",
+                b"",
+                "application/json",
+                "demo",
+                {},
+                upstream_port=8317,
+            )
+
+        for status, length in ((401, 9), (403, 9), (429, 9), (429, 2)):
+            with (
+                self.subTest(status=status, length=length),
+                patch.object(upstream, "gate", upstream.ServiceGate()),
+                patch.object(upstream.time, "monotonic", return_value=100) as now,
+                patch.object(native.http.client, "HTTPConnection") as create,
+            ):
+
+                def reply():
+                    sock = Mock()
+                    sock.makefile.return_value = BytesIO(
+                        f"HTTP/1.1 {status} test\r\nretry-after: 120\r\nContent-Length: {length}\r\n\r\n".encode()
+                        + b"{}"
+                    )
+                    result = self.enterContext(http.client.HTTPResponse(sock))
+                    result.begin()
+                    return result
+
+                create.return_value.getresponse.side_effect = reply
+
+                def expect_exchange():
+                    if length == 2:
+                        self.assertEqual(send()[0], status)
+                    else:
+                        with self.assertRaises(native.NativeError) as error:
+                            send()
+                        self.assertEqual(error.exception.status, 502)
+
+                expect_exchange()
+                now.return_value = 219
+                with self.assertRaises(native.NativeError) as error:
+                    send()
+                self.assertEqual(error.exception.status, 503)
+                create.return_value.request.assert_called_once()
+                create.return_value.close.assert_called_once()
+                if status == 429:
+                    now.return_value = 220
+                    expect_exchange()
+                    self.assertEqual(create.call_count, 2)
 
     def test_local_requests_never_load_tls_or_consult_proxies(self):
         from urllib import request
@@ -5361,6 +6031,29 @@ class ManagementContractTests(unittest.TestCase):
                 pool_service, "_request", side_effect=[["sample-client"], {"data": data}]
             ):
                 pool_service._check_keys(pool, "example")
+
+    def test_price_sync_never_copies_exception_text_into_the_receipt(self):
+        from cpa_deck.managed import prices
+
+        marker = secrets.token_urlsafe(16)
+        for error in (
+            OSError(13, "private", marker),
+            http.client.BadStatusLine("Bearer example/" + marker + "="),
+            ValueError("unexpected input: " + marker),
+            json.JSONDecodeError("bad", marker, 0),
+        ):
+            with self.subTest(kind=type(error).__name__):
+                with patch.object(prices, "sync_usd_prices", side_effect=error) as sync:
+                    receipt = prices.run_once(
+                        refresher=lambda slug, port: dict(pool=slug, status="passed"),
+                        price_sync=sync,
+                    )
+                self.assertNotIn(marker, json.dumps(receipt))
+                self.assertEqual(receipt["status"], "incomplete")
+                self.assertIsNone(receipt["customPriceWrites"])
+                self.assertEqual(sync.call_count, len(prices.POOLS))
+                for row in receipt["pools"]:
+                    self.assertEqual(row["priceSync"]["errorClass"], type(error).__name__)
 
     def test_price_refresh_uses_a_caller_for_models_and_management_for_policy(self):
         from cpa_deck.managed import prices

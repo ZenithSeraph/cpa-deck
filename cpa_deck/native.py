@@ -13,7 +13,16 @@ from threading import RLock
 
 from .auth import unique
 from .config import check, strict
-from .cpa_api import API_CALL, BILLING, KEYS, PLUGINS, active_billing, plan_members
+from .cpa_api import (
+    API_CALL,
+    BILLING,
+    KEYS,
+    PLUGINS,
+    active_billing,
+    plan_members,
+    read_reply,
+    response_etag,
+)
 from .state import Problem, expect, version
 
 PERIODS = (86400, 604800, 2592000)
@@ -42,7 +51,7 @@ def exchange(port, path, headers, method="GET", body=None):
                 raise Problem("upstream-auth", 503)
             if response.status not in (200, 201, 204):
                 raise Problem("upstream", 503)
-            raw = response.read(2097153)
+            raw = read_reply(response, 2097152)
             check(len(raw) <= 2097152)
             return json.loads(raw or b"{}", object_pairs_hook=unique), response.headers
     finally:
@@ -214,7 +223,7 @@ class Native:
             rows, headers = self.call(KEYS)
             check(isinstance(rows, list) and all(type(k) is str and k.strip() for k in rows))
             check(len(set(map(key_id, rows))) == len(rows))
-            tag = headers.get("ETag", "")
+            tag = response_etag(headers)
             return rows, tag if re.fullmatch(r'"[a-f0-9]{64}"', tag) else None
 
     def policies(self):

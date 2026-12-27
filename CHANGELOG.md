@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.2
+
+- Keep each managed pool's member directory local to that pool. The owner can still select members across pools when issuing keys. Deleted links and invalid profiles no longer attach old names to active keys.
+- Load just the member list for the picker. Reuse a current usage snapshot or read 24-hour and 72-hour totals directly from the ledger without rebuilding rankings. A missing ledger still shows usage as unknown.
+- Stop pending quota work when a pool is disabled or replaced. Recheck permissions after waiting, preserve manual pauses and show unknown reset counts when the source is invalid.
+- Keep a late diagnostic result from taking over the page after you navigate away. Preserve the request ID when the result needs review.
+- Reject incomplete responses and ambiguous versions. Preserve confirmed job results after a worker startup timeout and check the active release before restoring the service and its pages after an interrupted update.
+
 ## 0.10.1
 
 - Find administrators by name or pool, then filter by the exact permission they already have. Review everyone selected for a batch, including people hidden by the current filter. A double-click on the preview no longer confirms a change.

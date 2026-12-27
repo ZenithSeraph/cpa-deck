@@ -2979,11 +2979,13 @@ async function openKeyManager(poolId, selection = {}) {
   const epoch = managementAccessEpoch;
   openModal(deckT("新建 CPA Key"),stack.name,`<div class="loading-state">${deckT("正在读取成员…")}</div>`);
   try {
-    const response = await fetchWithTimeout(`${apiBase}/keys?pool=${encodeURIComponent(stack.id)}`,{cache:'no-store'},8000);
+    const url = `${apiBase}/keys?pool=${encodeURIComponent(stack.id)}${deckOptions.managed ? '&view=members' : ''}`;
+    const response = await fetchWithTimeout(url,{cache:'no-store'},8000);
     const data = response.data;
     if (requestId !== keyRequestId || epoch !== managementAccessEpoch || managementAccessBlocked ||
         currentKeyPool !== String(stack.id) || !els.modalBackdrop.classList.contains('open')) return;
-    if (!response.ok || data?.ok !== true || !Array.isArray(data.keys) || !Array.isArray(data.members) ||
+    if (!response.ok || data?.ok !== true || !Array.isArray(data.members) ||
+        (!deckOptions.managed && !Array.isArray(data.keys)) ||
         (data.pool !== undefined && String(data.pool) !== String(stack.id))) throw new Error(deckT("成员数据暂不可读取"));
     if (deckOptions.standalone && data.writePending) {
       window.holdKeyDirectory?.(poolId);
@@ -3365,7 +3367,8 @@ function renderCompatibility(stack) {
 }
 
 async function triggerDiagnostic(pool) {
-  if (!deckAllows('diagnostics')) return;
+  if (managementAccessBlocked || !deckAllows('diagnostics')) return;
+  const epoch = managementAccessEpoch;
   const stack = poolById(pool);
   const model = stack?.modelCompatibility?.model;
   if (!stack || !model || pendingDiagnostics.has(pool)) return;
@@ -3375,18 +3378,33 @@ async function triggerDiagnostic(pool) {
   document.querySelectorAll('[data-diagnostic]').forEach(button => { if (button.dataset.diagnostic === pool) { button.disabled = true; updateControl(button, 'activity', deckT("提交中"), true); } });
   try {
     const res = await fetchWithTimeout(`${apiBase}/diagnostics`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pool, requestId: diagnosticRequestIds.get(pool) }) }, 12000);
-    if (!res.ok || !res.data.ok) throw new Error(res.data.error || `HTTP ${res.status}`);
+    if (managementAccessBlocked || epoch !== managementAccessEpoch) return;
+    if (!res.ok || res.data?.ok !== true) throw new Error(res.data?.error || `HTTP ${res.status}`);
+    const job = res.data.job;
+    if (typeof job?.id !== 'string' || !job.id.trim() || job.kind !== 'diagnostic' || job.pool !== pool ||
+        !['queued','running','succeeded','failed','interrupted'].includes(job.status)) {
+      throw new Error(deckT("未能读取完整响应，请核对结果。"));
+    }
     diagnosticRequestIds.delete(pool);
     const jobs = operationsPayload?.jobs || [];
-    if (res.data.job) renderOperations({ ...(operationsPayload || {}), jobs: [res.data.job, ...jobs.filter(job => job.id !== res.data.job.id)] });
-    window.workspaceNavigate?.('history');
+    renderOperations({ ...(operationsPayload || {}), jobs: [job, ...jobs.filter(item => item.id !== job.id)] });
+    if (workspaceView === 'pools' && workspacePool === pool && !document.hidden &&
+        !els.modalBackdrop.classList.contains('open')) window.workspaceNavigate?.('history');
     await loadOperations();
   } catch (err) {
+    if (managementAccessBlocked || epoch !== managementAccessEpoch || err?.name === 'ManagementAccessChanged') return;
     els.operationsStatus.textContent = deckT("诊断提交待确认：{0}", err.message);
     void loadOperations();
   } finally {
-    pendingDiagnostics.delete(pool);
-    document.querySelectorAll('[data-diagnostic]').forEach(button => { if (button.dataset.diagnostic === pool) { const running = (operationsPayload?.jobs || []).some(job => String(job.pool) === pool && ['queued', 'running'].includes(job.status)); button.disabled = running; updateControl(button, 'activity', running ? deckT("检查中") : deckT("检查接口"), running); } });
+    if (!managementAccessBlocked && epoch === managementAccessEpoch) {
+      pendingDiagnostics.delete(pool);
+      document.querySelectorAll('[data-diagnostic]').forEach(button => {
+        if (button.dataset.diagnostic !== pool) return;
+        const running = (operationsPayload?.jobs || []).some(job => String(job.pool) === pool && ['queued', 'running'].includes(job.status));
+        button.disabled = running;
+        updateControl(button, 'activity', running ? deckT("检查中") : deckT("检查接口"), running);
+      });
+    }
   }
 }
 

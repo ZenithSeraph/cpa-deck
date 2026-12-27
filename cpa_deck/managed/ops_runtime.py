@@ -751,10 +751,6 @@ def submit_diagnostic(cfg, request_id, read_api_keys):
 
 def start_monitor(build_status, reconcile_keys, collect_incidents=None):
     global _monitor_started
-    with LOCK:
-        if _monitor_started:
-            return
-        _monitor_started = True
 
     def worker():
         failed = set()
@@ -788,4 +784,8 @@ def start_monitor(build_status, reconcile_keys, collect_incidents=None):
                 next_status = time.monotonic() + 60
             KEYS_CHANGED.wait(max(0, next_status - time.monotonic()))
 
-    threading.Thread(target=worker, daemon=True).start()
+    with LOCK:
+        if _monitor_started:
+            return
+        threading.Thread(target=worker, daemon=True).start()
+        _monitor_started = True

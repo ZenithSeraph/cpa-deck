@@ -19,6 +19,7 @@ import tempfile
 import time
 import zipfile
 
+from .cpa_api import read_reply
 from . import __version__, release_feed as feed
 from .managed.maintenance import encode, ensure, unique, Rejected
 from .managed.settings import trusted
@@ -335,9 +336,12 @@ def ready(site, version):
     try:
         conn.request("GET", "/healthz")
         response = conn.getresponse()
-        data = json.loads(response.read(1025), object_pairs_hook=unique)
+        raw = read_reply(response, 1024)
+        ensure(len(raw) <= 1024, "unhealthy")
+        data = json.loads(raw, object_pairs_hook=unique)
         ensure(
             response.status == 200
+            and isinstance(data, dict)
             and data.get("ok") is True
             and data.get("service") == "cpa-deck-managed"
             and data.get("version") == version,
@@ -382,8 +386,13 @@ def activate_managed(cfg, folder, old, new, staged_web, authorize, before_stop=N
         try:
             if switched:
                 run("systemctl", "stop", unit)
-                flip(live, new, old)
             if published:
+                # The pointer rename can succeed before flip() fails to sync the
+                # directory. Only undo our own switch, never overwrite a third target.
+                try:
+                    package_link(live, old)
+                except Rejected:
+                    flip(live, new, old)
                 ensure(web_hash(WEB) == candidate, "review")
                 os.rename(WEB, staged_web)
             if moved:

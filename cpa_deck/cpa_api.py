@@ -12,6 +12,25 @@ BILLING_CONFIG = "/v8/management/config/plugins/configs/cpa-key-billing"
 BILLING = "/v0/management/plugins/cpa-key-billing"
 
 
+def read_reply(response, limit):
+    """Read through EOF or one byte past the caller's limit, never accept a partial reply."""
+    # HTTPResponse.read(n) can silently return a short, still parseable JSON document
+    # if the peer closes before Content-Length. These requests never ask for ranges.
+    data = response.read(limit + 1)
+    remaining = getattr(response, "length", None)
+    if getattr(response, "status", None) == 206 or (
+        len(data) <= limit and isinstance(remaining, int) and remaining > 0
+    ):
+        raise OSError("Incomplete HTTP response")
+    return data
+
+
+def response_etag(headers):
+    """An ambiguous revision cannot be used as the precondition for a write."""
+    tags = [value for name, value in headers.items() if name.lower() == "etag"]
+    return tags[0] if len(tags) == 1 and isinstance(tags[0], str) else ""
+
+
 def plan_members(records):
     """Index a single Billing snapshot, including inactive bindings for safety."""
     by_plan = {}
