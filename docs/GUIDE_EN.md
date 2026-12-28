@@ -15,7 +15,7 @@
 
 1. **Both paths** require Linux, Python 3.11–3.14 with venv, CA certificates, time zone data, systemd, bash, flock, runuser and user management tools. Run setup as root. For an existing CPA v8, verify the local port and management key first.
 2. **New host** also requires Linux x86-64, Docker Engine, Compose 2.30+, socat, Nginx with auth_request, gzip_static, sub and `-e` support, and the www-data user. The defaults target a Debian-style layout. Use a private IPv4 Docker bridge and isolate untrusted containers. Allow access to PyPI, GitHub, GHCR and the Access public keys as needed. See [first-pool details](SETUP_EN.md) for ports.
-3. Protect the entire admin hostname with [Cloudflare Access](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Allow only the owner. Point the Tunnel temporarily to `http://127.0.0.1:18742`. Preserve Host, forwarded HTTPS and the Access JWT. Keep the origin private and disable bypass rules.
+3. [Enable App Launcher, enroll an authenticator and protect the entire admin hostname](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Start with the owner only. Point the Tunnel temporarily to `http://127.0.0.1:18742`. Preserve Host, forwarded HTTPS and the Access JWT. Keep the origin private and disable bypass rules.
 4. Use a trusted, clean extraction separate from the demo. The launcher rejects links and checks root ownership and write permissions on the tree and its parents. Shared directories such as `/tmp` fail this check.
 
 **Release files (recommended)**
@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.10.2.tar.gz &&
-cd cpa-deck-0.10.2 &&
+tar -xzf cpa-deck-0.11.0.tar.gz &&
+cd cpa-deck-0.11.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -58,7 +58,7 @@ In the terminal, enter the admin hostname, team slug, application AUD and sole o
 3. After confirmation, enter the local CPA port and management key in the terminal. Deck reads the v8 key list once. Authentication failure stops setup.
 4. Billing requires an active plugin. For Keeper, supply its port, optional `APP_BASE_PATH` (e.g. `8080/usage`) and password. Use `SKIP` to omit an add-on.
 5. Enter absolute SQLite paths. Deck checks read access and schema as the service user. Skipping the ledger retains Billing limits. Skipping the Keeper database drops that connection.
-6. Point the Tunnel at `http://127.0.0.1:8740`. Verify connections in **Pool overview**. Key management and Banked Reset require separate `keys_write` and `banked_reset` grants. Standalone leaves maintenance and account auto-pause with your existing deployment.
+6. Point the Tunnel at `http://127.0.0.1:8740`. Verify connections in **Pool overview**. Key management and Banked Reset require separate `keys_write` and `banked_reset` grants. Keep your current maintenance setup. For [Auto-pause & resume](MAINTENANCE_EN.md#auto-pause--resume), connect Keeper and enable protection in Deck.
 
 [Optional connections](CONFIGURATION_EN.md)
 
@@ -76,7 +76,7 @@ Choose **Start on a new host**, enter a pool ID and a separate API hostname, the
 | --- | --- |
 | Members, keys and budgets | Issue keys, sync Billing and set budgets. To connect upstream accounts or manage providers, also enable **Add accounts and edit panel settings**. |
 | Administration and host status | The owner assigns admins and sees host metrics. Enabling host status also reads CPA logs for [pool incident summaries](MANAGED_EN.md#request-history). |
-| Quotas | Auto-pause and resume requires Keeper auto-refresh. Banked Reset lets an authorized pool admin spend a reset credit after confirmation. |
+| Quotas | Deck uses Keeper to check quota for auto-pause and resume. Banked Reset lets an authorized pool admin spend a reset credit after confirmation. |
 | [Maintenance](SCHEDULES_EN.md) | Choose backups and upgrades per component. Price refresh and Deck updates are independent. With upgrades alone, no candidate means no backup. |
 
 Optional policies default to off. Setup uses no reset credits or paid model calls. The existing gateway stays in place.
@@ -85,8 +85,8 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 
 ## 3. Verify and use Deck
 
-1. Verify the sole owner and the intended pool in `/ops/?lang=en#guide`. Anonymous requests must reach Access first.
-2. If the pool is empty and sign-in is enabled, open **Pool overview**. Managed sites can [add upstream accounts](MANAGED_EN.md#upstream-sign-in) or [provider keys](MANAGED_EN.md#provider-keys). Standalone sites can add Codex accounts. If the local callback page fails to load, paste its full URL into the original dialog.
+1. Verify the sole owner and the intended pool in `/ops/?lang=en#guide`. Anonymous requests must reach Access first. Open **Sign-in security** to check your team portal and sign-in methods, then select CPA Deck in the portal to return.
+2. If the pool is empty and sign-in is enabled, open **Pool overview**. Managed sites can [add upstream accounts](MANAGED_EN.md#upstream-sign-in) or [provider keys](MANAGED_EN.md#provider-keys). The standalone wizard offers Codex sign-in. For other providers or provider keys, enable `upstream` in the [pool settings](CONFIGURATION_EN.md#pool-settings). If a browser callback page fails to load, paste its full local URL into the original dialog. For device sign-in, enter the code only on the provider’s site.
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
 4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 

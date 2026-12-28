@@ -4,7 +4,7 @@
 
 [简体中文](README.zh-CN.md) · [Demo](#try-it-on-linux) · [Install](docs/GUIDE_EN.md) · [Domains & access](docs/ACCESS_EN.md) · [Upgrade](docs/UPGRADE_EN.md) · [Releases](https://github.com/ZenithSeraph/cpa-deck/releases/latest)
 
-Share one pool with friends or give each research team its own CPA instance. One owner chooses each admin’s pools and which actions they can perform. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
+Share one pool with friends or give each research team its own CPA instance. The owner assigns pools and picks a starting role for each admin. Adjust individual actions or review a batch before saving. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
 
 ![Pool overview with account quotas in the read-only demo](docs/images/console-en.png)
 
@@ -28,9 +28,9 @@ python3 -m venv .venv
 | New Linux x86-64 host | [Install the stack](docs/GUIDE_EN.md#2b-new-host) with CPA, its management UI, Billing and Keeper. Managed Deck runs as root. |
 | Running Deck | [Upgrade in place](docs/UPGRADE_EN.md) and keep your existing owner and state. |
 
-Protect the admin hostname with [Cloudflare Access](docs/ACCESS_EN.md) and keep the origin private. For first installs, run the wizard as root from a clean directory.
+[Enable App Launcher and protect the admin hostname](docs/ACCESS_EN.md#2-protect-the-entire-admin-hostname) in Cloudflare Access. Keep the origin private. For first installs, run the wizard as root from a clean directory.
 
-On an existing CPA, add [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) for budgets, concurrency limits and usage reports, or [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) for account quotas. Both are optional.
+On an existing CPA, add [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) for budgets, concurrency limits and usage reports, or [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) for account quotas. Both are optional. Set a default budget and concurrency per pool for new keys. Usage reports combine each member’s keys within a pool while Billing enforces limits per key.
 
 [Add an account](docs/GUIDE_EN.md#3-verify-and-use-deck) · [Delegate a pool and issue keys](docs/ACCESS_EN.md#4-assign-and-check-a-pool) · [Set up a client](docs/ACCESS_EN.md#5-test-the-client) · [Maintenance](docs/DAILY_EN.md) · [Changelog](CHANGELOG.md)
 

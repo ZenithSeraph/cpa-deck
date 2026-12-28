@@ -44,6 +44,7 @@ DANGERS = [
     re.compile(
         r"(?:^|[^\w])(?:sk-[A-Za-z0-9_-]{24,}|github_pat_\w{36,}|gh[pousr]_\w{30,}|AKIA[A-Z0-9]{16})"
     ),
+    re.compile(r"\bcf(?:u|a)t_[A-Za-z0-9_-]{20,}"),
     re.compile(r"\beyJ[\w-]{15,}\.[\w-]{12,}\.[\w-]{12,}"),
     re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"),
     re.compile(r"(?i)(?:[a-z]:[\\/](?:Users|Projects)[\\/]|(?<!/v1)/(?:Users|home)/[a-z0-9_.-]+/)"),
@@ -131,6 +132,15 @@ def check_png(name, raw):
     )
 
 
+def check_heading(document, anchor, path):
+    """Check local links to the simple ATX headings used in the shipped guides."""
+    titles = re.findall(r"^#{1,6} +(.+)$", document.decode(), re.MULTILINE)
+    require(
+        any(re.sub(r"[^\w -]", "", t.strip().lower()).replace(" ", "-") == anchor for t in titles),
+        "broken section link in " + path,
+    )
+
+
 def audit(files):
     require(TOP <= files.keys(), "missing release files: " + str(sorted(TOP - files.keys())))
     require(
@@ -176,12 +186,14 @@ def audit(files):
                 )
         if path.endswith(".md"):
             for ref in re.findall(r'\]\(([^)]+)\)|<img src="([^"]+)"', text):
-                link = (ref[0] or ref[1]).split("#", 1)[0]
-                if link and not link.startswith(("https://", "http://127.0.0.1:")):
-                    target = (
-                        (ROOT / path).parent.joinpath(link).resolve().relative_to(ROOT).as_posix()
-                    )
-                    require(target in files, "broken relative link in " + path)
+                link, _, anchor = (ref[0] or ref[1]).partition("#")
+                if link.startswith(("https://", "http://127.0.0.1:")):
+                    continue
+                target = (ROOT / path).parent.joinpath(link or Path(path).name).resolve()
+                name = target.relative_to(ROOT).as_posix()
+                require(name in files, "broken relative link in " + path)
+                if anchor and name.endswith(".md"):
+                    check_heading(files[name], anchor, path)
     digest = sha256()
     for name, data in sorted(files.items()):
         digest.update(name.encode() + b"\0" + sha256(data).digest())

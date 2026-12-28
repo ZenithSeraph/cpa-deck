@@ -4,7 +4,9 @@ import copy
 import re
 import secrets
 import time
+import unicodedata
 
+RETENTION = 30 * 86400
 MEMBER_ID = re.compile(r"member-[0-9a-f]{32}")
 
 
@@ -13,7 +15,7 @@ def label(value, name, maximum):
         not isinstance(value, str)
         or not value.strip()
         or len(value) > maximum
-        or any(ord(char) < 32 for char in value)
+        or not value.isprintable()
     ):
         raise ValueError(name + " is required")
     return value.strip()
@@ -55,6 +57,31 @@ def active_member(meta, member_id):
     return member
 
 
+def normalized(value):
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+class NameConflict(ValueError):
+    def __init__(self):
+        super().__init__("姓名或公开简称已占用，请加上区分标识或选择已有成员。")
+
+    def payload(self):
+        return {"ok": False, "code": "alias-in-use", "error": str(self)}
+
+
+def check_names(meta, short, full, *, except_id=None):
+    """The same profile may span pools. A name never establishes that link."""
+    for mid, row in meta.get("_members", {}).items():
+        if not isinstance(row, dict):
+            raise ValueError("Member metadata requires reconciliation")
+        if mid == except_id or row.get("deletedAt"):
+            continue
+        if normalized(row.get("alias", "")) == normalized(short) or normalized(
+            row.get("fullname", "")
+        ) == normalized(full):
+            raise NameConflict
+
+
 def selection(
     meta,
     *,
@@ -81,6 +108,12 @@ def selection(
         return copy.deepcopy(member)
     if member_id:
         raise ValueError("A new member cannot select an existing identifier")
+    check_names(
+        meta,
+        alias_text,
+        full,
+        except_id=proposed.get("memberId") if isinstance(proposed, dict) else None,
+    )
     if proposed is not None:
         if (
             not isinstance(proposed, dict)
@@ -108,6 +141,8 @@ def selection(
 def install(meta, member):
     registry = meta.setdefault("_members", {})
     previous = registry.get(member["memberId"])
+    if previous is None:
+        check_names(meta, member["alias"], member["fullname"], except_id=member["memberId"])
     if previous is not None and previous != member:
         raise ValueError("Member metadata changed concurrently")
     registry[member["memberId"]] = copy.deepcopy(member)
@@ -120,11 +155,92 @@ def link_id(note):
 
 
 def linked_ids(meta, pool_id):
-    """Keep paused pools in scope for shared profiles, even during rollback."""
+    """Keep paused pools and temporarily inactive members in scope."""
+    yield from idle_ids(meta, pool_id)
     for row in meta.get(str(pool_id), {}).values():
         identifier = link_id(row)
         if valid_id(identifier):
             yield identifier
+
+
+def idle_ids(meta, pool_id):
+    return meta.get("_idleMembers", {}).get(str(pool_id), {})
+
+
+def seen(meta, pool_id, mid):
+    """Reissuing an existing member cancels only this pool's retention clock."""
+    idle_ids(meta, pool_id).pop(mid, None)
+
+
+def retired(meta, pool_id, kid, history_id, now):
+    """Record only verified revocations. Hold membership for thirty days."""
+    notes = meta.setdefault(str(pool_id), {})
+    note = notes.setdefault(kid, {})
+    mid = link_id(note)
+    note.update(deletedAt=now, historyId=history_id)
+    if active_member(meta, mid) and not any(link_id(row) == mid for row in notes.values()):
+        meta.setdefault("_idleMembers", {}).setdefault(str(pool_id), {})[mid] = now
+
+
+def disconnect(meta, pool_id, mid, now):
+    """Remove a pool link, retaining the historical public label for its window."""
+    if mid not in idle_ids(meta, pool_id) or any(
+        link_id(row) == mid for row in meta.get(str(pool_id), {}).values()
+    ):
+        raise ValueError("Member is still active or has changed")
+    seen(meta, pool_id, mid)
+    for note in meta.get(str(pool_id), {}).values():
+        if note.get("memberId") == mid:
+            note["removedAt"] = now
+    # A paused or temporarily deregistered pool still owns its profile.
+    pools = {k for k in meta if not k.startswith("_") and isinstance(meta[k], dict)}
+    pools.update(meta.get("_idleMembers", {}))
+    if not any(mid in linked_ids(meta, pid) for pid in pools):
+        meta["_members"].pop(mid, None)
+
+
+def reconcile(meta, pool_id, live, now):
+    """Only run with an authoritative directory and no unresolved pool writes."""
+    pid = str(pool_id)
+    notes = meta.get(pid, {})
+    if not isinstance(notes, dict):
+        raise ValueError("Member metadata requires reconciliation")
+    changed = False
+    candidates = {}
+    active = set()
+    for kid, note in notes.items():
+        if not isinstance(note, dict):
+            raise ValueError("Member metadata requires reconciliation")
+        mid = note.get("memberId")
+        if note.get("removedAt") or not active_member(meta, mid):
+            continue
+        if kid in live:
+            # A revoked credential that was reintroduced outside Deck cannot
+            # re-establish a link, nor can we safely prove continuous absence.
+            active.add(mid)
+            continue
+        if not note.get("deletedAt"):
+            note["deletedAt"] = now
+            changed = True
+        stamp = note["deletedAt"]
+        if type(stamp) is not int or not 0 < stamp <= now:
+            stamp = now
+        candidates[mid] = max(candidates.get(mid, 0), stamp)
+    idle = idle_ids(meta, pid)
+    for mid in active.intersection(idle):
+        seen(meta, pid, mid)
+        changed = True
+    for mid in candidates.keys() - active:
+        stamp = idle.get(mid)
+        if type(stamp) is not int or not 0 < stamp <= now:
+            # An old tombstone proves when a key was revoked, not that
+            # the member has been absent continuously since that event.
+            meta.setdefault("_idleMembers", {}).setdefault(pid, {})[mid] = now
+            changed = True
+        elif now - max(stamp, candidates[mid]) >= RETENTION:
+            disconnect(meta, pid, mid, now)
+            changed = True
+    return changed
 
 
 def public_member(member):

@@ -13,6 +13,7 @@ import uuid
 from contextlib import contextmanager
 
 from . import provider_checks
+from .codex_quota_guard import GUARD_SCHEMA
 from .settings import current
 
 DB_PATH = current().paths.database
@@ -88,7 +89,8 @@ def db(*, timeout=5):
         conn.row_factory = sqlite3.Row
         try:
             if _ready_path != DB_PATH:
-                conn.executescript("""
+                conn.executescript(
+                    """
                 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request_id TEXT UNIQUE,
                   pool TEXT, status TEXT, created INTEGER, updated INTEGER, payload TEXT);
                 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,14 +98,9 @@ def db(*, timeout=5):
                 CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, payload TEXT);
                 CREATE TABLE IF NOT EXISTS observations (
                   scope TEXT PRIMARY KEY, updated INTEGER NOT NULL, payload TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS codex_quota_policy (
-                  pool TEXT NOT NULL, slug TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL,
-                  PRIMARY KEY(pool,slug));
-                CREATE TABLE IF NOT EXISTS codex_quota_pauses (
-                  pool TEXT NOT NULL, auth_index TEXT NOT NULL, binding TEXT NOT NULL,
-                  name_hash TEXT NOT NULL, paused_at INTEGER NOT NULL, windows TEXT NOT NULL,
-                  version TEXT NOT NULL, renew_tried INTEGER NOT NULL, PRIMARY KEY(pool, auth_index));
-                """)
+                """
+                    + GUARD_SCHEMA
+                )
                 # A restarted process cannot complete its old worker threads.
                 for row in conn.execute(
                     "SELECT * FROM jobs WHERE status IN ('queued','pending','running')"
@@ -749,7 +746,7 @@ def submit_diagnostic(cfg, request_id, read_api_keys):
     return answer
 
 
-def start_monitor(build_status, reconcile_keys, collect_incidents=None):
+def start_monitor(build_status, reconcile_keys, collect_incidents=None, check_members=None):
     global _monitor_started
 
     def worker():
@@ -773,9 +770,12 @@ def start_monitor(build_status, reconcile_keys, collect_incidents=None):
             except Exception:
                 pass  # History storage must not stop either periodic check.
 
-        next_status = 0
+        next_status = next_members = 0
         while True:
             KEYS_CHANGED.clear()
+            if check_members and time.monotonic() >= next_members:
+                check("成员保留期核对", check_members)
+                next_members = time.monotonic() + 3600
             check("Billing 名单核对", reconcile_keys)
             if time.monotonic() >= next_status:
                 if collect_incidents:

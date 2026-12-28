@@ -10,8 +10,7 @@ import threading
 import time
 from urllib.parse import urlencode
 
-from .. import cpa_api
-from . import codex_quota_guard as guard
+from .. import cpa_api, permissions
 from . import native_management as native, provider_checks
 
 _SECRET = secrets.token_bytes(32)
@@ -19,22 +18,22 @@ _PENDING = {}
 _TICKET_LOCK = threading.Lock()
 _TESTS = threading.BoundedSemaphore(4)
 
-# Each action has a closed schema and one permission. The two list operations
+# Each action has a closed schema. An edit can require two grants. List operations
 # return only the fields needed by the caller's available actions.
 _ACTIONS = {
-    "providers": (("providers", "models", "testSaved"), ()),
-    "providerAdd": ("providers", ("version", "type", "name", "key", "models")),
-    "providerEdit": ("providers", ("ref", "key", "models")),
-    "providerAppend": ("providers", ("ref", "key")),
-    "providerDelete": ("providers", ("ref",)),
-    "providerReveal": ("providers", ("ref",)),
+    "providers": ((*permissions.PROVIDER, "models", "testSaved"), ()),
+    "providerAdd": ("providerAdd", ("version", "type", "name", "key", "models")),
+    "providerEdit": (("providerReplace", "providerModels"), ("ref", "key", "models")),
+    "providerAppend": ("providerAdd", ("ref", "key")),
+    "providerDelete": ("providerDelete", ("ref",)),
+    "providerReveal": ("providerReveal", ("ref",)),
     "models": ("models", ("type", "key")),
     "savedModels": ("models", ("ref",)),
     "test": ("test", ("type", "key", "model")),
     "savedTest": ("testSaved", ("ref", "model")),
-    "accounts": (("accounts", "models", "testSaved", "deleteAccounts"), ()),
-    "accountEdit": ("accounts", ("ref", "priority", "note")),
-    "accountStatus": ("accounts", ("ref", "disabled")),
+    "accounts": ((*permissions.ACCOUNT, "models", "testSaved", "deleteAccounts"), ()),
+    "accountEdit": ("accountEdit", ("ref", "priority", "note")),
+    "accountStatus": ("accountStatus", ("ref", "disabled")),
     "accountDelete": ("deleteAccounts", ("ref",)),
     "accountModels": ("models", ("ref",)),
     "accountTest": ("testSaved", ("ref",)),
@@ -102,9 +101,18 @@ def _confirm(command, model, scope):
 class Access:
     """Bind network work and any confirmation to the current actor, pool and grant."""
 
-    def __init__(self, cfg, actor, allowed, secret, authorize, billing):
+    def __init__(
+        self, cfg, actor, allowed, secret, authorize, billing, *, owner=False, client=None
+    ):
+        self.client = client
+        self.guard = None
+        if client is None or "guardState" in cfg:
+            from . import codex_quota_guard
+
+            self.guard = codex_quota_guard
         self.cfg = cfg
-        self.allowed = frozenset(allowed)
+        self.allowed = frozenset(permissions.expand(allowed))
+        self.owner = owner
         self.scope = (cfg["slug"], cfg["id"], actor, sorted(allowed))
         self.secret = secret
         self.authorize = authorize
@@ -120,20 +128,33 @@ class Access:
         self.verify()
         if method != "GET":
             self.dispatched = True
-        status, response, raw = native._exchange(
-            method,
-            path,
-            body,
-            "application/json",
-            self.secret,
-            headers or {},
-            upstream_port=self.cfg["port"],
-        )
-        self.verify()
-        if status == 412:
-            raise Refused(409, "changed")
-        check(status == 200, 502, "unconfirmed" if self.dispatched else "unavailable")
-        value = native._parse_json(raw)
+        if self.client is not None:
+            from ..state import Problem
+
+            try:
+                value, response = self.client.call(
+                    path, method, data, (headers or {}).get("If-Match")
+                )
+            except Problem as exc:
+                if exc.code == "changed":
+                    raise Refused(409, "changed") from None
+                raise
+            self.verify()
+        else:
+            status, response, raw = native._exchange(
+                method,
+                path,
+                body,
+                "application/json",
+                self.secret,
+                headers or {},
+                upstream_port=self.cfg["port"],
+            )
+            self.verify()
+            if status == 412:
+                raise Refused(409, "changed")
+            check(status == 200, 502, "unconfirmed" if self.dispatched else "unavailable")
+            value = native._parse_json(raw)
         check(
             isinstance(value, dict)
             and value.get("error") in (None, "")
@@ -166,17 +187,8 @@ class Access:
 
 
 def _accounts(access):
-    payload = access.read(cpa_api.CREDENTIALS)
-    files = payload.get("files")
-    check(
-        isinstance(files, list)
-        and len(files) <= 4096
-        and all(isinstance(f, dict) for f in files)
-        and not payload.get("has_more")
-        and payload.get("total", len(files)) == len(files),
-        502,
-        "unavailable",
-    )
+    files = cpa_api.credential_files(access.read(cpa_api.CREDENTIALS), 4096)
+    check(files is not None, 502, "unavailable")
     # The CPA lookup accepts a file name OR an id. Any competing match is unsafe.
     names = Counter(value for f in files for value in {f.get("id"), f.get("name")} if value)
     indexes = Counter(f.get("auth_index") for f in files)
@@ -201,7 +213,7 @@ def _accounts(access):
             or type(f.get("disabled")) is not bool
             or not text(f.get("provider"), 64)
             or not f["provider"]
-            or not f.get("modtime")
+            or not cpa_api.credential_revision(f.get("modtime"))
         ):
             missing += 1
             continue
@@ -225,10 +237,13 @@ def _accounts(access):
 
 def _inventory(access, files, missing):
     rows = []
-    paused = guard.pauses(access.cfg["id"])
+    guard = access.guard
+    paused = guard.pauses(access.cfg) if guard else {}
     hashed = {p["name_hash"] for p in paused.values()}
     for ref, f in files.items():
-        protected = f["auth_index"] in paused or guard._digest(f["name"]) in hashed
+        protected = bool(
+            guard and (f["auth_index"] in paused or guard._digest(f["name"]) in hashed)
+        )
         row = {
             "ref": ref,
             "provider": f["provider"],
@@ -236,7 +251,7 @@ def _inventory(access, files, missing):
             "disabled": f["disabled"],
             "protected": protected,
         }
-        if "accounts" in access.allowed:
+        if "accountEdit" in access.allowed:
             priority, note = f.get("priority", 0), f.get("note", "")
             if type(priority) is int and text(note, 256):
                 row.update(priority=priority, note=note)
@@ -248,8 +263,11 @@ def _check_protection(access, item, *, override=False):
     # A file can be replaced while a pause still refers to its previous
     # index. Only an exact pair is eligible for a deliberate manual override.
     index = item["auth_index"]
+    guard = access.guard
+    if not guard:
+        return
     name_hash = guard._digest(item["name"])
-    for key, value in guard.pauses(access.cfg["id"]).items():
+    for key, value in guard.pauses(access.cfg).items():
         if key == index or value["name_hash"] == name_hash:
             check(override and key == index and value["name_hash"] == name_hash, 403, "protected")
 
@@ -319,9 +337,12 @@ def _change_account(access, f, data):
     target = {"name": name, "auth_index": index}
     path = cpa_api.CREDENTIALS
     expected = {}
+    guard = access.guard
     override = action == "accountStatus" and "guard" in access.allowed
     protected = (
-        contextlib.nullcontext() if override else guard.delegated_edit(access.cfg, [name, index])
+        contextlib.nullcontext()
+        if override or not guard
+        else guard.delegated_edit(access.cfg, [name, index])
     )
     with protected:
         if override:
@@ -345,15 +366,8 @@ def _change_account(access, f, data):
             response = access.local(path + "/fields", "PATCH", {"name": name, **expected})[0]
         check(response.get("status") == "ok", 502, "unconfirmed")
         # Absence from the editable list alone is not proof of removal.
-        view = access.read(path)
-        files = view.get("files")
-        check(
-            isinstance(files, list)
-            and not view.get("has_more")
-            and view.get("total", len(files)) == len(files),
-            502,
-            "unconfirmed",
-        )
+        files = cpa_api.credential_files(access.read(path), 4096)
+        check(files is not None, 502, "unconfirmed")
         matches = [
             row for row in files if row.get("name") == name or row.get("auth_index") == index
         ]
@@ -366,14 +380,19 @@ def _change_account(access, f, data):
             for field, value in expected.items():
                 actual = seen.get(field, {"priority": 0, "note": ""}.get(field))
                 check(type(actual) is type(value) and actual == value, 502, "unconfirmed")
-            if action == "accountStatus":
-                guard.operator_changed(access.cfg["id"], [name], index)
+            if action == "accountStatus" and guard:
+                guard.operator_changed(access.cfg, [name], index)
     return {"changed": True}
 
 
 def account_action(access, data):
     action = data["action"]
-    with guard.pool_lock(access.cfg["id"]) if action in WRITES else contextlib.nullcontext():
+    guard = access.guard
+    with (
+        guard.pool_lock(access.cfg["id"])
+        if guard and action in WRITES
+        else contextlib.nullcontext()
+    ):
         files, missing = _accounts(access)
         if action == "accounts":
             return _inventory(access, files, missing)
@@ -387,6 +406,7 @@ def account_action(access, data):
 def validate(data, cfg, grants):
     action = data.get("action")
     check(isinstance(action, str) and action in _ACTIONS and data.get("pool") == cfg["id"])
+    grants = permissions.expand(grants)
     required, fields = _ACTIONS[action]
     check(
         any(key in grants for key in required)
@@ -399,6 +419,10 @@ def validate(data, cfg, grants):
     if action in TESTS and "ticket" in data:
         expected.add("ticket")
     check(expected == data.keys())
+    if action == "providerEdit":
+        check(data["key"] == "" or "providerReplace" in grants, 403, "denied")
+        check(data["models"] is None or "providerModels" in grants, 403, "denied")
+        check(data["key"] != "" or data["models"] is not None)
     for key in ("version", "ref"):
         if key in expected:
             check(text(data[key], 64) and re.fullmatch("[a-f0-9]{64}", data[key]))
@@ -408,6 +432,7 @@ def validate(data, cfg, grants):
 def perform(access, data):
     from . import deck_providers
 
+    protected = access.guard.ProtectedAccount if access.guard else ()
     action = validate(data, access.cfg, access.allowed)
     access.verify()
     try:
@@ -417,7 +442,7 @@ def perform(access, data):
             result = deck_providers.perform(access, data)
         access.verify()
         return result
-    except guard.ProtectedAccount:
+    except protected:
         raise Refused(403, "protected") from None
     except (BlockingIOError, TimeoutError):
         raise Refused(502, "unconfirmed") if access.dispatched else Refused(429, "busy")

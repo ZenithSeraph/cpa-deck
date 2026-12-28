@@ -10,7 +10,7 @@ Begin with [examples/deck.toml](../examples/deck.toml). The standalone systemd s
 | --- | --- |
 | `admin_host` | Required lowercase DNS name. The only Host allowed on admin routes. |
 | `public_host` | Optional, distinct hostname for read-only anonymous routes. |
-| `team` | Short Access team name, such as `example-team`. The signing keys come from the team's `cloudflareaccess.com` hostname. |
+| `team` | Short Access team name, such as `example-team`. Signing keys and Sign-in security use this team's `cloudflareaccess.com` hostname. [Enable the portal](ACCESS_EN.md#2-protect-the-entire-admin-hostname) first. |
 | `audience` | The 64 lowercase hexadecimal characters of the single admin application's AUD. |
 | `state` | Private directory owned by the service user, mode `0700`. Keep `/var/lib/cpa-deck` for the supplied unit. |
 | `port` | IPv4 loopback port, default `8740`. Update the ingress when changing it. |
@@ -27,15 +27,18 @@ Add one `[[pools]]` table per pool. Configure 1–32 pools with at least one ena
 | `management_file` | Required file holding the existing plaintext management secret. |
 | `enabled` | Initial state at registration, default true. Subsequent state changes in Deck take precedence. |
 | `api_url` | Optional HTTPS API base shown with a newly issued key. The path must end in `/v1`. Omit user information, query and fragment. |
-| `keys_write` | Default false. Grants eligible admins permission to issue and revoke native keys. Editing a Deck member profile works independently. |
-| `codex_login` | Default false. Allow the owner and assigned pool admins to add Codex accounts in Pool overview with CPA OAuth. No add-ons needed. Never share or log the callback URL containing a one-time code. |
+| `keys_write` | Default false. Allow issuing, revoking, rotating and revealing client keys by permission. Editing a member profile is independent. |
+| `codex_login` | Default false. Allow authorized admins to add Codex accounts via CPA OAuth. Enable `upstream` as well for [other sign-in services](MANAGED_EN.md#upstream-sign-in). Never share or log a callback URL containing a one-time code. |
+| `upstream` | Default false. Enable built-in account, provider key, model list and test operations. Review CPA and Billing versions and delegated access first. A test may incur charges. |
 | `banked_reset` | Default false. Allow authorized admins to check and redeem a Codex reset for one account via CPA v8. Independent of Billing, Keeper and `keys_write`. See [account resets](MAINTENANCE_EN.md). |
 | `billing` | Default false. Read plans and concurrency from the pool's CPA Key Billing plugin. |
 | `billing_write` | Default false, requires `billing`. Set a per-key budget of USD 0.01–1,000,000 with up to two decimals or an integer concurrency limit from 0 to 10,000. Key changes synchronize the confirmed nonempty key set and check retained policies. |
 | `billing_namespace` | Optional legacy namespace, for example `"8317"`. Defaults to `id`. Deck edits matching exclusive plans only and leaves other plans in place. |
 | `ledger` | Optional read-only Billing SQLite path. Usage reads work independently of plugin write permissions. |
 | `history_start`, `retention_days` | Set together with `ledger`. Use an RFC 3339 timestamp with offset and 1–3650 days. These describe coverage without deleting data. Omit both when coverage is unknown. |
-| `keeper_port`, `keeper_file`, `keeper_db` | Set all three to read the local Usage Keeper cache with an existing password file and a read-only SQLite database. Standalone mode does not request upstream refreshes. |
+| `keeper_port`, `keeper_file`, `keeper_db` | Set all three to read the Usage Keeper cache using the local port, existing password file and read-only SQLite database. |
+| `keeper_refresh` | Default false. Requires all three Keeper options. Allow authorized admins to request a manual Codex quota refresh. Keeper updates its cache separately. This leaves scheduling unchanged. |
+| `quota_guard` | Default false. Requires `upstream` and `keeper_refresh`. Open **Pool overview → Upstream accounts** and enable [Auto-pause & resume](MAINTENANCE_EN.md#auto-pause--resume) to start scheduled Codex quota checks. |
 | `keeper_base_path` | Optional Keeper `APP_BASE_PATH`, e.g. `"/usage"`. Defaults to the root. Omit the host, `/api/v1` suffix and query string. Without an eligible Codex account, Deck reads the database without attempting a Keeper login. |
 
 **Disabling a pool** hides it and blocks access through Deck. Existing CPA clients, panels and plugins continue running. Grants resume when you enable it again. To retire a pool permanently, revoke its grants, reconcile pending changes and then remove its configuration. Do not reuse the ID.
@@ -75,8 +78,9 @@ public_ranking = false
 - Set both `public_slug` and `public_name`. The slug follows the pool ID rules and may differ from it. Provide a ledger or explicitly enable weekly quotas with Keeper.
 - A configured ledger publishes aggregate history across all models, including request and failure counts, tokens and billed amounts. `public_models` controls the named breakdowns. It cannot exclude a model from the totals.
 - `public_quota = true` publishes weekly averages and sample counts by subscription with at least three valid samples per group. Supported windows must still be current, with cache entries from the last hour.
-- `public_ranking = true` combines keys for each known Deck member and requires three active members per time window and per model. Ranks use temporary numbers. Unmatched historical records only affect totals. Several unrelated keys can still belong to one person. Small groups and changes over time may reveal usage patterns.
-- Member profiles, account identities, key identifiers, panel links and private diagnostics stay out of the public projection. Keep publication off if the remaining information is sensitive.
+- `public_ranking = true` publishes rankings by member within each pool, period and model, even for one member. Attributable usage of revoked keys remains visible as historical usage within the window. Unmatched records count toward totals only.
+- `public_aliases = true` requires rankings. It permits published aliases, including historical ones. Leave it off for temporary numbers.
+- The public response omits full names, account identities, raw keys, key identifiers, management links and private diagnostics. Check the aliases for private information. Even anonymized totals can reveal individual behavior in a small group.
 
 Open `https://usage.example.com/demo/?lang=en` using your hostname. Visitors read periodic snapshots without starting upstream queries. Expect 503 until the first snapshot or when it is older than 120 seconds. Check that both `/ops/` and `/ops-access` return 404 on the public host.
 

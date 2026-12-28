@@ -13,7 +13,7 @@ from .settings import ValidationError, current, require, trusted
 
 
 def validate_gateway(data, target=None):
-    from .gateway import files
+    from .gateway import files, installed_layout
 
     rendered = files(data)
     if target is not None:
@@ -23,7 +23,9 @@ def validate_gateway(data, target=None):
     for name, content in rendered.items():
         if target is None:
             trusted(name)
-            require(name.read_bytes() == content, "gateway mismatch")
+            existing = name.read_bytes()
+            content = installed_layout(name, content, existing)
+            require(existing == content, "gateway mismatch")
         else:
             with (target / name.name).open("xb") as handle:
                 handle.write(content)
@@ -180,7 +182,13 @@ def check(*, startup=False):
             isinstance(meta, dict)
             and all(
                 isinstance(meta.get(k, {}), dict)
-                for k in ("_members", "_operations", "_limitOperations")
+                for k in (
+                    "_members",
+                    "_idleMembers",
+                    "_operations",
+                    "_limitOperations",
+                    "_issueTemplates",
+                )
             ),
             "invalid member metadata",
         )

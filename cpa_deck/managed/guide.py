@@ -264,7 +264,7 @@ class Guide(setup.Setup):
             <button class="route" name="go" value="new"><strong>{t("新主机，从零安装", "Start on a new host")}</strong>
             <small>{t("安装 Deck、CPA、Billing、Keeper 和官方管理页面。", "Install Deck, CPA, Billing, Keeper and the native management UI.")}</small></button></form>
             <details class="prep"><summary>{t("域名与 Cloudflare Access 怎么接？", "Domains and Cloudflare Access")}</summary>
-            <p>{t("管理域只给管理员。Access 应用覆盖整站，先只允许总管理员的登录邮箱。团队短名与应用 AUD 在终端填写。", "Protect the entire admin hostname with Access. Allow only your own sign-in email first. Enter the team name and application AUD in the terminal.")}</p>
+            <p>{t("先启用 App Launcher，在门户右上角 Account → Account 登记验证器。Access 应用保护整个管理域，先只允许总管理员的邮箱。团队短名与应用 AUD 在终端填写。", "Enable App Launcher and enroll an authenticator under Account → Account in the portal. Protect the entire admin hostname with Access. Start with the owner’s email only. Enter the team name and application AUD in the terminal.")}</p>
             <p>{t("向导临时使用本机 18742 端口。安装后按完成页切换 Tunnel。模型 API 用独立域名，公开用量页可选且默认关闭。", "This wizard uses local port 18742. Change the Tunnel destination after installation. Use a separate API hostname. The optional public usage page starts off.")}</p>
             {instructions(english)}</details>"""
         elif state in ("new", "existing"):
@@ -855,7 +855,9 @@ def main():
     require(wheel.name == f"cpa_deck-{__version__}-py3-none-any.whl", "wrong release")
     print(
         "One owner per site · 每个站点仅一位总管理员\n"
-        "1. Protect the entire admin hostname with Cloudflare Access. Allow your login email only.\n"
+        "1. Enable App Launcher and enroll your authenticator in the team portal.\n"
+        "   启用 App Launcher，在团队门户登记验证器。\n"
+        "   Protect the entire admin hostname with Cloudflare Access. Allow your login email only.\n"
         "   用 Cloudflare Access 保护整个管理域，先只允许自己的登录邮箱。\n"
         "2. Route the admin Tunnel to http://127.0.0.1:18742 for setup. Preserve the Host header.\n"
         "   向导使用这个临时回环地址。保留管理域 Host，安装后再按提示切换。\n"

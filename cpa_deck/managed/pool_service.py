@@ -15,7 +15,7 @@ from pathlib import Path
 import bcrypt
 import yaml
 
-from ..cpa_api import BILLING, KEYS, PLUGINS, active_billing
+from ..cpa_api import BILLING, KEYS, PLUGINS, active_billing, billing_key_active
 from . import provider_checks, storage
 from .pool_registry import active_pools, validate_registry
 from .settings import current
@@ -523,7 +523,7 @@ def _check_keys(p, management):
             isinstance(rows, list)
             and len(rows) == 1
             and rows[0].get("scope") == pending["scope"]
-            and not rows[0].get("deleted_at"),
+            and billing_key_active(rows[0]),
             "Billing 初始化密钥回读不一致",
         )
     models = _request(p.port, "/v1/models", key=keys[0], read_json=True)

@@ -5,6 +5,8 @@ from decimal import Decimal
 import json
 import re
 
+from .cpa_api import reports_failure
+
 WINDOW_KEYS = ("rate_limit.primary_window", "rate_limit.secondary_window")
 SHARED_KEYS = (*WINDOW_KEYS, None, "", "weekly", "5h")
 
@@ -109,21 +111,87 @@ def sampled_since(account, started):
 
 def quota_reply_ok(reply):
     """Reject explicit failures on this reply, never on its upstream history."""
-    if not isinstance(reply, dict) or reply.get("error") or reply.get("ok", True) is not True:
-        return False
-    if str(reply.get("status") or "").lower() in (
-        "error",
-        "failed",
-        "rejected",
-        "cancelled",
-        "canceled",
-    ):
+    if not isinstance(reply, dict) or reply.get("error") or reports_failure(reply):
         return False
     for name in ("http_status_code", "httpStatusCode"):
         code = reply.get(name)
         if code and (type(code) is not int or not 200 <= code < 300):
             return False
     return True
+
+
+def quota_task_auth_index(item, expected=None):
+    """A poll URL identifies the task only when the reply does not contradict it."""
+    if not isinstance(item, dict):
+        return None
+    for part in (item, item.get("task")):
+        if not isinstance(part, dict):
+            continue
+        for key in ("authIndex", "auth_index", "authindex"):
+            if key in part:
+                value = part[key]
+                if not isinstance(value, str) or not value or (expected and value != expected):
+                    return None
+                expected = value
+    return expected
+
+
+def quota_poll_targets(reply, indexes, counts):
+    """Only poll requested accounts that Keeper queued or already has in flight."""
+    accepted, duplicate, denied = set(), set(), set()
+    if quota_reply_ok(reply):
+        tasks, rejected = reply.get("tasks"), reply.get("rejected")
+        if (
+            tasks is None
+            and rejected is None
+            and not reply.get("skipped")
+            and type(reply.get("accepted", 0)) is int
+            and reply.get("accepted", len(indexes)) == len(indexes)
+        ):
+            # Legacy responses have no per-account list. A task and fresh cache
+            # must still be confirmed independently for each requested account.
+            counts.update(accepted=0, duplicate=0)
+            return list(indexes)
+        if all(items is None or isinstance(items, list) for items in (tasks, rejected)):
+            for task in tasks or ():
+                if index := quota_task_auth_index(task):
+                    target = denied if quota_task_status(task, index) == "failed" else accepted
+                    target.add(index)
+            for item in rejected or ():
+                if index := quota_task_auth_index(item):
+                    # Existing work can be polled only if the duplicate marker
+                    # is the sole error for this identity.
+                    if str(item.get("error")).lower() == "duplicate" and quota_reply_ok(
+                        dict(item, error=None)
+                    ):
+                        duplicate.add(index)
+                    else:
+                        denied.add(index)
+    denied.intersection_update(indexes)
+    if denied:
+        counts["rejectedAuthIndexes"] = sorted(denied)[:8]
+    accepted.intersection_update(indexes)
+    accepted.difference_update(denied)
+    duplicate.intersection_update(indexes)
+    duplicate.difference_update(denied, accepted)
+    counts.update(accepted=len(accepted), duplicate=len(duplicate))
+    counts["rejected"] += len(indexes) - len(accepted) - len(duplicate)
+    return sorted(accepted | duplicate)
+
+
+def quota_task_status(payload, expected):
+    if not quota_reply_ok(payload) or quota_task_auth_index(payload, expected) != expected:
+        return "failed"
+    status = str(payload.get("status") or "").lower()
+    task = payload.get("task")
+    if "task" in payload:
+        if not quota_reply_ok(task):
+            return "failed"
+        inner = str(task.get("status") or "").lower()
+        if status not in ("", "ok", "success", inner):
+            return "failed"
+        return inner
+    return status
 
 
 def latest_samples(items, identities, now, *, local=False):
@@ -195,6 +263,32 @@ def quota_window_seconds(row):
         if type(value) in (int, float) and 0 < value <= 31536000 and value == int(value)
         else None
     )
+
+
+def window_usage(row, *, local=False):
+    """Use identical reset and consumption checks for both quota guards."""
+    key = str(row.get("key") or "quota")
+    seconds = quota_window_seconds(row)
+    used = row.get("usedPercent")
+    used_pct = float(used) if type(used) in (int, float) and 0 <= used <= 1e12 else None
+    remaining_pct = max(0, min(100, 100 - used_pct)) if used_pct is not None else None
+    reset_text = row.get("resetAt", "")
+    reset_at = quota_timestamp(reset_text, local=local)
+    detail = {
+        "key": key,
+        "plan": row.get("planType") or "",
+        "windowSeconds": seconds,
+        "usedPct": used_pct,
+        "remainingPct": remaining_pct,
+        "resetAt": reset_at,
+        "resetAtText": reset_text if reset_at is not None else "",
+        "resetAfterSeconds": row.get("resetAfterSeconds"),
+        "limitReached": row.get("limitReached") is True,
+        "allowed": row.get("allowed") if type(row.get("allowed")) is bool else None,
+    }
+    if reset_at is None and reset_text not in (None, ""):
+        detail["invalidReset"] = True
+    return detail
 
 
 def shared_windows(rows, plan):

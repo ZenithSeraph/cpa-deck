@@ -15,8 +15,10 @@ management_file = "/etc/cpa-deck/spruce.management"
 keys_write = false
 # Enable individual Codex account resets via CPA v8. Confirm consumption in the UI.
 banked_reset = false
-# Allow pool administrators to authorize Codex accounts through CPA OAuth.
+# Enable Codex sign-in. Also enable upstream for the other supported providers.
 codex_login = false
+# Enable provider and account tools, including potentially billable tests.
+upstream = false
 billing = false
 billing_write = false
 # api_url = "https://api.example.com/v1"
@@ -28,11 +30,14 @@ billing_write = false
 # keeper_file = "/etc/cpa-deck/spruce.keeper"
 # keeper_db = "/var/lib/example-keeper/app.db"
 # keeper_base_path = "/usage"  # Only if Keeper uses this APP_BASE_PATH.
+# keeper_refresh = false  # Optional manual quota requests, requires Keeper.
+# quota_guard = false  # Requires upstream and keeper_refresh. Turn on per pool in Deck.
 # public_slug = "demo"
 # public_name = "Example"
 # public_models = ["example-lite", "example-pro"]
 # public_quota = false
-# public_ranking = false
+# public_ranking = false  # Even a single member can appear.
+# public_aliases = false  # Requires ranking. Includes historical rows.
 
 # [pools.links]
 # CPAMC = "https://panel.example.com/management.html"

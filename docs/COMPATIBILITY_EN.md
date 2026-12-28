@@ -10,7 +10,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.10.2 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
+| Deck 0.11.0 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Supports `credentials/sync` with just `config_ref` as the reference. Optional read-only access to SQLite `request_events`. |
@@ -64,32 +64,38 @@ The application version and `2.0.0-portal` UI revision are independent. See [rou
 | `/ops-api/` and `/ops-pool-api/<slug>/` | Global and scoped API prefixes. The server verifies the active grant and target on every request. |
 | `GET status?compact=2` and `GET operations` | Authorized `cliproxyStacks`, sampling time and events. Scoped responses also identify `scope.pool`. |
 | `GET latency?pool=…&hours=24` | On demand, for one authorized pool and 24 or 72 hours. `latency` contains availability and aggregate counts with first-token and completion percentiles. No individual events. |
-| `GET keys?pool=…` and `GET keys/limits?pool=…` | Authorized member and key identifiers, versions, budgets and concurrency. |
-| `POST members/update`, `keys/create`, `keys/delete`, `keys/limits` | Use request IDs and current versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
-| `POST upstream`, `POST keys/reveal` | Managed pool operations and on-demand reveal of one client key. Permissions are verified for each request. Preview a test and confirm once. |
+| `GET keys?pool=…` and `GET keys/limits?pool=…` | Pool members, masked keys and versions. Reading budgets and concurrency requires individual limit permission. |
+| `POST members/update`, `members/delete`, `keys/create`, `keys/delete`, `keys/rotate`, `keys/limits` | Supply the operation ID and applicable versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
+| `GET/POST keys/template` and `POST operations` | Check the key defaults version. Query a lost issuance or rotation result by its original ID. Readback never repeats the write or reveals a raw key. |
+| `POST upstream` and `POST keys/reveal` | Scoped operations and on-demand reveal of one client key. Tests require preview and confirmation. Standalone requires `upstream` and `keys_write` respectively. |
 | `GET/POST admins` and `GET/POST pools` | Global prefix only. `admins` supports `Batch` to grant or revoke actions for existing admins against one version. Standalone supports delegated roles and previewing a change to an existing pool before applying it. |
 | `POST quota/reset` | Pool prefix only. Both profiles support `banked_reset`. |
-| `POST quota/guard` | Managed. The owner and assigned pool admins with credit protection permission can toggle auto-pause and resume or confirm immediate recovery. |
+| `POST quota/refresh` | Request a Codex quota refresh through Keeper. Standalone requires `keeper_refresh`. Acceptance does not confirm completion. |
+| `POST quota/guard` | Standalone requires `quota_guard` and the pool prefix. Auto-pause and resume requires credit protection permission. Immediate recovery also requires permission to enable and disable accounts. |
 | `GET/POST /ops-api/maintenance` | Owner only. Both profiles can update Deck with a bound local updater. Managed installations can also enable maintenance for CPA, Keeper and Billing. |
 | `/<slug>/` and `/ops-public-api/<slug>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack. Optional `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
 
-Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits`, `writable` and `bankedReset`. Compatible older backends may omit capabilities. Managed features can add host metrics, events, pricing, protection, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
+Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits`, `writable`, `bankedReset`, `codexLogin`, `upstream`, `keeperRefresh` and `quotaGuard`. Combine these flags with the current operator’s permissions. Compatible older backends may omit capabilities. Managed features can add host metrics, events, pricing, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
 
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
-The signed-in person’s `permissions` apply to every assigned pool. `GET /ops-api/admins` exposes `permissionOptions` and each admin’s `permissions` to the owner. On Add or Set, submit a list of distinct IDs from those options with the current version. An empty list means read-only. Omitting the field preserves permissions on edits. When creating an admin, omission uses Daily tasks (13 managed actions or all six standalone actions). Explicitly choose permissions when reassigning a revoked person. New clients should always send the selected permissions. Never send it when editing the owner or revoking access. See [permissions](ACCESS_EN.md#4-assign-and-check-a-pool).
+The signed-in person's `permissions` apply to every assigned pool. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
+
+- Modern Add and Set clients supply the current roster version and a `profile` of `daily`, `advanced` or `lead`. List distinct selected IDs from the 18 switches in `permissions`. Omit the list for preset defaults or send an empty list for basic actions only. Omitting both fields on Add selects Daily admin.
+- Keep an existing `legacy` profile to retain earlier restrictions. A read-only assignment can stay read-only. Explicitly select a profile on reassignment. Omit both fields for owner edits and revocation.
+- Batch with `profile=adjust` changes only the actions in `add` and `remove`. Supply empty arrays for both to replace the entire preset. If the version or targets changed, preview the whole batch again.
 
 ### Repeat reads and model rankings
 
 Admin clients can send the last `snapshotId` as `since` on the same authenticated route. Reuse the previous stacks only when `unchanged=true`, the ID matches and the identity, role and pool scope are still current. Apply any fresh operations separately. Drop cached views when access changes. A forced refresh requests a full result. Treat a changed `accessRevision` as a signal to recheck access, even on an unchanged snapshot. The server still checks each request.
 
-Managed `compact=2` can include `keyUsage.modelIdle` alongside a complete key directory. For the selected model, add each missing active key from `keyUsage.items` once, matching by `keyId`. Apply the idle template over that key to clear usage and last activity. Without the template, use the rows as returned. Never infer zeros from an unavailable ledger. Legacy admin clients can continue using `compact=1` or the default response. Public responses keep their separate field allowlist.
+Both modes use `keyUsage.byMember` for member rankings. Within one pool snapshot, look up each `keyId` in the main directory to obtain its `memberId`. Group only keys with requests for the selected period and model. Unattributable usage counts toward totals only. The legacy per-key format may use `keyUsage.modelIdle` for idle rows. Never infer zeros from an unavailable ledger. Public responses are grouped on the server and omit member and key IDs.
 
-The managed UI adds `modelRows=summary` to `compact=2` for per-model rankings. Each row keeps the key ID, label, history flag and both periods. A period with complete recorded USD costs can use `recordedUsd` alongside `requests` and `successRate`. For other periods and older servers, read the full `money` object. Totals and the main key directory stay unchanged.
+Managed clients use `compact=2&modelRows=summary` for per-model rankings. Each row keeps the key ID, label, history flag and both periods. A period with complete recorded USD costs can use `recordedUsd` alongside requests and success statistics. For other periods and older servers, read the full `money` object.
 
 ## Verification boundaries
 
-0.10.2 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
+0.11.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

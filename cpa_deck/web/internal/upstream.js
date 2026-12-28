@@ -220,7 +220,7 @@ export function show({root, active, slug, pool, tool, key}) {
     observe.observe(els.modalBody,{childList:true,subtree:true});
   }
   const canList = () => tool === 'accounts' ||
-    ['models','testSaved','providers'].some(deckAllows);
+    ['models','testSaved',...providerActions].some(deckAllows);
   function detail(title, subtitle, controls) {
     return el('div',{class:'tool-record'},el('div',{}, el('strong',{},title),hint(subtitle)),
       controls.length ? line(...controls) : null);
@@ -253,11 +253,11 @@ export function show({root, active, slug, pool, tool, key}) {
     const {ref,disabled,name} = item;
     const state = accountState(item);
     if (deckAllows('models')) controls.push(control('account-models',deckT("模型"),()=>modelsForAccount(item)));
-    if (deckAllows('testSaved') && deckFeature('billing') && !disabled && !item.protected)
+    if (deckAllows('testSaved') && deckFeature('billing') && (!deckOptions.standalone || deckPool(pool)?.billing) && !disabled && !item.protected)
       controls.push(control('account-test',deckT("测试"),()=>test('accountTest',{ref},name)));
-    if (deckAllows('accounts')) {
-      if (!item.protected && typeof item.priority === 'number')
-        controls.push(control('account-edit',deckT("编辑"),()=>accountEditor(item)));
+    if (deckAllows('accountEdit') && !item.protected && typeof item.priority === 'number')
+      controls.push(control('account-edit',deckT("编辑"),()=>accountEditor(item)));
+    if (deckAllows('accountStatus')) {
       if (!item.protected || (deckAllows('guard') && deckFeature('quota_guard') && disabled)) {
         const verb = disabled ? deckT("启用") : deckT("停用");
         controls.push(control('account-status',verb,()=>change('accountStatus',{ref,disabled:!disabled},
@@ -274,9 +274,12 @@ export function show({root, active, slug, pool, tool, key}) {
   function modelInput() {
     return input('model',{placeholder:deckT("模型 ID"),'aria-label':deckT("模型 ID"),maxlength:160,required:''});
   }
+  const mayEditModels = item => deckAllows('providerModels') && item.count === 1 &&
+    !item.modelsLocked && item.models?.length <= 256;
   function providerEditor(rows, item=null, append=false) {
     const creating = !item;
-    const edit = deckAllows('providers');
+    const canEnterKey = creating || append || deckAllows('providerReplace');
+    const edit = creating || append ? deckAllows('providerAdd') : canEnterKey || mayEditModels(item);
     const model = modelInput();
     const models = el('textarea',{name:'models',rows:3,autocomplete:'off',spellcheck:'false',maxlength:41216,
       placeholder:deckT("每行一个模型 ID，或用逗号分隔。")});
@@ -294,15 +297,14 @@ export function show({root, active, slug, pool, tool, key}) {
       select.value = item.type;
       select.disabled = true;
       models.value = item.models.join('\n');
-      models.readOnly = item.count > 1 || item.models.length > 256;
+      models.readOnly = !mayEditModels(item);
     }
     function updateType() {
       const type = current();
       info.textContent = type.base;
       heading.hidden = !creating || !edit || !type.group;
       if (creating) title.value = type.group ? type.name : '';
-      modelHint.textContent = item?.count > 1 ? deckT("同组多把 Key 共用模型列表。这里只更换当前 Key。")
-        : models.readOnly ? deckT("模型超过 256 个。这里只更换 Key，保留现有模型。")
+      modelHint.textContent = models.readOnly ? deckT("只更换当前 Key，保留现有模型和配置。")
         : type.group ? deckT("至少添加一个模型。") : deckT("留空使用供应商默认模型。");
       picker.replaceChildren();
     }
@@ -356,7 +358,7 @@ export function show({root, active, slug, pool, tool, key}) {
     );
     function save() {
       if ((creating || append) && !required()) return;
-      const secret = key.value.trim();
+      const secret = canEnterKey ? key.value.trim() : '';
       const action = append ? 'providerAppend' : creating ? 'providerAdd' : 'providerEdit';
       const values = creating ? {type:current().id,name:title.value.trim(),version:rows.version} : {ref:item.ref};
       if (creating && current().group && !values.name) {
@@ -383,7 +385,7 @@ export function show({root, active, slug, pool, tool, key}) {
         }
       }
       values.key = secret;
-      const changeText = append ? deckT("在组内新增一把 Key，共用现有模型。")
+      const changeText = append ? deckT("在组内新增一把 Key，沿用组默认模型。")
         : creating ? deckT("新增一把供应商 Key。")
         : secret ? deckT("更换选中的供应商 Key。") : deckT("保留原 Key，更新模型。");
       const summary = el('div',{class:'tool-form'},hint(changeText));
@@ -409,8 +411,9 @@ export function show({root, active, slug, pool, tool, key}) {
     render(el('div',{class:'tool-form'},
       item ? el('strong',{},rowTitle(item)) : null,
       label(deckT("供应商"),select),info, heading,
-      label(creating || append ? deckT("供应商 Key") : deckT("新 Key（留空保留原值）"),key),
-      probe?.childElementCount ? probe : null, picker,
+      canEnterKey ? label(creating || append ? deckT("供应商 Key") :
+        models.readOnly ? deckT("新 Key") : deckT("新 Key（留空保留原值）"),key) : null,
+      canEnterKey && probe?.childElementCount ? probe : null, picker,
       edit && !append ? label(deckT("转发模型"),models) : null,
       edit && !append ? modelHint : null,
       line(canList() ? back() : null,edit ? control('provider-review',deckT("核对修改"),save,'btn-primary') : null)));
@@ -438,23 +441,48 @@ export function show({root, active, slug, pool, tool, key}) {
       actions.push(control('provider-models',deckT("获取模型"),()=>savedEditor(item,true)));
     if (!item.disabled && deckAllows('testSaved'))
       actions.push(control('provider-test',deckT("测试"),()=>savedEditor(item,false)));
-    if (deckAllows('providers')) {
+    if (deckAllows('providerReveal'))
       actions.push(control('provider-reveal',deckT("查看完整 Key"),()=>void send('providerReveal',{ref:item.ref},result=>displaySecret(result,rowTitle(item)))));
-      actions.push(control('provider-edit',deckT("编辑"),()=>providerEditor(rows,item)));
-      // Keep one entry per visible group even if the filter hides its first
-      // row. Only the selected credential's ref goes into a write.
-      const group = item.modelGroup;
-      if (Number.isInteger(group) ? !visibleGroups.has(group) : item.position === 1) {
-        visibleGroups.add(group);
-        actions.push(control('provider-append',deckT("同组加 Key"),()=>providerEditor(rows,item,true)));
-      }
+    const replace = deckAllows('providerReplace'), route = mayEditModels(item);
+    if (replace || route) actions.push(control('provider-edit',replace && route ? deckT("编辑") :
+      replace ? deckT("更换 Key") : deckT("修改模型"),()=>providerEditor(rows,item)));
+    // Keep one entry per visible group even when filtering out the first row.
+    const group = item.modelGroup;
+    if (deckAllows('providerAdd') && (Number.isInteger(group) ? !visibleGroups.has(group) : item.position === 1)) {
+      visibleGroups.add(group);
+      actions.push(control('provider-append',deckT("同组加 Key"),()=>providerEditor(rows,item,true)));
+    }
+    if (deckAllows('providerDelete'))
       actions.push(control('provider-delete',deckT("删除"),()=>change('providerDelete',{ref:item.ref},rowTitle(item),
         item.count === 1 ? deckT("将删除本组最后一把 Key 及其供应商组。")
           : deckT("只删除选中的 Key。同组其他 Key 将保留。"),true)));
-    }
     const info = deckOptions.providerForms.find(t=>t.id === item.type);
     return detail(rowTitle(item),[info.name,item.disabled ? deckT("已停用") : null,
-      item.models?.length ? deckT("{0} 个模型",item.models.length) : null].filter(Boolean).join(' · '),actions);
+      item.ownModels ? deckT("单独配置模型") : null, item.models?.length ? deckT("{0} 个模型",item.models.length) : null].filter(Boolean).join(' · '),actions);
+  }
+
+  function nativeNotice(result, providers) {
+    if (!isPortalOwner) return hint(providers
+      ? deckT("部分供应商由总管理员在 CPA 官方面板管理。")
+      : deckT("部分账号信息不完整，暂不可操作。"));
+    if (!providers) return hint(deckT("{0} 个账号信息不完整，请在 CPA 中核对。",result.skipped));
+    const {groups = 0, individual = 0, groupKeys = 0, unknown = 0, ...other} = result.nativeOnly || {};
+    const destination = document.getElementById('nativeConsole');
+    const url = destination && !destination.hidden && destination.hasAttribute('href') &&
+      poolSelect.dataset.linkedPool === slug ? new URL(destination.href) : null;
+    if (url) url.hash = '/ai-providers';
+    const parts = [];
+    if (groups) parts.push(deckT("{0} 个供应商组",groups));
+    if (groupKeys && !unknown) parts.push(deckT("含 {0} 把 Key",groupKeys));
+    if (individual) parts.push(deckT("单独 {0} 把 Key",individual));
+    const reasons = [other.target && deckT("自定义地址或其他供应商"),
+      other.transport && deckT("独立代理或请求头"),other.advanced && deckT("高级设置"),
+      (other.format || other.entries || individual) && deckT("凭据或模型格式需核对")].filter(Boolean);
+    return el('div',{class:'tool-native'},
+      el('div',{},el('strong',{},deckT("在 CPA 官方面板管理")),hint(parts.join(' · ')),
+        reasons.length ? hint(reasons.join(' · ')) : null),
+      url ? el('a',{class:'btn btn-ghost btn-sm',target:'_blank',rel:'noopener noreferrer',href:url.href},
+        deckT("打开供应商配置 ↗")) : hint(deckT("请在本池 CPA 官方面板中打开供应商页面。")));
   }
 
   // Keep the filter only in this dialog. Reopening the list still reads
@@ -468,14 +496,14 @@ export function show({root, active, slug, pool, tool, key}) {
       const rows = result[tool];
       if (providers && result.modelGroups) {
         for (const row of rows) {
-          if (Number.isInteger(row.modelGroup)) row.models = result.modelGroups[row.modelGroup];
+          if (Number.isInteger(row.modelGroup) && !row.ownModels) row.models = result.modelGroups[row.modelGroup];
         }
       }
-      const add = providers && (deckAllows('providers') || deckAllows('models') || deckAllows('test'))
-        ? control('provider-add',deckAllows('providers') ? deckT("添加供应商") : deckT("手填 Key"),
+      const add = providers && (deckAllows('providerAdd') || deckAllows('models') || deckAllows('test'))
+        ? control('provider-add',deckAllows('providerAdd') ? deckT("添加供应商") : deckT("手填 Key"),
           ()=>providerEditor(result),'btn-primary') : null;
       const filterLabel = providers ? deckT("筛选名称或供应商")
-        : deckAllows('accounts') ? deckT("筛选名称、备注或状态") : deckT("筛选名称或状态");
+        : deckAllows('accountEdit') ? deckT("筛选名称、备注或状态") : deckT("筛选名称或状态");
       const filter = input('filter',{type:'search',value:filterText,placeholder:filterLabel,'aria-label':filterLabel});
       const items = el('div',{class:'tool-results'});
       const count = el('small',{role:'status'});
@@ -527,7 +555,7 @@ export function show({root, active, slug, pool, tool, key}) {
           }
         }
         appendRows();
-        if (!found.length) items.append(hint(words ? deckT("没有符合条件的记录。") : deckT("暂无可显示的记录。")));
+        if (!found.length && (words || !result.skipped)) items.append(hint(words ? deckT("没有符合条件的记录。") : deckT("暂无可显示的记录。")));
         return target;
       }
       filter.oninput = () => {
@@ -536,8 +564,8 @@ export function show({root, active, slug, pool, tool, key}) {
         draw();
       };
       const target = draw();
-      render(el('div',{class:'tool-form'},line(searchable ? filter : null,add),searchable ? count : null,
-        result.skipped ? hint(deckT("{0} 项自定义或未能确认的配置仅由总管理员处理。",result.skipped)) : null,items),target);
+      render(el('div',{class:'tool-form tool-directory'},line(searchable ? filter : null,add),searchable ? count : null,
+        result.skipped ? nativeNotice(result, providers) : null,items),target);
     });
   }
   if (tool === 'key') {

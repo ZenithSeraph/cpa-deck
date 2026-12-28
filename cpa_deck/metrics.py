@@ -10,6 +10,7 @@ import time
 from .config import check
 from .ledger import read_usage, _aggregate_money
 from .native import exchange, key_id, scope
+from .managed.projection import people, publishable_label
 from .state import Problem, member_revision
 
 from .plans import (
@@ -17,6 +18,7 @@ from .plans import (
     SHARED_KEYS,
     latest_samples,
     quota_reply_ok,
+    quota_poll_targets,
     quota_timestamp,
     quota_window_seconds,
     shared_windows,
@@ -57,10 +59,17 @@ def detailed(stats, directory):
         name = profile["alias"] if profile else "历史 / 未匹配"
         items.append(
             dict(
-                keyId=kid if profile else "", label=name, active=bool(profile), **summarize([stat])
+                keyId=kid if profile else "",
+                label=name,
+                memberId=profile["memberId"]
+                if profile and not profile.get("generatedName")
+                else None,
+                maskedKey=profile.get("maskedKey") or "•••• " + kid[:6] if profile else "",
+                active=bool(profile) and not profile.get("historical", False),
+                **summarize([stat]),
             )
         )
-    return dict(items=items, **summarize(stats.values()))
+    return dict(items=items, byMember=True, **summarize(stats.values()))
 
 
 def ledger(pool, keys, now):
@@ -94,7 +103,7 @@ def management_usage(data, directory):
 def publication(pool, data, quota, generated, directory):
     # Never serialize the administrative stack. Slugs, labels and models require explicit opt-in.
     stack = dict(
-        name=pool.public_name,
+        name=pool.public_name if publishable_label(pool.public_name, 48) else pool.public_slug,
         publicSlug=pool.public_slug,
         publicPath=f"/{pool.public_slug}/",
         weeklyQuota={"available": False},
@@ -116,28 +125,26 @@ def publication(pool, data, quota, generated, directory):
     if data["available"]:
 
         def ranks(stats, hours):
-            # No stable aliases or historical identifiers. Omit sparse groups.
             if not pool.public_ranking:
                 return []
-            period = f"usage{hours}h"
-            by_member = defaultdict(list)
-            for kid, stat in stats.items():
-                person = directory.get(kid)
-                if not person or person.get("generatedName") or stat[f"requests_{hours}h"] <= 0:
-                    continue
-                mid = person.get("memberId")
-                if isinstance(mid, str) and mid.strip():
-                    by_member[mid.strip()].append(stat)
-            if len(by_member) < 3:
-                return []
-            rows = [{period: aggregate(group, hours)} for group in by_member.values()]
-            rows.sort(
-                key=lambda r: (
-                    -(r[period]["money"]["amountUsd"] if r[period]["money"]["available"] else -1),
-                    -r[period]["requests"],
-                )
-            )
-            return [dict(label=f"#{i:02d}", **r) for i, r in enumerate(rows, 1)]
+
+            def eligible():
+                for kid, stat in stats.items():
+                    person = directory.get(kid)
+                    if not person or person.get("generatedName") or stat[f"requests_{hours}h"] <= 0:
+                        continue
+                    usage = aggregate([stat], hours)
+                    yield (
+                        person.get("memberId"),
+                        person.get("alias"),
+                        person.get("historical") is True,
+                        {
+                            k: usage[k]
+                            for k in ("hours", "available", "requests", "totalTokens", "money")
+                        },
+                    )
+
+            return people(eligible(), f"usage{hours}h", aliases=pool.public_aliases, pad=2)
 
         # Preserve the complete totals when only part of the breakdown is eligible.
         stack["usageSummary"] = summarize(data["stats"].values())
@@ -148,7 +155,7 @@ def publication(pool, data, quota, generated, directory):
             stack[f"keyUsage{h}h"] = ranks(data["stats"], h)
         for name in pool.public_models:
             stats = data["modelStats"].get(name)
-            if stats:
+            if stats and publishable_label(name, 80):
                 stack["modelUsage"].append(
                     dict(
                         model=name,
@@ -241,13 +248,21 @@ def quotas(ids, items, now):
 
 
 class Keeper:
-    """Read only cached quota. Never invoke a provider or request a quota refresh."""
+    """Snapshots are cache-only. An explicit, separately authorized request can enqueue once."""
 
     def __init__(self, pool):
         self.pool = pool
         self.retry = 0
 
     def get(self, now=None):
+        return self._request(now)
+
+    def enqueue(self, allowed, watch=None):
+        if not self.pool.keeper_refresh or not allowed():
+            raise Problem("forbidden", 403)
+        return self._request(None, allowed, watch)
+
+    def _request(self, now, allowed=None, watch=None):
         p = self.pool
         if self.retry == float("inf"):
             return {"sourceAvailable": False, "authBlocked": True}
@@ -261,45 +276,83 @@ class Keeper:
                 db.execute("PRAGMA trusted_schema=OFF")
                 deadline = time.monotonic() + 2
                 db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-                ids = {
-                    r[0]
-                    for r in db.execute(
-                        """SELECT identity FROM usage_identities WHERE lower(type)='codex'
+                selected = (
+                    watch.select(db)
+                    if watch
+                    else [
+                        r[0]
+                        for r in db.execute(
+                            """SELECT identity FROM usage_identities WHERE lower(type)='codex'
                     AND lower(auth_type_name)='oauth' AND coalesce(disabled,0)=0
                     AND coalesce(is_deleted,0)=0 AND identity<>'' LIMIT 2001"""
+                        )
+                    ]
+                )
+            ids = set(selected)
+            check(len(selected) <= 2000)
+            if allowed is not None:
+                check(
+                    len(ids) == len(selected)
+                    and all(
+                        isinstance(i, str)
+                        and 0 < len(i) <= 256
+                        and i.strip() == i
+                        and i.isprintable()
+                        for i in ids
                     )
-                }
-            check(len(ids) <= 2000)
+                )
             if not ids:
                 # Only the database was read. Do not attempt (or imply) a login.
                 stamp = int(time.time()) if now is None else now
                 return dict(quotas(ids, [], stamp), cacheChecked=False)
 
-            def post(route, body, headers):
+            def request(route, body, headers):
                 return exchange(
                     p.keeper_port,
                     p.keeper_base_path + "/api/v1/" + route,
                     {"X-CPA-Usage-Keeper-Request": "fetch", **headers},
-                    "POST",
+                    "POST" if body is not None else "GET",
                     body,
                 )
 
-            _, headers = post("auth/login", {"password": p.keeper_secret}, {})
+            if allowed is not None and not allowed():
+                raise Problem("forbidden", 403)
+            _, headers = request("auth/login", {"password": p.keeper_secret}, {})
             jar = SimpleCookie()
             for value in headers.get_all("Set-Cookie", []):
                 jar.load(value)
             check(jar)
             session = {"Cookie": "; ".join(f"{k}={v.coded_value}" for k, v in jar.items())}
+
+            def query(route, body=None):
+                return request(route, body, session)[0]
+
             try:
-                data, _ = post("quota/cache", {"auth_indexes": sorted(ids)}, session)
+                if allowed is not None:
+                    if not allowed():
+                        raise Problem("forbidden", 403)
+                    started = time.time()
+                    reply = query("quota/refresh", {"auth_indexes": sorted(ids)})
+                    counts = {"rejected": 0}
+                    targets = quota_poll_targets(reply, ids, counts)
+                    # An acknowledgement is not evidence of successful collection.
+                    # Never send identifiers or raw upstream errors back to the browser.
+                    confirmed = counts["accepted"] + counts["duplicate"]
+                    receipt = dict(requested=len(ids), acknowledged=confirmed)
+                    if watch:
+                        watch.observe(receipt, targets, started, query)
+                    return receipt
+                data = query("quota/cache", {"auth_indexes": sorted(ids)})
                 check(quota_reply_ok(data) and isinstance(data.get("items"), list))
                 # A cache refresh can finish after collection starts. Compare
                 # with receipt time while continuing to reject future samples.
                 stamp = time.time() if now is None else now
                 return dict(quotas(ids, data["items"], stamp), cacheChecked=True)
             finally:
-                post("auth/logout", {}, session)
+                query("auth/logout", {})
         except Problem as exc:
+            if exc.code == "forbidden":
+                raise
             if exc.code == "upstream-auth":
                 self.retry = float("inf")
                 return {"sourceAvailable": False, "authBlocked": True}
@@ -313,17 +366,23 @@ class Keeper:
 def collect(state, native, keeper):
     pool = native.pool
     now = datetime.now(timezone.utc)
+    history = {}
     try:
         keys, tag = native.keys()
         directory, pending = state.directory_snapshot(
-            pool.id, keys, check_pending=pool.keys_write or pool.billing_write
+            pool.id,
+            keys,
+            check_pending=pool.keys_write or pool.billing_write,
+            history=history,
+            observe=bool(tag),
         )
         ok = True
     except Exception:
         keys, tag, directory, pending, ok = [], None, {}, None, False
     data = ledger(pool, keys, now)
     quota = keeper.get()
-    usage = management_usage(data, directory)
+    known = {**history, **directory} if ok and history else directory
+    usage = management_usage(data, known)
     # Rankings are sparse. Only an identified directory and a successful ledger
     # read can prove a missing key had no activity in either window.
     usage["keysAvailable"] = ok
@@ -357,5 +416,5 @@ def collect(state, native, keeper):
         checks=checks,
     )
     return stack, publication(
-        pool, data, quota, int(time.time()), directory
+        pool, data, quota, int(time.time()), known
     ) if pool.public_slug else None

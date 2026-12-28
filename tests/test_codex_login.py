@@ -1,6 +1,7 @@
 """Synthetic CPA authorization. These tests never open the identity provider."""
 
 import unittest
+from threading import Event
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
@@ -39,12 +40,16 @@ class StandaloneLoginTests(unittest.TestCase):
                 s.request(route, OWNER, body=dict(pool=s.a.number, phase="start")).status_code, 404
             )
         original = Native.call
+        retired = Event()
         sent = []
 
         def send(client, path, method="GET", body=None, etag=None):
             if not path.startswith("/v8/management/oauth/"):
                 return original(client, path, method, body, etag)
             sent.append((client.pool.id, method, path.split("?")[0].split("/")[-1]))
+            if method == "DELETE":
+                retired.set()
+                return dict(status="ok", cancelled=True), {}
             result = offer() if "/auth-url" in path else dict(status="ok", saved=True, adopted=True)
             return result, {}
 
@@ -76,8 +81,15 @@ class StandaloneLoginTests(unittest.TestCase):
             self.assertEqual(s.request(route, OWNER, body=callback).status_code, 409)
             s.grant([s.b.number])
             self.assertEqual(s.request(route, MEMBER, body=callback).status_code, 403)
-            self.assertEqual(len(sent), 1)
+            self.assertTrue(retired.wait(3))
+            self.assertEqual(sent[-1], ("spruce", "DELETE", "session"))
             s.grant()
+            self.assertEqual(s.request(route, MEMBER, body=callback).status_code, 409)
+            self.assertEqual(len(sent), 2)
+            fresh = s.data(route, MEMBER, body=start)["loginSession"]
+            self.assertNotEqual(fresh, handle)
+            handle = fresh
+            callback.update(session=handle)
             wrong = callback | dict(redirect=CALLBACK.replace(STATE, "other"))
             response = s.request(route, MEMBER, body=wrong)
             self.assertEqual(response.status_code, 400)
@@ -85,7 +97,7 @@ class StandaloneLoginTests(unittest.TestCase):
                 response.json(),
                 dict(ok=False, loginStatus="invalid", callbackIssue="mismatch", uiRevision=UI),
             )
-            self.assertEqual(len(sent), 1)
+            self.assertEqual(len(sent), 3)
             corrected = callback | dict(redirect=CALLBACK.replace("offline_access", "openid email"))
             self.assertEqual(s.data(route, MEMBER, body=corrected)["loginStatus"], "pending")
             status = s.data(
@@ -96,10 +108,53 @@ class StandaloneLoginTests(unittest.TestCase):
                 sent,
                 [
                     ("spruce", "GET", "auth-url"),
+                    ("spruce", "DELETE", "session"),
+                    ("spruce", "GET", "auth-url"),
                     ("spruce", "POST", "callback"),
                     ("spruce", "GET", "status"),
                 ],
             )
+
+    def test_standalone_explicit_upstream_allows_only_the_ten_fixed_flows(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from cpa_deck.native import Native
+        from tests.support import site, MEMBER
+
+        route = "/ops-pool-api/spruce/codex/connect"
+        original = Native.call
+        sent = []
+
+        def send(client, path, method="GET", body=None, etag=None):
+            if not path.startswith("/v8/management/oauth/"):
+                return original(client, path, method, body, etag)
+            sent.append(method)
+            if method == "GET":
+                provider = parse_qs(urlsplit(path).query)["provider"][0]
+                return login_offer(provider, port=client.pool.port), {}
+            self.assertEqual(method, "DELETE")
+            return dict(status="ok", cancelled=True), {}
+
+        with site(codex_login=True, upstream=True) as s, patch.object(Native, "call", send):
+            s.grant(permissions=["oauth"])
+            ids = s.data("/ops-access", MEMBER)["capabilities"]["loginProviders"]
+            self.assertEqual(ids, list(codex_login.PROVIDERS))
+            start = dict(phase="start", pool=s.a.number)
+            self.assertEqual(
+                s.request(route, MEMBER, body=dict(start, provider="other")).status_code, 400
+            )
+            for provider in ids:
+                with self.subTest(provider=provider):
+                    ready = s.data(route, MEMBER, body=dict(start, provider=provider))
+                    self.assertEqual(ready["loginProvider"], provider)
+                    self.assertEqual(ready["loginStatus"], "ready")
+                    done = s.data(
+                        route,
+                        MEMBER,
+                        body=dict(pool=s.a.number, phase="cancel", session=ready["loginSession"]),
+                    )
+                    self.assertEqual(done["loginStatus"], "cancelled")
+            self.assertEqual(sent, ["GET", "DELETE"] * 10)
 
 
 class LoginTests(unittest.TestCase):

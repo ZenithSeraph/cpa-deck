@@ -276,7 +276,7 @@ function renderUsage(stack, change = '') {
     const shareDescription = share === null ? (state === 'zero' ? deckT("当前窗口{0}为零，暂无占比", amountLabel) : deckT("{0}不完整或未知，暂无占比", amountLabel))
       : deckT("占本窗口{0} {1}", totalMoney.recorded ? deckT("已记账金额") : deckT("已计价参考金额"), share > 0 && share < 0.1 ? deckT("不足 0.1%") : shareText);
     return `<tr class="usage-user-row" data-usage-user="${escapeHtml(item.label || deckT("未命名"))}">
-      <th scope="row"><span class="user-label" title="${escapeHtml(item.label || deckT("未命名"))}">${escapeHtml(item.label || deckT("未命名"))}</span>${item.active === false || item.deleted ? `<span class="history-key">${deckT("历史")}</span>` : ''}</th>
+      <th scope="row"><span class="user-label" title="${escapeHtml(item.label || deckT("未命名"))}">${escapeHtml(item.label || deckT("未命名"))}</span>${item.history === 'some' ? `<span class="history-key">${deckT("含历史")}</span>` : item.history === 'only' || item.active === false || item.deleted ? `<span class="history-key">${deckT("历史")}</span>` : ''}</th>
       <td>${known ? fmtNumber(usage.requests) : '—'}</td>
       <td>${moneyMarkup(usage)}</td>
       <td><div class="usage-meter-line">

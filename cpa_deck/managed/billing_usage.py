@@ -14,6 +14,7 @@ from ..ledger import (
     _iso as _iso,
     _read_query as _read_query,
     history_coverage as history_coverage,
+    history_id as history_id,
     known as known,
     read_usage as read_usage,
     sqlite3 as sqlite3,

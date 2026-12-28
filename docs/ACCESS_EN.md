@@ -2,7 +2,7 @@
 
 [English home](../README.md) · [简体中文](ACCESS.md) · [First install](GUIDE_EN.md) · [Existing Deck](UPGRADE_EN.md)
 
-**Installing Deck?** Start at step 1. **Invited to a pool?** Start at [step 4](#4-assign-and-check-a-pool). **Received a client key?** Go to [step 5](#5-test-the-client). All names, addresses and screenshots in this walkthrough are examples.
+**Installing Deck?** Start at step 1. **Invited to a pool?** Go to [First sign-in as a pool admin](#first-sign-in-as-a-pool-admin). **Received a client key?** Go to [step 5](#5-test-the-client). All names, addresses and screenshots in this walkthrough are examples.
 
 ## 1. Plan three separate routes
 
@@ -27,13 +27,42 @@ Use a domain you control. For a new Cloudflare zone, [activate DNS](https://deve
 
 ## 2. Protect the entire admin hostname
 
-1. Choose one operator with a verified, individual email. In **Zero Trust → Access controls → Applications**, create a [self-hosted application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/). Select **Self-hosted and private** and add the public hostname `deck.example.com` with the **path empty**. Check for overlapping rules on subpaths.
-2. Add an **Allow** policy for that exact email. Use an identity provider with MFA. Avoid Everyone, Bypass and shared mailboxes. Save before exposing the route.
-3. Find your Zero Trust team domain and this application's [audience tag (AUD)](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). For `my-team.cloudflareaccess.com`, the wizard needs `my-team`. The AUD identifies this Access application. Keep the connector token and signing material out of forms and screenshots.
-4. In **Networking → Tunnels**, [connect a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) on the Linux host. Use **Routes → Add route → Published application** for the admin host. During guided setup only, point it to `http://127.0.0.1:18742`. Check the [origin Host header](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/) matches `deck.example.com`. Keep the original HTTPS indication and the Access JWT. Keep origin ports private.
-5. From a signed-out browser, open `https://deck.example.com/ops/setup/?lang=en`. Access should challenge you before anything reaches Deck. Until the launcher starts, an authenticated request may reach an unavailable origin. If an anonymous request reaches setup, remove the route and fix Access first.
+Both deployment modes use Cloudflare Access. Set up a Zero Trust team and note its team domain. A login method verifies identity, a rule group lets you reuse an email list, and a policy determines who can reach an application. Deck assigns pools and actions separately.
+
+### Set up the team portal first
+
+1. **Find your team domain** in Zero Trust. Replace `example` in `example.cloudflareaccess.com` with your team name. Keep a working administrator session open while testing the new settings in a private window.
+2. In **Integrations → Identity providers**, enable [One-time PIN](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/one-time-pin/) and [Passkeys](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/passkeys/). In **Access controls → Policies → Rule groups**, create an [admin group](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/groups/). Under **Include → Emails**, start with the owner's own address. Add each administrator's individual address later.
+3. In **Access controls → Access settings**, enable [independent MFA](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/independent-mfa/) and allow **Authenticator app** (TOTP). This example requires the second factor in an application policy below. In a shared organization, review existing MFA requirements and preserve protections on other applications.
+4. On the same page, select **Manage your App Launcher → Manage**. Under **Authentication**, allow both sign-in methods above. Under **Policies**, add **Allow → Include → Rule groups** and select the admin group. Make sure new users can enter the [team portal](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/app-launcher/) with an email PIN before they have enrolled an authenticator.
+5. Open `https://example.cloudflareaccess.com/` and sign in with a PIN sent to an approved address. In the top right, select **Account → Account → MFA Devices → Add an MFA device**. Select the authenticator app, scan the QR code and enter the six-digit code from the app to [finish enrollment](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/independent-mfa/#enroll-authenticators). The portal may still be empty.
+
+### Authorize CPA Deck separately
+
+In **Access controls → Applications**, create a [self-hosted application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/). Choose **Self-hosted and private**, name the application **CPA Deck** and add `deck.example.com` with the **path empty**. Check all subpaths are protected. In **Login methods**, select only the two methods above. Create a separate **Allow** policy for each row.
+
+| Sign-in method | Include → Rule groups | Require → Login Methods | Independent MFA for this policy |
+| --- | --- | --- | --- |
+| Passkey | Admin group | Passkeys | No additional authenticator code |
+| Email PIN and authenticator code | Admin group | One-time PIN | Require an authenticator app (TOTP) and choose a session duration |
+
+Keep default denial. Each policy requires one login method. Remove any broad group-only Allow on this new application. Check for Everyone, Bypass and overlapping paths. Disabling independent MFA across the application would override the policy requiring TOTP. Review [policy logic](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/) and [MFA precedence](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/mfa-requirements/) before saving.
+
+Under **Experience settings**, enable **Show application in App Launcher**. In **Application domains**, choose the admin hostname at its root, for example `https://deck.example.com/`. Save and check the tile destination. Keep it off the owner-only `/ops/` route. The portal policy controls entry to the portal. Clicking **CPA Deck** still requires the admin application policy. Deck then checks local access and pool assignments.
+
+### Connect and verify the admin hostname
+
+1. Find your Zero Trust team domain and this application's [audience tag (AUD)](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). For `example.cloudflareaccess.com`, the wizard needs `example`. The AUD identifies this Access application. Keep the connector token and signing material out of forms and screenshots.
+2. In **Networking → Tunnels**, [connect a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) on the Linux host. Use **Routes → Add route → Published application** for the admin host. During guided setup only, point it to `http://127.0.0.1:18742`. Check the [origin Host header](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/) matches `deck.example.com`. Keep the original HTTPS indication and the Access JWT. Keep origin ports private.
+3. From a signed-out browser, open `https://deck.example.com/ops/setup/?lang=en`. Access should challenge you before anything reaches Deck. Until the launcher starts, an authenticated request may reach an unavailable origin. If an anonymous request reaches setup, remove the route and fix Access first.
 
 Deck verifies the signed assertion, issuer, audience and time limits. A forwarded email header alone is insufficient. The installer binds the **one owner** you name in the terminal. A visitor cannot claim ownership by signing in first.
+
+### Sign in and manage your methods
+
+- **First sign-in.** Ask new administrators to enroll their authenticator in the team portal and test the admin hostname with an email PIN and authenticator code. Then open **Account → Account → Passkeys** in the top right of the portal and follow the Cloudflare and device prompts to add a passkey. Test passkey sign-in in a fresh session. Keep a backup method. This is a suggested order. Cloudflare determines the checks when adding or removing passkeys.
+- **Later visits.** Select **Sign-in security** at the bottom left of Deck. On a phone, open the menu first. In the portal, use the top right **Account → Account**, then **MFA Devices** for authenticators or **Passkeys** for passkeys. Select **CPA Deck** to return. If refreshing the portal takes you home, reopen Account. Keep authenticator secrets, codes and Cloudflare tokens out of Deck.
+- **Verify access.** Check both sign-in paths and denial of an unauthorized user in separate browser sessions. For a missing Deck tile, check the display setting and group membership. If the portal opens but Deck does not, check the application policy, email, Deck application AUD and local administrator assignment.
 
 ## 3. Install and finish the handover
 
@@ -52,7 +81,7 @@ Open `https://deck.example.com/ops/?lang=en#guide`. Confirm **Global admin**, th
 
 ![Owner quick start on an example managed site](images/quick-start-en.png)
 
-**Prepare the pool.** Skip this step if an upstream already works. On managed sites, open Pool overview and choose [Add upstream account](MANAGED_EN.md#upstream-sign-in) or [Provider keys](MANAGED_EN.md#provider-keys). On standalone sites with Codex sign-in enabled, paste the full local callback URL into the original dialog. Keep links, callbacks and device codes private.
+**Prepare the pool.** Skip this step if an upstream already works. On managed sites, open Pool overview and choose [Add upstream account](MANAGED_EN.md#upstream-sign-in) or [Provider keys](MANAGED_EN.md#provider-keys). In standalone mode, [configure the pool](CONFIGURATION_EN.md#pool-settings). Enable `codex_login` for Codex, then also enable `upstream` for more sign-in options. Keep links, callbacks and device codes private.
 
 You can copy the address even if the local page fails to load. If parameters are missing or the URL belongs to another sign-in, paste the full address from this attempt in the original dialog. If submission is unconfirmed, check the account in CPA before starting over. Never resend or share the callback.
 
@@ -60,48 +89,59 @@ You can copy the address even if the local page fails to load. If parameters are
 
 ## 4. Assign and check a pool
 
-**Owner** — In **Administrators → Add pool admin**, enter the person's sign-in email and profile. Assign **Spruce**, review the selected actions and save. Add the same email to your Access policy. Managed sites must enable the `administrators` feature first.
+**Owner** — In **Administrators → Add pool admin**, enter the person's sign-in email and profile. Assign **Spruce**, review the selected actions and save. Add the same email to the admin group used by both the team portal and CPA Deck. Send the new admin the root URL of your team portal. Keep sign-in links and codes private. Managed sites must enable the `administrators` feature first.
 
 <img src="images/pool-admin-en.png" width="520" alt="Owner assigning Spruce and a personal set of operations">
 
-One set of permissions applies to all pools assigned to a person, now or later. Site restrictions still apply. Search the admin list for “issue keys” to find who has that permission, or “Spruce issue keys” to narrow the search to admins assigned to Spruce.
+One set of permissions applies to all pools assigned to a person, including future pools and retained pools when reactivated. Choose the closest preset, then use **Customize** for individual exceptions. New admins start with **Daily admin**. Deck hides unavailable actions and checks the same permissions on the server.
 
-**Daily tasks** is the default for a new pool admin. Use **Read-only** for the overview, member directory and usage totals. Use **Custom** to change individual actions. For example, start with read-only access and enable only **Issue client keys**. The operator sees each key at issuance but cannot retrieve existing keys, revoke keys or change budgets.
+**Basic actions for all three presets** include viewing pool status, members, masked keys and recorded usage and costs by person and key. A masked key helps identify an entry but cannot authenticate requests. Admins can edit local names and aliases, list models and test a supplied key or saved credential. Listing models generates no content. A confirmed test sends one potentially billable request. Only the owner can edit a profile shared across pools.
 
-**Managed mode** offers four groups of actions. Daily tasks includes the 13 actions in the middle column. The owner can grant the other two individually. An upgrade keeps each person's supported actions without applying the new preset.
+**18 adjustable permissions** are cumulative across the columns. Each action can be changed individually.
 
-| Work | Daily tasks | Optional |
-| --- | --- | --- |
-| Upstream access | [Manage provider keys](MANAGED_EN.md#provider-keys), [add upstream accounts](MANAGED_EN.md#upstream-sign-in), edit and pause accounts | Delete linked accounts |
-| Models and tests | Fetch the model list, test an entered key, test saved credentials | — |
-| Account quotas | Refresh account quotas, reset account quota | Manage credit protection |
-| Members & keys | Edit member profiles, issue client keys, revoke client keys, reveal existing client keys, set budgets & concurrency | — |
+| Area | Daily admin · 4 | Advanced admin · 6 more | Pool lead · 8 more |
+| --- | --- | --- | --- |
+| [Provider keys](MANAGED_EN.md#provider-keys) | Add | Replace | Reveal, delete, change model routing |
+| [Upstream accounts](MANAGED_EN.md#upstream-sign-in) | Add via OAuth | Edit priority and note | Enable or disable, delete |
+| Quotas | Refresh | Redeem a reset, manage credit protection | — |
+| Members and keys | Issue client keys | Revoke client keys | Reveal existing client keys, remove members with no active keys |
+| Budgets and concurrency | — | View and edit individual limits | Edit pool defaults |
 
 <details>
-<summary>What these permissions allow</summary>
+<summary>Which actions need more than one permission?</summary>
 
-- **Provider keys** can be viewed, added, edited or deleted. Changes can affect every request in a pool. Fetching models works for both provider keys and linked accounts without generating content. Testing an entered key and testing a saved credential require separate permissions. Either can incur charges.
-- **Upstream accounts** support OAuth sign-in in Deck. Operators can edit notes and priorities or enable and disable existing accounts. Overriding an automatic pause also requires credit protection permission. Protected accounts cannot be deleted directly.
-- **Quota refreshes** check existing rules for pausing and resuming accounts. A manual reset can spend a reset credit and does not enable a paused account. Disabling credit protection can allow further billable usage.
-- **Member profiles** shared between pools require the owner to edit them. Anyone holding a client key can spend its budget. Revealing a key does not grant access to individual request records. Revocation preserves usage history. To raise the budget for the current period, change only the amount. Switching periods or re-enabling a removed budget starts a new cycle and keeps the ledger history.
+- Adding a new provider includes choosing initial models. Appending or replacing a key leaves existing model routing unchanged. Replacement alone keeps the old value hidden. For custom configurations the owner can open the provider list in CPA.
+- **Auto-pause & resume** under **Upstream accounts** requires credit protection rights. Immediate recovery of an automatically paused account also requires account status rights. Protected accounts cannot be deleted directly. A manual reset can use a credit and leaves the account disabled until separately cleared for use.
+- Rotation needs both issuance and revocation. It verifies the new key before revoking the old one. Existing connections may continue. The new key starts with its own allowance and the historical ledger remains intact.
+- The last 24 or 72 hours of spending follow ledger timestamps. Viewing a budget, current-period spending, remaining allowance and concurrency requires the individual limit permission. Key defaults only affect future keys.
 
 </details>
 
-Managed pool admins work in Deck. Even with every action enabled, they cannot open the CPA, Billing or Keeper consoles, change site settings, read raw logs or run pool-wide diagnostics. Ask the owner for those operations.
+On managed sites, pool admins work entirely in Deck. Even a pool lead cannot enter the CPA, Billing or Keeper panels, change site settings, manage admins, inspect raw logs or run pool diagnostics. Protect separately hosted panels with their own access rules. Both modes use the same presets. Check [standalone settings](CONFIGURATION_EN.md#pool-settings) or [managed features](MANAGED_EN.md) for prerequisites.
 
-**Standalone mode** includes all six supported actions in Daily tasks. They cover Codex sign-in, account resets, member profiles, issuing and revoking client keys, and budget and concurrency limits. The site must also enable the corresponding features. Separately hosted panels enforce their own permissions.
+**Batch permissions** change actions only for selected people. Keep, grant or remove individual actions, or replace each selection with a full preset, including its basic actions. Review lost exceptions before replacing a preset. An upgrade retains legacy permissions until the owner selects a new preset. Clearing every switch on a new preset leaves its basic actions. Revoke the assignment to remove access.
 
-**Batch permissions** changes only the actions of the people you select. It keeps identities and pool assignments intact. Choose **By action** to keep, grant or remove individual permissions. **Set to daily tasks** replaces the selected people's current permissions, including read-only and custom choices.
+Search by name, pool and action together. Choose a specific action under **Any current permission** for an exact match. **Select active** selects only matches with an enabled assignment. Changing filters keeps selections. Use **View selected** to check additions, removals and retained pools. When you filter by Spruce, a change to someone managing both Spruce and Ocean applies to both pools. Reload and select again if assignments change. Check the latest list before resubmitting an unconfirmed save.
 
-Search by name, pool and action together. Choose an action under **Any current permission** to see exactly who has it. **Select active** selects only the matches with at least one enabled pool. Changing the filter keeps your selections. Use **View selected** to check the full list, then review each person's changes. An action granted to someone managing Spruce and Ocean applies to both pools.
+### First sign-in as a pool admin
 
-Review additions, removals and retained assignments for each person before saving. A paused pool will use the new permissions when reactivated. Removing every action leaves read-only access. Revoke the assignment separately to remove access. If the roster or pool list changes, reload and review again. Check the latest list before resubmitting an unconfirmed save.
+1. Ask the owner for the team portal address. Sign in there using the code sent to your approved email. You do not need a Cloudflare dashboard account.
+2. Skip this step if you already have an authenticator. First enrollment does not require a code from an existing device. At the top right, open **Account → Account → MFA Devices → Add an MFA device**. Select the authenticator app, scan the QR code on your own device and enter the six-digit code. Keep both the QR code and your codes private.
+3. Return to the portal and select **CPA Deck**. When prompted, use your email PIN and authenticator code or a registered passkey. You can also open the admin hostname directly, for example `https://deck.example.com/`.
+4. Deck opens your only available pool automatically. If you have several, choose one. Open **Quick start** to see what you can do. **Sign-in security** at the bottom left takes you back to the portal. On a phone, open the menu first.
 
-**Pool admin** — Start a separate browser session at `https://deck.example.com/ops/pools/?lang=en`. Choose Spruce. Look for **Quick start** and check that Ocean and the site-wide controls are absent. Permission to manage every current pool still excludes new pools, role administration and host maintenance. Check an allowed action and a disabled action. Remove an action while the tab is open and verify the next request is denied.
+If the portal has no **CPA Deck** tile, ask the owner to check application visibility and the access group. If sign-in works but no pool opens, try `/ops/pools/` and ask the owner to check your email, assignment and pool status. On managed sites, only the owner can open `/ops/`.
+
+For acceptance, a test admin assigned only Spruce should see neither Ocean nor site-wide controls. Managing all current pools still excludes creating pools, assigning roles and maintaining the host. Verify allowed and denied actions with a test admin. After revocation, check both the open tab and a fresh session.
 
 ![An assigned operator sees only the current pool and its handoff](images/pool-guide-en.png)
 
-**Issue a key.** In **Members & keys**, check the pool filter. If it reads **All pools**, choose the target pool after clicking **New CPA key**. With a single pool the filter is hidden. Select or create a member and save the key privately. Revealing it again requires a separate permission. Set the budget and concurrency if available. Verify that Billing reports the intended limits before delivery. A report for the last 24 hours does not measure the current budget period. If the pool is read-only, ask the owner to authorize the required [standalone](CONFIGURATION_EN.md) or [managed](MANAGED_EN.md) features.
+**Issue the first key**
+
+1. Select a single pool in **Members & keys**. If you need default limits, have an authorized operator open **Key defaults** and enter a budget, period or concurrency limit. Defaults start unlimited and never alter existing keys. Each key has a separate allowance.
+2. Click **New CPA key**. If viewing all pools, choose the destination. Select an existing member when possible. A new name and public alias must each be unique across the site. Add a distinguishing suffix for namesakes. The owner can assign the same person to different pools. Each pool reports its own usage.
+3. Apply the pool defaults, or use the individual limit permission to change them for this issuance, including unlimited. Wait for verification, then deliver the key and endpoint privately. Revealing the key again requires separate permission. For an uncertain result, check the existing operation ID before taking further action.
+4. After the last personal key is revoked, the member is collapsed for 30 days. Search or expand to reissue. Deck removes the local assignment at the next verified check after 30 days without an active key. Manual removal has the same scope. History follows the original time windows and publication settings.
 
 **Remove access.** Revoke the Deck assignment, remove the corresponding Access policy grant and end the Access session if appropriate. Check the next request from the old browser. Revoke a client key separately if it should also stop working. Never use a shared management secret as a client key.
 
@@ -133,7 +173,9 @@ Expect a JSON model list. A sign-in page usually means the client was given the 
 Keep this step off for private groups. To publish, use the **separate** usage hostname and explicit pools. A public view can reveal activity even when it contains only totals.
 
 - **Standalone** — Set `site.public_host` and configure `public_slug` and `public_name` only for the chosen pools. Review the [model allowlist, quota and ranking options](CONFIGURATION_EN.md) and [optional Tunnel rule](../deploy/tunnel.example.yml).
-- **Managed** — Set `site.public_host` and list internal pool IDs in `[public].pools`. Avoid `all_pools` if future pools must stay private. Leave models, weekly samples, rankings and aliases off unless approved. Review the [publication thresholds](MANAGED_EN.md#publication), export the pages with the intended public origin and install only the reviewed gateway routes.
+- **Managed** — Set `site.public_host` and list internal pool IDs in `[public].pools`. Avoid `all_pools` if future pools must stay private. Leave models, weekly samples, rankings and aliases off unless approved. Review the [publication settings](MANAGED_EN.md#publication), export the pages with the intended public origin and install only the reviewed gateway routes.
+
+Anyone with the address can still view a shared page. The standalone public host and new managed public gateway use `/robots.txt` to ask crawlers to skip the entire site. HTTPS pages also send a noindex header. A crawler blocked from fetching the page may never read that header. [Blocking crawls cannot guarantee removal from search results](https://developers.google.com/search/docs/crawling-indexing/robots/intro). Keep private data unpublished. For existing managed sites, see the [gateway upgrade steps](MANAGED_EN.md#crawler-rules-for-the-public-site).
 
 <img src="images/usage-en-mobile.png" width="300" alt="Fictional public summary with optional quotas and numbered rankings enabled">
 

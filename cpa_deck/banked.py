@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from . import __version__
 from .auth import unique
-from .cpa_api import API_CALL, CREDENTIALS, COOLDOWN_RESET
+from .cpa_api import API_CALL, CREDENTIALS, COOLDOWN_RESET, credential_files, credential_revision
 
 KEY = secrets.token_bytes(32)
 CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
@@ -43,16 +43,12 @@ def reference(cfg, row):
 
 def credentials(cfg, call, tracked=None):
     """Discard everything except a verified, local file identity and its display fields."""
-    files = call(CREDENTIALS, "GET", None)["files"]
-    check(type(files) is list and len(files) <= 10000, "unavailable")
-    counts = Counter(f.get("auth_index") for f in files if isinstance(f, dict))
+    files = credential_files(call(CREDENTIALS, "GET", None), 10000)
+    check(files is not None, "unavailable")
+    counts = Counter(f.get("auth_index") for f in files)
     rows = []
     for f in files:
-        if (
-            not isinstance(f, dict)
-            or f.get("provider") != "codex"
-            or f.get("account_type") != "oauth"
-        ):
+        if f.get("provider") != "codex" or f.get("account_type") != "oauth":
             continue
         token = f.get("id_token")
         if (
@@ -61,8 +57,7 @@ def credentials(cfg, call, tracked=None):
             or type(f.get("disabled")) is not bool
             or not isinstance(token, dict)
             or f.get("requires_sign_in")
-            or type(f.get("modtime")) is not str
-            or not f.get("modtime")
+            or not credential_revision(f.get("modtime"))
         ):
             continue
         identity, name, account = (

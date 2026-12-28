@@ -10,10 +10,8 @@ import re
 import stat
 import threading
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ..cpa_api import read_reply
 from .. import permissions
@@ -139,6 +137,13 @@ class RequestRoster:
         return self._account
 
 
+def team_portal_url(issuer):
+    """Only the configured Access team origin, with no login or request context."""
+    if type(issuer) is not str or not _ISSUER.fullmatch(issuer):
+        raise ValueError("Expected an HTTPS Cloudflare Access team issuer")
+    return issuer + "/"
+
+
 class PortalAuth:
     """Verify Access tokens and resolve current, locally assigned Ops grants."""
 
@@ -167,40 +172,8 @@ class PortalAuth:
         self._expires = 0.0
         self._retry_after = 0.0
 
-    def passkey_management_url(self, portal_host):
-        # Ask Access for a fresh application login link without using the
-        # administrator's cookies, assertion, or any credentials.
-        request = urllib.request.Request(
-            "https://" + portal_host + "/",
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/140 Safari/537.36",
-            },
-        )
-        try:
-            with self._opener.open(request, timeout=5):
-                raise ValueError("Expected an Access login redirect")
-        except urllib.error.HTTPError as response:
-            with response:
-                if response.code != 302:
-                    raise ValueError("Access login unavailable") from response
-                location = urlsplit(response.headers.get("Location", ""))
-        if (
-            "https://" + location.netloc != self._issuer
-            or location.scheme != "https"
-            or location.path != "/cdn-cgi/access/login/" + portal_host
-            or location.fragment
-        ):
-            raise ValueError("Unexpected Access login origin")
-        query = parse_qs(
-            location.query, keep_blank_values=True, strict_parsing=True, max_num_fields=12
-        )
-        for field in ("kid", "meta"):
-            values = query.get(field, [])
-            if len(values) != 1 or not values[0] or len(values[0]) > 8192:
-                raise ValueError("Missing Access application login context")
-        query.update(redirect_url=["/"], passkey_management=["true"])
-        return self._issuer + location.path + "?" + urlencode(query, doseq=True)
+    def account_portal_url(self):
+        return team_portal_url(self._issuer)
 
     def _roster_bytes(self):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)

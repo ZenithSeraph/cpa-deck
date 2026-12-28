@@ -4,7 +4,7 @@
 
 [English](README.md) · [本地演示](#在-linux-上试用) · [安装](docs/GUIDE.md) · [域名与权限](docs/ACCESS.md) · [升级](docs/UPGRADE.md) · [下载发行版](https://github.com/ZenithSeraph/cpa-deck/releases/latest)
 
-朋友合用一个号池，或给每个课题组单独分配一个 CPA 实例。唯一的总管理员为每个人分配号池和操作权限。成员用自己的 API Key，通过原网关直接调用 CPA，重启 Deck 不影响模型请求。
+朋友合用一个号池，或给每个课题组单独分配一个 CPA 实例。总管理员分配号池时，可从日常管理员、高级管理员和号池负责人中选择，再按人微调或批量授权。成员用自己的 API Key，通过原网关直接调用 CPA，重启 Deck 不影响模型请求。
 
 ![演示环境的号池概览和账号额度](docs/images/console.png)
 
@@ -28,9 +28,9 @@ python3 -m venv .venv
 | 新 Linux x86-64 主机 | [安装整套服务](docs/GUIDE.md#2b-新主机)，含 CPA、原生管理页、Billing 和 Keeper。托管模式下 Deck 以 root 运行。 |
 | 已安装 Deck | [原地升级](docs/UPGRADE.md)，保留原总管理员和数据。 |
 
-用 [Cloudflare Access](docs/ACCESS.md) 保护管理域名，源站端口保持私有。首装向导需在全新目录中以 root 运行。
+先在 Cloudflare Access [开通团队门户并保护管理域名](docs/ACCESS.md#2-用-cloudflare-access-保护整个管理域名)。源站端口保持私有。首装向导需在全新目录中以 root 运行。
 
-已有 CPA 可按需接入 [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 管理预算、并发和用量，或接入 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 查看账号额度。两者均可选。
+已有 CPA 可按需接入 [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 管理预算、并发和用量，或接入 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 查看账号额度。两者均可选。可为每个池设置新 Key 的默认预算和并发。用量在同一池内按成员合并，Billing 仍逐把 Key 限制。
 
 [添加账号](docs/GUIDE.md#3-检查与使用) · [按池授权与发放 Key](docs/ACCESS.md#4-分配和验收池权限) · [客户端接入](docs/ACCESS.md#5-测试客户端) · [日常维护](docs/DAILY.md) · [版本记录](CHANGELOG.md)
 

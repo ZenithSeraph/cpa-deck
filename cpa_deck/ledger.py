@@ -281,6 +281,11 @@ def _key_total(members):
     return total
 
 
+def history_id(scope):
+    """Opaque join key for already revoked scopes, without storing a credential."""
+    return "billing-history:" + hashlib.sha256(scope.encode("utf-8")).hexdigest()
+
+
 def _project_usage(rows, scope_map, include_models, deadline):
     # Keep the same validated key/model groups in both views. Finish one
     # key at a time so totals-only reads can release its model rows immediately.
@@ -294,7 +299,7 @@ def _project_usage(rows, scope_map, include_models, deadline):
             raise ValueError("invalid ledger scope")
         key = scope_map.get(scope)
         if not isinstance(key, str) or not key:
-            key = "billing-history:" + hashlib.sha256(scope.encode("utf-8")).hexdigest()
+            key = history_id(scope)
             historical[key] = {"display_key": "Historical Key", "key_alias": "Historical Key"}
         groups.setdefault(key, []).append(row)
     model_stats, totals = {}, {}

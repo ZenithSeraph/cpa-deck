@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0
+
+- Start from three pool admin presets. Adjust 18 actions per person or review changes for a batch. Existing assignments retain their previous permissions on upgrade. An owner can explicitly switch them to a new preset.
+- Set default budgets and concurrency limits for future keys in each pool. New pools start without limits. Rotate a key with issue and revoke permissions. Deck checks the replacement and its policy before revoking the old key. Each key has its own usage and limits.
+- Find members without active keys in a separate list for 30 days. Reuse the member when issuing a key, or remove a verified inactive membership. Distinct members need distinct names and public aliases across pools.
+- Group usage by member within each pool, period and model. Include identifiable historical usage. Public rankings can now show a single member, so review public access and alias settings before updating. See the [upgrade checklist](docs/UPGRADE_EN.md).
+- Enable provider tools, additional sign-in options and manual quota refresh per standalone pool. Both modes offer optional Codex quota protection under **Upstream accounts**. Explain which custom provider configurations the owner can manage in the native console.
+- Simplify the sidebar, model selector, maintenance schedule and price coverage display. **Sign-in security** opens the site’s Cloudflare team portal for managing authenticators and passkeys. [Set up App Launcher](docs/ACCESS_EN.md#2-protect-the-entire-admin-hostname) before deploying.
+- Ask crawlers to skip public usage hosts. Existing managed installations keep their current gateway until a [separate update](docs/MANAGED_EN.md#crawler-rules-for-the-public-site).
+
 ## 0.10.2
 
 - Keep each managed pool's member directory local to that pool. The owner can still select members across pools when issuing keys. Deleted links and invalid profiles no longer attach old names to active keys.

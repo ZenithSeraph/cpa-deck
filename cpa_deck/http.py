@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response, RedirectResponse
 from starlette.routing import Route
 
-from .assets import accepts_gzip, asset_bytes
+from .assets import PUBLIC_ROBOTS, accepts_gzip, asset_bytes
 from .auth import Access, parse
 from . import __version__, updates
 from .config import check
@@ -34,11 +34,13 @@ ASSETS = {
     "fullname-forms.css",
     "members.js",
     "pool-select.js",
+    "upstream.js",
+    "upstream.css",
 }
 MESSAGES = {
     "changed": "内容已变化，请刷新后再操作。",
     "last-key": "请保留至少一把有效 Key。",
-    "alias-in-use": "该池已有同名成员，请选择已有成员。",
+    "alias-in-use": "姓名或公开简称已占用，请加上区分标识或选择已有成员。",
     "pending": "写入结果待核实，已暂停本池变更，请联系总管理员。",
     "pool-held": "本池有其他变更待核实。本次未执行，请联系总管理员。",
     "duplicate": "请求已登记，请先查阅操作记录。新密钥仅在首次成功时返回。",
@@ -128,7 +130,7 @@ def one(req, name):
     return values[0] if values else ""
 
 
-async def body(req, host):
+async def body(req, host, *, limit=16384):
     if (
         one(req, "origin") != "https://" + host
         or one(req, "x-deck-request") != "1"
@@ -140,7 +142,7 @@ async def body(req, host):
     raw = bytearray()
     async for chunk in req.stream():
         raw.extend(chunk)
-        if len(raw) > 16384:
+        if len(raw) > limit:
             raise Problem("size", 413)
     return parse(bytes(raw))
 
@@ -164,12 +166,13 @@ def admin_read(path, service, actor, params, *, defer_status=False):
         return answer(service.read(actor, None, "access", params))
     if path.startswith(("/ops-api/", "/ops-pool-api/")):
         slug, route = api_route(path)
-        if route == "codex/connect":
+        if route in ("codex/connect", "keys/reveal", "upstream", "quota/refresh", "quota/guard"):
             raise Problem("method", 405)
         allowed_params = {
             "status": {"compact", "t", "refresh", "since"},
-            "keys": {"pool", "t"},
+            "keys": {"pool", "t", "view"},
             "keys/limits": {"pool", "t"},
+            "keys/template": {"pool", "t"},
             "latency": {"pool", "hours"},
         }
         check(params.keys() <= allowed_params.get(route, set()))
@@ -183,6 +186,9 @@ def admin_read(path, service, actor, params, *, defer_status=False):
     language = params.get("lang")
     suffix = "?lang=" + language if language in ("en", "zh") else ""
     if path in ("/", "/ops"):
+        # Let the chooser recheck the assignment after a cross-site sign-in.
+        if path == "/" and not owner and len(allowed) == 1:
+            suffix += "#enter"
         return RedirectResponse(("/ops/" if owner else "/ops/pools/") + suffix, 303)
     if path in ("/ops/", "/ops/index.html"):
         if not owner:
@@ -208,7 +214,7 @@ def api_route(path):
     m = re.fullmatch(
         r"/(?:ops-api|ops-pool-api/("
         + NAME
-        + r"))/(status|latency|keys(?:/limits|/create|/delete)?|members/update|operations|admins|pools|quota/reset|codex/connect)",
+        + r"))/(status|latency|keys(?:/limits|/create|/delete|/rotate|/template|/reveal)?|upstream|members/(?:update|delete)|operations|admins|pools|quota/(?:reset|refresh|guard)|codex/connect)",
         path,
     )
     if not m:
@@ -222,6 +228,7 @@ def application(config):
 
     @asynccontextmanager
     async def lifecycle(app):
+        service.enable_protection()
         task = Thread(target=service.scheduler, daemon=True)
         task.start()
         try:
@@ -233,15 +240,27 @@ def application(config):
     async def handle(req, path):
         host = one(req, "host")
         if host == config.public_host:
-            if req.method != "GET":
+            if path == "/robots.txt" and req.method in ("GET", "HEAD"):
+                reply = Response(PUBLIC_ROBOTS, media_type="text/plain")
+            elif req.method == "GET":
+                reply = await run_in_threadpool(public_page, path, service)
+            else:
                 raise Problem("read-only", 405)
-            return await run_in_threadpool(public_page, path, service)
+            reply.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive, nosnippet, noimageindex"
+            return reply
         if host != config.admin_host:
             raise Problem("host", 421)
         try:
             actor = await run_in_threadpool(access.verify, one(req, "cf-access-jwt-assertion"))
         except Exception:
             raise Problem("access", 401) from None
+        if path == "/ops-api/account-security":
+            from .managed.portal_auth import team_portal_url
+
+            if req.method != "GET" or req.url.query:
+                raise Problem("method", 405)
+            await run_in_threadpool(service.authorized, actor)
+            return RedirectResponse(team_portal_url(config.issuer), 302)
         if path == "/ops-api/maintenance" and updates.bound():
             if req.url.query or not (await run_in_threadpool(service.authorized, actor))[0]:
                 raise Problem("forbidden", 403)
@@ -271,11 +290,23 @@ def application(config):
             return result
         slug, route = api_route(path)
         check(not req.url.query)
-        command = await body(req, host)
-        if route in ("quota/reset", "codex/connect"):
+        command = await body(req, host, limit=65536 if route == "upstream" else 16384)
+        if route in ("upstream", "keys/reveal"):
             token = one(req, "cf-access-jwt-assertion")
             result, code = await run_in_threadpool(
-                service.redeem if route == "quota/reset" else service.connect_codex,
+                service.deck_action, actor, slug, route, command, lambda: access.verify(token)
+            )
+            return answer(result, code)
+        if route in ("quota/reset", "quota/refresh", "quota/guard", "codex/connect"):
+            handle_action = {
+                "quota/reset": service.redeem,
+                "quota/guard": service.configure_protection,
+                "quota/refresh": service.refresh_quota,
+                "codex/connect": service.connect_codex,
+            }[route]
+            token = one(req, "cf-access-jwt-assertion")
+            result, code = await run_in_threadpool(
+                handle_action,
                 actor,
                 slug,
                 command,
@@ -285,10 +316,10 @@ def application(config):
         result = await run_in_threadpool(service.write, actor, slug, route, command)
         return answer(result)
 
-    return router(handle, lifecycle)
+    return router(handle, lifecycle, public_host=config.public_host)
 
 
-def router(handle, lifecycle=None):
+def router(handle, lifecycle=None, *, public_host=None):
     async def endpoint(req):
         try:
             raw = req.scope.get("raw_path", b"")
@@ -299,7 +330,12 @@ def router(handle, lifecycle=None):
                 and b".." not in raw
                 and raw.decode() == req.scope["path"]
             )
-            if req.method not in ("GET", "POST"):
+            if req.method not in ("GET", "POST") and not (
+                req.method == "HEAD"
+                and raw == b"/robots.txt"
+                and public_host
+                and one(req, "host") == public_host
+            ):
                 raise Problem("method", 405)
             response = await handle(req, raw.decode())
         except Problem as exc:

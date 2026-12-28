@@ -50,68 +50,76 @@ def managed_site():
         unittest.doModuleCleanups()
 
 
+def signed_page(browser, test, actor, calls, failures):
+    """Start an isolated browser with a signed identity on this test's roster."""
+    headers = test.headers(actor)
+    page = browser.new_page(
+        viewport={"width": 1100, "height": 860},
+        service_workers="block",
+        locale="zh-CN",
+        reduced_motion="reduce",
+    )
+    page.set_default_timeout(5000)
+    page.on("pageerror", lambda e: failures.append(str(e)[:130]))
+
+    def route_request(route):
+        req = route.request
+        url = urlsplit(req.url)
+        if url.scheme != "https" or url.netloc != headers["Host"]:
+            failures.append("Unexpected external request")
+            return route.abort()
+        path = url.path
+        target = path + ("?" + url.query if url.query else "")
+        conn = http.client.HTTPConnection("127.0.0.1", test.app.server_port, timeout=4)
+        outgoing = {k: v for k, v in headers.items() if k != "Origin"}
+        if path.startswith("/ops-pool-api/"):
+            outgoing["X-Ops-Pool"] = path.split("/")[2]
+        if path in _STATIC:
+            outgoing["X-Ops-Portal-Scope"], asset = _STATIC[path]
+            target = "/portal-authorize"
+        for field in ("origin", "content-type", "sec-fetch-site"):
+            if field in req.headers:
+                outgoing[field] = req.headers[field]
+        try:
+            conn.request(req.method, target, body=req.post_data_buffer, headers=outgoing)
+            reply = conn.getresponse()
+            data = reply.read()
+            response = {
+                k: v
+                for k, v in reply.getheaders()
+                if k.lower() not in ("server", "date", "connection", "content-length")
+            }
+            if path in _STATIC and reply.status == 204:
+                calls.append((req.method, path, 200))
+                mime = _TYPES[asset.rsplit(".", 1)[1]]
+                return route.fulfill(
+                    content_type=mime + "; charset=utf-8", body=asset_bytes("internal", asset)
+                )
+            calls.append((req.method, path, reply.status))
+            return route.fulfill(status=reply.status, headers=response, body=data)
+        finally:
+            conn.close()
+
+    page.route("**/*", route_request)
+    return page
+
+
 @contextmanager
-def portal(browser, actor="single", english=False):
+def portal(browser, actor="single", english=False, *, issuance=False):
     test = fixture.AccessTests()
     try:
         test.setUp()
-        headers = test.headers(actor)
-        origin = "https://" + headers["Host"]
-        address = origin + "/ops-pool-api/spruce/workspace/" + ("?lang=en" if english else "")
+        mock = test._issuance_site() if issuance else None
         calls, failures = [], []
-        page = browser.new_page(
-            viewport={"width": 1100, "height": 860},
-            service_workers="block",
-            locale="zh-CN",
-            reduced_motion="reduce",
-        )
-        page.set_default_timeout(5000)
-        page.on("pageerror", lambda e: failures.append(str(e)[:130]))
-
-        def route_request(route):
-            req = route.request
-            url = urlsplit(req.url)
-            if url.scheme != "https" or url.netloc != headers["Host"]:
-                failures.append("Unexpected external request")
-                return route.abort()
-            path = url.path
-            target = path + ("?" + url.query if url.query else "")
-            conn = http.client.HTTPConnection("127.0.0.1", test.app.server_port, timeout=4)
-            outgoing = {k: v for k, v in headers.items() if k != "Origin"}
-            if path.startswith("/ops-pool-api/"):
-                outgoing["X-Ops-Pool"] = path.split("/")[2]
-            if path in _STATIC:
-                outgoing["X-Ops-Portal-Scope"], asset = _STATIC[path]
-                target = "/portal-authorize"
-            for field in ("origin", "content-type", "sec-fetch-site"):
-                if field in req.headers:
-                    outgoing[field] = req.headers[field]
-            try:
-                conn.request(req.method, target, body=req.post_data_buffer, headers=outgoing)
-                reply = conn.getresponse()
-                data = reply.read()
-                response = {
-                    k: v
-                    for k, v in reply.getheaders()
-                    if k.lower() not in ("server", "date", "connection", "content-length")
-                }
-                if path in _STATIC and reply.status == 204:
-                    calls.append((req.method, path, 200))
-                    mime = _TYPES[asset.rsplit(".", 1)[1]]
-                    return route.fulfill(
-                        content_type=mime + "; charset=utf-8", body=asset_bytes("internal", asset)
-                    )
-                calls.append((req.method, path, reply.status))
-                return route.fulfill(status=reply.status, headers=response, body=data)
-            finally:
-                conn.close()
-
-        page.route("**/*", route_request)
+        page = signed_page(browser, test, actor, calls, failures)
+        origin = "https://" + test.headers(actor)["Host"]
+        address = origin + "/ops-pool-api/spruce/workspace/" + ("?lang=en" if english else "")
         with (
-            PoolTools().running(fixture.server) as api,
+            PoolTools().running(fixture.server, issuance=issuance) as api,
             patch.object(fixture.server, "F", replace(fixture.server.F, banked_reset=True)),
             patch.object(fixture.server, "reset_client") as reset,
         ):
+            api.cpa = mock
             reset.return_value.rows.side_effect = lambda: {"b" * 64: {"autoPaused": False}}
             try:
                 yield page, address, test, api, calls, failures

@@ -58,6 +58,7 @@ _DEVICE = {
 }
 PROVIDERS = (*_BROWSER, *_DEVICE)
 _OAUTH = "/v8/management/oauth/"
+DEVICE_STARTS = frozenset(_OAUTH + "auth-url?provider=" + p + "&is_webui=false" for p in _DEVICE)
 
 
 class Refused(Exception):

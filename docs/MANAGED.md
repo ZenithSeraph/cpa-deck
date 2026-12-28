@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.10.2 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.11.0 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -17,7 +17,7 @@
 | 对象 | 约定 |
 | --- | --- |
 | `site` | 管理域 `portal_host`、API 域 `api_host`、可选的公开域 `public_host` 必须相互独立。无需公开站点时留空 `public_host` |
-| Access | `issuer` 填团队的 HTTPS 根地址，`audience` 填管理应用的 64 位小写十六进制 AUD。使用可返回邮箱的用户身份，整个管理域不设绕过规则 |
+| Access | 先[开通团队门户并保护整个管理域](ACCESS.md#2-用-cloudflare-access-保护整个管理域名)。`issuer` 填团队 HTTPS 地址，末尾不加 `/`。`audience` 填管理应用的 64 位小写十六进制 AUD。使用可返回邮箱的身份 |
 | `paths.config_root/<slug>/config.yaml` | CPA v8，`config-version: 8`，`server.host` 为 `127.0.0.1`，`server.port` 对应注册表，`access.api-keys` 非空 |
 | `paths.data_root/<slug>/` | 账号目录 `auths/`、Billing 账本 `billing/key-billing-v1.db` 和已安装插件 `plugins/cpa-key-billing.so` |
 | `paths.keeper_root/cpa-usage-keeper-<port>/` | 已运行 Keeper 的 `.env`、`data/app.db` 和 `compose.yaml`。从受保护的 `.env` 读取 `CPA_MANAGEMENT_KEY` 和 `LOGIN_PASSWORD`，基础路径为 `/cpa-usage-<port>` |
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.10.2.tar.gz
-cd cpa-deck-0.10.2
+tar -xzf cpa-deck-0.11.0.tar.gz
+cd cpa-deck-0.11.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.10.2-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.10.2-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.10.2
+  --wheel ../cpa_deck-0.11.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.11.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.11.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.10.2`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.11.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -106,6 +106,22 @@ deck_managed render-gateway /etc/cpa-deck/new-gateway
 - 后端 `127.0.0.1:18741` 仅供本机网关和授权的维护程序使用。不要将它接入 Tunnel 或映射到公网。入口必须覆盖访客传入的证明与身份头，禁止为管理请求开启缓存。
 - 检查 `paths.cert_root/<host>/fullchain.pem`、`privkey.pem`、`acme_root`、可选的 `origin_policy`、两个私有片段和 `gzip_config`。后者是可在 location 内使用的 Nginx 配置片段，无压缩需求时可使用只含注释的文件。`gateway.extra_api_routes` 只接受 [允许的路由](../cpa_deck/managed/settings.py)。
 - 逐项审核后才将网关文件安装到各自的 `gateway_api`、`gateway_portal`、`gateway_public`。已有网关不要直接覆盖。`deck_managed verify-gateway` 逐字节验证受管文件，启用 `lifecycle` 时 `check` 也执行此项。自定义网关若不一致，先保持生命周期功能关闭。使用 `sudo nginx -t` 检查完整配置，仅在确认需要变更时重载 Nginx。
+
+### 公开站的抓取规则
+
+配置公开站后，新模板在主域和 `www` 的 HTTP、HTTPS 入口提供 `/robots.txt`。仅接受 GET 和 HEAD。GET 返回 `200 text/plain`，以下两行以换行结束，不列出任何用量页地址。
+
+```text
+User-agent: *
+Disallow: /
+```
+
+**已有站点可以先只升级程序。** `verify-gateway` 对照当前号池目录逐字节核对，显示实际匹配文件的摘要。旧模板也能通过。修改号池会沿用已安装的模板，只有单个入口被改过或存在其他差异时，校验会拒绝。没有公开站时无需添加文件。
+
+1. 升级验收后另约网关变更。暂停改池，备份当前网关、目录和权限，用上面的 `render-gateway` 命令输出到一个全新目录。确认 API 和管理配置不变，公开站仅新增两处相同的 `location = /robots.txt`。如有其他差异，先停止并核对。
+2. 核实刚才的目录和网关摘要仍相同。经站点授权，只替换 `gateway_public`，保持属主和权限。再执行 `deck_managed verify-gateway` 和 `sudo nginx -t`，均通过才平滑重载。失败时恢复此次变更前的匹配配置，重新验证后再重载，避免覆盖后续改动。
+3. 分别检查源站与访客入口、主域与 `www`。核对正文、HEAD 和 HTTPS 上的 `X-Robots-Tag` 与 `Cache-Control`，再核对原有公开页、状态查询和证书验证路径。边缘服务可能[附加规则或注释](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/)，需检查访客实际收到的规则。
+4. 退回 0.10.2 等旧版前，先用**最新目录**和相应旧版模板生成候选，核实只移除本次两处规则。按相同流程恢复并验证，待旧版的网关检查通过再切程序。若已改过号池，不要照搬旧备份。
 
 ## 4. 启动与验收
 
@@ -153,12 +169,12 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 每个新池由服务器分别生成随机的 CPA 管理密钥和 Keeper 登录密码。只有总管理员可从 Deck 进入 CPA、Billing、Keeper 原面板和对应代理。池管理员从 `/ops/pools/` 选择自己的池，在 Deck 内操作。不要公开原生管理端口。独立模式的外部链接仍需目标站点自行鉴权。
 
-- **号池概览** 的池名旁可复制 Base URL。总管理员和获此权限的池管理员可在额度标题旁切换「账号自动启停」，关闭时可选择立即恢复已自动暂停的账号。Deck 只恢复自己暂停的账号，手动停用的账号保持停用。
+- 在**号池概览**的池名旁复制 Base URL。进入**上游账号**，有「设置 Credit 保护」权限的人可切换本池的「账号自动启停」。关闭时默认等待额度恢复，如需立即恢复还要有「启停上游账号」权限。手动停用的账号保持停用。
 - 中继是 Keeper 容器访问本机 CPA 的桥梁。重启它可能暂时中断同步。正常模型请求直接访问对应池的 CPA。
 
 ### 登录上游账号
 
-在**号池概览 → 添加上游账号**确认池名，选择服务并继续。需启用 `native` 和 `native_write` 及其依赖。总管理员与获授「添加上游账号」的本池管理员可用。独立模式仅支持[按池开启 Codex 登录](CONFIGURATION.md)。
+在**号池概览 → 添加上游账号**确认池名，选择服务并继续。需启用 `native` 和 `native_write` 及其依赖。总管理员与获授「添加上游账号」的本池管理员可用。独立模式按池配置。只开启 `codex_login` 时可添加 Codex，同时开启 [`upstream`](CONFIGURATION.md#号池) 后可选择下表中的服务。
 
 | 登录方式 | CPA 支持的服务 | 如何完成 |
 | --- | --- | --- |
@@ -182,9 +198,10 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 | Claude、Gemini | 所选供应商 | Messages、GenerateContent |
 | 上游账号 | CPA 为该账号登记的模型 | Billing 使用该账号当前的测试模型 |
 
-保存、获取模型、测试手填 Key 和测试已保存凭据[分别授权](ACCESS.md#4-分配和验收池权限)。获取模型不会生成内容。测试前核对池、凭据和模型，确认后会发起一次可能收费的请求。保存无需先测试。保存成功或列表非空都不能说明实际调用一定成功。
+新预设都能获取模型、测试手填 Key 和测试已保存凭据。旧名单沿用原授权。获取模型不会生成内容。测试前核对池、凭据和模型，确认后会发起一次可能收费的请求。保存无需测试，是否可用要以实际响应为准。
 
-- Deck 只接受预设供应商和固定 HTTPS 地址。自定义地址、代理、特殊请求头、模型别名和其他供应商由总管理员在 CPA 原面板处理。供应商检查不会跟随重定向、使用环境代理或自动重试。
+- [供应商权限](ACCESS.md#4-分配和验收池权限)分为新增、更换、查看明文、删除及修改已有转发模型。新增时可以设置初始模型，更换时直接输入新密钥。修改已有模型要另外授权。
+- Deck 只接受预设供应商和固定 HTTPS 地址。自定义地址、代理、特殊请求头或共享路由可能需要原面板。总管理员可从提示进入本池的 CPA 供应商页。未接入原面板时请检查本池 CPA 配置。供应商检查不会跟随重定向、使用环境代理或自动重试。
 - 在**上游账号**可以查看所选账号的模型，按权限测试、改备注或优先级、启停或删除。只处理能唯一匹配的 OAuth 文件账号。自动暂停的账号需另获保护权限才能手动启停，不能直接删除或测试。
 - 若提示配置已变化，重新加载后核对。保存或测试结果未确认时，先查现状，不要直接重发。以上范围按 CPA v8 和兼容插件设计，使用模拟上游验证，不承诺具体供应商或模型可用。
 
@@ -198,7 +215,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 `[public]` 中选择 `pools = ["spruce"]` 或 `all_pools = true`，只能使用一种。后者会自动包含将来启用的池。`models` 公开模型名称及用量，`weekly` 公开周额度，`ranking` 公开排名。`aliases` 还会公开别名，只有在已取得相应同意且确认名称不含个人信息时才开启。技术过滤不能代替人工检查。
 
-`minimum` 默认 3。排名按有用量的有效 Key 展示，按已关联的不同成员计算人数。24 小时、72 小时和各模型分别核对门槛，周额度按套餐检查有效样本数。门槛不隐藏总量、池名或已开启的模型汇总。人数很少时，即使只发布汇总也可能推断出个人活动。
+`minimum` 默认 3，仅用于按套餐核对周额度的有效账号数。排行按同池同人合并，每个模型、24 小时和 72 小时分别统计。撤销 Key 或移除成员后，窗口内已归属的用量仍标注为历史。启用简称时，历史行也会显示公开简称。人数少时仍会展示排行，请在公开前确认范围。
 
 ### 重新启用号池
 
@@ -228,7 +245,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.10.2",
+  "venv": "/opt/cpa-deck/managed-releases/0.11.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

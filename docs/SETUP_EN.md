@@ -17,7 +17,7 @@ sudo /usr/bin/docker compose version
 sudo /usr/bin/docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' bridge
 ```
 
-First configure a Cloudflare Access application covering the entire admin host using the [login guide](INSTALL_EN.md). Run only the first command block of [section 2 in the managed guide](MANAGED_EN.md) to verify and stage the release. Keep the `deck_managed` function in this terminal. **Leave the registry absent.** Run this block only if both directories are unused.
+First [enable App Launcher and configure a Cloudflare Access application](ACCESS_EN.md#2-protect-the-entire-admin-hostname) covering the entire admin host. Run only the first command block of [section 2 in the managed guide](MANAGED_EN.md) to verify and stage the release. Keep the `deck_managed` function in this terminal. **Leave the registry absent.** Run this block only if both directories are unused.
 
 ```bash
 sudo install -d -m 0700 /etc/cpa-deck /var/lib/cpa-deck-managed

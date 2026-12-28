@@ -53,9 +53,9 @@ all_pools = false
 pools = []
 models = false
 weekly = false
-ranking = false
+ranking = false  # Includes historical usage, even for one member.
 aliases = false
-minimum = 3
+minimum = 3  # Weekly quota samples per plan only.
 
 [gateway]
 wildcard = false

@@ -10,6 +10,9 @@
   border-top:1px solid var(--line); background:var(--panel);
 }
 .tool-form,.tool-review,.tool-record,.tool-models,.tool-form label { display:grid; gap:12px; min-width:0; }
+.tool-native { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; justify-content:space-between; padding:12px 0; border-top:1px solid var(--line); }
+.tool-native a { text-decoration:none; }
+.account-protection:has(+ .pool-tool .tool-content > :not(.tool-directory)) { display:none; }
 .tool-form > strong,.tool-review > strong { font-size:16px; font-weight:600; }
 .tool-form label { gap:6px; font-weight:500; }
 .tool-form label[hidden],.tool-form > :empty:not(input),.pool-tool .tool-line:empty { display:none; }

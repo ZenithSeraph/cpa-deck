@@ -12,6 +12,8 @@ import time
 from threading import RLock
 
 from .auth import unique
+from .ledger import history_id
+from .managed.codex_login import DEVICE_STARTS
 from .config import check, strict
 from .cpa_api import (
     API_CALL,
@@ -19,6 +21,9 @@ from .cpa_api import (
     KEYS,
     PLUGINS,
     active_billing,
+    billing_key_active,
+    billing_reply,
+    billing_scopes,
     plan_members,
     read_reply,
     response_etag,
@@ -38,7 +43,9 @@ def scope(key):
 
 
 def exchange(port, path, headers, method="GET", body=None):
-    connection = HTTPConnection("127.0.0.1", port, timeout=40 if path == API_CALL else 4)
+    connection = HTTPConnection(
+        "127.0.0.1", port, timeout=40 if path == API_CALL or path in DEVICE_STARTS else 4
+    )
     try:
         data = json.dumps(body, allow_nan=False).encode() if body is not None else None
         connection.request(method, path, data, {"Content-Type": "application/json", **headers})
@@ -110,7 +117,7 @@ def budget(pool, key, records, plans, *, bindings=None):
     sid = scope(key)
     rid = "ops-key-" + (pool.billing_namespace or pool.id) + "-" + sid
     record = records.get(sid)
-    if not record or record.get("in_config") is False or record.get("deleted_at"):
+    if not record or not billing_key_active(record):
         return None
     bound = record.get("plan_id") or ""
     plan = plans.get(rid)
@@ -210,7 +217,10 @@ class Native:
             if self.blocked:
                 raise Problem("upstream-auth", 503)
             try:
-                return exchange(self.pool.port, path, headers, method, body)
+                data, fields = exchange(self.pool.port, path, headers, method, body)
+                if path.startswith(BILLING + "/"):
+                    billing_reply(data)
+                return data, fields
             except Problem as err:
                 if err.code == "limited":
                     self.retry = time.monotonic() + 60
@@ -238,16 +248,22 @@ class Native:
 
     def change(self, state, actor, cmd):
         pid = self.pool.id
+        from . import issuance
+
         action = cmd["action"]
+        issuing = action in ("create", "rotate")
+        changing = issuing or action == "revoke"
         common = {"request", "action", "pool", "version"}
         extra = {
             "create": {"alias", "fullname", "member"},
+            "rotate": {"kid"},
             "revoke": {"kid"},
             "budget": {"kid", "period", "amount"},
             "concurrency": {"kid", "concurrency"},
         }
-        strict(cmd, common | extra[action], common | extra[action])
-        if action in ("create", "revoke") and not self.pool.keys_write:
+        fields = common | extra[action]
+        strict(cmd, fields | ({"templateVersion", "override"} if issuing else set()), fields)
+        if changing and not self.pool.keys_write:
             raise Problem("read-only", 403)
         if action in ("budget", "concurrency") and not self.pool.billing_write:
             raise Problem("read-only", 403)
@@ -261,73 +277,111 @@ class Native:
                 raise Problem("changed")
             directory = state.directory(pid, keys)
             directory_version = state.directory_version(pid, tag, directory)
-            if action in ("create", "revoke"):
+            if changing:
                 expect(cmd["version"], directory_version)
-            profile = state.proposal(directory, cmd) if action == "create" else None
-            if action == "create":
-                key = "sk-" + secrets.token_urlsafe(32)
-                check(key not in keys)
-            else:
-                key = next((k for k in keys if key_id(k) == cmd["kid"]), None)
-                if not key:
+            old_key = None
+            offer = profile = provision = policy = None
+            if action != "create":
+                old_key = next((k for k in keys if key_id(k) == cmd["kid"]), None)
+                if not old_key:
                     raise Problem("changed")
-            kid = key_id(key)
-            if action == "revoke" and len(keys) <= 1:
-                raise Problem("last-key")
-            policy = None
             preserved = {}
-            if action in ("create", "revoke") and self.pool.billing_write:
-                records, plans = self.policies()
-                for existing in keys:
-                    sid = scope(existing)
-                    row = records.get(sid)
-                    if (
-                        existing != key
-                        and row
-                        and not row.get("deleted_at")
-                        and row.get("in_config") is not False
-                    ):
-                        preserved[sid] = (row.get("concurrency_limit", 0), plan_binding(row, plans))
+            if issuing:
+                offer = issuance.choose(pid, state.templates(pid), cmd, self.pool.billing_write)
+                if action == "create":
+                    profile = state.proposal(directory, cmd, owner=state.role(actor)[0])
+                else:
+                    who = directory[cmd["kid"]]
+                    if who.get("generatedName"):
+                        raise Problem("changed")
+                    profile = who["memberId"], who["alias"], who["fullname"], None
+                key = "sk-" + secrets.token_urlsafe(32)
+                check(key_id(key) not in directory)
+                if self.pool.billing_write:
+                    with reading("billing-unavailable"):
+                        provision = issuance.Provision(
+                            self.pool.billing_namespace or pid,
+                            keys,
+                            key,
+                            offer,
+                            self.policies,
+                            lambda path, body: self.call(BILLING + path, "POST", body)[0],
+                        )
+            else:
+                key = old_key
+                if action == "revoke":
+                    if len(keys) <= 1:
+                        raise Problem("last-key")
+                    if self.pool.billing_write:
+                        records, plans = self.policies()
+                        for existing in keys:
+                            sid = scope(existing)
+                            row = records.get(sid)
+                            if existing != key and row and billing_key_active(row):
+                                preserved[sid] = issuance.binding(row, plans)
+            kid = key_id(key)
             if action in ("budget", "concurrency"):
                 policy = self.policy_edit(key, cmd, directory_version)
                 expect(self.keys(), (keys, tag))
             state.prepare(actor, pid, cmd, kid)
             writing_keys = False
             try:
-                if action in ("create", "revoke"):
-                    updated = keys + [key] if action == "create" else [k for k in keys if k != key]
+                if changing:
+                    updated = keys + [key] if issuing else [k for k in keys if k != key]
                     writing_keys = True
                     self.call(KEYS, "PUT", updated, tag)
                     writing_keys = False
                     after, after_tag = self.keys()
                     check(after == updated and after_tag and after_tag != tag)
-                    if self.pool.billing_write:
+                    if provision:
+                        provision.apply(updated, lambda: expect(self.keys(), (updated, after_tag)))
+                    elif self.pool.billing_write:
                         self.sync(after, after_tag, preserved)
+                    if action == "rotate":
+                        final = [k for k in updated if k != old_key]
+                        if provision:
+                            provision.before_retire(
+                                updated, lambda: expect(self.keys(), (updated, after_tag))
+                            )
+                        # Once issued, a stale second PUT is an unresolved pair.
+                        # Do not mark the whole operation as a no-write conflict.
+                        self.call(KEYS, "PUT", final, after_tag)
+                        saved, final_tag = self.keys()
+                        check(saved == final and final_tag and final_tag != after_tag)
+                        if provision:
+                            provision.retire(
+                                final, old_key, lambda: expect(self.keys(), (final, final_tag))
+                            )
                 elif policy:
                     path, method, body, verify = policy
                     self.call(BILLING + path, method, body)
                     records, plans = self.policies()
                     verify(budget(self.pool, key, records, plans), plans)
                     check(self.keys() == (keys, tag))
-                state.finish(cmd["request"], pid, kid, profile)
+                retired = None
+                if action in ("revoke", "rotate"):
+                    who = directory[cmd["kid"]]
+                    last = not issuing and not any(
+                        m["memberId"] == who["memberId"]
+                        for other, m in directory.items()
+                        if other != kid
+                    )
+                    retired = cmd["kid"], history_id(scope(old_key)), who, last
+                state.finish(cmd["request"], pid, kid, profile, retire=retired)
             except Exception as err:
                 # An unconfirmed write is never automatically repeated or undone.
                 if writing_keys and isinstance(err, Problem) and err.code == "changed":
                     state.finish(cmd["request"], pid, kid, status="conflict")
                     raise
                 raise Problem("pending") from None
-            return {"key": key, "kid": kid} if action == "create" else {"kid": kid}
+            return {"key": key, "kid": kid, "alias": profile[1]} if issuing else {"kid": kid}
 
     def sync(self, keys, tag, preserved):
         check(self.pool.billing_write and keys and tag)
         check(self.keys() == (keys, tag))
         self.call(BILLING + "/keys/sync", "POST", {"keys": keys, "allow_empty": False})
         records, plans = self.policies()
-        live = {
-            sid
-            for sid, row in records.items()
-            if not row.get("deleted_at") and row.get("in_config") is not False
-        }
+        live = billing_scopes(records)
         check(live == set(map(scope, keys)) and self.keys() == (keys, tag))
         for sid, previous in preserved.items():
             row = records[sid]

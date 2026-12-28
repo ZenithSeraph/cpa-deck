@@ -1,13 +1,14 @@
 """Business API for the shared portal. Slugs bind requests, not caller-supplied URLs."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from concurrent.futures import Future, ThreadPoolExecutor
 import secrets
 import sqlite3
 import threading
 import time
 from typing import NamedTuple
-from . import __version__, updates, banked, timing, permissions
+from . import __version__, updates, banked, timing, permissions, issuance
 from .config import check, email, label, strict
 from .metrics import collect, Keeper
 from .cpa_api import plan_members
@@ -15,7 +16,7 @@ from .native import Native, budget, key_id, limit_version, reading, scope
 from .managed import codex_login
 from .state import KEY_RESULTS, State, Problem, expect, member_revision, request_id, version
 
-PERIODS = {"daily": 86400, "weekly": 604800, "monthly": 2592000}
+PERIODS = issuance.PERIODS
 
 
 def usage_amount(value):
@@ -100,6 +101,34 @@ class Service:
         self.stop = threading.Event()
         self.salt = secrets.token_hex(16)
         self.directory_generation = self.salt
+        self.protection = {}
+        self.guard_configs = {}
+
+    def enable_protection(self):
+        # Serving opt-in pools can add tables. Commands such as probe stay read-only.
+        pools = [pool for pool in self.config.pools.values() if pool.quota_guard]
+        if not pools and not any(p.banked_reset or p.upstream for p in self.config.pools.values()):
+            return
+        with self.state.db() as db:
+            if pools:
+                from .protection import Protection, guard
+
+                db.executescript(guard.GUARD_SCHEMA)
+            elif not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_quota_pauses'"
+            ).fetchone():
+                return
+            pending = {row[0] for row in db.execute("SELECT DISTINCT pool FROM codex_quota_pauses")}
+        if pools:
+            self.guard_slots = threading.BoundedSemaphore(2)
+            self.protection = {p.id: Protection(self, p) for p in pools}
+        # Withdrawing the site option stops scheduling, but never turns a
+        # protected account into one that an ordinary editor can re-enable.
+        for p in self.config.pools.values():
+            if p.id in self.protection or f"{p.id}@{p.number}" in pending:
+                self.guard_configs[p.id] = dict(
+                    id=p.number, slug=p.id, port=p.port, guardState=self.state
+                )
 
     def shutdown(self):
         self.stop.set()
@@ -111,6 +140,8 @@ class Service:
         while not self.stop.is_set():
             for p in self.config.pools.values():
                 self.queue_public(p)
+                if p.id in self.protection:
+                    self.protection[p.id].start()
             self.stop.wait(25)
 
     def queue_public(self, pool):
@@ -192,16 +223,107 @@ class Service:
         def call(path, method, data):
             return self.native[p.id].call(path, method, data)[0]
 
+        if p.id in self.guard_configs:
+            from .managed import codex_quota_guard as guard
+
+            return banked.Resets(
+                self.guard_configs[p.id],
+                call,
+                self.state.db,
+                self.mutation,
+                guard.verified_pauses,
+                lambda: guard.pool_lock(p.number),
+            )
         return banked.Resets({"slug": p.id, "id": p.number}, call, self.state.db, self.mutation)
+
+    def deck_action(self, actor, slug, route, body, verify_actor):
+        """Share the typed Deck controls without exposing a native proxy."""
+        from .managed import deck_upstream as actions
+
+        pool = self.config.pools.get(slug)
+        if not pool or route not in ("keys/reveal", "upstream"):
+            raise Problem("missing", 404)
+        check(type(body) is dict and body.get("pool") == pool.number)
+        cfg = self.guard_configs.get(slug) or dict(id=pool.number, slug=slug, port=pool.port)
+        generation = self.directory_generation
+        owner, active, rights = self.state.access(actor)
+
+        def allowed():
+            try:
+                return (
+                    slug in active
+                    and verify_actor() == actor
+                    and self.state.access(actor) == (owner, active, rights)
+                    and generation == self.directory_generation
+                )
+            except Exception:
+                return False
+
+        access = None
+        try:
+            actions.check(allowed(), 403, "denied")
+            client = self.native[slug]
+            if route == "keys/reveal":
+                actions.check(pool.keys_write and "keyView" in rights, 403, "denied")
+                actions.check(body.keys() == {"pool", "keyId", "memberId", "memberVersion"})
+                with self.mutation:
+                    actions.check(allowed(), 403, "denied")
+                    keys, _ = client.keys()
+                    directory, pending = self.state.directory_snapshot(slug, keys)
+                    actions.check(not pending, 409, "pending")
+                    matches = [key for key in keys if key_id(key) == body["keyId"]]
+                    actions.check(len(matches) == 1, 409, "changed")
+                    member = directory[body["keyId"]]
+                    actions.check(
+                        member["memberId"] == body["memberId"]
+                        and type(body["memberVersion"]) is int
+                        and member["version"] == body["memberVersion"],
+                        409,
+                        "changed",
+                    )
+                    result = {"secret": matches[0]}
+            else:
+                actions.check(pool.upstream, 403, "denied")
+                action = actions.validate(body, cfg, rights)
+                with self.mutation if action in actions.WRITES else nullcontext():
+                    actions.check(allowed(), 403, "denied")
+                    actions.check(not self.state.pending(slug), 409, "pending")
+                    access = actions.Access(
+                        cfg,
+                        version([generation, actor]),
+                        rights,
+                        pool.secret,
+                        allowed,
+                        pool.billing,
+                        owner=owner,
+                        client=client,
+                    )
+                    result = actions.perform(access, body)
+            actions.check(allowed(), 403, "denied")
+        except actions.Refused as exc:
+            return dict(ok=False, result=dict(reason=exc.reason)), exc.code
+        except Exception:
+            reason = "unconfirmed" if access and access.dispatched else "unavailable"
+            return dict(ok=False, result=dict(reason=reason)), 502
+        finally:
+            if access and access.dispatched and action in actions.WRITES:
+                self.invalidate(pool)
+        return dict(ok=True, result=result), 200
 
     def connect_codex(self, actor, slug, body, verify_actor):
         pool = self.config.pools.get(slug)
         if not pool or not pool.codex_login:
             raise Problem("missing", 404)
 
+        generation = self.directory_generation
+
         def allowed():
             try:
-                return verify_actor() == actor and pool in self.authorized(actor, "oauth")[1]
+                return (
+                    verify_actor() == actor
+                    and pool in self.authorized(actor, "oauth")[1]
+                    and self.directory_generation == generation
+                )
             except Exception:
                 return False
 
@@ -209,13 +331,16 @@ class Service:
             return self.native[slug].call(path, method, data)[0]
 
         try:
-            with self.mutation:
+            # Never hold the site mutation lock while CPA obtains a device code.
+            starting = isinstance(body, dict) and body.get("phase") == "start"
+            with nullcontext() if starting else self.mutation:
                 reply = self.logins.perform(
-                    {"id": pool.number, "slug": slug},
+                    {"id": pool.number, "slug": slug, "port": pool.port},
                     version([self.salt, actor]),
                     body,
                     allowed,
                     call,
+                    managed=pool.upstream,
                 )
                 if reply["loginStatus"] in ("connected", "review"):
                     self.invalidate(pool)
@@ -231,6 +356,57 @@ class Service:
         if not allowed():
             raise Problem("forbidden", 403)
         return dict(ok=True, **reply), 200
+
+    def configure_protection(self, actor, slug, body, verify_actor):
+        if slug not in self.protection:
+            raise Problem("missing", 404)
+        return self.protection[slug].configure(actor, body, verify_actor)
+
+    def refresh_quota(self, actor, slug, body, verify_actor):
+        pool = self.config.pools.get(slug)
+        if not pool or not pool.keeper_refresh or not pool.keeper_db:
+            raise Problem("missing", 404)
+        strict(body, {"pool"}, {"pool"})
+        check(body["pool"] == pool.number)
+        generation = self.directory_generation
+
+        def allowed():
+            try:
+                return (
+                    verify_actor() == actor
+                    and pool in self.authorized(actor, "refresh")[1]
+                    and generation == self.directory_generation
+                )
+            except Exception:
+                return False
+
+        if not allowed():
+            raise Problem("forbidden", 403)
+        lock = self.locks[slug]
+        if not lock.acquire(blocking=False):
+            return dict(ok=False, refreshStatus="busy"), 409
+        try:
+            if slug in self.protection:
+                task = self.protection[slug].start(allowed)
+                if task is None:
+                    return dict(ok=False, refreshStatus="busy"), 409
+                try:
+                    receipt = task.result(timeout=12)
+                except TimeoutError:
+                    receipt = {}
+            else:
+                receipt = self.keeper[slug].enqueue(allowed)
+        finally:
+            lock.release()
+        if not allowed():
+            raise Problem("forbidden", 403)
+        if receipt.get("cacheChecked") is False:
+            return dict(ok=False, refreshStatus="empty"), 409
+        confirmed = receipt.get("acknowledged", 0)
+        if not confirmed:
+            return dict(ok=False, refreshStatus="unknown"), 502
+        status = "queued" if confirmed == receipt["requested"] else "partial"
+        return dict(ok=True, refreshStatus=status), 202
 
     def redeem(self, actor, slug, body, verify_actor):
         p = self.config.pools.get(slug)
@@ -283,7 +459,17 @@ class Service:
         return version([self.salt, actor, owner, sorted(active), rights])[:24]
 
     def identity(self, actor, owner, allowed, rights=None):
-        grants = list(permissions.STANDALONE) if rights is None else rights
+        grants = (
+            list(permissions.ALL if owner else permissions.STANDALONE) if rights is None else rights
+        )
+        options = {}
+        if any(p.upstream for p in allowed):
+            from .managed import deck_providers
+
+            if "oauth" in grants and any(p.upstream and p.codex_login for p in allowed):
+                options["loginProviders"] = codex_login.PROVIDERS
+            if set(grants).intersection((*permissions.PROVIDER, "models", "test", "testSaved")):
+                options["providerForms"] = deck_providers.catalogue()
         return dict(
             role="full-admin" if owner else "pool-admin",
             permissions=grants,
@@ -293,8 +479,10 @@ class Service:
             canManagePools=owner,
             capabilities={
                 "standalone": True,
+                "accountSecurity": True,
                 "version": __version__,
                 "deckUpdates": bool(owner and updates.bound()),
+                **options,
             },
             pools=[
                 dict(
@@ -308,11 +496,15 @@ class Service:
                         if owner or name == "Public"
                     },
                     writable=p.keys_write,
+                    publicAliases=p.public_aliases,
                     bankedReset=p.banked_reset,
                     codexLogin=p.codex_login,
+                    upstream=p.upstream,
                     billing=p.billing,
                     ledger=bool(p.ledger),
                     keeper=bool(p.keeper_db),
+                    keeperRefresh=p.keeper_refresh and "refresh" in grants,
+                    quotaGuard=p.id in self.protection and "guard" in grants,
                     limits=p.billing_write,
                 )
                 for p in allowed
@@ -323,10 +515,12 @@ class Service:
         events = []
         names = {
             "create": "新建 Key",
+            "rotate": "轮换 Key",
             "revoke": "撤销 Key",
             "budget": "更新预算",
             "concurrency": "更新并发",
             "rename": "更新成员资料",
+            "quota_guard": "账号自动启停",
         }
         numbers = {p.id: p.number for p in pools}
         history = self.state.recent_by_pool(numbers, owner, actor)
@@ -345,7 +539,13 @@ class Service:
                         status=KEY_RESULTS.get(row["status"], "failed"),
                     )
                 )
-                if row["own"] and row["action"] in ("create", "revoke", "budget", "concurrency"):
+                if row["own"] and row["action"] in (
+                    "create",
+                    "rotate",
+                    "revoke",
+                    "budget",
+                    "concurrency",
+                ):
                     events[-1]["receipt"] = row["request"]
         return dict(
             ok=True,
@@ -354,7 +554,9 @@ class Service:
             updatedAt=int(time.time()),
         )
 
-    def _snapshot_id(self, actor, owner, slug, pools, stacks, *, live_resets=True):
+    def _snapshot_id(
+        self, actor, owner, slug, pools, stacks, *, live_resets=True, live_guard=False
+    ):
         """Bind a short poll to the exact in-memory generations the caller read."""
         revisions = []
         for pool, stack in zip(pools, stacks):
@@ -363,7 +565,9 @@ class Service:
             # invalidation or a new collection must not certify an old reply.
             if (pool.banked_reset and live_resets) or entry is None or entry[1] is not stack:
                 return None
-            revisions.append((pool.id, entry[2]))
+            # The guard is a private overlay. Other grants use accessRevision
+            # without forcing an unchanged shared snapshot back over the wire.
+            revisions.append((pool.id, entry[2], live_guard and pool.id in self.protection))
         return version([self.salt, actor, owner, slug, revisions])[:32]
 
     def _read_scope(self, actor, slug):
@@ -415,15 +619,31 @@ class Service:
             if live_resets and "reset" not in rights:
                 raise Problem("forbidden", 403)
             if params.get("compact") == "2":
+                result["accessRevision"] = self._access_revision(actor, owner, active, rights)
                 tag = self._snapshot_id(
-                    actor, owner, slug, pools, stacks, live_resets="reset" in rights
+                    actor,
+                    owner,
+                    slug,
+                    pools,
+                    stacks,
+                    live_resets="reset" in rights,
+                    live_guard="guard" in rights,
                 )
                 if tag:
                     result["snapshotId"] = tag
                     if not force and params.get("since") == tag:
                         del result["cliproxyStacks"]
                         result["unchanged"] = True
-                result["accessRevision"] = self._access_revision(actor, owner, active, rights)
+            if self.protection and "guard" in rights and "cliproxyStacks" in result:
+                # Overlay only on the authorized response, never the shared snapshot.
+                result["cliproxyStacks"] = [
+                    dict(stack, quotaGuard=self.protection[p.id].policy())
+                    if p.id in self.protection
+                    else stack
+                    for p, stack in zip(pools, stacks)
+                ]
+                if "guard" not in self._confirm_scope(actor, owner, pools)[1]:
+                    raise Problem("forbidden", 403)
             return result
 
         return StatusRead(jobs, finish)
@@ -448,10 +668,21 @@ class Service:
                 pool=pool.number,
                 latency=timing.read(pool.ledger, int(params["hours"]), pool.id),
             )
+        elif route == "keys/template":
+            pool = self.select(pools, params.get("pool"))
+            pools = [pool]
+            self._can_read_template(pool, self.state.access(actor)[2])
+            result = dict(
+                pool=pool.number, **issuance.template(pool.id, self.state.templates(pool.id))
+            )
         elif route in ("keys", "keys/limits"):
             pool = self.select(pools, params.get("pool"))
             pools = [pool]
-            result = self.directory(pool, route == "keys/limits")
+            if route == "keys/limits":
+                self.state.role(actor, "limits")
+            result = self.directory(pool, route == "keys/limits", owner=owner)
+            if owner and slug is None and route == "keys" and params.get("view") == "members":
+                result["members"] = self.state.owner_choices(actor, result["members"])
         elif slug is None and owner and route in ("admins", "pools"):
             result = self.administration(actor, route)
             # The site roster includes paused pools. Only ownership is required.
@@ -459,9 +690,22 @@ class Service:
         else:
             raise Problem("missing", 404)
         active, rights = self._confirm_scope(actor, owner, pools)
-        if route in ("keys", "keys/limits"):
+        if route == "keys/limits" and not owner and "limits" not in rights:
+            raise Problem("forbidden", 403)
+        if route == "keys/template":
+            self._can_read_template(pool, rights)
+        if route in ("keys", "keys/limits", "keys/template"):
             result["accessRevision"] = self._access_revision(actor, owner, active, rights)
         return result
+
+    @staticmethod
+    def _can_read_template(pool, rights):
+        if not (
+            pool.keys_write
+            and pool.billing_write
+            and ("template" in rights or {"issue", "limits"}.issubset(rights))
+        ):
+            raise Problem("forbidden", 403)
 
     @staticmethod
     def select(pools, number):
@@ -470,14 +714,17 @@ class Service:
                 return pool
         raise Problem("forbidden", 403)
 
-    def directory(self, p, limits=False):
+    def directory(self, p, limits=False, *, owner=False):
         client = self.native[p.id]
         keys, etag = client.keys()
         if limits and not p.billing:
             return dict(pool=p.number, keys=[], pluginHealth=dict(available=False))
         if limits:
             records, plans = client.policies()
-        by_key, pending = self.state.directory_snapshot(p.id, keys)
+        retained = {}
+        by_key, pending = self.state.directory_snapshot(
+            p.id, keys, retained=retained, observe=bool(etag), owner=owner
+        )
         revision = self.state.directory_version(p.id, etag, by_key)
         if limits:
             bindings = plan_members(records)
@@ -505,6 +752,7 @@ class Service:
                     **m,
                     id=kid,
                     label=m["alias"],
+                    memberVersion=m["version"],
                     maskedKey="•••• " + kid[:6],
                     usage24h=windows.get("usage24h", {"available": False}),
                     usage72h=windows.get("usage72h", {"available": False}),
@@ -514,7 +762,8 @@ class Service:
             keys=rows,
             pool=p.number,
             memberRevision=observed,
-            members=list(members.values()),
+            members=[*members.values(), *retained.values()],
+            templateVersion=issuance.template(p.id, self.state.templates(p.id))["templateVersion"],
             configVersion=revision,
             writePending=pending,
         )
@@ -543,9 +792,7 @@ class Service:
     def administration(self, actor, route):
         roster, result = self._owner_directory(actor)
         if route == "admins":
-            result["permissionOptions"] = list(permissions.STANDALONE)
-            result["batchPermissions"] = True
-            result["dailyPermissions"] = list(permissions.STANDALONE)
+            result.update(permissions.catalogue())
             result["accounts"] = [
                 dict(email=roster["owner"], owner=True, enabled=True, fullname="总管理员", pools=[])
             ]
@@ -558,6 +805,7 @@ class Service:
                         fullname=meta[1],
                         enabled=True,
                         permissions=roster["permissions"].get(addr, list(permissions.STANDALONE)),
+                        profile=roster["profiles"].get(addr, "legacy"),
                         pools=[self.config.pools[pid].number for pid in ids],
                     )
                 )
@@ -569,7 +817,13 @@ class Service:
         # State.change rechecks the underlying roster inside its write transaction.
         cmd = dict(version=version(roster), request=secrets.token_hex(16))
         if route == "admins" and body["action"] == "Batch":
-            strict(body, {"action", "version"} | permissions.BATCH_FIELDS, permissions.BATCH_FIELDS)
+            strict(
+                body,
+                {"action", "version", "profile"} | permissions.BATCH_FIELDS,
+                permissions.BATCH_FIELDS,
+            )
+            if "profile" in body:
+                cmd["profile"] = body["profile"]
             cmd.update(action="batch", **{key: body[key] for key in permissions.BATCH_FIELDS})
         elif route == "admins":
             remove = body["action"] == "Remove"
@@ -587,15 +841,24 @@ class Service:
                     "global",
                     "pools",
                     "permissions",
+                    "profile",
                 },
             )
             addr = email(body["email"])
             if body["action"] == "Add" and (addr in roster["admins"] or addr == roster["owner"]):
                 raise Problem("changed")
+            # Older standalone clients used Set to create an assignment too.
+            # A modern edit cannot revive a revoked assignment.
+            if "profile" in body and body["action"] == "Set" and addr not in roster["admins"]:
+                raise Problem("changed")
             previous = roster["names"].get(addr, ["", ""])
             if not remove:
-                check(body["global"] is False and type(body["pools"]) is list and body["pools"])
-                if "permissions" in body:
+                check(body["global"] is False and type(body["pools"]) is list)
+                if "profile" in body or (body["action"] == "Add" and "permissions" not in body):
+                    cmd["profile"] = body.get("profile", "daily")
+                    if "permissions" in body:
+                        cmd["permissions"] = body["permissions"]
+                elif "permissions" in body:
                     cmd["permissions"] = permissions.normalize(
                         body["permissions"], permissions.STANDALONE
                     )
@@ -610,6 +873,12 @@ class Service:
                 if remove
                 else [self.select(self.config.pools.values(), n).id for n in body["pools"]]
             )
+            if not remove:
+                retained = [
+                    pid for pid in roster["admins"].get(addr, ()) if not roster["enabled"][pid]
+                ]
+                check(all(roster["enabled"][pid] or pid in retained for pid in ids))
+                check(ids)
             cmd.update(action="grant", email=addr, pools=ids)
         else:
             strict(body, {"phase", "action", "slug", "version"})
@@ -630,16 +899,45 @@ class Service:
                 )
             check(body["phase"] == "apply")
             cmd.update(action="enable", pool=pid, enabled=enabled)
-        self.state.change(actor, cmd)
-        # The mutation lock also serializes enable/disable and revoke/regrant.
-        # Retire open forms even if a second change restores the same values.
-        self.directory_generation = cmd["request"]
+        # Serialize a pool shutdown with the final native status check and change.
+        lock = nullcontext()
+        if route == "pools" and p.id in self.protection:
+            from .managed import codex_quota_guard as guard
+
+            lock = guard.pool_lock(p.number)
+        with lock:
+            self.state.change(actor, cmd)
+            # Retire open forms even if a second change restores the same values.
+            self.directory_generation = cmd["request"]
+            if route == "pools" and p.id in self.protection:
+                self.protection[p.id].reschedule()
+        self._retire_logins()
         if route == "pools":
             self.invalidate(p, refresh=enabled)
             return dict(
                 job=dict(status="succeeded", action=body["action"], slug=pid, message="已保存")
             )
         return {}
+
+    def _retire_logins(self):
+        # After a committed grant change, invalidate affected sessions first.
+        # Native cancellation is best effort and never delays the roster receipt.
+        if not self.logins.sessions:
+            return
+        authorized = set()
+        try:
+            roster = self.state.roster()
+            for address, ids in {**roster["admins"], roster["owner"]: roster["enabled"]}.items():
+                if address != roster["owner"] and "oauth" not in roster["permissions"].get(
+                    address, permissions.STANDALONE
+                ):
+                    continue
+                subject = version([self.salt, address])
+                authorized.update((pid, subject) for pid in ids if roster["enabled"][pid])
+        except (KeyError, Problem, sqlite3.Error):
+            authorized.clear()
+        for (slug, _, _), path in self.logins.revoke(lambda pid, uid: (pid, uid) in authorized):
+            self.workers.submit(codex_login.cancel_native, self.native[slug].call, path)
 
     def write(self, actor, slug, route, body):
         with self.mutation:
@@ -664,19 +962,59 @@ class Service:
                     action=body["action"],
                     **self.state.key_receipt(actor, p.id, body["action"], cmd["request"]),
                 )
+            if route == "keys/template":
+                if not p.keys_write or not p.billing_write:
+                    raise Problem("read-only", 403)
+                fields = base | {"templateVersion", "template"}
+                strict(body, fields, fields)
+                saved = self.state.set_template(
+                    actor, p.id, dict(**body, request=cmd["request"], action="template")
+                )
+                return dict(pool=p.number, **saved)
+            if route in ("keys/create", "keys/rotate"):
+                for field in ("templateVersion", "override"):
+                    if field in body:
+                        cmd[field] = body[field]
+                if "override" in body:
+                    self.state.role(actor, "limits")
+            if route == "members/delete":
+                fields = base | {"expectedVersion", "memberId", "inactiveSince"}
+                strict(body, fields, fields)
+                check(
+                    type(body["expectedVersion"]) is int
+                    and type(body["inactiveSince"]) is int
+                    and isinstance(body["memberId"], str)
+                )
+                keys, tag = client.keys()
+                if not tag:
+                    raise Problem("changed")
+                self.state.remove_member(actor, p.id, keys, {**body, **cmd})
+                self.invalidate(p)
+                return {}
             if route == "members/update":
                 strict(body, base | {"alias", "fullname", "expectedVersion", "memberId"})
                 check(type(body["expectedVersion"]) is int)
                 if self.state.update_member(actor, p.id, client.keys()[0], {**body, **cmd}):
-                    # Public ranks use anonymous member IDs, never names or
-                    # aliases. Their existing lifetime must not be extended.
-                    self.invalidate(p, admin_only=True)
+                    # Anonymous charts do not publish profile names.
+                    for pid in self.state.linked_pools(body["memberId"]):
+                        if pid in self.config.pools:
+                            changed = self.config.pools[pid]
+                            self.invalidate(changed, admin_only=not changed.public_aliases)
                 return {}
             else:
                 if route == "keys/create":
                     strict(
                         body,
-                        base | {"configVersion", "memberMode", "alias", "fullname", "memberId"},
+                        base
+                        | {
+                            "configVersion",
+                            "memberMode",
+                            "alias",
+                            "fullname",
+                            "memberId",
+                            "templateVersion",
+                            "override",
+                        },
                     )
                     check(
                         body["memberMode"] in ("new", "existing")
@@ -691,6 +1029,11 @@ class Service:
                         member=body.get("memberId"),
                         version=body["configVersion"],
                     )
+                elif route == "keys/rotate":
+                    self.state.role(actor, "revoke")
+                    fields = base | {"keyId", "configVersion", "templateVersion"}
+                    strict(body, fields | {"override"}, fields)
+                    cmd.update(action="rotate", kid=body["keyId"], version=body["configVersion"])
                 elif route == "keys/delete":
                     strict(body, base | {"keyId", "configVersion"})
                     cmd.update(action="revoke", kid=body["keyId"], version=body["configVersion"])
@@ -718,12 +1061,12 @@ class Service:
                     raise Problem("missing", 404)
                 native = client.change(self.state, actor, cmd)
                 result = dict(operationStatus="succeeded", pool=p.number, keyId=native["kid"])
-                if route == "keys/create":
+                if route in ("keys/create", "keys/rotate"):
                     result.update(
                         apiKey=native["key"],
                         baseUrl=p.api_url,
                         poolName=p.name,
-                        alias=body["alias"],
+                        alias=native["alias"],
                     )
             self.invalidate(p, admin_only=route == "keys/limits")
             return result

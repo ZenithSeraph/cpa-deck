@@ -57,12 +57,126 @@ DELEGATED = (
     "deleteAccounts",
     "testSaved",
 )
-DAILY = tuple(key for key in DELEGATED if key not in {"deleteAccounts", "guard"})
+# Prior formats are immutable. In particular, do not infer any basic actions
+# from an old read-only role, or add future features to an old full grant.
+LEGACY_DAILY = tuple(key for key in DELEGATED if key not in {"deleteAccounts", "guard"})
+
+BASIC = ("models", "test", "testSaved", "members")
+PROVIDER = ("providerAdd", "providerReplace", "providerReveal", "providerDelete", "providerModels")
+ACCOUNT = ("accountEdit", "accountStatus")
+ACTIONS = (
+    *PROVIDER,
+    "oauth",
+    *ACCOUNT,
+    "deleteAccounts",
+    "refresh",
+    "reset",
+    "guard",
+    "issue",
+    "revoke",
+    "keyView",
+    "deleteMember",
+    "limits",
+    "template",
+)
+DAILY = ("providerAdd", "oauth", "refresh", "issue")
+PRESETS = {
+    "daily": DAILY,
+    "advanced": (*DAILY, "providerReplace", "accountEdit", "reset", "guard", "revoke", "limits"),
+    "lead": ACTIONS,
+}
+ALL = (*ACTIONS, *BASIC)
+LEGACY_FIELDS = ("poolPermissions", "poolActions", "deckActions", "deckPools")
+
+
+def expand(previous):
+    """Split formerly bundled operations without granting unrelated capabilities."""
+    selected = set(previous)
+    if "providers" in selected:
+        selected.update(PROVIDER)
+    if "accounts" in selected:
+        selected.update(ACCOUNT)
+    return [key for key in ALL if key in selected]
+
+
+def catalogue():
+    return {
+        "permissionOptions": ACTIONS,
+        "dailyPermissions": DAILY,
+        "profiles": PRESETS,
+        "basicPermissions": BASIC,
+        "batchPermissions": True,
+    }
+
+
+def profile_of(account):
+    policy = account.get("poolPolicy")
+    return policy["profile"] if isinstance(policy, dict) and not needs_review(account) else "legacy"
+
+
+def policy(profile, selection, previous=(), *, legacy=False):
+    """The profile is a label. Persist the exact selection, including any exceptions."""
+    if not isinstance(profile, str) or not (profile in PRESETS or legacy and profile == "legacy"):
+        raise ValueError("请重新选择管理员等级。")
+    selected = normalize(selection, ACTIONS)
+    base = BASIC if profile != "legacy" else [key for key in BASIC if key in previous]
+    return {"profile": profile, "actions": [*selected, *base]}
+
+
+def valid_policy(value):
+    if not isinstance(value, dict) or set(value) != {"profile", "actions"}:
+        return False
+    try:
+        grants = normalize(value["actions"], ALL)
+    except ValueError:
+        return False
+    name = value["profile"]
+    return name == "legacy" or (
+        isinstance(name, str) and name in PRESETS and set(BASIC) <= set(grants)
+    )
+
+
+def current_policy(account):
+    return {"profile": profile_of(account), "actions": expand(pool_grants(account))}
+
+
+def actions_of(row):
+    return [key for key in ACTIONS if key in row["actions"]]
+
+
+def edit_policy(command, previous=None):
+    profile = command.get("profile", "daily")
+    defaults = PRESETS.get(profile) if isinstance(profile, str) else None
+    return policy(
+        profile,
+        command.get("permissions", list(defaults) if defaults else None),
+        previous["actions"] if previous else (),
+        legacy=bool(previous and previous["profile"] == "legacy"),
+    )
+
+
+def batch_policies(command, current):
+    """Change only the chosen switches, or explicitly replace each entire profile."""
+    emails = targets(command, current)
+    selection = command.get("profile")
+    if selection != "adjust":
+        if command.get("add") != [] or command.get("remove") != []:
+            raise ValueError("请单独选择等级或调整权限。")
+        updated = edit_policy({"profile": selection})
+        return {e: updated for e in emails if updated != current[e]}
+    adjustments = batch_changes(command, {e: actions_of(current[e]) for e in emails}, ACTIONS)
+    return {
+        e: policy(current[e]["profile"], keys, current[e]["actions"], legacy=True)
+        for e, keys in adjustments.items()
+    }
 
 
 ROUTES = {
     "keys/create": "issue",
     "keys/delete": "revoke",
+    "keys/rotate": "issue",
+    "keys/template": "template",
+    "members/delete": "deleteMember",
     "keys/limits": "limits",
     "members/update": "members",
     "codex/connect": "oauth",
@@ -87,8 +201,7 @@ def normalize(values, options=MANAGED):
 BATCH_FIELDS = {"emails", "add", "remove"}
 
 
-def batch_changes(command, current, options):
-    """Validate all targets before applying set differences to individual grants."""
+def targets(command, current):
     emails = command.get("emails")
     if (
         type(emails) is not list
@@ -97,6 +210,12 @@ def batch_changes(command, current, options):
         or len(set(emails)) != len(emails)
     ):
         raise ValueError("请重新选择有效的池管理员。")
+    return emails
+
+
+def batch_changes(command, current, options):
+    """Validate all targets before applying set differences to individual grants."""
+    emails = targets(command, current)
     add = set(normalize(command.get("add"), options))
     remove = set(normalize(command.get("remove"), options))
     if not (add or remove) or add & remove:
@@ -118,6 +237,23 @@ def needs_review(account):
     roles = account.get("poolRoles", {})
     if not isinstance(roles, dict):
         raise ValueError("Invalid pool roles")
+    if "poolPolicy" in account:
+        settings = account["poolPolicy"]
+        if (
+            any(key in account for key in LEGACY_FIELDS)
+            or "admin" in roles.values()
+            or not isinstance(settings, dict)
+            or set(settings) != {"pools", "profile", "actions"}
+            or not valid_policy({k: settings[k] for k in ("profile", "actions")})
+        ):
+            return True
+        scopes = settings["pools"]
+        return (
+            not isinstance(scopes, list)
+            or not scopes
+            or any(type(slug) is not str or roles.get(slug) != "user" for slug in scopes)
+            or len(set(scopes)) != len(scopes)
+        )
     if "deckActions" not in account and "deckPools" not in account:
         return False
     scopes = account.get("deckPools")
@@ -144,6 +280,8 @@ def managed_grants(account):
     ]
     if needs_review(account):
         return []
+    if "poolPolicy" in account:
+        return normalize(account["poolPolicy"]["actions"], ALL)
     return present[0] if present else list(MANAGED)
 
 
@@ -152,15 +290,15 @@ def managed_access(account):
     roles = account.get("poolRoles", {})
     if not isinstance(roles, dict) or any(v not in ("user", "admin") for v in roles.values()):
         raise ValueError("Invalid pool roles")
-    if any(
-        key in account for key in ("poolPermissions", "poolActions", "deckActions", "deckPools")
-    ):
+    if "poolPolicy" in account or any(key in account for key in LEGACY_FIELDS):
         stored = managed_grants(account)
         if account.get("globalAdmin"):
             raise ValueError("Review the restricted administrator assignment")
         if needs_review(account):
             return dict.fromkeys(roles, "user"), []
-        if "deckPools" in account:
+        if "poolPolicy" in account:
+            roles = {**roles, **dict.fromkeys(account["poolPolicy"]["pools"], "admin")}
+        elif "deckPools" in account:
             roles = {**roles, **dict.fromkeys(account["deckPools"], "admin")}
         elif len(set(roles.values())) != 1:
             raise ValueError("Review the restricted administrator assignment")
@@ -171,6 +309,8 @@ def managed_access(account):
     # Never suggest grants on a revoked assignment or an ordinary user row.
     if not account.get("enabled", True) or "admin" not in roles.values():
         return roles, []
+    if "poolPolicy" in account:
+        return roles, stored
     return roles, [key for key in DELEGATED if key in stored]
 
 
@@ -188,4 +328,12 @@ def permits(peer, *required):
     if peer.get("globalAdmin"):
         return True
     granted = peer.get("permissions", ())
-    return all(key in DELEGATED and key in granted for key in required)
+    return all(
+        key in granted
+        and (key in DELEGATED or key in ALL)
+        or key in PROVIDER
+        and "providers" in granted
+        or key in ACCOUNT
+        and "accounts" in granted
+        for key in required
+    )

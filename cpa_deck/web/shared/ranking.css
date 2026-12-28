@@ -1,3 +1,19 @@
+.usage-model-filter { position:relative; }
+.usage-model-filter select {
+  appearance:none; padding-inline:12px 36px; min-height:40px; line-height:1.35;
+  text-overflow:ellipsis; cursor:pointer; font-weight:500;
+}
+.usage-model-filter::after {
+  content:''; position:absolute; pointer-events:none; inset-inline-end:15px; top:50%;
+  width:7px; height:7px; border:solid var(--muted); border-width:0 1.5px 1.5px 0;
+  transform:translateY(-70%) rotate(45deg);
+}
+.usage-model-filter:has(select:disabled)::after { opacity:.55; }
+.usage-model-filter select:focus-visible { outline:2px solid var(--text); outline-offset:2px; }
+@media (forced-colors:active) {
+  .usage-model-filter select { appearance:auto; padding-inline-end:8px; }
+  .usage-model-filter::after { display:none; }
+}
 .rank-tools, .rank-pages {
   display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-block:12px;
   font-size:14px; font-variant-numeric:tabular-nums; color:var(--muted);

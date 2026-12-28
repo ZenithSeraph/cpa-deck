@@ -424,6 +424,92 @@ class ClientTests(TestCase):
             )
             self.assertTrue(s.directory()["members"][0]["generatedName"])
 
+    def test_retained_identity_reissue_and_explicit_detach_are_pool_local(self):
+        from cpa_deck.ledger import history_id
+
+        with site() as s:
+            s.grant()
+            s.data("/ops-api/keys/create", body=s.create())
+            active = s.directory()
+            original = next(r for r in active["keys"] if r["alias"] == "sample")
+            mid = original["memberId"]
+            key = s.cpa.keys[-1]
+
+            def revoke(row, version):
+                s.data(
+                    "/ops-api/keys/delete",
+                    body=dict(
+                        pool=s.a.number, requestId=rid(), keyId=row["id"], configVersion=version
+                    ),
+                )
+                return next(r for r in s.directory()["members"] if r["memberId"] == mid)
+
+            inactive = revoke(original, active["configVersion"])
+            history = {}
+            s.state.directory_snapshot(s.a.id, s.cpa.keys, history=history)
+            self.assertEqual(history[history_id(scope(key))]["memberId"], mid)
+            self.assertTrue(inactive["inactiveSince"])
+            remove = dict(
+                pool=s.a.number,
+                requestId=rid(),
+                expectedVersion=1,
+                memberId=mid,
+                inactiveSince=inactive["inactiveSince"],
+            )
+            self.assertEqual(
+                s.request("/ops-pool-api/spruce/members/delete", MEMBER, body=remove).status_code,
+                403,
+            )
+            self.assertEqual(
+                s.request(
+                    "/ops-api/keys/create", body=dict(s.create("Other"), fullname="MEMBER")
+                ).status_code,
+                409,
+            )
+            s.data(
+                "/ops-api/keys/create", body=dict(s.create(), memberMode="existing", memberId=mid)
+            )
+            live = s.directory()
+            self.assertNotIn(
+                "inactiveSince", next(m for m in live["members"] if m["memberId"] == mid)
+            )
+            self.assertEqual(s.request("/ops-api/members/delete", body=remove).status_code, 409)
+            row = next(r for r in live["keys"] if r["memberId"] == mid)
+            inactive = revoke(row, live["configVersion"])
+            remove.update(inactiveSince=inactive["inactiveSince"])
+            s.data("/ops-api/members/delete", body=remove)
+            self.assertEqual(s.request("/ops-api/members/delete", body=remove).status_code, 409)
+            self.assertFalse(any(r["memberId"] == mid for r in s.directory()["members"]))
+            s.data("/ops-api/keys/create", body=s.create())
+            self.assertNotIn(mid, str(s.directory()))
+            self.assertNotIn(key.encode(), s.state.path.read_bytes())
+
+    def test_placeholder_text_is_unique_only_for_operator_named_members(self):
+        with site() as s:
+            first = s.directory()["members"][0]
+            s.data(
+                "/ops-api/members/update",
+                body=dict(
+                    pool=s.a.number,
+                    requestId=rid(),
+                    memberId=first["memberId"],
+                    expectedVersion=1,
+                    alias="imported",
+                    fullname="未命名",
+                ),
+            )
+            s.data("/ops-api/keys/create", body=dict(s.create(), fullname="未命名"))
+            other = s.data("/ops-api/keys?pool=" + s.b.number + "&view=members")
+            self.assertIn("sample", [row["alias"] for row in other["members"]])
+            self.assertNotIn("imported", [row["alias"] for row in other["members"]])
+            count = len(s.cpa.keys)
+            for full, short in (("未命名", "Second"), ("Example", "ＳＡＭＰＬＥ")):
+                result = s.request(
+                    "/ops-api/keys/create", body=dict(s.create(short), fullname=full)
+                )
+                self.assertEqual(result.status_code, 409)
+                self.assertEqual(len(s.cpa.keys), count)
+
     def test_imported_member_placeholder_is_distinct_from_an_explicit_display_name(self):
         with site() as s:
             first = s.directory()["members"][0]

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from ..plans import WINDOW_KEYS, sampled_since, weekly_only
-from . import ops_runtime
+from ..cpa_api import credential_files, credential_revision, reports_failure
 from .settings import current
 
 # Serialize only credential transitions. No lock is held during Keeper polling.
@@ -18,6 +18,41 @@ _LOCKS = {}
 # Keeper's identity mirror is asynchronous. Bridge a successful resume only
 # until its next metadata sync; never use this hint to authorize a write.
 _RESUMED = {}
+# A nonempty, non-timestamp reservation also keeps older releases from
+# attributing a manual disable to a failed write by proximity in time.
+_PENDING = "unconfirmed:pause"
+
+
+GUARD_SCHEMA = """
+CREATE TABLE IF NOT EXISTS codex_quota_policy (
+  pool TEXT NOT NULL, slug TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL,
+  PRIMARY KEY(pool,slug));
+CREATE TABLE IF NOT EXISTS codex_quota_pauses (
+  pool TEXT NOT NULL, auth_index TEXT NOT NULL, binding TEXT NOT NULL,
+  name_hash TEXT NOT NULL, paused_at INTEGER NOT NULL, windows TEXT NOT NULL,
+  version TEXT NOT NULL, renew_tried INTEGER NOT NULL, PRIMARY KEY(pool, auth_index));
+"""
+
+
+def _available(cfg):
+    return "guardState" in cfg or current().features.quota_guard
+
+
+def _slot(pool):
+    if not isinstance(pool, dict):
+        return str(pool)
+    if "guardState" in pool:
+        return f"{pool['slug']}@{pool['id']}"
+    return str(pool["id"])
+
+
+def _db(pool):
+    if isinstance(pool, dict) and "guardState" in pool:
+        return pool["guardState"].db()
+    # Importing the managed runtime requires an installed managed site.
+    from . import ops_runtime
+
+    return ops_runtime.db()
 
 
 def obsolete_window(plan, key, seconds):
@@ -99,6 +134,10 @@ def pool_lock(pool):
     return _LOCKS.setdefault(str(pool), threading.RLock())
 
 
+class NotDispatched(RuntimeError):
+    """The caller stopped a CPA operation before any write could be sent."""
+
+
 class ProtectedAccount(PermissionError):
     pass
 
@@ -107,10 +146,10 @@ class ProtectedAccount(PermissionError):
 def delegated_edit(cfg, targets, *, all_files=False):
     """Check and forward under the same per-pool lock as automatic pauses."""
     with pool_lock(cfg["id"]):
-        with ops_runtime.db() as db:
+        with _db(cfg) as db:
             locked = db.execute(
                 "SELECT auth_index,name_hash FROM codex_quota_pauses WHERE pool=?",
-                (str(cfg["id"]),),
+                (_slot(cfg),),
             ).fetchall()
         names = {value.strip() for value in targets if isinstance(value, str) and value.strip()}
         hashes = {_digest(name) for name in names}
@@ -131,19 +170,21 @@ def _binding(cfg, row):
 
 def policy(cfg):
     """An untouched pool is protected. Bind an operator's confirmation to the exact paused set."""
-    if not current().features.quota_guard:
-        return {"enabled": False, "paused": len(pauses(cfg["id"])), "version": ""}
-    with ops_runtime.db() as db:
+    if not _available(cfg):
+        return {"enabled": False, "paused": len(pauses(cfg)), "version": ""}
+    with _db(cfg) as db:
         row = db.execute(
             "SELECT enabled,revision FROM codex_quota_policy WHERE pool=? AND slug=?",
-            (cfg["id"], cfg["slug"]),
+            (_slot(cfg), cfg["slug"]),
         ).fetchone()
         paused = db.execute(
             "SELECT auth_index,binding,paused_at,version FROM codex_quota_pauses "
             "WHERE pool=? ORDER BY auth_index",
-            (cfg["id"],),
+            (_slot(cfg),),
         ).fetchall()
-    enabled, revision = row or (1, 0)
+    enabled, revision = row or (int("guardState" not in cfg), 0)
+    if enabled not in (0, 1) or type(revision) is not int or revision < 0:
+        raise ValueError("invalid quota policy")
     stamp = [cfg["id"], cfg["slug"], revision, [tuple(p) for p in paused]]
     return {
         "enabled": bool(enabled),
@@ -152,7 +193,7 @@ def policy(cfg):
     }
 
 
-def configure(cfg, action, expected, get_rows, request, epoch, *, authorize=None):
+def configure(cfg, action, expected, get_rows, request, *, authorize=None):
     def verify():
         if authorize and not authorize():
             raise PermissionError("pool access changed")
@@ -163,7 +204,7 @@ def configure(cfg, action, expected, get_rows, request, epoch, *, authorize=None
         return request(operation, target)
 
     """Serialize with CPA status edits. An explicit resume applies only to owned pauses at confirmation."""
-    if not current().features.quota_guard:
+    if not _available(cfg):
         raise PermissionError("guard is disabled")
     with pool_lock(cfg["id"]):
         before = policy(cfg)
@@ -179,11 +220,11 @@ def configure(cfg, action, expected, get_rows, request, epoch, *, authorize=None
         rows = get_rows(cfg) if resume else []
         verify()
         if enabled != before["enabled"]:
-            with ops_runtime.db() as db:
+            with _db(cfg) as db:
                 db.execute(
                     "INSERT INTO codex_quota_policy(pool,slug,enabled,revision) VALUES (?,?,?,1) "
                     "ON CONFLICT(pool,slug) DO UPDATE SET enabled=excluded.enabled, revision=revision+1",
-                    (cfg["id"], cfg["slug"], int(enabled)),
+                    (_slot(cfg), cfg["slug"], int(enabled)),
                 )
         resumed = 0
         for row in rows:
@@ -191,7 +232,7 @@ def configure(cfg, action, expected, get_rows, request, epoch, *, authorize=None
                 continue
             try:
                 if _transition(
-                    cfg, row, None, False, checked_request, epoch, int(time.time()), immediate=True
+                    cfg, row, None, False, checked_request, int(time.time()), immediate=True
                 ):
                     resumed += 1
             except Exception:
@@ -205,33 +246,33 @@ def configure(cfg, action, expected, get_rows, request, epoch, *, authorize=None
 
 
 def pauses(pool):
-    with ops_runtime.db() as db:
+    with _db(pool) as db:
         return {
             r["auth_index"]: dict(r)
-            for r in db.execute("SELECT * FROM codex_quota_pauses WHERE pool=?", (str(pool),))
+            for r in db.execute("SELECT * FROM codex_quota_pauses WHERE pool=?", (_slot(pool),))
         }
 
 
 def _forget(pool, index):
-    with ops_runtime.db() as db:
+    with _db(pool) as db:
         db.execute(
-            "DELETE FROM codex_quota_pauses WHERE pool=? AND auth_index=?", (str(pool), index)
+            "DELETE FROM codex_quota_pauses WHERE pool=? AND auth_index=?", (_slot(pool), index)
         )
 
 
 def operator_changed(pool, names, index=""):
     """Forget only the operator's exact targets while holding the pool lock."""
-    pool = str(pool)
+    slot = _slot(pool)
     hashes = {_digest(n.strip()) for n in names if isinstance(n, str) and n.strip()}
     if hashes:
-        with ops_runtime.db() as db:
+        with _db(pool) as db:
             db.executemany(
                 "DELETE FROM codex_quota_pauses WHERE pool=? AND name_hash=? "
                 "AND (?='' OR auth_index=?)",
-                [(pool, h, index, index) for h in hashes],
+                [(slot, h, index, index) for h in hashes],
             )
         for h in hashes:
-            _RESUMED.pop((pool, h), None)
+            _RESUMED.pop((slot, h), None)
     elif index:
         _forget(pool, index)
 
@@ -252,9 +293,15 @@ def _target(row):
 
 def _credential(request, row):
     target = _target(row)
-    listing = request("list", target)["files"]
-    matches = [c for c in listing if all(c.get(k) == v for k, v in target.items())]
-    if len(matches) != 1:
+    listing = credential_files(request("list", target), 10000)
+    if listing is None:
+        raise ValueError("Codex credential listing unavailable")
+    matches = [
+        c
+        for c in listing
+        if c.get("id") == target["name"] or any(c.get(k) == v for k, v in target.items())
+    ]
+    if len(matches) != 1 or not all(matches[0].get(k) == v for k, v in target.items()):
         raise ValueError("Codex credential changed")
     item = matches[0]
     account = (item.get("id_token") or {}).get("chatgpt_account_id")
@@ -263,7 +310,8 @@ def _credential(request, row):
         or item.get("account_type") != "oauth"
         or item.get("source") != "file"
         or item.get("runtime_only")
-        or not item.get("modtime")
+        or not credential_revision(item.get("modtime"))
+        or item["modtime"] == _PENDING
         or type(item.get("disabled")) is not bool
         or (row.get("account_id") and account != row["account_id"])
     ):
@@ -272,53 +320,62 @@ def _credential(request, row):
 
 
 def _record(cfg, row, windows, when):
-    with ops_runtime.db() as db:
+    with _db(cfg) as db:
         db.execute(
             "INSERT INTO codex_quota_pauses "
             "(pool, auth_index, binding, name_hash, paused_at, windows, version, renew_tried) "
-            "VALUES (?,?,?,?,?,?,'',0)",
+            "VALUES (?,?,?,?,?,?,?,0)",
             (
-                cfg["id"],
+                _slot(cfg),
                 row["identity"],
                 _binding(cfg, row),
                 _digest(row["file_name"]),
                 when,
                 json.dumps(sorted(windows)),
+                _PENDING,
             ),
         )
 
 
 def _version(cfg, row, version):
-    with ops_runtime.db() as db:
+    with _db(cfg) as db:
         db.execute(
             "UPDATE codex_quota_pauses SET version=?,renew_tried=0 WHERE pool=? AND auth_index=?",
-            (version, cfg["id"], row["identity"]),
+            (version, _slot(cfg), row["identity"]),
         )
 
 
 def _event(cfg, title, detail, status="succeeded"):
+    if "guardState" in cfg:
+        state = cfg["guardState"]
+        with state.db() as db:
+            state.event(
+                db,
+                os.urandom(16).hex(),
+                "local",
+                cfg["slug"],
+                "quota_guard",
+                title,
+                "ok" if status == "succeeded" else "failed",
+            )
+        return
+    from . import ops_runtime
+
     ops_runtime.emit_event("quota_refresh", cfg["id"], status, {"title": title, "detail": detail})
 
 
-def _owned(cfg, row, marker, current, epoch):
-    # A pending record covers an interrupted status write. Never claim a
-    # pre-existing disable or a later replacement of the credential.
-    version = current["modtime"]
-    ok = (
+def _owned(cfg, row, marker, current):
+    # A pending write (including an empty version from older releases) cannot
+    # identify who disabled a credential, even if its timestamp is very close.
+    if (
         current["disabled"]
         and marker["binding"] == _binding(cfg, row)
-        and (
-            version == marker["version"]
-            if marker["version"]
-            else marker["paused_at"] <= (epoch(version) or 0) <= marker["paused_at"] + 60
-        )
-    )
-    if not ok:
-        _forget(cfg["id"], row["identity"])
-        _event(cfg, "已停止自动恢复", "账号状态或凭据已变更，保留当前设置。")
-    elif not marker["version"]:
-        _version(cfg, row, version)
-    return ok
+        and marker["version"] == current["modtime"]
+    ):
+        return True
+    _forget(cfg, row["identity"])
+    _event(cfg, "已停止自动恢复", "无法核实原暂停记录，保留当前设置。")
+    return False
 
 
 def _renew_if_due(cfg, row, marker, request, epoch, now):
@@ -341,12 +398,12 @@ def _renew_if_due(cfg, row, marker, request, epoch, now):
         return
     del meta
     current = _credential(request, row)
-    if not _owned(cfg, row, marker, current, epoch) or current.get("requires_sign_in"):
+    if not _owned(cfg, row, marker, current) or current.get("requires_sign_in"):
         return
-    with ops_runtime.db() as db:
+    with _db(cfg) as db:
         db.execute(
             "UPDATE codex_quota_pauses SET renew_tried=1 WHERE pool=? AND auth_index=?",
-            (cfg["id"], row["identity"]),
+            (_slot(cfg), row["identity"]),
         )
     request("refresh", _target(row))
     fresh = _credential(request, row)
@@ -356,7 +413,7 @@ def _renew_if_due(cfg, row, marker, request, epoch, now):
 
 
 def tracked(cfg, rows):
-    owned = pauses(cfg["id"])
+    owned = pauses(cfg)
     result = []
     # Keep the metadata and the cache in the same one-row-per-identity order.
     # Two source records for one identity cannot identify a unique credential.
@@ -373,7 +430,7 @@ def tracked(cfg, rows):
         marker = owned.get(index)
         row["autoPaused"] = bool(marker and marker["binding"] == _binding(cfg, row))
         if row.get("disabled") and not row["autoPaused"]:
-            key = (str(cfg["id"]), _digest(row.get("file_name") or ""))
+            key = (_slot(cfg), _digest(row.get("file_name") or ""))
             binding, until = _RESUMED.get(key, (None, 0))
             if until <= time.monotonic() or binding != _binding(cfg, row):
                 continue
@@ -383,13 +440,14 @@ def tracked(cfg, rows):
 
 def verified_pauses(cfg, rows):
     """Only finalized, unchanged pause records permit explicit recovery or a banked reset."""
-    owned = pauses(cfg["id"])
+    owned = pauses(cfg)
     for row in rows:
         marker = owned.get(row["identity"])
         row["autoPaused"] = bool(
             row["disabled"]
             and marker
-            and marker["version"]
+            and credential_revision(marker["version"])
+            and marker["version"] != _PENDING
             and marker["version"] == row["revision"]
             and marker["binding"] == _binding(cfg, row)
         )
@@ -397,12 +455,12 @@ def verified_pauses(cfg, rows):
 
 
 def prepare(cfg, rows, request, epoch):
-    if not current().features.quota_guard:
+    if not _available(cfg):
         return
     if not any(r["autoPaused"] for r in rows):
         return
     with pool_lock(cfg["id"]):
-        owned = pauses(cfg["id"])
+        owned = pauses(cfg)
         for row in rows:
             marker = owned.get(row["identity"])
             if row["autoPaused"] and marker and marker["binding"] == _binding(cfg, row):
@@ -417,17 +475,19 @@ def prepare(cfg, rows, request, epoch):
                     )
 
 
-def _transition(cfg, row, account, stop, request, epoch, now, *, immediate=False):
+def _transition(cfg, row, account, stop, request, now, *, immediate=False):
     index = row["identity"]
-    marker = pauses(cfg["id"]).get(index)
+    marker = pauses(cfg).get(index)
     if not stop and not marker:
         return
-    if immediate and (stop or marker["binding"] != _binding(cfg, row) or not marker["version"]):
+    if immediate and (
+        stop or marker["binding"] != _binding(cfg, row) or marker["version"] in ("", _PENDING)
+    ):
         return
     current = _credential(request, row)
     windows = {w["windowSeconds"] for w in main_windows(account or {})}
     if marker:
-        if not _owned(cfg, row, marker, current, epoch):
+        if not _owned(cfg, row, marker, current):
             if stop and not current["disabled"]:
                 raise RuntimeError("Codex status changed before confirmation")
             return
@@ -452,22 +512,45 @@ def _transition(cfg, row, account, stop, request, epoch, now, *, immediate=False
         return
     else:
         _record(cfg, row, windows, now)
+    dispatched = True
     try:
-        request("status", {**_target(row), "disabled": stop})
+        reply = request("status", {**_target(row), "disabled": stop})
+        if (
+            not isinstance(reply, dict)
+            or reply.get("error")
+            or reports_failure(reply)
+            or reply.get("status") != "ok"
+            or reply.get("disabled") is not stop
+            or reply.get("name", row["file_name"]) != row["file_name"]
+            or reply.get("auth_index", index) != index
+            or reply.get("authIndex", index) != index
+        ):
+            raise RuntimeError("Codex status write rejected")
+    except NotDispatched:
+        dispatched = False
+        if stop:
+            _forget(cfg, index)
+        raise
     finally:
-        # An interrupted response can still have persisted the requested state.
-        changed = _credential(request, row)
-        if stop and not changed["disabled"]:
-            _forget(cfg["id"], index)
+        # Read a possibly committed write once. Without both acknowledgement
+        # and readback, never turn a reservation into recovery authority.
+        if dispatched:
+            changed = _credential(request, row)
+            if stop and not changed["disabled"]:
+                _forget(cfg, index)
     if changed["disabled"] is not stop:
         raise RuntimeError("Codex status write unconfirmed")
     if stop:
-        _RESUMED.pop((str(cfg["id"]), _digest(row["file_name"])), None)
+        # Equal versions may be a stale snapshot or a coarse native timestamp.
+        # Neither is sufficient evidence for a future automatic resume.
+        if changed["modtime"] == current["modtime"]:
+            raise RuntimeError("Codex pause version unconfirmed")
+        _RESUMED.pop((_slot(cfg), _digest(row["file_name"])), None)
         _version(cfg, row, changed["modtime"])
         _event(cfg, "Codex 额度耗尽，已自动暂停", "暂停 1 个账号，继续查询额度。")
     else:
-        _forget(cfg["id"], index)
-        key = (str(cfg["id"]), marker["name_hash"])
+        _forget(cfg, index)
+        key = (_slot(cfg), marker["name_hash"])
         now_mono = time.monotonic()
         for k, (_, end) in list(_RESUMED.items()):
             if end <= now_mono:
@@ -481,8 +564,8 @@ def _transition(cfg, row, account, stop, request, epoch, now, *, immediate=False
         return True
 
 
-def reconcile(cfg, rows, accounts, completed, started, request, epoch):
-    if not current().features.quota_guard:
+def reconcile(cfg, rows, accounts, completed, started, request):
+    if not _available(cfg):
         return 0, None
     if len(rows) != len(accounts):
         return 1, None
@@ -502,7 +585,7 @@ def reconcile(cfg, rows, accounts, completed, started, request, epoch):
                 # A Keeper refresh may have begun before the operator disabled the policy.
                 if stop and not row["autoPaused"] and not policy(cfg)["enabled"]:
                     continue
-                _transition(cfg, row, account, stop, request, epoch, now)
+                _transition(cfg, row, account, stop, request, now)
             if stop:
                 for w in main_windows(account):
                     reset = w.get("resetAt")

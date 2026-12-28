@@ -144,27 +144,36 @@ def summarize_key_usage_stats(
     for key in keys:
         row = key_rows.get(key, {})
         stat = stats.get(key, {})
-        kid = key_id(key)
+        historical = row.get("archivedKeyId") if key not in active_set else None
+        kid = historical or key_id(key)
         meta_item = notes.get(kid, {}) if isinstance(notes, dict) else {}
+        if not isinstance(meta_item, dict):
+            meta_item = {}
         usage24h = usage_window_from_stat(stat, 24)
         usage72h = usage_window_from_stat(stat, 72)
         active = key in active_set if active_api_keys is not None else None
         deleted = not active if active is not None else None
+        archived = False
         if active and meta_item:
             meta_item = member_identity.current_note(meta, meta_item)
+        elif deleted and meta_item:
+            mid = meta_item.get("memberId")
+            archived = member_identity.valid_id(mid) and bool(
+                member_identity.active_member(meta, mid)
+                or (meta_item.get("removedAt") and meta_item.get("deletedAt"))
+            )
+        display = ("•••• " + kid[:6]) if historical else mask_key(key)
         items.append(
             {
                 "keyId": kid,
-                "label": display_label_for_key(
-                    key, meta_item, row.get("display_key") or "", row.get("key_alias") or ""
-                ),
+                "label": display_label_for_key(key, meta_item, display),
                 "alias": meta_item.get("alias"),
-                "memberId": meta_item.get("memberId"),
+                "memberId": meta_item.get("memberId") if active or archived else None,
+                "historicalMember": archived,
                 "note": meta_item.get("note") or "",
                 "createdAt": meta_item.get("createdAt"),
-                "displayKey": row.get("display_key")
-                or (f"{key[:6]}...{key[-6:]}" if key else "--"),
-                "maskedKey": mask_key(key),
+                "displayKey": display,
+                "maskedKey": display,
                 "active": active,
                 "deleted": deleted,
                 "usage24h": usage24h,
@@ -221,6 +230,7 @@ def summarize_key_usage_stats(
         "ok": True,
         "available": True,
         "keysAvailable": active_api_keys is not None,
+        "byMember": True,
         "items": visible24h,
         "items24h": visible24h,
         "items72h": visible72h,
@@ -300,7 +310,10 @@ def recorded_ranking(window):
         or excluded != 0
     ):
         return None
-    return dict(requests=requests, successRate=rate, recordedUsd=float(amount))
+    result = dict(requests=requests, successRate=rate, recordedUsd=float(amount))
+    if type(window.get("successes")) is int and 0 <= window["successes"] <= requests:
+        result["successes"] = window["successes"]
+    return result
 
 
 def _ranking_window(window):

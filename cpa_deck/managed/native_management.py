@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ..cpa_api import API_CALL, BILLING, BILLING_CONFIG, PLUGINS, read_reply, response_etag
 from .. import permissions
-from . import codex_quota_guard, peer_policy, provider_checks
+from . import provider_checks
 from . import native_panel_config as panel_config
 
 UPSTREAM_HOST = "127.0.0.1"
@@ -1418,6 +1418,8 @@ def _forward(method, target, body, content_type, upstream_secret, headers, *, up
         upstream_port=upstream_port,
     )
     if method == "PATCH" and urlsplit(target).path == "/v8/management/credentials/status":
+        from . import codex_quota_guard
+
         return codex_quota_guard.manual_status(upstream_port, body, send)
     return send()
 
@@ -1446,6 +1448,8 @@ def _send_local_request(
 ):
     # The network destination is constant; redirects and env HTTP proxies are
     # intentionally unsupported. The selected pool supplies the management secret.
+    from . import peer_policy
+
     if not any(upstream_port == pool["port"] for pool in peer_policy.POOLS.values()):
         _deny("Invalid pool backend")
     connection = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=45)
@@ -1909,6 +1913,8 @@ def proxy_request(handler, upstream_secret, *, transport=None, preflight=None):
     Root integration must route GET/POST/PUT/PATCH/DELETE through this function.
     Calls before reading the body establish both the network and pool roles.
     """
+    from . import codex_quota_guard
+
     if not handler.path.startswith(("/v0/management/", "/v8/management/")):
         return False
     _require_role(handler)

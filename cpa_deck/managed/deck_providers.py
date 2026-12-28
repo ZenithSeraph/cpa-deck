@@ -1,9 +1,11 @@
 """Pinned provider forms and checks for Deck, independent of the vendor console."""
 
+from collections import Counter
 import copy
 import json
 import re
 
+from .. import permissions
 from ..cpa_api import response_etag
 from . import native_management as native, provider_checks as probes
 from .deck_upstream import Refused, check, model_id, text
@@ -58,20 +60,64 @@ def _target(family, group):
 
 
 def _model_list(group):
-    models = group.get("models") or []
+    models = group.get("models")
+    if models is None:
+        return []
     if not isinstance(models, list) or len(models) > 4096:
         return None
     result = []
     for item in models:
-        if not isinstance(item, dict) or not model_id(item.get("name")):
+        name = item.get("name") if isinstance(item, dict) else item
+        if not model_id(name):
             return None
-        result.append(item["name"])
+        result.append(name)
     return result
+
+
+def _overrides(family, item):
+    # An explicit [] overrides the group, whereas null inherits it.
+    return family != _GROUP and item.get("models") is not None
+
+
+def _locked_models(family, group, item):
+    return (
+        len(group["keys"]) != 1
+        or _overrides(family, item)
+        or any(not isinstance(model, dict) for model in group.get("models") or [])
+    )
+
+
+def _group_problem(family, group, kind):
+    if not kind:
+        return "target"
+    if any(group.get(k) for k in ("headers", "proxy-url", "proxy_url")):
+        return "transport"
+    if group.get("api-key-entries") or group.get("api_key"):
+        return "format"
+    entries = group.get("keys")
+    if not isinstance(entries, list) or not entries or len(entries) > 4096:
+        return "entries"
+    if _model_list(group) is None or not text(group.get("name", ""), 100):
+        return "format"
+    try:
+        native._check_provider_list(family, [], [group])
+    except native.NativeError:
+        return "advanced"
+    # Never display a label containing an existing credential.
+    if group.get("name") and any(
+        isinstance(entry, dict)
+        and isinstance(entry.get("api-key"), str)
+        and entry["api-key"]
+        and not _separate_label(entry["api-key"], group["name"])
+        for entry in entries
+    ):
+        return "format"
+    return None
 
 
 def _entries(access, doc, tag):
     records = {}
-    skipped = 0
+    omitted = Counter()
     for family, groups in doc.get("api-keys", {}).items():
         if not groups:
             continue
@@ -79,59 +125,36 @@ def _entries(access, doc, tag):
         for i, row in enumerate(groups):
             check(isinstance(row, dict), 502, "unavailable")
             kind = _target(family, row)
-            # Leave custom transports, headers and unsupported sources to the owner.
-            if (
-                not kind
-                or row.get("headers")
-                or row.get("proxy-url")
-                or row.get("proxy_url")
-                or row.get("api-key-entries")
-                or row.get("api_key")
-                or _model_list(row) is None
-                or not text(row.get("name", ""), 100)
-            ):
-                skipped += 1
+            reason = _group_problem(family, row, kind)
+            if reason:
+                omitted["groups"] += 1
+                omitted[reason] += 1
+                if isinstance(row.get("keys"), list):
+                    omitted["groupKeys"] += len(row["keys"])
+                else:
+                    omitted["unknown"] += 1
                 continue
-            try:
-                native._check_provider_list(family, [], [row])
-            except native.NativeError:
-                skipped += 1
-                continue
-            entries = row.get("keys")
-            if not isinstance(entries, list) or not entries or len(entries) > 4096:
-                skipped += 1
-                continue
-            # Don't echo a legacy group label containing one of its keys to
-            # someone who can only fetch models or confirm a test.
-            if row.get("name") and any(
-                isinstance(entry, dict)
-                and isinstance(entry.get("api-key"), str)
-                and entry["api-key"]
-                and not _separate_label(entry["api-key"], row["name"])
-                for entry in entries
-            ):
-                skipped += 1
-                continue
-            for j, item in enumerate(entries):
+            for j, item in enumerate(row["keys"]):
                 if (
                     not isinstance(item, dict)
                     or not isinstance(item.get("api-key"), str)
                     or not probes._TOKEN.fullmatch(item["api-key"])
                     or item.get("api_key")
+                    or (_overrides(family, item) and _model_list(item) is None)
                     or any(
                         item.get(k)
                         for k in ("proxy-url", "proxy_url", "base-url", "base_url", "headers")
                     )
                 ):
-                    skipped += 1
+                    omitted["individual"] += 1
                     continue
                 ref = access.ref("provider", tag, family, i, j)
                 records[ref] = kind, i, j, row, item
                 check(len(records) <= 4096, 502, "unavailable")
-    return records, skipped
+    return records, omitted
 
 
-def _inventory(access, records, skipped, tag):
+def _inventory(access, records, omitted, tag):
     rows = []
     model_groups = []
     positions = {}
@@ -147,11 +170,17 @@ def _inventory(access, records, skipped, tag):
             "position": j + 1,
             "count": count,
         }
-        if "providers" in access.allowed:
+        if not access.allowed.isdisjoint(permissions.PROVIDER):
             key = entry["api-key"]
             row["suffix"] = key[-4:] if len(key) > 8 else ""
+            if _locked_models(family, group, entry):
+                row["modelsLocked"] = True
+            if _overrides(family, entry):
+                row["models"] = _model_list(entry)
+                row["ownModels"] = True
             if count == 1:
-                row["models"] = _model_list(group)
+                if "models" not in row:
+                    row["models"] = _model_list(group)
             else:
                 # A large group can have hundreds of keys pointing at the same
                 # catalog. This response-local index is never a write target.
@@ -169,7 +198,12 @@ def _inventory(access, records, skipped, tag):
             for number, group_rows in enumerate(siblings.values(), 1):
                 for row in group_rows:
                     row["groupNumber"] = number
+    skipped = omitted["groups"] + omitted["individual"]
     result = {"providers": rows, "skipped": skipped, "version": access.ref("config", tag)}
+    if access.owner and skipped:
+        # Only static categories and counts. Keep custom URLs, labels, headers
+        # and all unsupported credential data inside the native console.
+        result["nativeOnly"] = dict(omitted)
     if model_groups:
         result["modelGroups"] = model_groups
     return result
@@ -280,8 +314,13 @@ def _change(access, data, doc, tag, current):
             check(
                 data["key"]
                 and all(_separate_label(data["key"], name) for name in _model_list(group))
+                and (
+                    not _overrides(family, entry)
+                    or all(_separate_label(data["key"], name) for name in _model_list(entry))
+                )
             )
         else:
+            check(not _locked_models(family, group, entry), 403, "shared")
             model_values = _models(
                 data["models"], data["key"] or entry["api-key"], family == _GROUP
             )
@@ -307,7 +346,9 @@ def _change(access, data, doc, tag, current):
             target["api-key"] = data["key"]
         check(not native._same_setting(group, old))
     try:
-        native._check_pool_changes({"api-keys": {family: rows}}, doc, granted=access.allowed)
+        # The typed action and every changed field were authorized separately.
+        # Only the reconstructed provider section enters the native safety check.
+        native._check_pool_changes({"api-keys": {family: rows}}, doc, granted=("providers",))
     except native.NativeError:
         raise Refused(403, "shared") from None
     access.local(CONFIG + "/api-keys/" + family, "PUT", rows, {"If-Match": tag})
@@ -400,9 +441,9 @@ def perform(access, data):
     doc, tag = _snapshot(access)
     current = None
     if action == "providers" or "ref" in data:
-        records, skipped = _entries(access, doc, tag)
+        records, omitted = _entries(access, doc, tag)
         if action == "providers":
-            return _inventory(access, records, skipped, tag)
+            return _inventory(access, records, omitted, tag)
         current = records.get(data["ref"])
         check(current, 409, "changed")
     if action == "providerReveal":

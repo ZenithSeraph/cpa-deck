@@ -18,12 +18,34 @@
   font: inherit;
   padding: 10px 12px;
 }
-#peerMembers {
-  --member-key-columns: minmax(130px,1.1fr) minmax(0,1fr) minmax(0,1fr) minmax(130px,.9fr) 68px;
+.member-toolbar { flex-wrap: wrap; }
+.member-toolbar #issueTemplate { height:40px; white-space:nowrap; font-size:14px; }
+.key-form:has(.issue-override,.issue-default) { grid-template-columns: minmax(0,1fr) minmax(0,1.4fr); }
+.key-form.select-existing > .member-choice { grid-column:1/-1; }
+.key-form:is(.issue-template,.select-existing) { grid-template-columns:minmax(0,1fr); }
+.key-form > :is(.issue-override,.issue-default,button[type="submit"]) { grid-column:1/-1; }
+.key-form > button[type="submit"] { justify-self:end; }
+.issue-default,.issue-template > p,.issue-limits small { color:var(--muted); font-size:13px; line-height:1.6; margin:0; }
+.issue-override { min-width:0; border-block:1px solid var(--line); padding:12px 0; }
+.issue-override summary { font-size:14px; cursor:pointer; }
+.issue-override summary span { color:var(--muted); margin-inline-start:8px; font-variant-numeric:tabular-nums; }
+.issue-override .issue-limits { margin-top:12px; }
+.issue-limits { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); align-items:end; gap:10px; }
+.issue-limits small { grid-column:span 2; align-self:center; }
+.issue-limits button { justify-self:end; min-height:36px; }
+@media(max-width:540px) {
+  .key-form:has(.issue-override,.issue-default) { grid-template-columns:minmax(0,1fr); }
+  .key-form > button[type="submit"] { width:100%; }
+  .issue-limits { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .issue-limits button { grid-row:2; grid-column:2; }
+  .issue-override summary span { display:block; margin:6px 0 0; }
 }
-#peerMembers .member-key-rows.no-usage { --member-key-columns:minmax(0,1fr) minmax(0,1fr) 68px; }
-#peerMembers .member-key-rows.no-limits { --member-key-columns:repeat(3,minmax(0,1fr)) 68px; }
-#peerMembers .member-key-rows.no-usage.no-limits { --member-key-columns:minmax(0,1fr) 68px; }
+#peerMembers {
+  --member-key-columns: minmax(130px,1.1fr) minmax(0,1fr) minmax(0,1fr) minmax(130px,.9fr) 104px;
+}
+#peerMembers .member-key-rows.no-usage { --member-key-columns:minmax(0,1fr) minmax(0,1fr) 104px; }
+#peerMembers .member-key-rows.no-limits { --member-key-columns:repeat(3,minmax(0,1fr)) 104px; }
+#peerMembers .member-key-rows.no-usage.no-limits { --member-key-columns:minmax(0,1fr) 104px; }
 @media (min-width: 1100px) {
   #peerMembers .no-actions :is(.member-key-column-head, .member-key-row) {
     grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr);
@@ -70,7 +92,7 @@
 #peerMembers .member-key-budget > span, #peerMembers .member-key-budget > em {
   color: var(--muted); font-size: 13px; line-height: 20px; font-style: normal;
 }
-#peerMembers .member-key-actions { display: flex; gap: 4px; width: 68px; justify-self: end; }
+#peerMembers .member-key-actions { display: flex; gap: 4px; width: 104px; justify-self: end; }
 #peerMembers .member-read-warning {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   margin: 0; padding: 12px 0; border-bottom: 1px solid var(--line);
@@ -101,7 +123,7 @@
   #peerMembers .member-key-column-head {
     position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0);
   }
-  #peerMembers .member-key-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr) 68px; gap: 12px; }
+  #peerMembers .member-key-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr) 104px; gap: 12px; }
   #peerMembers .member-key-row > [data-field-label]::before {
     content: attr(data-field-label); display: block; color: var(--muted); font-size: 13px; line-height: 20px;
   }
@@ -116,7 +138,7 @@
   #peerMembers .no-usage .member-key-actions { grid-row:1; }
 }
 @media (max-width: 640px) {
-  #peerMembers .member-key-row { grid-template-columns: minmax(0,1fr) 68px; gap: 12px; }
+  #peerMembers .member-key-row { grid-template-columns: minmax(0,1fr) 104px; gap: 12px; }
   #peerMembers .member-key-value { grid-column: 1; grid-row: 1; }
   #peerMembers .no-actions .member-key-value { grid-column:1 / -1; }
   #peerMembers .usage-24h { grid-column: 1 / -1; grid-row: 2; }

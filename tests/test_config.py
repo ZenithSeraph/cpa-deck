@@ -70,6 +70,13 @@ keeper_db = {json.dumps(str(self.root / "cache.db"))}
 keeper_file = {json.dumps(str(self.secret))}
 """
         )
+        self.assertFalse(self.parse(ready).pools["spruce"].quota_guard)
+        upstream = ready.replace("upstream = false", "upstream = true")
+        for options in (ready, upstream, ready + "keeper_refresh=true\n"):
+            with self.assertRaises(ValueError):
+                self.parse(options + "quota_guard=true\n")
+        guarded = self.parse(upstream + "quota_guard=true\nkeeper_refresh=true")
+        self.assertTrue(guarded.pools["spruce"].quota_guard)
         for path in ("", "/", "/cache", "/team/A-b_1/", "/cache.v1"):
             row = self.parse(ready + "keeper_base_path = " + json.dumps(path))
             self.assertEqual(row.pools["spruce"].keeper_base_path, path.rstrip("/"))

@@ -17,7 +17,7 @@ Review [examples/managed.toml](../examples/managed.toml). Set absolute paths und
 | Area | Requirements |
 | --- | --- |
 | Hostnames | Use separate `portal_host`, `api_host` and optional `public_host`. Leave the public hostname empty for a private installation. |
-| Access | Use the team's HTTPS root for `issuer` and the app's 64-character lowercase hex AUD for `audience`. Require a user identity with email. Protect every path on the portal hostname. |
+| Access | [Enable the team portal and protect the entire admin hostname](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Use the team's HTTPS origin without a trailing `/` for `issuer`. Use the admin application's 64-character lowercase hex AUD for `audience`. Require a user identity with email. |
 | `paths.config_root/<slug>/config.yaml` | CPA v8, `config-version: 8`, `server.host` set to `127.0.0.1`, `server.port` matching the registry and a nonempty `access.api-keys` list. |
 | `paths.data_root/<slug>/` | Accounts under `auths/`, ledger at `billing/key-billing-v1.db` and installed plugin at `plugins/cpa-key-billing.so`. |
 | `paths.keeper_root/cpa-usage-keeper-<port>/` | Running Keeper with `.env`, `data/app.db` and `compose.yaml`. The protected environment file provides `CPA_MANAGEMENT_KEY` and `LOGIN_PASSWORD`. Base path is `/cpa-usage-<port>`. |
@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.10.2.tar.gz
-cd cpa-deck-0.10.2
+tar -xzf cpa-deck-0.11.0.tar.gz
+cd cpa-deck-0.11.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.10.2-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.10.2-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.10.2
+  --wheel ../cpa_deck-0.11.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.11.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.11.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.10.2`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.11.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -104,6 +104,22 @@ deck_managed render-gateway /etc/cpa-deck/new-gateway
 2. Point the admin Tunnel at the Nginx portal on `127.0.0.1:18742` with a fixed portal Host and [Access policy](INSTALL_EN.md#2-prepare-cloudflare-access). Keep `127.0.0.1:18741` private to the gateway and approved local maintenance. Overwrite incoming proof and identity headers. Disable admin caching.
 3. Check `paths.cert_root/<host>/fullchain.pem`, `privkey.pem`, `acme_root`, optional `origin_policy`, both private proof includes and `gzip_config`. The latter must be a valid location snippet and can contain only comments if unused. `gateway.extra_api_routes` accepts [allowlisted routes](../cpa_deck/managed/settings.py).
 4. Compare with existing files before installing `gateway_api`, `gateway_portal` and `gateway_public`. Use `deck_managed verify-gateway` for an exact comparison. With `lifecycle` enabled the strict preflight also compares them. Keep lifecycle disabled for a different custom gateway. Run `sudo nginx -t` and reload Nginx only for an approved change.
+
+### Crawler rules for the public site
+
+With a public site configured, the new template serves `/robots.txt` on the main host and `www`, over HTTP and HTTPS. It accepts GET and HEAD only. GET returns `200 text/plain` with a final newline and no usage addresses.
+
+```text
+User-agent: *
+Disallow: /
+```
+
+**Existing sites can upgrade Deck first.** `verify-gateway` compares each file byte for byte against the current pool registry and prints the matched file's digest. It also accepts the previous template. Pool edits retain the installed version. Partial changes and other differences fail verification. Sites without a public host need no additional file.
+
+1. Schedule a separate gateway change after checking the upgrade. Pause pool edits and back up the registry, gateway files and permissions. Run `render-gateway` as above into a new directory. The API and portal files must match. Expect only two identical `location = /robots.txt` additions on the public site. Stop on any other difference.
+2. Check that the registry and file digests still match the preview. With site approval, replace only `gateway_public`, preserving ownership and permissions. Run `deck_managed verify-gateway` and `sudo nginx -t` before a graceful reload. If a check fails, restore the matching pre-change file, protecting any subsequent edits. Verify it again before reloading.
+3. Check the origin and visitor-facing responses on both hostnames. Verify the body, HEAD, HTTPS `X-Robots-Tag` and `Cache-Control`. Check existing pages, status requests and certificate challenges. Edge services may [add directives or comments](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/). Inspect the rules visitors receive.
+4. Before reverting to 0.10.2 or earlier, render the matching older template against the **latest registry**. Verify the diff removes only these two rules. Restore and verify it as above. Wait for the old gateway check to pass before switching programs. Avoid overwriting newer pool edits with an old backup.
 
 ## 4. Start and verify
 
@@ -151,12 +167,12 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins choose an assigned pool at `/ops/pools/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
 
-- In **Pool overview**, copy the base URL next to the pool name. The owner and admins with that permission can toggle **Auto-pause & resume** beside the quota heading. When turning it off, they can resume automatically paused accounts immediately. Automatic recovery only re-enables accounts paused by Deck. A manual suspension stays in place.
+- In **Pool overview**, copy the base URL beside the pool name. Open **Upstream accounts** for **Auto-pause & resume**. Turning it off requires **Manage credit protection**. Wait for quota recovery or, with **Enable or disable accounts** as well, request immediate recovery. Manually disabled accounts stay disabled.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
 
 ### Upstream sign-in
 
-Under **Pool overview → Add upstream account**, check the pool, choose a provider and continue. Enable `native` and `native_write` and their dependencies. The owner and assigned admins with **Add upstream account** can sign in. Standalone sites only support [opt-in Codex sign-in](CONFIGURATION_EN.md).
+Under **Pool overview → Add upstream account**, check the pool, choose a provider and continue. Enable `native` and `native_write` and their dependencies. The owner and assigned admins with **Add upstream account** can sign in. On standalone sites, enable `codex_login` for Codex. Also enable [`upstream`](CONFIGURATION_EN.md#pool-settings) in the same pool to select from all services below.
 
 | Method | CPA providers | How to finish |
 | --- | --- | --- |
@@ -180,9 +196,10 @@ Open **Pool overview → Provider keys** and select a provider such as DeepSeek.
 | Claude, Gemini | Selected provider | Messages or GenerateContent |
 | Upstream account | Models registered in CPA for that account | Billing uses the account's current test model |
 
-Saving, fetching models, testing an entered key and testing a saved credential have [separate permissions](ACCESS_EN.md#4-assign-and-check-a-pool). Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable test request. You can save without testing. Neither a successful save nor a nonempty list guarantees a model will respond.
+All new presets allow fetching models and testing an entered key or a saved credential. Existing grants stay in effect. Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable request. You can save without testing. A successful save does not verify model availability.
 
-- Deck offers fixed HTTPS destinations. The owner manages custom endpoints, proxies, special headers, model aliases and other providers in CPA. Provider checks ignore environment proxies and do not follow redirects or retry automatically.
+- [Provider permissions](ACCESS_EN.md#4-assign-and-check-a-pool) cover adding, replacing, revealing, deleting and editing the routing models separately. Set initial models on creation or directly enter a replacement key. Changing existing models needs its own permission.
+- Deck uses fixed HTTPS destinations. Custom endpoints, proxies, special headers and shared routing may require the native console. The owner can open the pool's CPA provider page from the notice when connected. Otherwise check the pool's CPA configuration. Provider checks ignore environment proxies and never follow redirects or retry automatically.
 - In **Upstream accounts**, view an account's models, run a test or manage its note, priority, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected.
 - Reload after a configuration conflict. Check the current state before repeating any unconfirmed save or test. These forms target CPA v8 and compatible plugins. Verification uses simulated upstreams and cannot establish live availability.
 
@@ -196,7 +213,7 @@ Tell clients before changing a code. Once confirmed, the previous `/api/<old-cod
 
 Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The latter also publishes future enabled pools. `models` exposes model names and usage, `weekly` exposes weekly quotas and `ranking` enables rankings. `aliases` can reveal personal information. Enable it only after reviewing the names and obtaining consent.
 
-`minimum` defaults to 3. Ranks show active keys with usage and a confirmed member link. The threshold counts distinct members separately for each period and model. Weekly quota samples are counted per plan. It does not suppress totals, pool names or enabled model summaries. Small populations can reveal individual behavior.
+`minimum` defaults to 3 and applies only to weekly quota samples per plan. Rankings combine each member's keys within a pool, separately per model and per 24-hour or 72-hour window. Previously linked usage remains marked as historical after key revocation or member removal. Enabled aliases also apply to historical rows. Review the audience first, since even one member can appear.
 
 ### Re-enabling a pool
 
@@ -226,7 +243,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.10.2",
+  "venv": "/opt/cpa-deck/managed-releases/0.11.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

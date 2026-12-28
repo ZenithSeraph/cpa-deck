@@ -1202,6 +1202,20 @@ class Observations(unittest.TestCase):
         self.assertEqual([r["status"] for r in subset["events"]], ["active", "resolved"])
         self.assertNotIn("private-data", str(subset))
 
+    def test_rotation_event_is_recognizable_without_another_operators_request_id(self):
+        item = dict(
+            kind="key_rotate",
+            pool=self.pool["id"],
+            status="succeeded",
+            createdAt=self.now,
+            operationId="other-person",
+            detail="private-data",
+        )
+        (event,) = server.pool_operations_snapshot(self.pool, {"events": [item]})["events"]
+        self.assertEqual((event["kind"], event["title"]), ("key_rotate", "轮换 Key"))
+        self.assertEqual(event["detail"], "本池 Key 操作记录")
+        self.assertNotIn("operationId", event)
+
     def test_pool_events_and_snapshots_exclude_foreign_fields(self):
         event = dict(
             kind="alert",

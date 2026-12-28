@@ -12,7 +12,7 @@
 | --- | --- |
 | `admin_host` | 必填，小写 DNS 名称。只允许这一 Host 进入管理路由 |
 | `public_host` | 选填，必须与管理域名不同，只有匿名只读路由 |
-| `team` | Access 团队短名，如 `example-team`。公钥主机固定为团队的 `cloudflareaccess.com` 域名 |
+| `team` | Access 团队短名，如 `example-team`。公钥和「登录安全」使用本团队的 `cloudflareaccess.com` 域名。先[启用团队门户](ACCESS.md#2-用-cloudflare-access-保护整个管理域名) |
 | `audience` | 单一管理应用的 64 位小写十六进制 AUD |
 | `state` | 专用用户拥有的 `0700` 目录。systemd 安装保留 `/var/lib/cpa-deck` |
 | `port` | 默认为 `8740`。仅监听 IPv4 回环地址。更换端口时同步更新入口 |
@@ -29,15 +29,18 @@
 | `management_file` | 必填，保存原有 CPA 管理密钥明文的文件。每个池单独设置 |
 | `enabled` | 默认 true。首次登记时的初始开关。页面操作后，数据库中的启停状态优先 |
 | `api_url` | 选填，提供给新 Key 持有人的 HTTPS Base URL。路径必须以 `/v1` 结尾，不带用户信息、查询参数或片段 |
-| `keys_write` | 默认 false。启用后授权人员可以创建和撤销原生 CPA Key。成员简称和姓名只在 Deck 管理端保存，编辑资料不需要此项 |
-| `codex_login` | 默认 false。仅本池管理员和总管理员可以在号池概览中用 CPA 原生 OAuth 添加 Codex 账号。授权地址只在当前流程使用，回调地址含一次性授权码，切勿转发或写入日志。无需安装插件 |
+| `keys_write` | 默认 false。按个人授权开启发放、撤销、轮换和查看已有下游 Key 明文。成员资料编辑不依赖此项 |
+| `codex_login` | 默认 false。允许获授权者通过 CPA OAuth 添加 Codex 账号。同时启用 `upstream` 后，还可选择[其他登录服务](MANAGED.md#登录上游账号)。含授权码的回调地址仅供本次登录，不要转发或记录 |
+| `upstream` | 默认 false。开启本池上游账号、供应商 Key、模型列表和短测等固定操作。短测可能收费。启用前先核对 CPA、Billing 版本和池管理员权限 |
 | `banked_reset` | 默认 false。管理员可按账号查询和确认消耗一次 Codex 重置。直接使用 CPA v8，无需 Billing、Keeper 或 `keys_write`。详见[账号重置](MAINTENANCE.md) |
 | `billing` | 默认 false。开启后读取本池 Billing 插件中的预算和并发配置 |
 | `billing_write` | 默认 false，依赖 `billing`。单 Key 预算为 0.01 至 1,000,000 美元，最多两位小数。并发为 0 至 10000 的整数。Key 变动时同步当前非空集合并复核保留项的原有策略 |
 | `billing_namespace` | 迁移时可指定既有预算命名空间，例 `"8317"`。默认按 `id`。只识别对应的独占计划，不重命名或接管其他计划 |
 | `ledger` | 可选，Billing SQLite 账本的只读路径。用量统计独立于插件写开关 |
 | `history_start`、`retention_days` | 一起指定，需要 `ledger`。前者为带时区的 RFC 3339 起始时间，后者为 1–3650 天。仅描述可用覆盖范围，不会删除数据。未配置时窗口覆盖标为未确认 |
-| `keeper_port`、`keeper_file`、`keeper_db` | 三项一起配置。本机 Usage Keeper 端口、已有登录密码文件和只读 SQLite 数据库。只请求额度缓存，不发起上游刷新 |
+| `keeper_port`、`keeper_file`、`keeper_db` | 三项一起配置。本机 Usage Keeper 端口、已有登录密码文件和只读 SQLite 数据库。默认只读缓存 |
+| `keeper_refresh` | 默认 false，依赖以上三项。允许有刷新权限的人手动提交 Codex 额度查询。受理后等 Keeper 更新缓存，不会开启定时刷新 |
+| `quota_guard` | 默认 false。要求 `upstream` 和 `keeper_refresh` 都为 true。在「号池概览 → 上游账号」开启[账号自动启停](MAINTENANCE.md#账号自动启停)后，Deck 才会定时核对 Codex 额度 |
 | `keeper_base_path` | 仅当 Keeper 设置了 `APP_BASE_PATH` 时填写，如 `"/usage"`。默认根路径。只填写路径，不含主机、`/api/v1` 后缀或查询参数。没有可查询的 Codex 账号时只核对数据库，不会登录 Keeper |
 
 **停用池** 只影响 Deck 的访问与展示，现有 CPA 客户端、面板服务和插件继续运行。暂停期间保留授权，恢复后原授权再次生效。若需永久下线，先撤销该池的授权，核对未决操作，再移除配置。不要把旧 ID 分配给其他池。
@@ -77,8 +80,9 @@ public_ranking = false
 - `public_slug` 是公开路径，格式和池 ID 相同，允许与管理 ID 不同。`public_name` 为独立公开名称。两项均须显式设置，且至少有账本，或启用了带 Keeper 的周额度。
 - 配置账本即会展示该池全部模型的汇总，包括历史请求、请求量、失败数、Token 数量和美元记账信息。`public_models` 控制可分组展示的模型名，不过滤汇总。不要把模型名、池名或路径当作私密信息。
 - `public_quota = true` 才展示周额度，按套餐分组，要求同组至少三个有效账号样本。仅纳入缓存时间在最近一小时内、尚未重置的支持窗口。公开的是平均剩余比例和覆盖数量。
-- `public_ranking = true` 才展示匿名排名。同一 Deck 成员的多把 Key 先合并。每个时间窗、每个模型单独要求至少三个活跃成员，列表只含当期的顺序号与统计。未匹配的历史记录只计入总量。未关联的多个原生 Key 可能属于同一实际使用者，样本门槛不能保证无法推断个人贡献。
-- 管理端成员信息、账号身份、原生密钥与其标识、面板链接、管理错误详情不会作为公开字段返回。少量使用者的汇总仍可能泄露行为模式。如有顾虑，保持关闭。
+- `public_ranking = true` 才发布排行。每个池、时间窗和模型单独按人合并。只有一人也会显示。撤销 Key 后，窗口内可归属的用量仍计入该成员，标注历史。无法归属的记录仅计入总量。
+- `public_aliases = true` 要求开启排行，允许展示成员填写的公开简称，含历史记录。默认关闭，此时显示当期临时编号。
+- 不发布成员全名、账号身份、原生 Key 与其标识、面板链接或管理错误详情。公开前检查简称本身是否包含隐私。即使匿名，人数少时也可能推断个人用量。
 
 公开访问 `https://usage.example.com/demo/`。数据来自后台定期生成的快照，访客请求不会触发上游查询。首次生成之前或超过 120 秒仍无有效快照，状态接口返回 503。确认公开域名访问 `/ops/` 和 `/ops-access` 均为 404。
 

@@ -25,11 +25,16 @@ Before submitting, Deck records a unique digest, operator identifier and outcome
 
 ## Auto-pause & resume
 
-With managed `quota_refresh` and `quota_guard` enabled, the owner and pool admins with **Manage credit protection** can toggle **Auto-pause & resume** in Pool overview. Deck pauses each Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning it off, wait for recovery or confirm immediate restoration of automatically paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set changed.
+Find **Auto-pause & resume** under **Pool overview → Upstream accounts**.
 
-Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts.
+- **Standalone**. Connect Keeper, enable `upstream`, `keeper_refresh` and `quota_guard` in the [pool configuration](CONFIGURATION_EN.md), then restart Deck. The switch starts off. After you turn it on, the existing scheduler checks Codex quota through Keeper about every 15 minutes. When you turn it off, checks continue while a recovery is pending. Before removing the options, switch off the policy and resolve all pending pauses.
+- **Managed**. Enable `quota_refresh` and `quota_guard`. Pools without a saved choice start with protection on. Saved choices persist.
 
-Manual CPA status changes take precedence. In Deck’s **Upstream accounts**, pool admins need **Edit and pause accounts**, plus **Manage credit protection** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
+The owner and pool admins with **Manage credit protection** can change the switch. Deck pauses a Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning this off, wait for recovery or use **Enable or disable accounts** to confirm immediate restoration. Continued requests can consume credits. Refresh and confirm again if the policy or paused set has changed.
+
+Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts. Automatic recovery requires a confirmed disable, a credential version recorded on readback and a matching version at recovery. After an interrupted write, check **Upstream accounts**. A nearby timestamp alone cannot establish that Deck disabled the account.
+
+Manual CPA status changes take precedence. In Deck’s **Upstream accounts**, pool admins need **Enable or disable accounts**, plus **Manage credit protection** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
 
 ## Global administrator maintenance
 

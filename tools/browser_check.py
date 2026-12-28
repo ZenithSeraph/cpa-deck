@@ -1,9 +1,10 @@
 """Run the real UI against synthetic data only. No credentials or external origin needed."""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import StringIO
 import re
+import sqlite3
 import time
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -347,23 +348,23 @@ def inspect_directory_order(page):
         check(create.disabled, 'offline while sibling in flight');
         unblock();
         await initial;
-        check(create.disabled && !memberInventory().get(memberId).canEditMember, 'offline after sibling');
+        check(create.disabled && !memberInventory().get(memberGroupId(a.publicSlug,memberId)).canEditMember, 'offline after sibling');
         a.apiKeysAvailable=true;
         a.keyDirectory=[key(++version)];
         statusRevision++;
         await loadKeyDirectory(false,true);
         choose('');
-        check(memberInventory().get(memberId).alias==='Reader2', 'older profile won');
+        check(memberInventory().get(memberGroupId(a.publicSlug,memberId)).alias==='Reader2', 'older profile won');
         lastPayload.cliproxyStacks.reverse();
-        check(memberInventory().get(memberId).alias==='Reader2', 'profile follows pool order');
+        check(memberInventory().get(memberGroupId(a.publicSlug,memberId)).alias==='Reader2', 'profile follows pool order');
         check(requests.join() === [a.id,b.id,a.id].join(), 'unrelated read');
         b.unavailable=true;
         statusRevision++;
         await loadKeyDirectory(false,true);
         choose(a.publicSlug);
-        check(memberInventory().get(memberId).editPool===a.publicSlug, 'stale sibling blocks edit');
+        check(memberInventory().get(memberGroupId(a.publicSlug,memberId)).editPool===a.publicSlug, 'stale sibling blocks edit');
         choose(b.publicSlug);
-        check(!memberInventory().get(memberId).canEditMember, 'borrowed edit grant');
+        check(!memberInventory().get(memberGroupId(a.publicSlug,memberId)).canEditMember, 'borrowed edit grant');
         b.unavailable=false;
         check(views.every(view => view === 'directory'), 'inventory needs only local members');
         check(!memberKeyDirectory.get(b.publicSlug).members.length, 'cached an unrelated profile');
@@ -378,7 +379,7 @@ def inspect_directory_order(page):
         Object.assign(a,{keyDirectory:[],apiKeyCount:0});
         statusRevision++;
         await loadKeyDirectory(true,false,a.id);
-        check(!memberInventory().has(memberId), 'another pool revived a removed member');
+        check(!memberInventory().has(memberGroupId(a.publicSlug,memberId)), 'another pool revived a removed member');
         removed=false;
         Object.assign(a,{keyDirectory:[key(version)],apiKeyCount:1});
 
@@ -391,12 +392,15 @@ def inspect_directory_order(page):
         check(memberInventory().size===2, 'same ID in independent pools');
         const remote = memberKeyDirectory.get(b.publicSlug).members[0];
         remote.alias='Reader2';
+        const otherPool = memberKeyDirectory.get(b.publicSlug);
+        otherPool.keys.push({...key(2), id:'f'.repeat(18), alias:remote.alias});
         choose('');
         document.getElementById('peerSearch').value='Ｒｅａｄｅｒ２';
         renderMembers(false);
         const marks=[...document.querySelectorAll('#peerMembers .member-disambiguator')].map(el=>el.textContent);
         check(marks.length===2 && new Set(marks).size===2, 'same name and ID need scoped labels');
         document.getElementById('peerSearch').value='';
+        otherPool.keys.pop();
         remote.alias='Reader1';
         choose(a.publicSlug);
         const other={...profile(1),memberId:'member-'+'b'.repeat(26)+'a'.repeat(6)};
@@ -636,7 +640,7 @@ def check_usage_recovery(picker):
       const key = scope ? 'items72h' : 'keyUsage72h';
       const active = models.find(item => JSON.stringify(item.model)===saved);
       const expanded = {...active, [key]:Array.from({length:85}, (_,i) => ({
-        label:(i < 45 ? 'Team ' : 'Demo ') + i, usage72h:{...active.usage72h,requests:1}
+        memberId:'member-'+i, active:true, label:(i < 45 ? 'Team ' : 'Demo ') + i, usage72h:{...active.usage72h,requests:1}
       }))};
       const big = [expanded,...others];
       const control = name => (scope || document).querySelector(
@@ -696,6 +700,7 @@ def check_long_rankings(picker):
       const check = (ok, message) => { if (!ok) throw Error('rankings ' + message); };
       const money = amountUsd => ({amountUsd,available:true,complete:true,basis:'billing-recorded-cost',currency:'USD'});
       const row = i => ({label:'Example '+String(i+1).padStart(3,'0'), keyId:'not-a-label-'+i,
+        memberId:'member-'+i, active:true,
         usage72h:{requests:100-i,successRate:100,money:money(81-i)}});
       const active = () => get('[data-rank-search]');
       const markup = () => get('[data-total-usd]').dataset.amountUsd;
@@ -710,6 +715,9 @@ def check_long_rankings(picker):
         const ordered = rows().map(node=>node.dataset.usageUser);
         check(ordered.length===40 && ordered[0]==='Example 001','first page');
         get('[data-rank-step="1"]').click();
+        get('[data-rank-step="-1"]').click();
+        check(rows()[0].dataset.usageUser === 'Example 001', 'previous page');
+        get('[data-rank-step="1"]').click();
         ordered.push(...rows().map(node=>node.dataset.usageUser));
         const range = get('[data-rank-range]');
         range.selectedIndex = 2;
@@ -718,7 +726,7 @@ def check_long_rankings(picker):
         check(ordered.length===81 && ordered.every((name,i)=>name===row(i).label),'order');
         const share = get('[data-usage-bar]').getAttribute('data-share-pct');
         range.focus();
-        data[dayField] = [{label:'Example 081', usage24h:{requests:2, money:money(1)}}];
+        data[dayField] = [{memberId:'member-80', active:true, label:'Example 081', usage24h:{requests:2, money:money(1)}}];
         summary.usage24h = {...dayTotals, requests:2, money:money(1)};
         summary.usage72h.requests++;
         paint();
@@ -888,8 +896,11 @@ def inspect_deferred_rankings(page):
         ...original.items[0], active:true, keyId:'idle'+i, label:'Sample idle '+i
       }));
       const missing = {...extra[0],keyId:'old',active:false,label:'Other history'};
-      a.keyUsage = {...original, modelIdle, items:[...original.items,...extra,missing],
-        modelUsage:[{...entry,totalItems:entry.items.length+extra.length}]};
+      const used = extra.map((r,i)=>({...r, memberId:'sample'+i, label:'Member '+i,
+        keyId:'memberkey'+i, usage24h:{...empty,requests:1},usage72h:{...empty,requests:1}}));
+      const modelRows = [...entry.items,...used];
+      a.keyUsage = {...original, modelIdle, items:[...original.items,...used,...extra,missing],
+        modelUsage:[{...entry,byMember:true,totalItems:modelRows.length+extra.length,items:modelRows}]};
       const before = JSON.stringify(a.keyUsage);
       workspaceNavigate('usage',a.id,false);
       const panel = () => document.querySelector('[data-usage-scope]');
@@ -899,11 +910,11 @@ def inspect_deferred_rankings(page):
       panel().querySelector('[data-usage-period="usage72h"]').click();
       const list = () => panel().querySelector('[data-window="usage72h"] .usage-column-list');
       const choice = picker().value;
-      if (!choice || count()!==1 || list().children.length!==entry.items.length+extra.length ||
-          panel().textContent.includes(missing.label) ||
-          !list().querySelector('[data-usage-user="Sample idle 0"] .usage-requests').textContent.trim().startsWith('0 '))
-        throw Error('incorrect sparse expansion');
-      panel().querySelector('details').open = true;
+      if (!choice || count()!==1 || list().children.length!==modelRows.length ||
+          panel().textContent.includes(missing.label) || panel().textContent.includes('Sample idle') ||
+          !list().querySelector('[data-usage-user="Member 0"] .usage-requests').textContent.trim().startsWith('1 '))
+        throw Error('incorrect per-member expansion');
+      panel().querySelector('.usage-explainer').open = true;
       list().scrollTop = 83;
       const scroll = list().scrollTop;
       if (innerWidth >= 1024 && scroll !== 83) throw Error('desktop list did not scroll');
@@ -1056,6 +1067,7 @@ def inspect_demo(browser, save):
             page.goto(address + "/ops/")
             health = page.locator(".pool-health:visible").first
             check_price_summary(health, page, english=False)
+            expect(page.locator("#opsLoginHelp")).to_have_attribute("hidden", "")
             bars = page.locator(".quota-bars:visible").first
             expect(bars).to_contain_text("Plus · 5 小时")
             expect(bars).to_contain_text("Pro 200 · 7 天")
@@ -1138,9 +1150,8 @@ def inspect_demo(browser, save):
                 fits(page)
                 if path == "members" and width == 1440:
                     page.locator(".member-person summary").first.click()
-                    expect(page.locator(".member-key-budget:visible").first).to_contain_text(
-                        "并发上限"
-                    )
+                    expect(page.locator(".member-key-budget")).to_have_count(0)
+                    expect(page.locator(".member-key-usage:visible").first).to_contain_text("请求")
                     fits(page)
                     check_key_columns(page)
                     screenshot(page, "members", save)
@@ -1338,7 +1349,8 @@ def inspect_language(browser, save):
                 page.locator(selector + ":visible").first.wait_for()
                 if view == "members":
                     page.locator(".member-person summary").first.click()
-                    page.locator(".member-key-budget:visible").first.wait_for()
+                    page.locator(".member-key-usage:visible").first.wait_for()
+                    expect(page.locator(".member-key-budget")).to_have_count(0)
                 english_ui(page)
             page.goto(address + "/ops/pools/?lang=en")
             pool = page.locator("#authorizedPools a").first
@@ -1430,7 +1442,7 @@ def inspect_language(browser, save):
 def inspect_quick_start(page, address, save, scoped):
     """Use the same exported files for the owner and a single delegated pool."""
     for language in ("zh", "en"):
-        path = "/ops/pools/demo/" if scoped else "/ops/"
+        path = "/ops-pool-api/demo/workspace/" if scoped else "/ops/"
         page.set_viewport_size(dict(width=1440, height=900))
         page.goto(f"{address}{path}?lang={language}#guide")
         guide = page.locator("#guideView")
@@ -1443,11 +1455,11 @@ def inspect_quick_start(page, address, save, scoped):
         if scoped:
             expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
             expect(page.locator("#maintenance-link")).to_be_hidden()
-        else:
-            name = "ACCESS_EN.md" if language == "en" else "ACCESS.md"
-            expect(guide.locator("a[target=_blank]")).to_have_attribute(
-                "href", re.compile(r"/docs/" + re.escape(name) + "$")
-            )
+        expect(guide).to_contain_text("Account → Account")
+        name = "ACCESS_EN.md" if language == "en" else "ACCESS.md"
+        expect(guide.locator("a[target=_blank]")).to_have_attribute(
+            "href", re.compile(r"/docs/" + re.escape(name) + "$")
+        )
         if language == "en":
             english_ui(page)
         screenshot(
@@ -1686,6 +1698,70 @@ def check_diagnostic_confirmation(page, requests, *, english):
         }""")
         assert result == ["guide", 0, 0]
         assert len(requests) == count + 1 and set(requests[-1]) == {"pool", "requestId"}
+
+
+def check_service_action(page):
+    """Intercept a single service action locally and discard ambiguous or late reports."""
+    assert page.evaluate("""async () => {
+      const original = {fetch, confirm, alert, loadOperations, options:deckOptions, actions:actionMap};
+      const messages = [], key = 'fixture_restart';
+      let submitted = 0, reads = 0, response, accepted = false;
+      try {
+        const features = {...deckOptions.features, actions:true};
+        deckOptions = {...deckOptions, features};
+        actionMap = new Map([[key,{key, title:'Demo'}]]);
+        const entry = actionButton(key, 'Demo');
+        if (!entry.includes('data-action')) return false;
+        window.alert = message => messages.push(message);
+        window.confirm = () => accepted;
+        loadOperations = () => { reads++; };
+        window.fetch = async (url, init) => {
+          if (init?.method !== 'POST' || url !== apiBase+'/action' || JSON.parse(init.body).action !== key)
+            return original.fetch(url, init);
+          submitted++;
+          return response();
+        };
+        await triggerAction(key);
+        accepted = true;
+        features.actions = false;
+        await triggerAction(key);
+        features.actions = true;
+        if (submitted || reads) return false;
+        let late;
+        response = () => new Promise(resolve => { late = resolve; });
+        const incomplete = triggerAction(key);
+        managementAccessEpoch++;
+        pendingActions.clear();
+        late(Response.json({ok:true,started:true}));
+        await incomplete;
+        if (reads || messages.length) return false;
+        response = () => Response.json({ok:false,error:'action already running'}, {status:409});
+        await triggerAction(key);
+        response = () => Response.json({ok:false,error:'fixture private'}, {status:400});
+        await triggerAction(key);
+        response = () => Response.json({ok:true});
+        await triggerAction(key);
+        response = () => { throw new Error('fixture private'); };
+        await triggerAction(key);
+        if (messages.length !== 4 || new Set(messages).size !== 3 ||
+            messages.join(' ').includes('fixture private') || reads !== 3) return false;
+        let finish;
+        response = () => new Promise(resolve => { finish = resolve; });
+        const pending = triggerAction(key);
+        await triggerAction(key);
+        if (!pendingActions.has(key) || submitted !== 6) return false;
+        finish(Response.json({ok:true,started:true}));
+        await pending;
+        return reads === 4 && !pendingActions.has(key);
+      } finally {
+        window.fetch = original.fetch;
+        window.confirm = original.confirm;
+        window.alert = original.alert;
+        loadOperations = original.loadOperations;
+        deckOptions = original.options;
+        actionMap = original.actions;
+      }
+    }""")
 
 
 def inspect_managed_language(browser, save=False):
@@ -2111,6 +2187,19 @@ def inspect_managed_language(browser, save=False):
                     )
                 assert payload["ticket"] == "second"
                 return route.fulfill(json=dict(ok=True, resetStatus="reset"))
+            if path.endswith("/upstream") and url.startswith(address + "/ops-pool-api/"):
+                assert route.request.post_data_json["action"] == "accounts"
+                return route.fulfill(json=dict(ok=True, items=[], skipped=0))
+            if path.startswith("/ops-pool-api/demo/workspace/") and not path.endswith(
+                ("/upstream.js", "/upstream.css")
+            ):
+                name = path.split("/")[-1] or "index.html"
+                assert name in {p.name for p in Path(target, "internal").iterdir()}
+                return route.fulfill(path=Path(target, "internal", name))
+            if path.startswith("/ops-pool-api/") and path.endswith(
+                ("/workspace/upstream.js", "/workspace/upstream.css")
+            ):
+                return route.fulfill(path=ROOT / "cpa_deck/web/internal" / path.rsplit("/", 1)[1])
             if not url.startswith(address + "/") or route.request.method != "GET":
                 errors.append("unexpected managed request")
                 return route.abort()
@@ -2123,6 +2212,11 @@ def inspect_managed_language(browser, save=False):
                 parts = urlsplit(url)
                 query = parse_qs(parts.query, keep_blank_values=True)
                 sample = query.copy()
+                if path.endswith("/keys/template"):
+                    from cpa_deck.issuance import template
+
+                    pool = query["pool"][0]
+                    return route.fulfill(json=dict(ok=True, pool=pool, **template(pool, {})))
                 if path.endswith("/status"):
                     assert query["compact"] == ["2"]
                     assert sample.pop("modelRows", None) == (
@@ -2144,7 +2238,9 @@ def inspect_managed_language(browser, save=False):
                     data["pools"] = [pool for pool in data["pools"] if pool["slug"] in names]
                     data["capabilities"] = dict(
                         managed=True,
+                        accountSecurity=True,
                         publicPools=["demo"],
+                        deckWorkspace=True,
                         features=dict(
                             host=True,
                             native=True,
@@ -2164,7 +2260,18 @@ def inspect_managed_language(browser, save=False):
                         data["pools"] = [
                             dict(p, bankedReset=True) for p in data["pools"] if p["slug"] == "demo"
                         ]
-                        data.update(role="pool-admin", canManagePools=False)
+                        data.update(
+                            role="pool-admin",
+                            canManagePools=False,
+                            permissions=[
+                                "oauth",
+                                "reset",
+                                "guard",
+                                "accountStatus",
+                                "members",
+                                "limits",
+                            ],
+                        )
                         data["capabilities"]["features"].update(
                             maintenance=False, administrators=False, lifecycle=False
                         )
@@ -2333,16 +2440,23 @@ def inspect_managed_language(browser, save=False):
         watch(page, errors)
         page.route("**/*", respond)
         page.goto(address + "/ops/?lang=zh")
-        toggle = page.locator(".quota-heading:visible").first.get_by_role("switch")
-        expect(toggle).to_have_text("账号自动启停")
+
+        def open_accounts():
+            page.locator("[data-pool-tool=accounts]:visible").first.click()
+            expect(page.locator("#modalBody .account-protection")).to_be_visible()
+
+        expect(page.locator(".quota-heading [data-quota-guard]")).to_have_count(0)
         check_model_rows(page)
+        open_accounts()
+        toggle = page.locator("#modalBody .account-protection").get_by_role("switch")
+        expect(toggle).to_have_text("账号自动启停")
         expect(toggle).to_have_attribute("title", re.compile("Codex.*额度.*恢复"))
         page.set_viewport_size(dict(width=320, height=820))
         fits(page)
         assert toggle.evaluate("""button => {
-          const title = button.closest('.quota-heading').querySelector('strong');
-          const row = button.getBoundingClientRect(), text = title.getBoundingClientRect();
-          return row.top < text.bottom && row.bottom > text.top;
+          const root=button.closest('.account-protection').getBoundingClientRect();
+          const row = button.getBoundingClientRect();
+          return row.left >= root.left-1 && row.right <= root.right+1;
         }""")
         toggle.click()
         expect(page.locator("#modalTitle")).to_have_text("关闭账号自动启停")
@@ -2365,7 +2479,7 @@ def inspect_managed_language(browser, save=False):
         expect(page.locator("#publicConsole")).to_have_attribute(
             "href", "https://usage.example.com/demo/?lang=en"
         )
-        expect(page.locator(".guard-notice:visible").first).to_contain_text("Auto-resume")
+        expect(page.locator(".guard-notice:visible")).to_have_count(0)
         expect(page.locator("[data-pool-settings],[data-setting-link]")).to_have_count(0)
         endpoint = page.locator(".pool-endpoint:visible").first
         address_text = "https://api.example.com/api/demo/v1"
@@ -2377,7 +2491,9 @@ def inspect_managed_language(browser, save=False):
         )
         copy_url.dblclick()
         assert page.evaluate("window.copied") == address_text
-        switch = page.locator(".quota-heading:visible").first.get_by_role("switch")
+        open_accounts()
+        expect(page.locator(".guard-notice:visible").first).to_contain_text("Auto-resume")
+        switch = page.locator("#modalBody .account-protection").get_by_role("switch")
         expect(switch).to_have_text("Auto-pause & resume")
         expect(switch).to_be_checked()
         switch.click()
@@ -2386,6 +2502,7 @@ def inspect_managed_language(browser, save=False):
         page.keyboard.press("Escape")
         assert guard_calls == []
         expect(copy_url).to_be_visible()
+        open_accounts()
         switch.click()
         page.evaluate("poolById(workspacePool).quotaGuard.version = 'newer'")
         page.locator("#quotaGuardForm [type=submit]").click()
@@ -2395,6 +2512,7 @@ def inspect_managed_language(browser, save=False):
         assert guard_calls == []
         page.keyboard.press("Escape")
         page.evaluate("poolById(workspacePool).quotaGuard.version = 'sample'")
+        open_accounts()
         for width in (320, 768, 1000, 1280, 360):
             page.set_viewport_size(dict(width=width, height=820))
             fits(page)
@@ -2404,19 +2522,24 @@ def inspect_managed_language(browser, save=False):
         page.evaluate("workspaceNavigate('pools', 'ocean')")
         expect(page.locator("#quotaGuardForm")).to_have_count(0)
         expect(endpoint.locator("code")).to_have_text("https://api.example.com/api/ocean/v1")
+        open_accounts()
         expect(switch).not_to_be_checked()
         page.locator("[data-guard-resume]:visible").click()
         expect(page.locator("#quotaGuardForm [name=resume]")).to_have_count(0)
         expect(page.locator("#quotaGuardForm [type=submit]")).to_be_visible()
         page.keyboard.press("Escape")
         page.evaluate("workspaceNavigate('pools', 'ridge')")
+        open_accounts()
         expect(switch).to_have_count(0)
         expect(endpoint).to_have_count(0)
         expect(page.locator(".guard-notice:visible")).to_contain_text("unavailable")
+        page.keyboard.press("Escape")
         expect(page.locator("[data-codex-pool]:visible")).to_be_visible()
         fits(page)
         page.evaluate("workspaceNavigate('pools', 'demo')")
+        open_accounts()
         expect(switch).to_be_checked()
+        page.keyboard.press("Escape")
         assert guard_calls == []
         add = page.locator("[data-codex-pool]:visible").first
         add.click()
@@ -2826,6 +2949,7 @@ def inspect_managed_language(browser, save=False):
         expect(page.locator("#alertList .host-notes .alert-row")).to_be_hidden()
         page.locator("#alertList .host-notes summary").click()
         expect(page.locator("#alertList .host-notes .alert-row")).to_be_visible()
+        check_service_action(page)
         english_ui(page)
         page.goto(address + "/ops/?lang=en#registry")
         page.locator("#registry-list article").first.wait_for()
@@ -2882,6 +3006,7 @@ def inspect_managed_language(browser, save=False):
             page.locator(".codex-connect form button[type=button]").click()
         assert codex_steps[-2:] == ["start", "cancel"]
         expect(page.locator(".pool-endpoint:visible code")).to_have_text(address_text)
+        open_accounts()
         switch = page.locator(".guard-switch:visible").first
         switch.click()
         form = page.locator("#quotaGuardForm")
@@ -3316,7 +3441,7 @@ def inspect_pending_access(browser):
               const meta = budgetRecord(pool, key.id);
               meta.label = 'CURRENT';
               key.alias = 'previous';
-              operationGrants = [];
+              operationGrants = ['limits'];
               const add = {kind:'create',requestId:newRequestId(),startedAt:100,
                 payload:{pool,identity:'hidden-draft',note:''}};
               const remove = {kind:'delete',requestId:newRequestId(),startedAt:100,
@@ -3333,11 +3458,19 @@ def inspect_pending_access(browser):
         pending = tab.locator("#pendingKeyList")
         expect(tab.locator("#modalSubtitle")).to_contain_text("CURRENT")
         expect(tab.locator("#modalSubtitle")).not_to_contain_text("PREVIOUS")
-        expect(tab.locator(".budget-pending")).to_contain_text("Ask the owner")
+        tab.click("#modalClose")
+        tab.evaluate("""async () => {
+          operationGrants = [];
+          const kid = budgetOperations[0].payload.keyId;
+          renderBudgetEditor(scopedPoolId,kid);
+          await openBudgetEditor(scopedPoolId,kid);
+          renderPendingKeyOperations();
+        }""")
+        expect(tab.locator(".budget-editor")).to_have_count(0)
+        expect(pending).to_contain_text("Ask the owner")
         expect(pending).not_to_contain_text("HIDDEN-DRAFT")
         expect(pending.locator(".pending-key-row")).to_have_count(3)
         expect(tab.locator("[data-budget-resume], [data-key-resume]")).to_have_count(0)
-        tab.click("#modalClose")
         assert tab.evaluate(
             """async () => {
               for (const item of keyOperations) await runKeyOperation(item);
@@ -3411,7 +3544,7 @@ def inspect_lost_replies(browser):
         page.reload()
         page.click("[data-key-resume]")
         body = page.locator("#modalBody")
-        expect(body).to_contain_text("shown only once")
+        expect(body).to_contain_text("receipt excludes the secret")
         expect(body).to_contain_text(key_id(key)[:6])
         assert key not in page.content()
         assert key not in page.evaluate("JSON.stringify([sessionStorage,localStorage])")
@@ -3463,7 +3596,7 @@ def inspect_lost_replies(browser):
         events.locator("article").filter(has_text="New key").locator(
             "[data-check-operation]"
         ).click()
-        expect(page.locator("#modalBody")).to_contain_text("shown only once")
+        expect(page.locator("#modalBody")).to_contain_text("receipt excludes the secret")
         expect(page.locator("#modalBody")).to_contain_text(key_id(key)[:6])
         assert key not in page.content() and key not in page.evaluate(
             "JSON.stringify(sessionStorage)"
@@ -3503,7 +3636,25 @@ def inspect_native_revisions(browser):
 
     page.route("**/*", serve)
     page.goto(ORIGIN + "/pool-native/spruce/management.html")
+    page.evaluate("""() => {
+      for (const store of [localStorage, sessionStorage]) {
+        store.setItem('cpa-native:ocean:example', 'other');
+        store.setItem('example', 'outside');
+      }
+    }""")
     page.add_script_tag(path=ROOT / "cpa_deck/web/internal/portal-native-scope.js")
+    assert page.evaluate("""() => [localStorage, sessionStorage].every(store => {
+      if (store.length || store.getItem('example') !== null) return false;
+      store.example = 'first';
+      if (store.key(0) !== 'example' || store.getItem('example') !== 'first') return false;
+      delete store.example;
+      if (store.example !== undefined || store.length) return false;
+      store.setItem('example','second');
+      store.setItem('other','third');
+      if (store.example !== 'second' || store.length !== 2) return false;
+      store.clear();
+      return !store.length && store.key(0) === null;
+    })""")
     page.evaluate("""async () => {
       const root='/v8/management/config', scoped='/pool-native/spruce'+root;
       const group='/api-keys/openai-compatibility';
@@ -3533,21 +3684,62 @@ def inspect_native_revisions(browser):
         (provider, explicit),
         (provider, second),
     ]
+    page.goto(ORIGIN + "/pool-native/ocean/management.html")
+    assert page.evaluate("""() => [localStorage, sessionStorage].every(store =>
+      store.length === 2 && store.example === 'outside' &&
+      store.getItem('cpa-native:ocean:example') === 'other')""")
     page.close()
     print(
         "Official panel version, stale reads, explicit headers and pool boundaries OK", flush=True
     )
 
 
+def check_security_link(page, english=False):
+    """Capture the new tab on the local test transport, before any Access navigation."""
+    link = page.locator(".portal-login-help")
+    toggle = page.locator("#navToggle")
+    if toggle.is_visible():
+        toggle.click()
+    expect(link).to_be_visible()
+    expect(link).to_contain_text("Sign-in security" if english else "登录安全")
+    expect(link).to_have_attribute("title", re.compile("Account → Account"))
+    expect(link).to_have_attribute("target", "_blank")
+    expect(link).to_have_attribute("rel", "noopener noreferrer")
+    expect(link).to_have_attribute("href", "/ops-api/account-security")
+    base = urlsplit(page.url)
+    url = base._replace(path="/ops-api/account-security", query="", fragment="").geturl()
+    visits = []
+
+    def stub(route):
+        visits.append((route.request.url, route.request.headers.get("referer")))
+        route.fulfill(status=200, body="<title>Account</title>", content_type="text/html")
+
+    page.context.route("**/ops-api/account-security*", stub)
+    try:
+        with page.expect_popup() as pending:
+            link.click()
+        tab = pending.value
+        tab.wait_for_load_state()
+        assert tab.url == url and tab.evaluate("window.opener === null")
+        assert visits == [(url, None)]
+        tab.close()
+    finally:
+        page.context.unroute("**/ops-api/account-security*", stub)
+    if toggle.is_visible() and toggle.get_attribute("aria-expanded") == "true":
+        page.keyboard.press("Escape")
+
+
 def inspect_personal_permissions(browser, save=False):
     """One personal policy across pools, including already open pages."""
-    from cpa_deck.permissions import DAILY, DELEGATED, STANDALONE
+    from cpa_deck.permissions import ACTIONS, BASIC, DAILY, PRESETS
 
     errors = []
     with site(codex_login=True) as server:
-        server.grant([server.a.number, server.b.number])
+        server.grant([server.a.number, server.b.number], permissions=["issue"])
         owner = authenticated(browser, server, OWNER, 390, errors)
         owner.goto(ORIGIN + "/ops/?lang=en#admins")
+        owner.locator("#admin-list article").first.wait_for()
+        check_security_link(owner, english=True)
         editor = owner.locator("#admin-dialog")
         row = owner.locator("#admin-list article").filter(has_text=MEMBER)
         tabs = []
@@ -3575,15 +3767,17 @@ def inspect_personal_permissions(browser, save=False):
             assigned.check()
             expect(delta).to_be_hidden()
             expect(editor.locator("#permission-options [role=switch]")).to_have_count(0)
-            editor.locator("[data-plan=read]").click()
             editor.locator("[data-plan=custom]").click()
             actions = editor.locator("[data-grant]")
-            expect(actions).to_have_count(len(STANDALONE))
+            expect(actions).to_have_count(len(ACTIONS))
             expect(editor.locator("#permission-picker")).not_to_contain_text("Keeper")
-            editor.locator("[data-grant=members]").press("Enter")
-            expect(editor.locator("#permission-description")).to_contain_text("alias")
+            editor.locator("[data-grant=issue]").press("Enter")
+            expect(editor.locator("#permission-description")).to_contain_text("template")
             editor.locator(".permission-detail button").first.click()
-            expect(editor.locator("[data-grant=members]")).to_be_focused()
+            expect(editor.locator("[data-grant=issue]")).to_be_focused()
+            if not grants:
+                editor.locator("[data-grant=issue]").press("Enter")
+                editor.locator(".permission-detail .btn-primary").press("Space")
             if grants:
                 query = editor.locator("input[type=search]")
                 query.fill("issue key")
@@ -3628,6 +3822,7 @@ def inspect_personal_permissions(browser, save=False):
                     expect(tab.locator("#createCpaKey")).to_be_hidden()
                 tab.evaluate("workspaceNavigate('guide')")
                 guide = tab.locator("#guideView")
+                expect(guide).to_contain_text("Account → Account")
                 if tab is first and grants:
                     expect(guide).to_contain_text("Issue a personal key")
                 else:
@@ -3639,14 +3834,11 @@ def inspect_personal_permissions(browser, save=False):
 
         # Exercise the same editor with the managed operation set. No site writes.
         current = server.data("/ops-api/admins")
-        current["permissionOptions"] = list(DELEGATED)
-        current["dailyPermissions"] = list(DAILY)
-        current["batchPermissions"] = True
         member = next(row for row in current["accounts"] if row["email"] == MEMBER)
         member["suspendedPools"] = ["brook"]
         for english in (False, True):
             writes = []
-            member["permissions"] = ["issue"]
+            member.update(permissions=["issue"], profile="legacy")
 
             def reply(route):
                 if route.request.method == "POST":
@@ -3672,7 +3864,9 @@ def inspect_personal_permissions(browser, save=False):
             query = editor.locator("input[type=search]")
             actions = editor.locator("[data-grant]")
             custom = editor.locator("[data-plan=custom]")
-            read = editor.locator("[data-plan=read]")
+            expect(editor.locator("[data-plan=read]")).to_have_count(0)
+            advanced = editor.locator("[data-plan=advanced]")
+            lead = editor.locator("[data-plan=lead]")
             daily = editor.locator("[data-plan=daily]")
             confirm = editor.locator(".permission-detail .btn-primary")
             back = editor.locator(".permission-detail button").first
@@ -3681,9 +3875,7 @@ def inspect_personal_permissions(browser, save=False):
             editor.locator("[name=fullname]").press("Enter")
             expect(editor).to_be_visible()
             assert not writes
-            expect(tally).to_contain_text(
-                "Pools 1 · Actions 13" if english else "1 个池 · 13 项操作"
-            )
+            expect(tally).to_contain_text("Pools 1 · Actions 4" if english else "1 个池 · 4 项操作")
             expect(editor.locator("#permission-delta")).to_be_hidden()
             expect(editor.locator("[role=switch]")).to_have_count(0)
             expect(actions).to_have_count(0)
@@ -3692,17 +3884,24 @@ def inspect_personal_permissions(browser, save=False):
             fits(page)
             assert editor.evaluate("el=>el.scrollHeight<=el.clientHeight+1")
             expect(editor.locator("#permission-options")).to_contain_text(
-                "assigned pools" if english else "已分配池"
+                "Pool assignments" if english else "号池分配"
             )
-            previous = {"models", "oauth", "accounts", "issue", "members", "refresh"}
+            previous = {
+                "models",
+                "oauth",
+                "accountEdit",
+                "accountStatus",
+                "issue",
+                "members",
+                "refresh",
+            }
             expected = set(DAILY)
-            provider = "Manage provider keys" if english else "管理供应商 Key"
-            warning = "delete provider keys" if english else "删除所分配池的供应商 Key"
+            provider = "Add provider keys" if english else "新增供应商 Key"
+            warning = "billable tests" if english else "可能收费的测试"
             note = editor.locator("#permission-note")
             expect(editor.locator("#permission-list")).to_contain_text(provider)
             expect(note).to_contain_text(warning)
-
-            expect(editor.locator("#permission-list .permission-line")).to_have_count(4)
+            expect(editor.locator("#permission-list .permission-line")).to_have_count(5)
             expect(editor.locator("#permission-restore")).to_have_count(0)
             if save:
                 page.set_viewport_size({"width": 1200, "height": 1250})
@@ -3737,16 +3936,16 @@ def inspect_personal_permissions(browser, save=False):
                     parseFloat(style.paddingRight), el.clientWidth];
                 }""")
                 assert needed <= room + 1, (english, width, needed, room)
-                daily.click()
+                custom.click()
             page.set_viewport_size({"width": 1366, "height": 768})
             custom.click()
-            expect(actions).to_have_count(len(DELEGATED))
+            expect(actions).to_have_count(len(ACTIONS))
             assert set(actions.evaluate_all("nodes=>nodes.map(el=>el.dataset.grant)")) == set(
-                DELEGATED
+                ACTIONS
             )
             assert grants() == expected
             granted = editor.locator("#permission-picker select")
-            expect(granted.locator("option").first).to_contain_text("15")
+            expect(granted.locator("option").first).to_contain_text(str(len(ACTIONS)))
             expect(granted.locator("option").nth(1)).to_contain_text(str(len(expected)))
             granted.select_option("yes")
             expect(actions).to_have_count(len(expected))
@@ -3777,17 +3976,18 @@ def inspect_personal_permissions(browser, save=False):
             assert not writes
             # Check every individual action in both directions, using the keyboard.
             descriptions = {
-                "providers": ("delete provider keys", "删除所分配池的供应商 Key"),
-                "models": ("without generating", "不生成内容"),
-                "test": ("Charges", "可能收费"),
+                "providerAdd": ("initial models", "初始模型"),
+                "providerReplace": ("old value hidden", "原 Key 保持隐藏"),
+                "providerReveal": ("outside this site", "站外"),
+                "providerDelete": ("last key", "最后一把"),
+                "accountEdit": ("priority", "优先级"),
+                "accountStatus": ("protection access", "保护权限"),
                 "guard": ("credits", "Credit"),
-                "members": ("alias", "简称"),
-                "testSaved": ("Charges", "可能收费"),
                 "reset": ("reset credit", "重置机会"),
                 "keyView": ("existing client key", "完整 Key"),
-                "limits": ("spending is retained", "保留本期已用"),
+                "limits": ("preserves usage", "保留已用"),
             }
-            for key in DELEGATED:
+            for key in ACTIONS:
                 item = editor.locator(f"[data-grant={key}]")
                 item.press("Enter")
                 expect(back).to_be_focused()
@@ -3814,9 +4014,9 @@ def inspect_personal_permissions(browser, save=False):
             expect(editor.locator("#permission-description")).to_contain_text(
                 "credits" if english else "Credit"
             )
-            expect(tally).to_contain_text("Actions 13" if english else "13 项操作")
+            expect(tally).to_contain_text("Actions 4" if english else "4 项操作")
             confirm.click()
-            expect(tally).to_contain_text("Actions 14" if english else "14 项操作")
+            expect(tally).to_contain_text("Actions 5" if english else "5 项操作")
             expect(note).to_contain_text(
                 "turning off credit protection" if english else "关闭 Credit 保护"
             )
@@ -3833,19 +4033,23 @@ def inspect_personal_permissions(browser, save=False):
             expect(actions.nth(1)).to_be_focused()
             actions.nth(1).press("ArrowUp")
             expect(actions.first).to_be_focused()
-            read.click()
-            expect(editor.locator("#permission-note")).to_be_hidden()
+            advanced.click()
+            expect(note).to_contain_text(warning)
             expect(query).to_be_hidden()
             restore = editor.locator("#permission-restore")
             expect(restore).to_be_visible()
-            expect(tally).to_contain_text("Actions 0" if english else "0 项操作")
+            expect(tally).to_contain_text("Actions 10" if english else "10 项操作")
+            custom.click()
+            assert grants() == set(PRESETS["advanced"])
             daily.click()
             expect(restore).to_be_visible()
-            expect(tally).to_contain_text("Actions 13" if english else "13 项操作")
+            expect(tally).to_contain_text("Actions 4" if english else "4 项操作")
             restore.click()
-            assert grants() == expected | {"guard"}
-            read.click()
             custom.click()
+            assert grants() == expected | {"guard"}
+            lead.click()
+            custom.click()
+            assert grants() == set(ACTIONS)
             for key in ("importAccounts", "viewLogs", "billing", "diagnostics", "resetLimits"):
                 expect(editor.locator(f"[data-grant={key}]")).to_have_count(0)
 
@@ -3856,7 +4060,12 @@ def inspect_personal_permissions(browser, save=False):
 
             for key in actions.evaluate_all("buttons => buttons.map(button=>button.dataset.grant)"):
                 toggle(key)
-            assert grants() == set(DELEGATED)
+            assert grants() == set()
+            expect(tally).to_contain_text("Actions 0" if english else "0 项操作")
+            expect(note).to_contain_text(warning)
+            for key in actions.evaluate_all("buttons => buttons.map(button=>button.dataset.grant)"):
+                toggle(key)
+            assert grants() == set(ACTIONS)
             for risk in (
                 ("revealing existing client keys", "查看已发 Key 明文"),
                 ("billable tests", "可能收费的测试"),
@@ -3875,15 +4084,15 @@ def inspect_personal_permissions(browser, save=False):
             editor.locator("[data-grant=oauth]").click()
             confirm.click()
             expect(editor.locator("#permission-list")).to_contain_text(
-                "All except" if english else "仅禁止"
+                "Customized" if english else "已调整"
             )
-            assert grants() == set(DELEGATED) - {"oauth"}
+            assert grants() == set(ACTIONS) - {"oauth"}
             daily.click()
             expect(note).to_contain_text(warning)
             custom.click()
             assert grants() == expected
             assert not {"deleteAccounts", "guard", "diagnostics", "resetLimits"} & grants()
-            assert {"keyView", "test", "testSaved", "reset", "revoke"} <= grants()
+            assert grants() == {"providerAdd", "oauth", "issue", "refresh"}
             daily.click()
             page.click("#save-admin")
             expect(editor).to_be_hidden()
@@ -3942,38 +4151,40 @@ def inspect_personal_permissions(browser, save=False):
             assert not writes
             page.click("#close-editor")
 
-            # Treat the previous six actions as a stored selection, never as a moving preset.
+            # Treat the expanded legacy actions as a stored selection, never as a moving preset.
             for extra in (set(), {"guard"}):
                 stored = previous | extra
                 member["permissions"] = sorted(stored)
                 page.reload()
-                expect(row).to_contain_text("Custom" if english else "自定义")
+                expect(row).to_contain_text("Legacy grants" if english else "旧版授权")
                 row.locator("button").first.click()
-                expect(custom).to_have_attribute("aria-pressed", "true")
+                expect(editor.locator("[data-plan][aria-pressed=true]")).to_have_count(0)
                 expect(custom).to_have_attribute("aria-expanded", "false")
                 if not extra:
-                    expect(editor.locator("#permission-list")).to_contain_text("6")
+                    expect(editor.locator("#permission-list")).to_contain_text("7")
                 expect(note).not_to_contain_text(warning)
                 editor.locator('[name="fullname"]').fill("Renamed")
                 page.uncheck(f'#pool-list [value="{server.b.number}"]')
                 page.click("#save-admin")
                 expect(editor).to_be_hidden()
-                assert len(writes) == 1 and set(writes[0]["permissions"]) == stored
+                assert len(writes) == 1 and set(writes[0]["permissions"]) == stored - set(BASIC)
+                assert writes[0]["profile"] == "legacy"
                 assert writes[0]["pools"] == [server.a.number]
                 row.locator("button").first.click()
                 daily.click()
                 delta = editor.locator("#permission-delta")
                 expect(delta).to_contain_text(provider)
                 expect(delta.locator("summary")).to_contain_text(
-                    "7 added" if english else "新增 7 项"
+                    "3 added" if english else "新增 3 项"
                 )
                 if extra:
                     expect(delta.locator("summary")).to_contain_text(
-                        "1 revoked" if english else "收回 1 项"
+                        "3 revoked" if english else "收回 3 项"
                     )
                 expect(note).to_contain_text(warning)
                 restore.click()
-                assert grants() == stored
+                custom.click()
+                assert grants() == stored - set(BASIC)
                 expect(delta).to_be_hidden()
                 daily.click()
                 page.click("#save-admin")
@@ -3981,25 +4192,25 @@ def inspect_personal_permissions(browser, save=False):
                 assert len(writes) == 2 and set(writes[1]["permissions"]) == expected
                 writes.clear()
 
-            member["permissions"] = sorted(expected)
+            member.update(profile="daily", permissions=sorted(expected | set(BASIC)))
             page.reload()
-            expect(row).to_contain_text("Daily tasks" if english else "日常管理")
+            expect(row).to_contain_text("Daily admin" if english else "日常管理员")
             row.locator("button").first.click()
             expect(daily).to_have_attribute("aria-pressed", "true")
             expect(note).to_contain_text(warning)
             custom.click()
-            toggle("providers")
-            assert grants() == expected - {"providers"}
-            expect(note).not_to_contain_text(warning)
+            toggle("providerAdd")
+            assert grants() == expected - {"providerAdd"}
+            expect(note).to_contain_text(warning)
             expect(editor.locator("#permission-delta")).to_contain_text(provider)
             page.click("#save-admin")
             expect(editor).to_be_hidden()
-            assert len(writes) == 1 and set(writes[0]["permissions"]) == expected - {"providers"}
+            assert len(writes) == 1 and set(writes[0]["permissions"]) == expected - {"providerAdd"}
             writes.clear()
 
             # An existing full grant survives opening Custom, searching and switching
             # presets only when explicitly restored, even for paused assignments.
-            member["permissions"] = list(DELEGATED)
+            member.update(profile="lead", permissions=[*ACTIONS, *BASIC])
             page.reload()
             search.fill("DeepSeek Key")
             expect(row).to_be_visible()
@@ -4008,43 +4219,46 @@ def inspect_personal_permissions(browser, save=False):
             expect(row).to_be_hidden()
             search.clear()
             row.locator("button").first.click()
-            expect(custom).to_have_attribute("aria-pressed", "true")
+            expect(lead).to_have_attribute("aria-pressed", "true")
             expect(custom).to_have_attribute("aria-expanded", "false")
-            expect(editor.locator("#permission-list")).to_contain_text("15")
+            expect(editor.locator("#permission-list")).to_contain_text("18")
             expect(query).to_have_count(0)
-            expect(tally).to_contain_text("15")
+            expect(tally).to_contain_text("18")
             custom.press("Enter")
             expect(custom).to_have_attribute("aria-expanded", "true")
-            assert grants() == set(DELEGATED)
+            assert grants() == set(ACTIONS)
             query.fill("ＤｅｅｐＳｅｅｋ")
-            expect(actions).to_have_count(4)
+            expect(actions).to_have_count(5)
             matches = actions.evaluate_all("nodes=>nodes.map(el=>el.dataset.grant)")
-            assert set(matches) == {"providers", "models", "test", "testSaved"}
+            assert set(matches) == {key for key in ACTIONS if key.startswith("provider")}
             custom.click()
             expect(query).to_be_hidden()
             expect(editor.locator("#permission-delta")).to_be_hidden()
             custom.click()
             expect(query).to_have_value("ＤｅｅｐＳｅｅｋ")
-            expect(actions).to_have_count(4)
+            expect(actions).to_have_count(5)
             query.fill("DeepSeek Key")
-            expect(editor.locator("[data-grant=providers]")).to_be_visible()
+            expect(editor.locator("[data-grant=providerAdd]")).to_be_visible()
             query.fill("API Key")
-            editor.locator("[data-grant=providers]").click()
-            expect(editor.locator("#permission-description")).to_contain_text(warning)
-            expect(tally).to_contain_text("15")
-            read.click()
+            editor.locator("[data-grant=providerAdd]").click()
+            expect(editor.locator("#permission-description")).to_contain_text(
+                "initial models" if english else "初始模型"
+            )
+            expect(tally).to_contain_text("18")
+            daily.click()
             expect(editor.locator("#permission-delta summary")).to_contain_text(
-                "15 revoked" if english else "收回 15 项"
+                "14 revoked" if english else "收回 14 项"
             )
             custom.click()
-            assert grants() == set()
+            assert grants() == expected
             editor.locator("#permission-restore").click()
-            assert grants() == set(DELEGATED)
+            custom.click()
+            assert grants() == set(ACTIONS)
             query.fill("OAuth")
             expect(actions).to_have_count(1)
             page.click("#save-admin")
             expect(editor).to_be_hidden()
-            assert len(writes) == 1 and writes[0]["permissions"] == list(DELEGATED)
+            assert len(writes) == 1 and writes[0]["permissions"] == list(ACTIONS)
             assert set(map(str, member["pools"])) == set(writes[0]["pools"])
             assert writes[0]["version"] == current["version"]
             # A missing or newer action cannot be silently dropped on save.
@@ -4064,9 +4278,129 @@ def inspect_personal_permissions(browser, save=False):
     )
 
 
+def inspect_new_admin(browser, *, managed):
+    """Invite through the owner UI. Start from the launcher target in a fresh browser."""
+    from cpa_deck.permissions import BASIC, DAILY
+    from tests.pool_portal import portal, roster, signed_page
+
+    def invite(owner, root):
+        owner.goto(root + "/ops/#admins")
+        owner.click("#add-admin")
+        editor = owner.locator("#admin-dialog")
+        for field, value in (("email", MEMBER), ("alias", "NewAdmin"), ("fullname", "New Admin")):
+            editor.locator(f"[name={field}]").fill(value)
+        editor.locator("#pool-list label").filter(has_text="Spruce").first.check()
+        expect(editor.locator("[data-plan=daily]")).to_have_attribute("aria-pressed", "true")
+        editor.locator("#save-admin").click()
+        expect(editor).to_be_hidden()
+        expect(owner.locator("#admin-list article").filter(has_text=MEMBER)).to_have_count(1)
+
+    def visit(page, owner, root, landing, cpa):
+        assert landing == "/ops/pools/#enter"
+        # Keep the signed fixture local even on redirect hops.
+        page.goto(root + landing)
+        target = "/ops-pool-api/spruce/workspace/" if managed else "/ops/pools/spruce/"
+        page.wait_for_url(root + target)
+        page.wait_for_function("() => typeof lastPayload !== 'undefined' && !!lastPayload")
+        assert set(page.evaluate("operationGrants")) == set(BASIC) | set(DAILY)
+        expect(page.locator("#workspacePool")).to_be_disabled()
+        expect(page.locator("#workspacePool option")).to_have_count(1)
+        expect(page.locator("[data-global-view]:visible, #officialTools:visible")).to_have_count(0)
+        check_security_link(page)
+        for view in ("guide", "usage", "members"):
+            toggle = page.locator("#navToggle")
+            if toggle.is_visible():
+                toggle.click()
+            page.locator(f'[data-workspace-view="{view}"]:visible').click()
+            section = (
+                '[data-pool-content="usage"]'
+                if view == "usage"
+                else f'[data-workspace-section="{view}"]'
+            )
+            expect(page.locator(section + ":visible").first).to_be_visible()
+            fits(page)
+        expect(page.locator("#issueTemplate")).to_be_hidden()
+        count = len(cpa.keys)
+        page.click("#createCpaKey")
+        form = page.locator("#keyCreateForm")
+        choice = form.locator("[name=memberChoice]")
+        choice.wait_for(state="attached")
+        if choice.is_visible():
+            choice.select_option("new")
+        expect(choice).to_have_value("new")
+        form.locator("[name=alias]").fill("Fern")
+        form.locator("[name=fullname]").fill("Fern Example")
+        expect(form.locator("[name=issueAmount]")).to_have_count(0)
+        form.locator("[type=submit]").click()
+        page.locator(".credential-result").wait_for()
+        assert len(cpa.keys) == count + 1
+        page.click("#modalClose")
+        row = page.locator("#peerMembers details").filter(has_text="Fern Example").first
+        row.wait_for()
+        if row.get_attribute("open") is None:
+            row.locator("summary").first.click()
+        expect(
+            row.locator(
+                "[data-member-key-reveal],[data-member-key-delete],[data-member-key-rotate],[data-key-limit-cell]"
+            )
+        ).to_have_count(0)
+        assert cpa.keys[-1] not in page.content()
+        assert not errors, errors
+        if managed:
+            owner.once("dialog", accept_dialog)
+        with owner.expect_response(
+            lambda r: r.url.endswith("/ops-api/admins") and r.request.method == "POST"
+        ) as removed:
+            owner.locator("#admin-list article").filter(has_text=MEMBER).locator(
+                "button"
+            ).last.click()
+        assert removed.value.ok
+        assert page.evaluate("verifyManagementAccess()") is False
+        expect(page.locator("#opsAccessState")).to_be_visible()
+        expect(page.locator("#peerMembers")).to_be_empty()
+        expect(page.locator(".portal-login-help")).to_be_hidden()
+        assert len(cpa.keys) == count + 1
+        page.close()
+
+    errors = []
+    if managed:
+        with (
+            portal(browser, "owner", issuance=True) as (owner, _, test, api, calls, errors),
+            roster(test) as writes,
+        ):
+            headers = test.headers("member")
+            root = "https://" + headers["Host"]
+            assert test.request("/portal-entry", headers)[0] in (401, 403)
+            invite(owner, root)
+            assert writes == [1]
+            code, redirect = test.request("/portal-entry", headers)
+            assert code == 302
+            page = signed_page(browser, test, "member", calls, errors)
+            page.set_viewport_size({"width": 390, "height": 840})
+            visit(page, owner, root, redirect["Location"], api.cpa)
+            assert writes == [1, 1] and not api.probes
+            failures = [(path, code) for _, path, code in calls if code >= 400]
+            assert failures == [("/ops-access", 403)], failures
+            assert test.request("/portal-entry", headers)[0] in (401, 403)
+    else:
+        with site() as server:
+            assert server.request("/", MEMBER).status_code == 403
+            owner = authenticated(browser, server, OWNER, 1100, errors)
+            invite(owner, ORIGIN)
+            redirect = server.request("/", MEMBER, follow_redirects=False)
+            assert redirect.status_code == 303
+            page = authenticated(browser, server, MEMBER, 1100, errors)
+            visit(page, owner, ORIGIN, redirect.headers["location"], server.cpa)
+            owner.close()
+            assert server.request("/", MEMBER).status_code == 403
+            assert errors.count((403, "/ops-access")) == 1 and errors.count("error") <= 1, errors
+            errors = [entry for entry in errors if entry not in ((403, "/ops-access"), "error")]
+    assert not errors, errors
+
+
 def inspect_pool_entry(browser):
     """Use the chooser, delegate navigation and owner form with a synthetic Access identity."""
-    from cpa_deck.permissions import DAILY
+    from cpa_deck.permissions import BASIC, DAILY
     from tests.pool_portal import portal, roster
 
     with portal(browser) as (page, _, test, api, calls, errors):
@@ -4080,6 +4414,7 @@ def inspect_pool_entry(browser):
         page.wait_for_url("**/spruce/workspace/**")
         page.wait_for_function("() => typeof lastPayload !== 'undefined' && !!lastPayload")
         assert urlsplit(page.url).path == "/ops-pool-api/spruce/workspace/", calls
+        check_security_link(page, english=True)
         assert page.evaluate("document.documentElement.lang.startsWith('en')")
         expect(page.locator("#workspacePool")).to_be_disabled()
         assert not any("upstream" in path for _, path, _ in calls)
@@ -4089,6 +4424,7 @@ def inspect_pool_entry(browser):
         page.goto(path.split("/ops-pool-api/")[0] + "/ops/pools/")
         links = page.locator("#authorizedPools a")
         expect(links).to_have_count(2)
+        check_security_link(page)
         expect(page.locator("#globalLink")).to_be_hidden()
         page.locator("a[href*='/ocean/workspace/']").click()
         page.wait_for_url("**/ocean/workspace/**")
@@ -4125,7 +4461,7 @@ def inspect_pool_entry(browser):
         assert writes == [1], calls
         for name in ("single", "multi"):
             code, access = test.request("/ops-access", test.headers(name))
-            assert code == 200 and set(access["permissions"]) == set(DAILY)
+            assert code == 200 and set(access["permissions"]) == set(DAILY) | set(BASIC)
             assert len(access["pools"]) == (1 if name == "single" else 2)
         page.evaluate("workspaceNavigate('pools')")
         for name in ("nativeKeeper", "nativeConsole", "nativeBilling"):
@@ -4155,13 +4491,12 @@ def check_key_columns(page):
 def inspect_pool_rights(browser):
     """A personal grant must reveal its own controls, not a neighboring action."""
     from tests.pool_portal import portal
-    from cpa_deck.permissions import DAILY, DELEGATED
+    from cpa_deck.permissions import LEGACY_DAILY as DAILY, DELEGATED
 
     with portal(browser) as (page, path, test, api, calls, errors):
         overview = {
             "oauth": "[data-codex-pool]",
             "refresh": "[data-quota-refresh]",
-            "guard": "[data-quota-guard]",
             "reset": "[data-reset-account]",
         }
         members = {
@@ -4172,7 +4507,7 @@ def inspect_pool_rights(browser):
             "limits": "[data-member-key-budget]",
         }
         provider_grants = {"providers", "models", "test", "testSaved"}
-        account_grants = {"accounts", "models", "testSaved", "deleteAccounts"}
+        account_grants = {"accounts", "models", "testSaved", "deleteAccounts", "guard"}
         assert set(DELEGATED) == overview.keys() | members.keys() | provider_grants | account_grants
 
         def verify(selectors, selected):
@@ -4181,6 +4516,11 @@ def inspect_pool_rights(browser):
             }
             assert visible == selected & selectors.keys(), (selected, visible)
 
+        def account_reads(route):
+            assert route.request.post_data_json["action"] == "accounts"
+            route.fallback()
+
+        page.route("**/upstream", account_reads)
         actor = test.accounts["single@example.com"]
         for grants in ((), DAILY, DELEGATED, *([key] for key in DELEGATED)):
             # Finish the previous page before changing the test identity. A
@@ -4202,6 +4542,11 @@ def inspect_pool_rights(browser):
             if "reset" in selected:
                 expect(page.locator("[data-reset-account]").first).to_be_visible()
             verify(overview, selected)
+            expect(page.locator("[data-quota-guard]")).to_have_count(0)
+            if "guard" in selected:
+                page.locator("[data-pool-tool=accounts]").click()
+                expect(page.locator("#modalBody [data-quota-guard]").first).to_be_visible()
+                page.click("#modalClose")
             page.evaluate("workspaceNavigate('members')")
             page.locator("details.member-person summary").first.click()
             verify(members, selected)
@@ -4210,7 +4555,12 @@ def inspect_pool_rights(browser):
                 "#nativeConsole[href], #nativeKeeper[href], #nativeBilling[href]"
             ).count()
         assert not errors, errors
-        assert not any(method != "GET" or status != 200 for method, _, status in calls), calls[-5:]
+        unexpected = [
+            (m, p, s)
+            for m, p, s in calls
+            if s != 200 or not (m == "GET" or (m == "POST" and p.endswith("/upstream")))
+        ]
+        assert not unexpected, unexpected
         assert not api.saved and not api.probes
     # Exercise that live grant change separately, during a real limits GET.
     with portal(browser) as (page, path, test, api, calls, errors):
@@ -4230,7 +4580,10 @@ def inspect_pool_rights(browser):
         )
         expect(page.locator("[data-member-edit], [data-member-key-budget]")).to_have_count(0)
         assert not errors and not api.saved and not api.probes
-        assert all(method == "GET" and status == 200 for method, _, status in calls)
+        rejected = [
+            (method, p, status) for method, p, status in calls if status != 200 or method != "GET"
+        ]
+        assert rejected == [("GET", "/ops-pool-api/spruce/keys/limits", 403)], rejected
     # A title or public code change invalidates an open secret in this pool.
     # A change in a second assigned pool must not discard the current draft.
     from cpa_deck.managed import peer_policy
@@ -4260,7 +4613,7 @@ def inspect_pool_rights(browser):
 def inspect_pool_return(browser):
     """Exercise background reads and quota actions with a local, synthetic inventory."""
     from tests.pool_portal import portal
-    from cpa_deck.permissions import DAILY
+    from cpa_deck.permissions import LEGACY_DAILY as DAILY
 
     with portal(browser) as (page, path, test, api, calls, errors):
         test.restrict("single", *DAILY)
@@ -4553,7 +4906,7 @@ def inspect_managed_logins(browser):
 def inspect_pool_tools(browser):
     """The existing HTTP gateway supplies proofs. No external provider or user traffic."""
     from tests.pool_portal import portal
-    from cpa_deck.permissions import DAILY
+    from cpa_deck.permissions import LEGACY_DAILY as DAILY
 
     with portal(browser) as (page, path, test, api, calls, errors):
         modal = page.locator(".pool-tool")
@@ -4568,11 +4921,8 @@ def inspect_pool_tools(browser):
 
         def grant(*actions, live=False):
             if live:
-                # Let the read-only tab finish its limits read before changing
-                # grants. The app owns this navigation, as it does on revocation.
-                page.wait_for_function(
-                    "() => [...keyLimitsByPool.values()].some(row => row.data) && !keyLimitsRequests.size"
-                )
+                # The unprivileged view has no per-key limit requests or cached amounts.
+                assert page.evaluate("!keyLimitsByPool.size && !keyLimitsRequests.size")
                 test.restrict("single", *actions)
                 with page.expect_navigation(wait_until="domcontentloaded"):
                     page.evaluate("void verifyManagementAccess()")
@@ -4969,13 +5319,10 @@ def inspect_pool_tools(browser):
 
 
 def inspect_batch(browser, server, english, errors):
-    from cpa_deck.permissions import DAILY, DELEGATED
+    from cpa_deck.permissions import ALL, BASIC, DAILY
 
     assert not errors, errors
     state = server.data("/ops-api/admins")
-    state.update(
-        permissionOptions=list(DELEGATED), dailyPermissions=list(DAILY), batchPermissions=True
-    )
     first = next(row for row in state["accounts"] if row["email"] == MEMBER)
     first.update(permissions=["guard", "models"], suspendedPools=["brook"])
     second = dict(
@@ -5007,9 +5354,9 @@ def inspect_batch(browser, server, english, errors):
             return route.fulfill(status=409, json={"ok": False})
         for account in state["accounts"]:
             if account["email"] in command["emails"]:
-                account["permissions"] = sorted(
-                    (set(account["permissions"]) - set(command["remove"])) | set(command["add"])
-                )
+                assert command["profile"] == "daily"
+                assert command["remove"] == command["add"] == []
+                account.update(profile="daily", permissions=[*DAILY, *BASIC])
         # The committed write lost its response. Read the roster, never retry.
         return route.fulfill(status=503, json={"ok": False})
 
@@ -5020,7 +5367,7 @@ def inspect_batch(browser, server, english, errors):
     batch = page.locator("#batch-admins")
     directory = page.locator("#admin-search")
     by_grant = page.locator(".admin-filter .granted-filter")
-    expect(by_grant.locator("option")).to_have_count(len(DELEGATED) + 1)
+    expect(by_grant.locator("option")).to_have_count(len(ALL) + 1)
     by_grant.select_option("test")
     expect(page.locator("#admin-list article:visible")).to_have_count(0)
     by_grant.select_option("guard")
@@ -5139,7 +5486,7 @@ def inspect_batch(browser, server, english, errors):
     group = editor.locator(".batch-filter")
     group.select_option("picked")
     expect(editor.locator(".batch-choice:visible")).to_have_count(2)
-    group.select_option(index=2)
+    group.select_option(index=3)
     expect(editor.locator("[data-permission=guard]")).not_to_be_visible()
     expect(editor.locator("[data-permission=oauth]")).to_be_visible()
     expect(editor.locator(".batch-choice:visible")).to_have_count(4)
@@ -5161,6 +5508,7 @@ def inspect_batch(browser, server, english, errors):
     assert writes == [
         dict(
             action="Batch",
+            profile="adjust",
             emails=[MEMBER, second["email"]],
             add=["oauth"],
             remove=["guard"],
@@ -5177,9 +5525,8 @@ def inspect_batch(browser, server, english, errors):
     expect(page.locator("#page-message")).to_contain_text(
         "match your preview" if english else "与预览一致"
     )
-    assert len(writes) == 2 and set(writes[1]["add"]) == set(DAILY)
-    assert set(writes[1]["remove"]) == {"deleteAccounts", "guard"}
-    assert set(first["permissions"]) == set(second["permissions"]) == set(DAILY)
+    assert len(writes) == 2 and writes[1]["profile"] == "daily"
+    assert set(first["permissions"]) == set(second["permissions"]) == set(DAILY) | set(BASIC)
     assert paused["permissions"] == [] and paused["pools"] == [] and not revoked["enabled"]
     batch.click()
     all_visible.click()
@@ -5204,7 +5551,7 @@ def inspect_roster_recovery(browser):
     """An interrupted save can have committed. Read it back without another POST."""
     errors = []
     with site() as server:
-        server.grant([server.a.number, server.b.number])
+        server.grant([server.a.number, server.b.number], permissions=["issue"])
         registry = server.data("/ops-api/pools")
         server.data(
             "/ops-api/pools",
@@ -5238,12 +5585,14 @@ def inspect_roster_recovery(browser):
         page.uncheck(f'#pool-list [value="{server.a.number}"]')
         expect(tally).to_contain_text("Active 0 · Paused 1")
         expect(page.locator("#permission-note")).to_contain_text("Revoke access")
-        page.locator("[data-plan=read]").click()
+        page.locator("[data-plan=custom]").click()
+        page.locator("[data-grant=issue]").click()
+        page.locator(".permission-detail .btn-primary").click()
         page.click("#save-admin")
         message = page.locator("#page-message")
         expect(message).to_contain_text("matches your selection")
         expect(page.locator("#admin-dialog")).to_be_hidden()
-        expect(row).to_contain_text("Read-only")
+        expect(row).to_contain_text("Legacy read-only")
         assert len(writes) == 1 and writes[0]["pools"] == [server.b.number]
         row.locator("button").first.click()
         page.uncheck(f'#pool-list [value="{server.b.number}"]')
@@ -5253,7 +5602,7 @@ def inspect_roster_recovery(browser):
         page.click("#save-admin")
         expect(page.locator("#admin-dialog")).to_be_hidden()
         expect(message).to_contain_text("differs from your selection")
-        expect(row).to_contain_text("Read-only")
+        expect(row).to_contain_text("Legacy read-only")
         assert len(writes) == 2 and writes[0]["version"] != writes[1]["version"]
         assert server.state.roster()["admins"][MEMBER] == ["ocean"]
         row.locator("button").first.click()
@@ -5261,7 +5610,7 @@ def inspect_roster_recovery(browser):
         page.click("#save-admin")
         expect(page.locator("#admin-dialog")).to_be_hidden()
         expect(message).to_contain_text("matches your selection")
-        expect(row).to_contain_text("Daily tasks")
+        expect(row).to_contain_text("Daily admin")
         assert len(writes) == 3 and server.state.roster()["admins"][MEMBER] == ["ocean"]
         fits(page)
         page.close()
@@ -5774,9 +6123,11 @@ def inspect_existing(browser):
         english_ui(page)
         page.goto(url + "#usage")
         page.select_option("[data-usage-model]:visible", "example-lite")
-        expect(page.locator(".usage-amount:visible")).to_contain_text("$1.25")
+        expect(page.locator("[data-total-usd]:visible")).to_contain_text("$1.25")
+        expect(page.locator("[data-usage-user]:visible")).to_have_count(0)
         page.click('[data-usage-period="usage72h"]:visible')
-        expect(page.locator(".usage-amount:visible")).to_contain_text("$2.50")
+        expect(page.locator("[data-total-usd]:visible")).to_contain_text("$2.50")
+        expect(page.locator("[data-usage-user]:visible")).to_have_count(0)
         page.goto(url + "#members")
         page.click(".member-person summary")
         amounts = page.locator(".member-key-usage")
@@ -5817,7 +6168,7 @@ def inspect_existing(browser):
         expect(page.locator(".quota-summary")).to_contain_text("temporarily unavailable")
         expect(page.locator("body")).to_contain_text("Billing ledger is temporarily unavailable")
         page.goto(url + "#usage")
-        expect(page.locator(".key-usage-head")).to_contain_text("API key charges")
+        expect(page.locator(".key-usage-head")).to_contain_text("Member charges")
         expect(page.locator(".usage-empty-message")).to_contain_text("Total unavailable")
         english_ui(page)
         page.close()
@@ -5902,20 +6253,22 @@ def exercise(browser, english=False, save=False):
         )
         expect(page.locator("#admin-form [name=email]")).to_be_focused()
         assert server.state.role(MEMBER) == (False, {"spruce"})
-        from cpa_deck.permissions import STANDALONE
+        from cpa_deck.permissions import BASIC, DAILY
 
-        assert server.state.access(MEMBER)[2] == list(STANDALONE)
+        assert set(server.state.access(MEMBER)[2]) == {*DAILY, *BASIC}
         check_form(page)
         page.click("#close-editor")
         admin = page.locator("#admin-list article").filter(has_text=MEMBER)
         admin.locator("button").first.click()
-        page.locator("[data-plan=read]").click()
+        expect(page.locator("[data-plan=daily]")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("[data-plan=read]")).to_have_count(0)
         page.locator("[data-plan=custom]").click()
-        for grant in ("oauth", "issue", "members"):
-            page.locator(f".permission-choice:has([data-grant={grant}]) input").check()
+        expect(page.locator("[data-grant]")).to_have_count(18)
+        for grant in ("providerAdd", "refresh"):
+            page.locator(f".permission-choice:has([data-grant={grant}]) input").uncheck()
         page.click("#save-admin")
         expect(page.locator("#admin-dialog")).to_be_hidden()
-        assert server.state.access(MEMBER)[2] == ["oauth", "issue", "members"]
+        assert set(server.state.access(MEMBER)[2]) == {"oauth", "issue", *BASIC}
         page.close()
         print("Admin grant and links OK", flush=True)
         page = authenticated(browser, server, MEMBER, 390, errors)
@@ -5970,7 +6323,7 @@ def exercise(browser, english=False, save=False):
         member.wait_for()
         if member.get_attribute("open") is None:
             member.locator("summary").click()
-        expect(member.locator("[data-key-limit-cell]")).to_be_visible()
+        expect(member.locator("[data-key-limit-cell],[data-member-key-rotate]")).to_have_count(0)
         expect(member.locator("[data-member-key-budget],[data-member-key-delete]")).to_have_count(0)
         expect(page.locator("#keyConcurrencyForm")).to_have_count(0)
         owner = authenticated(browser, server, OWNER, 1100, errors)
@@ -5987,7 +6340,7 @@ def exercise(browser, english=False, save=False):
             expect(item).to_contain_text("Allowed")
         owner.click("#save-admin")
         expect(owner.locator("#admin-dialog")).to_be_hidden()
-        assert server.state.access(MEMBER)[2] == ["oauth", "issue", "revoke", "limits", "members"]
+        assert set(server.state.access(MEMBER)[2]) == {"oauth", "issue", "revoke", "limits", *BASIC}
         with page.expect_navigation(wait_until="domcontentloaded"):
             page.evaluate("void verifyManagementAccess()")
         open_concurrency()
@@ -6118,6 +6471,266 @@ def exercise(browser, english=False, save=False):
         page.close()
         print("Scoped concurrency, budget and revocation OK", flush=True)
         assert errors in ([(403, "/ops-access")], [(403, "/ops-access"), "error"]), errors
+
+
+def inspect_pool_profiles(browser):
+    from tests.pool_tools import PoolTools
+    from tests.test_issuance import edit
+
+    errors = []
+    with (
+        TemporaryDirectory() as temp,
+        closing(sqlite3.connect(Path(temp) / "keeper.db")) as db,
+        site(
+            upstream=True,
+            codex_login=True,
+            keeper_db=Path(temp) / "keeper.db",
+            keeper_secret="test",
+            keeper_port=8320,
+            keeper_refresh=True,
+            quota_guard=True,
+        ) as server,
+        patch("cpa_deck.metrics.exchange") as exchange,
+        PoolTools().standalone(server.a) as api,
+    ):
+        db.execute(
+            "CREATE TABLE usage_identities(identity,type,auth_type_name,disabled,is_deleted,file_name,account_id)"
+        )
+        db.commit()
+        server.grant(permissions=[])
+        for level, width in (("daily", 375), ("advanced", 320), ("lead", 1280), ("owner", 390)):
+            owner = level == "owner"
+            if not owner:
+                edit(server, level, "Set")
+            page = authenticated(browser, server, OWNER if owner else MEMBER, width, errors)
+            page.goto(ORIGIN + ("/ops/" if owner else "/ops/pools/spruce/"))
+            providers = page.locator("[data-pool-tool=providers]:visible").first
+            accounts = page.locator("[data-pool-tool=accounts]:visible").first
+            providers.click()
+            modal = page.locator(".pool-tool")
+
+            def action(name):
+                return modal.locator(f"[data-tool-action={name}]")
+
+            expect(action("provider-add")).to_be_visible()
+            expect(action("provider-models")).to_be_visible()
+            expect(action("provider-test")).to_be_visible()
+            expect(action("provider-delete")).to_have_count(int(level in ("lead", "owner")))
+            expect(action("provider-reveal")).to_have_count(int(level in ("lead", "owner")))
+            expect(action("provider-edit")).to_have_count(int(level != "daily"))
+            assert api.provider not in page.content() and "custom-example" not in page.content()
+            if owner:
+                link = page.locator(".tool-native a")
+                expect(link).to_have_attribute(
+                    "href", "https://panel.example.com/management.html#/ai-providers"
+                )
+                expect(link).to_have_attribute("rel", "noopener noreferrer")
+            else:
+                expect(page.locator(".tool-native a")).to_have_count(0)
+            fits(page)
+            if level != "daily":
+                action("provider-edit").click()
+                expect(modal.locator("[name=apiKey]")).to_have_value("")
+                assert modal.locator("textarea").evaluate("node=>node.readOnly") == (
+                    level == "advanced"
+                )
+                fits(page)
+            page.click("#modalClose")
+            switch = page.locator("[data-quota-guard]")
+            expect(switch).to_have_count(0)
+            accounts.click()
+            if level == "daily":
+                expect(switch).to_have_count(0)
+            else:
+                before = level == "lead"
+                expect(switch).to_have_attribute("aria-checked", str(before).lower())
+                if not owner:
+                    switch.click()
+                    form = page.locator("#quotaGuardForm")
+                    fits(page)
+                    with page.expect_response("**/ops-pool-api/spruce/quota/guard") as saved:
+                        form.locator("[type=submit]").click()
+                    assert saved.value.status == 200
+                    expect(form).to_be_hidden()
+                    page.wait_for_function(
+                        "enabled => poolById(workspacePool).quotaGuard?.enabled === enabled",
+                        arg=not before,
+                    )
+                    accounts.click()
+                    expect(switch).to_have_attribute("aria-checked", str(not before).lower())
+            expect(action("account-models")).to_have_count(2)
+            expect(action("account-test")).to_have_count(2)
+            expect(action("account-edit")).to_have_count(0 if level == "daily" else 2)
+            for key in ("account-status", "account-delete"):
+                expect(action(key)).to_have_count(2 if level in ("lead", "owner") else 0)
+            fits(page)
+            page.click("#modalClose")
+            if owner:
+                del api.groups[api.family][0]
+                providers.click()
+                expect(page.locator(".tool-native a")).to_be_visible()
+                expect(modal).to_contain_text("1 个供应商组")
+                expect(modal).not_to_contain_text("暂无可显示")
+                expect(modal).not_to_contain_text("仅由总管理员")
+                assert "other.example.com" not in modal.inner_html()
+                fits(page)
+            page.close()
+        assert not api.probes and not api.saved
+        exchange.assert_not_called()
+    assert not errors, errors
+    print("Standalone upstream controls, masks, native fallback and three profiles OK", flush=True)
+
+
+def inspect_issuance(browser):
+    """Use actual handlers, the simulated native API and a single pool assignment."""
+    from tests.test_issuance import change, edit
+
+    errors = []
+    with site() as server:
+        server.grant(permissions=[])
+
+        def open_profile(name, width=390, english=False):
+            edit(server, name, "Set")
+            page = authenticated(browser, server, MEMBER, width, errors)
+            page.goto(ORIGIN + "/ops/pools/spruce/" + ("?lang=en" if english else "") + "#members")
+            expect(page.locator("#createCpaKey")).to_be_visible()
+            fits(page)
+            return page
+
+        def named(page):
+            row = page.locator(".member-person").filter(has_text=re.compile("lily", re.I))
+            row.wait_for()
+            if row.get_attribute("open") is None:
+                row.locator("summary").click()
+            return row
+
+        page = open_profile("lead", 320)
+        page.click("#issueTemplate")
+        form = page.locator("#issueTemplateForm")
+        form.locator("[name=issueAmount]").fill("12.34")
+        form.locator("[name=issuePeriod]").select_option("weekly")
+        form.locator("[name=issueSlots]").fill("3")
+        fits(page)
+        # Another administrator saves before this tab confirms. Re-reading
+        # must use the new version without repeating the rejected submission.
+        change(server, dict(amount="8.00", period="daily", concurrency=2))
+        form.locator("[type=submit]").click()
+        expect(page.locator("[data-read-template]")).to_be_visible()
+        assert [e for e in errors if e != "error"] == [
+            (409, "/ops-pool-api/spruce/keys/template")
+        ], errors
+        errors.clear()
+        page.click("[data-read-template]")
+        expect(form.locator("[name=issueSlots]")).to_have_value("2")
+        expect(form.locator("[name=issuePeriod]")).to_have_value("daily")
+        form.locator("[name=issueAmount]").fill("12.34")
+        form.locator("[name=issuePeriod]").select_option("weekly")
+        form.locator("[name=issueSlots]").fill("3")
+        form.locator("[type=submit]").click()
+        expect(page.locator("#modalBody")).to_contain_text("模板已保存")
+        assert len(server.cpa.keys) == 1 and not server.cpa.plans
+        page.close()
+
+        page = open_profile("daily")
+        expect(page.locator("#issueTemplate")).to_be_hidden()
+        page.click("#createCpaKey")
+        form = page.locator("#keyCreateForm")
+        form.locator("[name=memberChoice]").select_option("new")
+        form.locator("[name=alias]").fill("Lily")
+        form.locator("[name=fullname]").fill("Lily Example")
+        expect(form.locator("[name=issueAmount]")).to_have_count(0)
+        expect(form).not_to_contain_text("12.34")
+        form.locator("[type=submit]").click()
+        page.locator(".credential-result").wait_for()
+        initial = server.cpa.keys[-1]
+        assert server.cpa.active[scope(initial)]["concurrency_limit"] == 3
+        assert server.cpa.submitted_window["period_seconds"] == 604800
+        member = server.directory()["keys"][-1]["memberId"]
+        page.click("#modalClose")
+        row = named(page)
+        expect(
+            row.locator(
+                "[data-member-key-rotate],[data-member-key-budget],[data-member-key-reveal],[data-member-key-delete]"
+            )
+        ).to_have_count(0)
+        assert initial not in page.content()
+        page.close()
+
+        page = open_profile("advanced", 375, True)
+        expect(page.locator("#issueTemplate")).to_be_hidden()
+        row = named(page)
+        expect(row.locator("[data-member-key-reveal]")).to_have_count(0)
+        row.locator("[data-member-key-rotate]").click()
+        form = page.locator("#rotateKeyForm")
+        expect(form.locator("[name=issueAmount]")).to_have_value("12.34")
+        expect(form.locator("[name=issueSlots]")).to_have_value("3")
+        form.locator("[data-unlimit]").click()
+        expect(form.locator("[name=issueSlots]")).to_have_value("")
+        english_ui(page)
+        form.locator("[type=submit]").click()
+        page.locator(".credential-result").wait_for()
+        replacement = server.cpa.keys[-1]
+        assert initial not in server.cpa.keys and len(server.cpa.keys) == 2
+        assert not server.cpa.active[scope(replacement)].get("plan_id")
+        assert server.directory()["keys"][-1]["memberId"] == member
+        page.click("#modalClose")
+        assert replacement not in page.content()
+        next_row = named(page)
+        expect(next_row.locator("[data-member-key]")).to_have_attribute(
+            "data-member-key", key_id(replacement)
+        )
+        next_row.locator("[data-member-key-delete]").click()
+        expect(page.locator("#modalTitle")).to_contain_text("deleted")
+        page.click("#modalClose")
+        expect(row).to_have_count(0)
+        page.locator("[data-show-inactive]").click()
+        inactive = named(page)
+        expect(inactive.locator("[data-member-remove]")).to_have_count(0)
+        inactive.locator("[data-member-key-create]").click()
+        expect(page.locator("#keyCreateForm [name=memberChoice]")).to_have_value(member)
+        expect(page.locator("#keyCreateForm [name=issueAmount]")).to_have_value("12.34")
+        page.close()
+
+        page = open_profile("lead", 1280)
+        page.fill("#peerSearch", "lily")
+        named(page).locator("[data-member-remove]").click()
+        expect(page.locator("#modalBody")).to_contain_text("Lily Example")
+        page.click("#removeInactiveMember")
+        expect(page.locator("#modalBody")).to_contain_text("已移除")
+        assert member not in [row["memberId"] for row in server.directory()["members"]]
+        assert len(server.cpa.keys) == 1
+        page.close()
+    assert not errors, errors
+    from cpa_deck.metrics import Keeper
+
+    summary = dict(sourceAvailable=True, cacheChecked=True, codexAccounts=2, cachedAccounts=0)
+    with (
+        patch.object(Keeper, "get", return_value=summary),
+        patch.object(Keeper, "enqueue") as enqueue,
+        site(keeper_refresh=True, keeper_db=Path(__file__).parent / "unused") as server,
+    ):
+        edit(server)
+        page = authenticated(browser, server, MEMBER, 375, errors)
+        page.goto(ORIGIN + "/ops/pools/spruce/")
+        button = page.locator("[data-quota-refresh]")
+        expect(button).to_be_enabled()
+        enqueue.assert_not_called()
+        for index, (ack, message) in enumerate(
+            [(2, "Keeper 已接收请求"), (1, "部分刷新任务尚未确认")], 1
+        ):
+            enqueue.return_value = dict(requested=2, acknowledged=ack)
+            page.evaluate("""() => {
+                const button = document.querySelector('[data-quota-refresh]');
+                button.click();
+                button.click();
+            }""")
+            expect(page.locator(".refresh-notice")).to_contain_text(message)
+            expect(button).to_be_enabled()
+            assert enqueue.call_count == index
+        fits(page)
+        page.close()
+    assert not errors, errors
+    print("Issue policy, scope, one-time key, rotation, retirement and removal OK", flush=True)
 
 
 def inspect_first_run(browser, screenshots=False):
@@ -6317,6 +6930,9 @@ def main():
                 inspect_demo(browser, args.screenshots)
             if args.only in (None, "writes"):
                 exercise(browser, save=args.screenshots)
+                inspect_issuance(browser)
+                inspect_pool_profiles(browser)
+                inspect_new_admin(browser, managed=False)
             if args.only in (None, "existing"):
                 inspect_member_directory(browser)
                 inspect_sign_in_recovery(browser)
@@ -6341,6 +6957,7 @@ def main():
 
                 with managed_site():
                     inspect_pool_entry(browser)
+                    inspect_new_admin(browser, managed=True)
                     inspect_pool_rights(browser)
                     inspect_pool_return(browser)
                     inspect_managed_logins(browser)

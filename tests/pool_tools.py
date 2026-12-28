@@ -1,6 +1,6 @@
 """Deterministic management responses for HTTP and browser tests. No network clients."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
 import time
@@ -136,7 +136,40 @@ class PoolTools:
         return {"status_code": 200, "body": reply}
 
     @contextmanager
-    def running(self, server):
+    def standalone(self, pool):
+        from cpa_deck.native import Native
+        from cpa_deck.managed import provider_checks
+
+        original = Native.call
+
+        def send(client, path, method="GET", body=None, etag=None):
+            if path.startswith(("/v8/management/config/access/", "/v8/management/oauth/")):
+                return original(client, path, method, body, etag)
+            if path.startswith(
+                ("/v8/management/config", cpa_api.CREDENTIALS, cpa_api.BILLING + "/credentials/")
+            ):
+                assert client.pool.id == pool.id
+                status, headers, raw = self.exchange(
+                    method,
+                    path,
+                    json.dumps(body) if body is not None else "",
+                    "application/json",
+                    pool.secret,
+                    {"If-Match": etag} if etag else {},
+                    upstream_port=8317,
+                )
+                assert status == 200
+                return json.loads(raw), headers
+            return original(client, path, method, body, etag)
+
+        with (
+            patch.object(Native, "call", send),
+            patch.object(provider_checks, "exchange", self.transfer),
+        ):
+            yield self
+
+    @contextmanager
+    def running(self, server, *, issuance=False):
         from cpa_deck.managed import provider_checks
 
         target = server.stack_by_id("spruce")
@@ -174,9 +207,13 @@ class PoolTools:
 
         with (
             patch.object(server, "build_status_payload", side_effect=global_status),
-            patch.object(server, "read_api_keys", return_value=[self.client]),
+            nullcontext()
+            if issuance
+            else patch.object(server, "read_api_keys", return_value=[self.client]),
             patch.object(server, "read_env_value", return_value="sample"),
-            patch.object(server, "load_key_meta", side_effect=lambda **_: deepcopy(self.meta)),
+            nullcontext()
+            if issuance
+            else patch.object(server, "load_key_meta", side_effect=lambda **_: deepcopy(self.meta)),
             patch.object(server, "usage_key_summary", return_value={"ok": True, "items": []}),
             patch.object(
                 server, "get_key_limits", return_value={"ok": True, "pool": "8317", "keys": []}

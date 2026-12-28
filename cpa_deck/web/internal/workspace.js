@@ -88,18 +88,20 @@ function refreshPoolLinks() {
   refreshPoolLabel();
   const valid = Boolean(currentPool && httpsAccess);
   const tools = document.getElementById('officialTools');
+  const external = document.getElementById('publicConsole');
   if (!valid) {
-    tools.hidden = true;
+    tools.hidden = external.hidden = true;
+    tools.open = false;
+    external.removeAttribute('href');
     delete poolSelect.dataset.linkedPool;
     tools.querySelectorAll('a').forEach(link => link.removeAttribute('href'));
     return;
   }
-  tools.hidden = false;
+  if (poolSelect.dataset.linkedPool !== slug) tools.open = false;
   poolSelect.dataset.linkedPool = slug;
   if (deckOptions.standalone) {
     const links = poolDefinitions[slug].links;
     const targets = {nativeConsole:'CPAMC', nativeKeeper:'Keeper', nativeBilling:'Billing', publicConsole:'Public'};
-    let count = 0;
     for (const [id,name] of Object.entries(targets)) {
       const node = document.getElementById(id);
       node.removeAttribute('href');
@@ -110,9 +112,7 @@ function refreshPoolLinks() {
           (url.protocol !== 'https:' && !(deckOptions.demo && name === 'Public' && url.origin === location.origin))) continue;
       node.href = name === 'Public' ? deckLocale.link(url.href) : url.href;
       node.hidden = false;
-      count++;
     }
-    document.getElementById('officialTools').hidden = !count;
   } else {
     const native = isPortalOwner && deckFeature('native');
     const panel = `/pool-native/${slug}/management.html`;
@@ -130,9 +130,9 @@ function refreshPoolLinks() {
       if (path) link.href = id === 'publicConsole' ? deckLocale.link(path) : path;
       else link.removeAttribute('href');
     }
-    tools.hidden = !Object.values(paths).some(Boolean);
   }
-  document.querySelector('#officialTools small').textContent = poolDefinitions[slug].name + ` ${deckT("· 快捷入口")}`;
+  tools.hidden = !tools.querySelector('a[href]');
+  if (tools.hidden) tools.open = false;
 }
 
 // Only offer a handoff for this session's current, explicitly configured client URL.
@@ -186,7 +186,7 @@ function renderGuide() {
       : deckT("查看当前池的成员与限制。总管理员还能切换号池、分配管理权限和安排全站维护。")
     ], jump('members'));
   } else if (scopedAdmin) {
-    step(deckT("核对当前池"), [deckT("用获授权的邮箱打开 /ops/pools/，在列表中选择号池。找不到目标池时，先请总管理员核对邮箱、池权限和启用状态。")], jump('pools'));
+    step(deckT("核对当前池"), [deckT("从门户点 CPA Deck。只有一个可用池时自动进入，多个池时选择目标池。找不到时，请总管理员核对登录邮箱、分池和启用状态。")], jump('pools'));
   } else {
     step(deckT("设置管理入口"), [
       deckT("安装时指定的邮箱是唯一总管理员，入口为 /ops/。Access 验证身份，Deck 决定权限。"),
@@ -195,33 +195,39 @@ function renderGuide() {
   }
   if (!demo) {
     const upstream = [];
-    if (mayAddCodex(pool)) upstream.push(loginChoices().length > 1
+    if (mayAddCodex(pool)) upstream.push(loginChoices(pool).length > 1
       ? deckT("在「号池概览」选择「添加上游账号」。按提示粘贴本次回调，或在服务商页面确认设备码。不要分享链接或设备码。")
       : deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。"));
-    if (deckOptions.managed && deckFeature('native') && deckFeature('native_write')) {
-      if (deckAllows('providers')) upstream.push(deckT("在「号池概览」打开「供应商 Key」，可以添加供应商或在同组添加一把 Key。"));
-      if (deckAllows('accounts')) upstream.push(deckT("在「上游账号」编辑备注和优先级，或启停指定账号。"));
-      if (deckAllows('deleteAccounts')) upstream.push(deckT("在「上游账号」删除账号会移除该池的登录凭据。"));
-      if (deckAllows('models')) upstream.push(deckT("从「供应商 Key」获取模型，或在「上游账号」查看 CPA 登记的模型。"));
+    const providers = mayOpenPoolTool(pool.id, 'providers');
+    const accounts = mayOpenPoolTool(pool.id, 'accounts') && canListAccounts(pool.id);
+    if (providers || accounts) {
+      if (providers && deckAllows('providerAdd')) upstream.push(deckT("在「号池概览」打开「供应商 Key」，可以添加供应商或在同组添加一把 Key。"));
+      if (accounts && deckAllows('accountEdit')) upstream.push(deckT("在「上游账号」编辑账号备注和优先级。"));
+      if (accounts && deckAllows('accountStatus')) upstream.push(deckT("在「上游账号」启用或停用指定账号。"));
+      if (accounts && deckAllows('deleteAccounts')) upstream.push(deckT("在「上游账号」删除账号会移除该池的登录凭据。"));
+      if (providers && accounts && deckAllows('models')) upstream.push(deckT("从「供应商 Key」获取模型，或在「上游账号」查看 CPA 登记的模型。"));
       if (deckAllows('test') || deckAllows('testSaved')) upstream.push(deckT("短测会实际调用选定的模型，可能收费。"));
     }
+    if (showQuotaGuard(pool)) upstream.push(deckT("在「上游账号」设置本池账号自动启停。"));
     if (upstream.length) step(deckT("接入上游账号"), upstream, jump('pools'));
     if (!scopedAdmin) {
       const assign = deckFeature('administrators');
       step(deckT("邀请池管理员"), assign ? [
-        deckT("在「管理员权限」分配号池，选择「只读」或「日常管理」。需要单独调整时选「自定义」。这套权限对该管理员的所有池生效。将邮箱加入 Access 允许名单。"),
-        deckT("请对方访问 /ops/pools/，验证只能进入授权池。撤权时移除 Deck 权限，再撤回 Access 授权和会话。")
+        deckT("在「管理员权限」分配号池，选择日常管理员、高级管理员或号池负责人。可逐项微调，对此人获分配的所有池生效。将同一邮箱加入 Access 管理员组。"),
+        deckT("发送团队门户根地址。请对方先登记验证器，再点 CPA Deck，核对只能进入获授池。撤权时先移除 Deck 权限，再撤回 Access 授权和会话。")
       ] : [deckT("本机未开启管理员分配。需要邀请时，请先在托管配置开启此功能。")], assign ? jump('admins') : '');
     }
     const keyHelp = [];
     if (issue) keyHelp.push(deckT("确认池名后新建 CPA Key，为每位使用者选择或创建成员。请妥善保存密钥并单独发送。"));
+    if (typeof canSetTemplate === 'function' && canSetTemplate(pool.id)) keyHelp.push(deckT("「发放模板」只影响本池以后新发的 Key，初始不限预算和并发。"));
+    if (issue && deckAllows('revoke')) keyHelp.push(deckT("轮换会先核对新 Key 的限制，再撤销旧 Key。新旧用量分别计算。"));
     if (limitsEnabled && deckAllows('limits')) keyHelp.push(deckT("在 Key 的使用限制里设置预算和并发。若 Billing 尚未同步，请先核对再交付。"));
     if (keyHelp.length) step(issue ? deckT("发放个人 Key") : deckT("成员与密钥"), keyHelp, jump('members'));
   }
   step(deckT("核对用量与公开范围"), [
     ledger ? deckT("首笔请求后，在内页按成员、Key 或模型核对用量和费用。仅查看模型列表不会产生推理用量。")
       : deckT("本池未连接 Billing 账本，无法在 Deck 查看请求量和费用。"),
-    external ? deckT("公开页链接可在快捷入口找到。请用隐私窗口核对展示范围，留意小样本和公开别名。")
+    external ? deckT("从侧栏打开公开用量页。请用隐私窗口核对展示范围，留意单人用量与公开简称。")
       : deckT("当前池没有公开页入口。需要时由总管理员单独配置，使用者无需登录 Deck。")
   ], ledger ? jump('usage') : '');
   if (!scopedAdmin && !demo && canMaintain) {
@@ -229,6 +235,14 @@ function renderGuide() {
       ? deckT("先核对站点时区和执行时间。每日检查不会安装，自动安装会短暂重启 Deck。")
       : deckT("在「更新与维护」查看当前版本。要从网页更新 Deck，请先在主机上配置更新器。")
     ], jump('maintenance'));
+  }
+
+  if (!demo && deckOptions.accountSecurity === true) {
+    step(deckT("登录安全"), [
+      deckT("从菜单打开「登录安全」，在团队门户右上角选择 Account → Account。MFA Devices 管理验证器，Passkeys 管理通行密钥。"),
+      deckT("首次使用验证器时，先用邮箱验证码进入门户，添加验证器应用，扫码后输入六位动态码。以后可用通行密钥，或按站点要求用邮箱验证码和动态码登录。"),
+      deckT("选择门户中的 CPA Deck 返回管理页。登录凭据只在 Cloudflare 或设备的验证界面输入。")
+    ], scopedAdmin ? manual : '');
   }
 
   const address = clientAddress(pool, stack);
@@ -242,7 +256,7 @@ function renderGuide() {
     <small>${deckT("不含 Key")}</small></div>` :
     `<p>${deckT("当前没有可供交付的地址。确认本池的外部 HTTPS 地址后再发给使用者。")}</p>
     ${solo && !scopedAdmin ? `<p>${deckT("已有 CPA 沿用原地址。若要在这里显示，请在池配置中填写 api_url。")}</p>` : ''}`;
-  const role = scopedAdmin ? deckT("池管理员") : deckT("总管理员");
+  const role = isPortalOwner && !(demo && scopedAdmin) ? deckT("总管理员") : deckT("池管理员");
   const side = demo ? demoGuideLinks(poolSlugById[workspacePool], external, manual) :
     `<aside class="guide-handoff"><h2>${deckT("交给使用者")}</h2>${handoff}
       <p class="guide-privacy">${deckT("先验证外部地址。只给客户端 Key，不发送管理密钥、登录信息或回调地址。")}</p></aside>`;

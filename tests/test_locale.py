@@ -137,7 +137,7 @@ class LanguageTests(TestCase):
 
     def test_export_and_http_share_runtime(self):
         # The owner-only editor is fetched on demand, including its longer help text.
-        grant = "在 Deck 通过 OAuth 添加账号，登录后提交本次回调。"
+        grant = "通过 OAuth 添加账号。按服务选择浏览器回调或设备码，无需上传凭据文件。"
         self.assertNotIn("导入凭据还需开启「编辑和启停账号」。", phrases("internal", "admins.js"))
         self.assertNotIn(grant, phrases("internal", "app.js"))
         self.assertIn(grant, phrases("internal", "admins.js"))

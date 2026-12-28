@@ -17,7 +17,7 @@ sudo /usr/bin/docker compose version
 sudo /usr/bin/docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' bridge
 ```
 
-先按[管理登录配置](INSTALL.md)创建覆盖整个管理域的 Cloudflare Access 应用。在[托管指南第 2 节](MANAGED.md#2-安装版本并只读预检)只执行第一个命令块，校验和安装同版 wheel，保留当前终端里的 `deck_managed` 函数。**不要创建注册表。** 仅在以下两个目录均未使用时执行。
+先按[管理登录配置](ACCESS.md#2-用-cloudflare-access-保护整个管理域名)开通团队门户，并创建覆盖整个管理域的 Cloudflare Access 应用。在[托管指南第 2 节](MANAGED.md#2-安装版本并只读预检)只执行第一个命令块，校验和安装同版 wheel，保留当前终端里的 `deck_managed` 函数。**不要创建注册表。** 仅在以下两个目录均未使用时执行。
 
 ```bash
 sudo install -d -m 0700 /etc/cpa-deck /var/lib/cpa-deck-managed

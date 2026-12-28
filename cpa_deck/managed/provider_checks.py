@@ -10,6 +10,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from ..cpa_api import reports_failure
+
 
 _CHAT_HOSTS = (
     "api.deepseek.com",
@@ -346,24 +348,6 @@ def sample_received(kind, payload):
                 return False
         return True
     return False
-
-
-_FAILURES = frozenset(
-    "failed failure error cancelled canceled incomplete aborted rejected denied blocked timeout".split()
-)
-
-
-def reports_failure(payload):
-    """Check the envelope itself, never status fields on individual models."""
-    if payload.get("ok", True) is not True or payload.get("success", True) is not True:
-        return True
-    status = payload.get("status")
-    if type(status) is int:
-        return 400 <= status < 600
-    if not isinstance(status, str):
-        return status is False
-    status = status.strip().lower()
-    return status in _FAILURES or re.fullmatch(r"[45][0-9]{2}", status) is not None
 
 
 def valid_envelope(payload):

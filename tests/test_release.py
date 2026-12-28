@@ -265,6 +265,18 @@ class ReleaseNumberTests(unittest.TestCase):
 
 
 class ReleaseGuidanceTests(unittest.TestCase):
+    def test_local_heading_links_and_private_token_markers(self):
+        from tools.audit import DANGERS, check_heading
+
+        for kind in ("u", "a"):
+            example = "cf" + kind + "t_" + ("x1_" * 10)
+            self.assertTrue(any(pattern.search(example) for pattern in DANGERS))
+        heading = "## 2. 先设置 Access\n### Pool settings\n".encode()
+        check_heading(heading, "2-先设置-access", "README.md")
+        check_heading(heading, "pool-settings", "README.md")
+        with self.assertRaisesRegex(ValueError, "README.md"):
+            check_heading(heading, "missing", "README.md")
+
     def test_maintenance_line_must_match_the_release_in_both_languages(self):
         for notice in (
             "Latest stable release using Python 3.11.x",

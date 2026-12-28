@@ -50,7 +50,8 @@ async function loadAccess() {
       const link = document.createElement('a'); link.className = 'pool-choice-link';
       const scoped = data.capabilities?.deckWorkspace === true && data.role === 'pool-admin';
       link.href = deckLocale.link(scoped ? '/ops-pool-api/' + pool.slug + '/workspace/' : '/ops/pools/' + pool.slug + '/');
-      if (scoped && pools.length === 1 && location.hash === '#enter') {
+      if (data.role === 'pool-admin' && (scoped || data.capabilities?.standalone === true) &&
+          pools.length === 1 && location.hash === '#enter') {
         location.replace(link.href);
         return;
       }
@@ -59,7 +60,8 @@ async function loadAccess() {
     }
     document.getElementById('globalLink').href = deckLocale.link('/ops/');
     document.getElementById('globalLink').hidden = data.role !== 'full-admin';
-    document.querySelector('.portal-login-help').hidden = !!data.capabilities?.standalone;
+    document.querySelector('.portal-login-help').hidden = !pools.length || data.accessMode !== 'https' ||
+      !!data.capabilities?.demo || data.capabilities?.accountSecurity !== true;
     status.textContent = pools.length ? '' : deckT("没有可管理的号池。");
   } catch {
     if (accessRead !== request) return;

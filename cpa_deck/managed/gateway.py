@@ -1,11 +1,13 @@
 """Render the CPA HTTPS API, public usage pages and local Access portal."""
 
+import json
 import re
 
 # Installed helpers and the source tree share the Ops registry validator.
 from ipaddress import IPv4Address
 from pathlib import Path
 
+from ..assets import PUBLIC_ROBOTS
 from .pool_registry import active_pools, validate_registry
 from .settings import current
 
@@ -193,6 +195,23 @@ def render_acme(host, root):
     )
 
 
+_ROBOTS_LOCATION = (
+    "    location = /robots.txt {\n"
+    + method_guard(("GET", "HEAD"))
+    + "        default_type text/plain;\n"
+    + f"        return 200 {json.dumps(PUBLIC_ROBOTS)};\n"
+    + "    }\n"
+)
+
+
+def installed_layout(path, rendered, previous):
+    """Preserve the installed generation. Callers check the entire file, byte for byte."""
+    if path == Path(P.gateway_public) and _ROBOTS_LOCATION.encode() not in previous:
+        # Through 0.10.2 neither public server had a robots location.
+        return rendered.replace(_ROBOTS_LOCATION.encode(), b"")
+    return rendered
+
+
 def render_public_usage(
     host, portal_host, cert, key, pools, ops_port, web_root, acme_root, origin_include=None
 ):
@@ -203,6 +222,7 @@ def render_public_usage(
         f"    listen {LISTEN_ADDRESS}:80;\n"
         f"    server_name {hosts};\n"
         + origin_guard
+        + _ROBOTS_LOCATION
         + "    location ^~ /.well-known/acme-challenge/ {\n"
         "        allow all;\n"
         f"        root {acme_root};\n"
@@ -224,7 +244,8 @@ def render_public_usage(
         "    add_header X-Content-Type-Options nosniff always;\n"
         "    add_header Referrer-Policy no-referrer always;\n"
         '    add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet, noimageindex" always;\n'
-        "    location ^~ /.well-known/acme-challenge/ {\n"
+        + _ROBOTS_LOCATION
+        + "    location ^~ /.well-known/acme-challenge/ {\n"
         "        allow all;\n"
         f"        root {acme_root};\n"
         "        default_type text/plain;\n"

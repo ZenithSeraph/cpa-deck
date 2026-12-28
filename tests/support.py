@@ -244,7 +244,7 @@ class Site:
             raise AssertionError((response.status_code, response.json().get("code")))
         return response.json()
 
-    def grant(self, pools=None):
+    def grant(self, pools=None, *, permissions=None):
         data = self.data("/ops-api/admins")
         cmd = {
             "action": "Set",
@@ -255,6 +255,8 @@ class Site:
             "pools": pools or [self.a.number],
             "version": data["version"],
         }
+        if permissions is not None:
+            cmd["permissions"] = permissions
         return self.data("/ops-api/admins", body=cmd)
 
     def directory(self):

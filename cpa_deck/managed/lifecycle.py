@@ -92,10 +92,12 @@ gateway = web.files
 
 def current(data):
     old = gateway(data)
-    check(
-        all(p.resolve() == p and p.read_bytes() == b for p, b in old.items()),
-        "网关存在独立变更，已停止以免覆盖，请先核对网关配置",
-    )
+    mismatch = "网关存在独立变更，已停止以免覆盖，请先核对网关配置"
+    for path, rendered in old.items():
+        check(path.resolve() == path, mismatch)
+        existing = path.read_bytes()
+        check(web.installed_layout(path, rendered, existing) == existing, mismatch)
+        old[path] = existing
     check(registry.load_registry() == data, "号池目录已变更，请刷新")
     return old
 
@@ -156,7 +158,10 @@ def refresh_catalog(pool):
 
 def publish(old, new, init=None):
     before = current(old)
-    after = gateway(new)
+    after = {
+        path: web.installed_layout(path, content, before[path])
+        for path, content in gateway(new).items()
+    }
     idle()
     reg = registry.REGISTRY_PATH
     original, candidate = reg.read_bytes(), encode(new)

@@ -15,7 +15,7 @@
 
 1. **共同依赖**包括 Linux、Python 3.11–3.14 与 venv、CA 证书、时区数据、systemd、bash、flock、runuser 和用户管理工具。向导以 root 运行。接入已有 CPA v8 前先核对本机端口与管理密钥。
 2. **新主机路线**还需要 Linux x86-64、Docker Engine、Compose 2.30+、socat、带 auth_request、gzip_static 和 sub 模块的 Nginx（含 `-e` 参数）及 www-data 用户。默认适配 Debian 系布局。确认本机 Docker 默认网桥地址为私有 IPv4，隔离不可信容器。需要能访问 PyPI、GitHub、GHCR 与 Access 公钥端点。首池端口及桥接限制见[首池细节](SETUP.md)。
-3. 用 [Cloudflare Access](ACCESS.md#2-用-cloudflare-access-保护整个管理域名) 保护整个管理域名，只放行总管理员。将 Tunnel 临时指向 `http://127.0.0.1:18742`，保留 Host、HTTPS 转发标志和 Access JWT。源站端口保持私有，关闭绕过规则。
+3. 用 [Cloudflare Access](ACCESS.md#2-用-cloudflare-access-保护整个管理域名) 开通团队门户、登记验证器并保护整个管理域名，先只放行总管理员。将 Tunnel 临时指向 `http://127.0.0.1:18742`，保留 Host、HTTPS 转发标志和 Access JWT。源站端口保持私有，关闭绕过规则。
 4. 在演示目录之外重新解压可信源码。向导拒绝链接，并检查目录树及上级路径的 root 所有权和写权限。`/tmp` 等共享目录无法通过检查。
 
 **使用发行包（推荐）**
@@ -24,8 +24,8 @@
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.10.2.tar.gz &&
-cd cpa-deck-0.10.2 &&
+tar -xzf cpa-deck-0.11.0.tar.gz &&
+cd cpa-deck-0.11.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -58,7 +58,7 @@ python3 -I -B tools/first_run.py --source
 3. 确认后在终端输入本机 CPA 端口和管理密钥。向导读取一次 v8 Key 列表，认证失败即停止。
 4. Billing 插件需已启用。Keeper 需要端口、可选的 `APP_BASE_PATH`（如 `8080/usage`）和登录密码。输入 `SKIP` 可跳过相应插件。
 5. 输入 SQLite 文件的绝对路径。Deck 以服务用户核对读权限和表结构。跳过账本仍可读取 Billing 限额，跳过 Keeper 数据库则不接入 Keeper。
-6. 将 Tunnel 切到 `http://127.0.0.1:8740`，在「号池概览」核对连接。管理 Key 和 Banked Reset 分别需要 `keys_write` 和 `banked_reset` 授权。维护和账号自动启停沿用原部署。
+6. 将 Tunnel 切到 `http://127.0.0.1:8740`，在「号池概览」核对连接。管理 Key 和 Banked Reset 分别需要 `keys_write` 和 `banked_reset` 授权。维护沿用原部署。需要自动保护时，按[账号自动启停](MAINTENANCE.md#账号自动启停)接入 Keeper 并在页面开启。
 
 [可选组件配置](CONFIGURATION.md)
 
@@ -85,8 +85,8 @@ python3 -I -B tools/first_run.py --source
 
 ## 3. 检查与使用
 
-1. 在 `/ops/?lang=zh#guide` 核对唯一总管理员与当前池。匿名访问应先进入 Access。
-2. 空池启用账号接入后，托管版在**号池概览**里[添加上游账号](MANAGED.md#登录上游账号)或[供应商 Key](MANAGED.md#上游密钥)。独立版可添加 Codex 账号。回调页面无法加载时，仍可把地址栏中的完整本机地址粘回原对话框。
+1. 在 `/ops/?lang=zh#guide` 核对唯一总管理员与当前池。匿名访问应先进入 Access。点「登录安全」核对团队门户和本人验证方式，再从门户选择 CPA Deck 返回。
+2. 空池启用账号接入后，托管版在**号池概览**里[添加上游账号](MANAGED.md#登录上游账号)或[供应商 Key](MANAGED.md#上游密钥)。独立版向导可选 Codex 登录。需要其他服务或供应商 Key 时，按[号池配置](CONFIGURATION.md#号池)开启 `upstream`。浏览器回调页打不开时，将完整的本机回调地址粘回原对话框。设备码登录只在服务商页面操作。
 3. 开启所需写入权限后，[按池授权并发放 Key](ACCESS.md#4-分配和验收池权限)。交付前核对预算、并发和[客户端配置](ACCESS.md#5-测试客户端)。
 4. 若已启用[日常维护](DAILY.md)或[公开用量](ACCESS.md#6-按需开放用量外页)，分别核对生效范围。
 

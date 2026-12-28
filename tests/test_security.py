@@ -19,6 +19,48 @@ import httpx
 
 
 class IdentityTests(unittest.TestCase):
+    def test_crawler_guidance_is_read_only_and_public_host_only(self):
+        with site(public_slug="one", public_name="One") as s:
+            path = "/robots.txt"
+            headers = {"Host": PUBLIC}
+            text = b"User-agent: *\nDisallow: /\n"
+            for method in ("GET", "HEAD"):
+                result = s.request(path, None, headers=headers, method=method)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.content, text if method == "GET" else b"")
+                self.assertEqual(result.headers["content-length"], str(len(text)))
+                self.assertTrue(result.headers["content-type"].startswith("text/plain"))
+                self.assertIn("noindex", result.headers["x-robots-tag"])
+            self.assertEqual(s.request(path, None, headers=headers, body={}).status_code, 405)
+            self.assertEqual(s.request(path, None).status_code, 401)
+            self.assertEqual(s.request(path, OWNER).status_code, 404)
+            self.assertEqual(s.request(path + "/", None, headers=headers).status_code, 404)
+            public = s.request("/" + s.a.public_slug + "/", None, headers=headers)
+            self.assertEqual(public.status_code, 200)
+            self.assertIn("noindex", public.headers["x-robots-tag"])
+
+    def test_portal_redirect_is_local_to_this_team_and_never_forwards_parameters(self):
+        with site() as s:
+            path = "/ops-api/account-security"
+            self.assertEqual(s.request(path, None).status_code, 401)
+            self.assertEqual(s.request(path, MEMBER).status_code, 403)
+            s.grant(permissions=[])
+            for actor in (OWNER, MEMBER):
+                self.assertTrue(s.data("/ops-access", actor)["capabilities"]["accountSecurity"])
+                res = s.request(path, actor, follow_redirects=False)
+                self.assertEqual(res.status_code, 302)
+                self.assertEqual(res.headers["location"], s.cfg.issuer + "/")
+                self.assertIn("no-store", res.headers["cache-control"])
+                self.assertEqual(res.headers["referrer-policy"], "no-referrer")
+                self.assertNotIn("set-cookie", res.headers)
+            for res in (
+                s.request(path, body={}),
+                s.request(path + "?redirect_url=elsewhere"),
+                s.request(path, headers={"Host": PUBLIC}),
+            ):
+                self.assertIn(res.status_code, (404, 405))
+                self.assertNotIn("location", res.headers)
+
     def test_valid_signature_required_everywhere(self):
         with site() as s:
             for route in (
@@ -519,10 +561,10 @@ class ScopeTests(unittest.TestCase):
                 changed["accessRevision"], s.data("/ops-access", MEMBER)["accessRevision"]
             )
             self.assertNotIn("permissions", changed)
-            for endpoint in endpoints:
-                self.assertEqual(
-                    s.data(endpoint, MEMBER)["accessRevision"], changed["accessRevision"]
-                )
+            self.assertEqual(
+                s.data(endpoints[0], MEMBER)["accessRevision"], changed["accessRevision"]
+            )
+            self.assertEqual(s.request(endpoints[1], MEMBER).status_code, 403)
             s.grant([s.a.number])
             self.assertNotEqual(changed["accessRevision"], s.data(poll, MEMBER)["accessRevision"])
 
@@ -668,8 +710,8 @@ class ScopeTests(unittest.TestCase):
                 collected, release = Event(), Event()
                 original = getattr(Service, method)
 
-                def slow(service, *args):
-                    value = original(service, *args)
+                def slow(service, *args, **kwargs):
+                    value = original(service, *args, **kwargs)
                     collected.set()
                     release.wait(5)
                     return value
@@ -716,6 +758,8 @@ class ScopeTests(unittest.TestCase):
             s.grant()
             for path, who, destination in [
                 ("/?lang=en", OWNER, "/ops/?lang=en"),
+                ("/", MEMBER, "/ops/pools/#enter"),
+                ("/?lang=en&pool=ocean", MEMBER, "/ops/pools/?lang=en#enter"),
                 ("/ops/?lang=en", MEMBER, "/ops/pools/?lang=en"),
                 ("/ops?lang=zh&pool=ocean", MEMBER, "/ops/pools/?lang=zh"),
                 ("/ops/?lang=%2Focean", MEMBER, "/ops/pools/"),
@@ -724,6 +768,9 @@ class ScopeTests(unittest.TestCase):
                 self.assertEqual(reply.status_code, 303)
                 self.assertEqual(reply.headers["location"], destination)
             self.assertEqual(s.request("/ops/pools/ocean/?lang=en", MEMBER).status_code, 403)
+            s.grant(pools=[s.a.number, s.b.number])
+            check = s.request("/", MEMBER, follow_redirects=False)
+            self.assertEqual(check.headers["location"], "/ops/pools/")
             self.assertEqual(s.request("/ops/?lang=en", None).status_code, 401)
 
     def test_standalone_update_requires_owner_and_origin(self):
@@ -875,13 +922,101 @@ class ScopeTests(unittest.TestCase):
             self.assertNotIn(other, s.state.roster()["admins"])
             self.assertNotIn("issue", s.state.access(MEMBER)[2])
 
+    def test_presets_adjust_independently_and_downgrade_without_reviving_grants(self):
+        from cpa_deck import permissions
+
+        with site() as s:
+            endpoint = "/ops-api/admins"
+
+            def command(action, **fields):
+                return dict(action=action, version=s.data(endpoint)["version"], **fields)
+
+            def add(email, name, **extra):
+                body = command(
+                    "Add",
+                    email=email,
+                    alias=name,
+                    fullname=name,
+                    pools=[s.a.number],
+                    **{"global": False},
+                    **extra,
+                )
+                return s.data(endpoint, body=body)
+
+            other = "new-admin@example.com"
+            add(MEMBER, "Sample")
+            add(other, "Second", profile="advanced")
+            self.assertEqual(
+                set(s.state.access(MEMBER)[2]), set(permissions.DAILY + permissions.BASIC)
+            )
+            self.assertEqual(
+                s.state.access(other)[2],
+                permissions.edit_policy({"profile": "advanced"})["actions"],
+            )
+            self.assertNotIn("limits", s.state.access(MEMBER)[2])
+            self.assertNotIn("accountStatus", s.state.access(other)[2])
+            self.assertNotIn("keyView", s.state.access(other)[2])
+            # Pre-profile readers only see the name. Regranting on a previous
+            # release removes that name and retires the new-format policy.
+            with s.state.db() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM grants").fetchone()[0], 0)
+            form = command(
+                "Batch", emails=[MEMBER, other], profile="adjust", add=["keyView"], remove=["issue"]
+            )
+            for invalid in (
+                {"add": ["members"]},
+                {"remove": ["models"]},
+                {"profile": "daily"},
+                {"emails": [other, OWNER]},
+                {"profile": None},
+                {"profile": "legacy"},
+            ):
+                self.assertEqual(s.request(endpoint, body={**form, **invalid}).status_code, 400)
+            self.assertEqual(s.request(endpoint, MEMBER, body=form).status_code, 403)
+            s.data(endpoint, body=form)
+            self.assertEqual(s.request(endpoint, body=form).status_code, 409)
+            for email in (MEMBER, other):
+                self.assertIn("keyView", s.state.access(email)[2])
+                self.assertNotIn("issue", s.state.access(email)[2])
+            self.assertIn("limits", s.state.access(other)[2])
+            self.assertNotIn("limits", s.state.access(MEMBER)[2])
+            s.data(
+                endpoint, body=command("Batch", emails=[other], profile="daily", add=[], remove=[])
+            )
+            self.assertEqual(s.state.access(other)[2], permissions.edit_policy({})["actions"])
+            policy = command(
+                "Set",
+                email=other,
+                profile="lead",
+                permissions=[],
+                pools=[s.a.number],
+                **{"global": False},
+            )
+            s.data(endpoint, body=policy)
+            self.assertEqual(s.state.access(other)[2], list(permissions.BASIC))
+            old = {**policy, "version": s.data(endpoint)["version"]}
+            del old["profile"]
+            self.assertEqual(s.request(endpoint, body=old).status_code, 409)
+            with s.state.db() as db:
+                db.execute("DELETE FROM admin_names WHERE email=?", (other,))
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM pool_policies WHERE email=?", (other,)).fetchone()
+                )
+            self.assertEqual(s.request("/ops-access", other).status_code, 403)
+            self.assertEqual(
+                s.request(
+                    endpoint, body={**policy, "version": s.data(endpoint)["version"]}
+                ).status_code,
+                409,
+            )
+
     def test_personal_permissions_follow_assignments_and_never_create_legacy_grants(self):
         from cpa_deck import permissions
 
         with site(codex_login=True, banked_reset=True) as s:
             endpoint = "/ops-api/admins"
             roster = s.data(endpoint)
-            self.assertEqual(roster["permissionOptions"], list(permissions.STANDALONE))
+            self.assertEqual(roster["permissionOptions"], list(permissions.ACTIONS))
             command = {
                 "action": "Add",
                 "email": MEMBER,

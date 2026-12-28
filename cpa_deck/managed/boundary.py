@@ -12,6 +12,9 @@ request_actor = ContextVar("deck_actor", default=None)
 # A write must be explicitly named here and enabled in the operator's configuration.
 WRITES = {
     "members/update": "members",
+    "members/delete": "members",
+    "keys/rotate": "keys",
+    "keys/template": "billing",
     "admins": "administrators",
     "keys/create": "keys",
     "keys/reveal": "keys",
@@ -217,6 +220,9 @@ class RequestBoundary:
 
                 if updates.bound():
                     return True
+            if self.command == "POST" and suffix == "operations":
+                # Exact receipt read without exposing an identifier in URLs.
+                return True
             attr = WRITES.get(suffix)
             if self.command != "POST" or not attr or not getattr(features, attr):
                 return self._deny_request()

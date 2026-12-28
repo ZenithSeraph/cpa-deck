@@ -108,12 +108,16 @@ class Pool:
     public_models: tuple = ()
     public_quota: bool = False
     public_ranking: bool = False
+    public_aliases: bool = False
     enabled: bool = True
     billing_namespace: str = ""
     api_url: str = ""
     banked_reset: bool = False
     codex_login: bool = False
     keeper_base_path: str = ""
+    upstream: bool = False
+    keeper_refresh: bool = False
+    quota_guard: bool = False
 
     @property
     def number(self):
@@ -137,10 +141,14 @@ def pool_config(row):
         "keys_write",
         "banked_reset",
         "codex_login",
+        "upstream",
+        "keeper_refresh",
+        "quota_guard",
         "billing",
         "billing_write",
         "public_quota",
         "public_ranking",
+        "public_aliases",
         "enabled",
     }
     optional = {
@@ -170,7 +178,12 @@ def pool_config(row):
         check(re.fullmatch(rf"https://{HOST}(?:/[a-zA-Z0-9_~-]+)*/v1", row["api_url"]))
     row["secret"] = credential(row.pop("management_file"), legacy)
     check(not row.get("billing_write") or row.get("billing"), "billing is disabled")
-    if keeper & row.keys() or "keeper_base_path" in row:
+    if row.get("quota_guard"):
+        check(
+            row.get("keeper_refresh") and row.get("upstream"),
+            "quota_guard requires keeper_refresh and upstream",
+        )
+    if keeper & row.keys() or "keeper_base_path" in row or row.get("keeper_refresh"):
         check(keeper <= row.keys(), "incomplete Keeper settings")
         row["keeper_base_path"] = keeper_base(row.get("keeper_base_path", ""))
         port(row["keeper_port"])
@@ -191,6 +204,7 @@ def pool_config(row):
             SLUG.fullmatch(row.get("public_slug", "")) and "public_name" in row,
             "explicit public slug and name required",
         )
+        check(not row.get("public_aliases") or row.get("public_ranking"), "aliases require ranking")
         row["public_name"] = label(row["public_name"])
         models = row.get("public_models", [])
         check(

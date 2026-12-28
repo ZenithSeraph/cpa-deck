@@ -321,7 +321,7 @@ class LedgerTests(TestCase):
         self.assertEqual(stack["usageSummary"]["usage72h"]["requests"], 5)
         self.assertEqual(len(stack["modelUsage"]), 1)
         for group in (stack, stack["modelUsage"][0]):
-            self.assertEqual(group["keyUsage24h"], [])
+            self.assertEqual(len(group["keyUsage24h"]), 2)
             ranks = group["keyUsage72h"]
             self.assertEqual(len(ranks), 3)
             self.assertEqual(ranks[0]["usage72h"]["requests"], 2)
@@ -332,14 +332,54 @@ class LedgerTests(TestCase):
             self.assertNotIn(token, raw)
         for changes in ({"memberId": ""}, {"memberId": None}, {"generatedName": True}):
             with patch.dict(people[key_id("old")], changes):
-                self.assertFalse(publish()["keyUsage72h"])
-                self.assertFalse(publish()["modelUsage"][0]["keyUsage72h"])
+                self.assertEqual(len(publish()["keyUsage72h"]), 2)
+                self.assertEqual(len(publish()["modelUsage"][0]["keyUsage72h"]), 2)
         disabled = publish(replace(self.pool, public_ranking=False, public_models=()))
         self.assertFalse(disabled["keyUsage72h"])
         self.assertFalse(disabled["modelUsage"])
         self.assertEqual(
             publication(self.pool, data, {}, STAMP, {})["stacks"][0]["keyUsage72h"], []
         )
+
+    def test_a_single_member_with_mixed_history_is_ranked_by_period_and_model(self):
+        from cpa_deck.ledger import history_id
+
+        self.add("active", HOUR, amount=0.0005)
+        self.add("old", 30 * HOUR, amount=0.0007)
+        self.add("unmatched", HOUR, amount=0.0003)
+        data = self.read("active")
+        member = dict(memberId="first", alias="oak")
+        directory = {
+            key_id("active"): member,
+            history_id(scope("old")): dict(member, historical=True),
+        }
+        result = publication(replace(self.pool, public_aliases=True), data, {}, STAMP, directory)[
+            "stacks"
+        ][0]
+        for group in (result, result["modelUsage"][0]):
+            self.assertEqual(len(group["keyUsage72h"]), 1)
+            week = group["keyUsage72h"][0]
+            self.assertEqual((week["label"], week["history"]), ("OAK", "some"))
+            self.assertAlmostEqual(week["usage72h"]["money"]["amountUsd"], 0.0012)
+            self.assertNotIn("history", group["keyUsage24h"][0])
+        self.assertEqual(result["usageSummary"]["usage72h"]["requests"], 3)
+        anonymous = publication(self.pool, data, {}, STAMP, directory)
+        self.assertNotIn("OAK", str(anonymous))
+
+    def test_public_labels_drop_sensitive_examples_without_losing_totals(self):
+        model = "sk-example"
+        self.add("sample", HOUR, model=model)
+        data = self.read("sample")
+        public = replace(
+            self.pool, public_name="member@example.com", public_models=(model,), public_aliases=True
+        )
+        for alias in ("alias＠example.com", "Bearer example", "token=example", "cf" + "ut_example"):
+            directory = {key_id("sample"): dict(memberId="demo", alias=alias)}
+            stack = publication(public, data, {}, STAMP, directory)["stacks"][0]
+            self.assertEqual(stack["name"], public.public_slug)
+            self.assertEqual(stack["modelUsage"], [])
+            self.assertEqual(stack["keyUsage24h"][0]["label"], "#01")
+            self.assertEqual(stack["usageSummary"]["usage24h"]["requests"], 1)
 
     def test_identical_events_survive_grouping_and_a_late_error_publishes_no_partial_total(self):
         for key in ("one", "two"):
@@ -516,6 +556,78 @@ class QuotaTests(TestCase):
                 self.assertEqual(len(groups), 1)
                 self.assertEqual(groups[0]["remainingPct"], 70)
                 self.assertNotIn("auth_index", json.dumps(stack))
+
+    def test_keeper_manual_refresh_is_opt_in_checked_before_dispatch_and_never_retried(self):
+        from unittest.mock import Mock
+        from cpa_deck.state import Problem
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "accounts"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute(
+                    "CREATE TABLE usage_identities(identity,type,auth_type_name,disabled,is_deleted)"
+                )
+                db.executemany(
+                    "INSERT INTO usage_identities VALUES(?,?,?,?,?)",
+                    [
+                        (k, "codex", "oauth", int(k == "off"), int(k == "gone"))
+                        for k in ("a", "b", "off", "gone")
+                    ],
+                )
+                db.commit()
+            pool = Pool(
+                "spruce",
+                "Spruce",
+                8317,
+                "",
+                keeper_port=8080,
+                keeper_db=path,
+                keeper_secret="sample",
+            )
+            enabled = replace(pool, keeper_refresh=True)
+            cookie = Message()
+            cookie.add_header("Set-Cookie", "cache_session=synthetic; Path=/; HttpOnly")
+            with patch("cpa_deck.metrics.exchange") as send:
+                for p, permission in [(pool, True), (enabled, False)]:
+                    with self.assertRaises(Problem):
+                        Keeper(p).enqueue(lambda: permission)
+                send.assert_not_called()
+                send.side_effect = [({}, cookie), ({}, {})]
+                with self.assertRaises(Problem):
+                    Keeper(enabled).enqueue(Mock(side_effect=[True, True, False]))
+                self.assertEqual(
+                    [c.args[1].split("/")[-1] for c in send.call_args_list], ["login", "logout"]
+                )
+            for reply, count in [
+                (
+                    dict(
+                        tasks=[{"authIndex": "a"}],
+                        rejected=[dict(authIndex="b", error="duplicate")],
+                    ),
+                    2,
+                ),
+                (dict(tasks=[{"authIndex": "a"}, {"authIndex": "foreign"}]), 1),
+                (dict(tasks=[{"authIndex": "a"}], ok=False), 0),
+                (dict(accepted=2), 0),
+                ({}, 0),
+                (None, 0),
+            ]:
+                responses = [({}, cookie), (reply, {}), ({}, {})]
+                with patch("cpa_deck.metrics.exchange", side_effect=responses) as send:
+                    res = Keeper(enabled).enqueue(lambda: True)
+                    self.assertEqual(res, {"requested": 2, "acknowledged": count})
+                    self.assertEqual(
+                        [c.args[1].split("/")[-1] for c in send.call_args_list],
+                        ["login", "refresh", "logout"],
+                    )
+                    self.assertEqual(send.call_args_list[1].args[4], {"auth_indexes": ["a", "b"]})
+            with patch(
+                "cpa_deck.metrics.exchange", side_effect=[({}, cookie), TimeoutError(), ({}, {})]
+            ) as send:
+                keeper = Keeper(enabled)
+                self.assertFalse(keeper.enqueue(lambda: True)["sourceAvailable"])
+                self.assertFalse(keeper.enqueue(lambda: True)["sourceAvailable"])
+                self.assertEqual(send.call_count, 3)
 
     def test_keeper_only_reads_cache_and_logs_out(self):
         with TemporaryDirectory() as tmp:

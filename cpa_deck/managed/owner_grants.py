@@ -18,7 +18,9 @@ from .maintenance import encode, ensure, Rejected
 
 
 def plan(accounts, owner, registry):
-    from .portal_admin_roster import with_grants
+    from .portal_admin_roster import with_policy
+
+    daily = permissions.edit_policy({"profile": "daily"})
 
     active = {p["slug"] for p in registry["pools"] if p["enabled"]}
     assigned = {p["slug"] for p in registry["pools"]}
@@ -44,15 +46,15 @@ def plan(accounts, owner, registry):
         if not roles.keys() <= assigned:
             skipped["review"] += 1
             continue
-        # A downgrade to 0.8 ignores deckActions. Untouched legacy assignments
-        # could regain native console access, including after a pool is resumed.
-        converted = "deckActions" in row
+        # v0.10 understands deckActions, but cannot use poolPolicy.
+        converted = "poolPolicy" in row
         if not active & pools:
             rollback["suspendedConverted" if converted else "suspendedLegacy"] += 1
             skipped["inactive"] += 1
             continue
         rollback["converted" if converted else "legacy"] += 1
-        after = with_grants(row, pools, list(permissions.DAILY))
+        before = permissions.expand(before)
+        after = with_policy(row, pools, daily)
         if after == row:
             skipped["unchanged"] += 1
             continue
@@ -64,15 +66,16 @@ def plan(accounts, owner, registry):
                 "readOnly": not before,
                 "active": len(pools & active),
                 "retained": len(pools - active),
-                "add": [k for k in permissions.DAILY if k not in before],
-                "remove": [k for k in before if k not in permissions.DAILY],
-                "convert": "deckActions" not in row,
+                "add": [k for k in daily["actions"] if k not in before],
+                "remove": [k for k in before if k not in daily["actions"]],
+                "convert": not converted,
             }
         )
     return updated, {
         "changes": preview,
         "skipped": skipped,
         "daily": list(permissions.DAILY),
+        "basic": list(permissions.BASIC),
         # A legacy reader may act on fields ignored by this release. In particular,
         # zero classified legacy assignments cannot clear an unresolved roster.
         "beforeRollback": {

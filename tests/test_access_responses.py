@@ -10,8 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 
 from cpa_deck import __version__, auth, cli
 from cpa_deck.managed import portal_auth
@@ -142,36 +141,30 @@ class AccessResponseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.portal._roster_bytes()
 
-    def redirect(self, origin, query, code=302):
-        headers = Message()
-        headers["Location"] = f"{origin}/cdn-cgi/access/login/{HOST}?{query}"
-        self.client.open.side_effect = HTTPError(
-            "https://" + HOST, code, "test", headers, BytesIO()
-        )
-        return self.portal.passkey_management_url(HOST)
-
-    def test_passkey_redirect_keeps_only_an_unambiguous_login_context(self):
-        url = self.redirect(self.config.issuer, "kid=a&meta=demo&redirect_url=elsewhere")
-        pieces = urlsplit(url)
-        self.assertEqual(pieces.path, "/cdn-cgi/access/login/" + HOST)
-        self.assertEqual(
-            parse_qs(pieces.query),
-            dict(kid=["a"], meta=["demo"], redirect_url=["/"], passkey_management=["true"]),
-        )
-        request = self.client.open.call_args.args[0]
-        self.assertEqual(request.full_url, "https://" + HOST + "/")
-        self.assertIsNone(request.get_header("Cookie"))
-        for query in (
-            "kid=a",
-            "kid=a&kid=b&meta=demo",
-            "kid=&kid=a&meta=demo",
-            "kid=a&meta=demo&meta=",
+    def test_account_portal_is_only_the_team_root_and_needs_no_login_request(self):
+        url = self.portal.account_portal_url()
+        self.assertEqual(url, self.config.issuer + "/")
+        self.client.open.assert_not_called()
+        for invalid in (
+            None,
+            "",
+            12,
+            self.config.issuer + "/login",
+            self.config.issuer + "#/Account",
+            self.config.issuer + "?return=example",
+            self.config.issuer + ".example.org",
+            self.config.issuer.replace("https://", "https://@"),
+            self.config.issuer.replace("https://", "http://"),
+            self.config.issuer.replace("https://", "https://sub."),
+            self.config.issuer + ":443",
+            self.config.issuer + "\n",
         ):
-            with self.subTest(query=query), self.assertRaises(ValueError):
-                self.redirect(self.config.issuer, query)
-        with self.assertRaises(ValueError):
-            self.redirect("https://elsewhere.example.com", "kid=a&meta=demo")
-        with self.assertRaises(ValueError):
-            self.redirect(self.config.issuer, "kid=a&meta=demo", 301)
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                portal_auth.team_portal_url(invalid)
+
+    def test_access_key_fetch_has_no_redirects(self):
+        request = Request(self.config.issuer + "/cdn-cgi/access/certs")
         for policy in (auth.RefuseRedirects(), portal_auth._NoRedirect()):
-            self.assertIsNone(policy.redirect_request(request, None, 302, "", Message(), url))
+            self.assertIsNone(
+                policy.redirect_request(request, None, 302, "", Message(), "https://" + HOST)
+            )

@@ -9,6 +9,7 @@ from urllib.parse import quote
 PACKAGE = Path(__file__).resolve().parent
 WEB = PACKAGE / "web"
 LOCALES = PACKAGE / "locales"
+PUBLIC_ROBOTS = "User-agent: *\nDisallow: /\n"
 
 
 # One local vector for the portal, setup, picker, public page and browser tab.

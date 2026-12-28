@@ -6,19 +6,27 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ## Choose the right procedure
 
-**Standalone releases 0.1.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 and 0.10.1 can upgrade directly to 0.10.2.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Standalone releases 0.1.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2 can upgrade directly to 0.11.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
-### Upgrading to 0.10.2
+### Upgrading to 0.11.0
 
-**From 0.10.0 or 0.10.1**, keep the current configuration and grants. Reload open dashboards after switching the program and pages together.
+**For both modes**, [set up App Launcher](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Verify that administrators can reach their authenticators and passkeys and use the CPA Deck tile to return. **Sign-in security** uses your configured team domain. Upgrading leaves Cloudflare policies and device enrollments unchanged.
+
+**From 0.10.0 through 0.10.2**, keep the current configuration and grants. Reload open dashboards after switching the program and pages together.
 
 **From 0.8.0 or earlier**, skip the source-only 0.9.0 tag. Sites running the 0.9.0 source keep their assignments. **Existing OAuth grants now cover [additional sign-in services](MANAGED_EN.md#upstream-sign-in).** Review the roster before upgrading. Before any upgrade, finish sign-ins or confirm cancellation in CPA. Device codes can remain pending for up to 30 minutes. Closing a window does not confirm cancellation.
 
-**Review managed access before switching.** Managed pool admins work in Deck. Ask them to finish editing and signing in, then use `/ops/pools/`. The old single-pool bookmarks, three native panels and management proxies are now owner-only. Keep the whole management hostname behind Access. The gateway and 17 exported paths stay the same. Reload old tabs and [check allowed and denied operations](ACCESS_EN.md#4-assign-and-check-a-pool).
+**Review managed access before switching.** Managed pool admins work in Deck. Ask them to finish editing and signing in, then use `/ops/pools/`. The old single-pool bookmarks, three native panels and management proxies are now owner-only. Keep the whole management hostname behind Access. The upgrade retains your gateway and the 17 exported paths. Reload old tabs and [check allowed and denied operations](ACCESS_EN.md#4-assign-and-check-a-pool).
 
-Installation leaves the roster untouched. Explicit grants keep the actions that Deck still delegates. An unrestricted legacy pool admin can use all 15 Deck actions. The owner handles panel settings, logs, billing administration and system maintenance. Standalone keeps six actions. **Daily tasks** is a preset for new admins and for explicit changes. It does not expand existing grants on upgrade. Use **Administrators → Batch permissions** for selected people.
+**Apply crawler rules separately on managed hosts.** Standalone serves `/robots.txt` after the upgrade. Fresh managed templates include the rule. Managed upgrades, verification and pool edits preserve the existing gateway version. Follow the [public site instructions](MANAGED_EN.md#crawler-rules-for-the-public-site) for a separate review and activation. If you adopt the new template, restore and verify the old template against the latest registry before rolling the program back.
+
+**Check three settings before switching.**
+
+1. **Public rankings** group keys by member within each pool, including marked historical usage in the selected window. An enabled ranking can now show one member. Public aliases may appear in historical rows. Turn off rankings or public aliases first if necessary and review what visitors can see. Quota sample protection stays in place.
+2. **Administrators** retain existing grants, including read-only and paused assignments. Provider management splits into five actions and account management into two. Installation assigns no presets, key default management or member removal rights. For selected people use **Administrators → Batch permissions**. Replacing a preset grants the [basic actions](ACCESS_EN.md#4-assign-and-check-a-pool), including potentially billable tests.
+3. **Key defaults** start unlimited and affect new and rotated keys only. Set limits in each pool before resuming issuance if needed. Billing still applies limits per key. Names and public aliases each have to be unique across the installation. The owner should disambiguate existing conflicts. Memberships without a verified active key are retained for 30 days after absence is confirmed. Cleanup preserves historical ledgers.
 
 <details>
 <summary>Which permissions are now owner-only?</summary>
@@ -38,13 +46,15 @@ Retained grants cover the actions available in Deck. The owner handles custom en
 
 </details>
 
-**Before reverting a managed installation**, check all three cases, including people whose only assignments are paused pools.
+**Before rollback**, pause issuance, rotation and roster changes and check outstanding operations. Older releases do not enforce new key defaults. On standalone, turn off auto-pause and resolve pending recoveries first. Restore a matching configuration without unsupported `upstream`, `keeper_refresh`, `quota_guard` and `public_aliases` settings. Keep the live database. Older versions cannot use the new administrator assignments.
 
-| Current assignment | Effect of returning to 0.8.0 |
+On managed hosts, check these three cases including paused pools.
+
+| Current assignment | Effect of returning to 0.10.x |
 | --- | --- |
-| Saved in the new format by 0.9.0 source or 0.10.x | The old version does not recognize the new grants. This person loses pool admin access. |
-| Still in a legacy format | Old permissions and panel access can return, possibly only when a paused pool resumes. |
-| Conflicting formats | The new version suspends access for that person. The owner must reselect pools and actions. The old version may still accept the legacy fields. |
+| Saved as a 0.11 `poolPolicy` | The older version cannot read this grant. The person loses pool admin access. |
+| Not yet converted | The old grants apply. On 0.8.0, `deckActions` lose access while older formats can restore panel access. Check paused assignments before resuming a pool. |
+| Conflicting formats | The new version suspends access for that person. The old version may still accept the legacy fields. Ask the owner to review each assignment. |
 
 Before rolling back, preview the current roster with the command below. If `beforeRollback.coverage` is `incomplete`, `unresolved` counts people whose access on the old release is uncertain. Even if all four other counts are zero, they may regain console access immediately or when a paused pool resumes. The owner should review each assignment before deciding whether to proceed. A `classified` result only confirms that all assignments were classified.
 
@@ -53,7 +63,7 @@ If expanded access is unacceptable, limit the management entry to the owner befo
 <details>
 <summary>Optional local owner operation for all active managed pool admins</summary>
 
-Run separately after verifying the installation. This replaces permissions for every pool admin with at least one active pool, **including read-only admins**. Daily tasks grants access to keys, quota resets and potentially billable tests. It can also remove custom actions. The owner, revoked users, unassigned people, conflicts and people with only paused pools are skipped. Identity, pool assignments and external Access policy stay intact. Skip this operation to keep existing grants.
+Run separately after verifying the installation. This replaces permissions for every pool admin with at least one active pool, **including read-only admins**. The Daily admin preset grants the basic actions plus adding providers, adding OAuth accounts, refreshing quota and issuing keys. It removes other actions, including revealing existing keys, revocation and changing budgets. The owner, revoked users, unassigned people, conflicts and people with only paused pools are skipped. Identity, pool assignments and external Access policy stay intact. Skip this operation to keep existing grants.
 
 Run as local root with the current managed interpreter and verified owner identifier. Supply JSON on standard input. Keep identities out of arguments and logs.
 
@@ -76,13 +86,13 @@ If the owner is missing, disabled or ambiguous, leave the working release in pla
 
 If you set `keeper_base_path` in standalone mode, use the original configuration for rollback to 0.6.3 or earlier. Older versions recognize only a root deployment and reject this field. Keep the latest state database and operation history.
 
-Upgrades from versions 0.6.2 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 and 0.10.1 preserve existing grants, schedules and daily claims. They leave external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
+Upgrades from versions 0.6.2 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2 preserve existing grants, schedules and daily claims. They leave external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
 
 **Before using new features**, back up your registry, gateway configuration, authorizations and schedules. Standalone `codex_login` defaults to false. Pool edits require the [managed lifecycle](MANAGED_EN.md). Old releases cannot parse custom display names, public codes or retired codes. Reconcile the registry, gateway configuration and client endpoints before a downgrade. Preserve subsequent permission changes and live databases.
 
 [Maintenance windows and reference refresh](SCHEDULES_EN.md) are opt-in. Verify adapters, unique triggers and task state first. Before downgrade, pause new policies and restore the matching configuration, clocks, timers and commands together. Install the new version before editing schedules. The retiming guard is absent from 0.6.0 and 0.6.1.
 
-If the updater is already bound on **0.6.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 or 0.10.1**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.10.2 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
+If the updater is already bound on **0.6.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.11.0 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
 
 The database format, dependency locks and 17 asset names are unchanged. Back up configuration and state and record update modes and next runs. After upgrading, verify the service version, UI and permissions, then check that each task has a single trigger. For rollback restore the old program and matching UI together, preserving later data and task records.
 

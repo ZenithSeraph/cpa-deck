@@ -3,7 +3,6 @@
 import ipaddress
 import json
 
-import yaml
 
 # Native field ID, YAML path, visual tabs, minimum read and write role.
 # No credentials, provider maps, paths or user-supplied header names are projected.
@@ -139,6 +138,8 @@ def render(document, full):
                     dest = dest.setdefault(key, {})
                 dest[parts[-1]] = value
     note = "# 已隐藏客户密钥、上游凭据、代理地址和插件私有参数。\n"
+    import yaml
+
     display = note + yaml.safe_dump(projected, allow_unicode=True, sort_keys=False)
     return display.encode("utf-8"), json.dumps(policy, separators=(",", ":"))
 
