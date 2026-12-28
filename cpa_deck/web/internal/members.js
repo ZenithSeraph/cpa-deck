@@ -346,12 +346,64 @@ function memberInventory() {
   return groups;
 }
 
-function inactiveActions(identifier, member) {
+// Only the directory folds equal names. Each action still addresses the original
+// pool profile, even when two independent profiles have the same name or ID.
+function memberRows(pool) {
+  const rows = new Map(), byName = new Map();
+  for (const [identifier, member] of memberInventory()) {
+    if (pool && member.sourcePool !== pool) continue;
+    if (!member.keys.length && !(member.inactiveSince && member.selectable)) continue;
+    const name = !pool && member.selectable && !member.generatedName &&
+      member.fullname.normalize('NFKC').trim().replace(/\s+/gu,' ').toLowerCase();
+    const part = {identifier, member};
+    // Keep ambiguous legacy records in one pool individually addressable.
+    if (!name) rows.set(identifier,[part]);
+    else {
+      if (!byName.has(name)) byName.set(name,[]);
+      byName.get(name).push(part);
+    }
+  }
+  for (const parts of byName.values()) {
+    if (new Set(parts.map(p=>p.member.sourcePool)).size !== parts.length) {
+      for (const part of parts) rows.set(part.identifier,[part]);
+    } else {
+      rows.set(parts.map(p=>p.identifier).sort().join('|'),parts);
+    }
+  }
+  return rows;
+}
+
+function memberEditButton({identifier,member}) {
+  if (!deckAllows('members') || !deckFeature('members') || !member.memberId || !member.canEditMember) return '';
+  return `<button class="icon-btn" type="button" data-member-edit="${escapeHtml(identifier)}"
+    title="${deckT("修改成员资料")}" aria-label="${deckT("修改成员资料")}">${controlIcon('pencil')}</button>`;
+}
+
+function memberHeading(parts) {
+  const first = parts[0].member;
+  const commonAlias = parts.every(({member})=>memberDisplayName(member) === memberDisplayName(first));
+  // Equal IDs in separate standalone directories do not imply a shared edit.
+  const shared = parts.length === 1 || (deckOptions.managed && parts.every(({member})=>
+    member.memberId === first.memberId && member.version === first.version && member.alias === first.alias));
+  return {commonAlias,shared};
+}
+
+function memberDetails(parts) {
+  const {commonAlias,shared} = memberHeading(parts);
+  return parts.map(part => {
+    const {identifier,member} = part;
+    const alias = commonAlias ? '' : `<span class="member-pool-alias">${escapeHtml(memberDisplayName(member))}</span>`;
+    const edit = shared ? '' : memberEditButton(part);
+    return member.keys.length ? memberKeyRows(member,alias,edit) : inactiveActions(identifier,member,alias,edit);
+  }).join('');
+}
+
+function inactiveActions(identifier, member, alias, edit) {
   const slug = member.sourcePool, pool = poolDefinitions[slug];
   if (!pool || !member.inactiveSince) return '';
   const ready = !directoryReads.has(slug) && !memberKeyDirectory.get(slug)?.stale;
   return `<div class="inactive-member">
-    <span>${escapeHtml(pool.name)} · ${deckT("自 {0} 起无有效 Key，满 30 天后自动移除。", fmtShortTs(member.inactiveSince))}</span>
+    <span>${escapeHtml(pool.name)} · ${deckT("自 {0} 起无有效 Key，满 30 天后自动移除。", fmtShortTs(member.inactiveSince))}</span>${alias}${edit}
     ${ready && mayIssueKey(pool.id) ? `<button class="btn btn-sm" data-member-key-create="${escapeHtml(member.memberId)}" data-member-pool="${pool.id}">${deckT("重新发放")}</button>` : ''}
     ${ready && deckFeature('members') && deckAllows('deleteMember') ? `<button class="btn btn-sm" data-member-remove="${escapeHtml(identifier)}">${deckT("移除成员")}</button>` : ''}
     </div>`;
@@ -387,49 +439,43 @@ function confirmMemberRemoval(identifier) {
   };
 }
 
-function memberKeyRows(member, keys) {
-  const grouped = new Map();
-  for (const key of keys) {
-    if (!grouped.has(key.slug)) grouped.set(key.slug, []);
-    grouped.get(key.slug).push(key);
-  }
-  return [...grouped].map(([slug, values]) => {
-    const pool = poolDefinitions[slug];
-    const usage = !deckOptions.standalone || pool.ledger !== false;
-    const limits = deckAllows('limits') && (deckOptions.standalone ? pool.billing : deckFeature('billing'));
-    const stale = memberKeyDirectory.get(slug)?.stale || directoryReads.has(slug);
-    const writable = !stale && deckFeature('keys') && (!deckOptions.standalone ||
-      (pool.writable && keyWritesReady(memberKeyDirectory.get(slug))));
-    const lastKey = memberKeyDirectory.get(slug)?.keys.length === 1;
-    const deleteLabel = lastKey ? deckT("不能删除该池最后一个 API key；请先创建替代 Key。") : deckT("删除 CPA Key");
-    const remove = writable && deckAllows('revoke');
-    const rotate = remove && mayIssueKey(pool.id) && member.selectable && memberKeyDirectory.get(slug)?.templateVersion;
-    const editLimits = limits && deckAllows('limits') && (deckOptions.standalone ? pool.limits : deckFeature('billing'));
-    const actions = editLimits || remove;
-    const reveal = !stale && mayOpenPoolTool(pool.id, 'key');
-    const columns = ['API Key', ...(usage ? [deckT("近 24h 用量"), deckT("近 72h 用量")] : []),
-      ...(limits ? [deckT("使用限制")] : []), ...(actions ? [deckT("操作")] : [])];
-    const create = writable && deckAllows('issue') && member.selectable ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
-      data-member-pool="${pool.id}" title="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}" aria-label="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}">${controlIcon('plus')}</button>` : '';
-    return `<div class="member-key-pool" data-member-key-pool="${slug}">
-      <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong><span>${deckT("{0} 把 Key", values.length)}</span>${create}</div>
-      <div class="member-key-rows${usage ? '' : ' no-usage'}${limits ? '' : ' no-limits'}${actions ? '' : ' no-actions'}" role="table" aria-label="${escapeHtml(pool.name)} CPA Key">
-      <div class="member-key-column-head" role="row">${columns.map(title=>`<span role="columnheader">${title}</span>`).join('')}</div>
-      ${values.map(key => `<div class="member-key-row" role="row" data-member-key="${escapeHtml(key.id)}" data-member-key-scope="${slug}">
-        <div class="member-key-value" role="cell" data-field-label="API Key"><code>${escapeHtml(key.maskedKey)}</code>${reveal ?
-          `<button class="key-reveal" type="button" data-member-key-reveal="${escapeHtml(key.id)}" data-member-pool="${pool.id}">${deckT("查看完整 Key")}</button>` : ''}</div>
-        ${usage ? `<div class="member-key-usage usage-24h" role="cell" data-field-label="${deckT("近 24h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage24h', 24)))}</div>
-        <div class="member-key-usage usage-72h" role="cell" data-field-label="${deckT("近 72h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage72h', 72)))}</div>` : ''}
-        ${limits ? `<div class="member-key-budget" role="cell" data-field-label="${deckT("使用限制")}" data-key-limit-pool="${pool.id}" data-key-limit-cell="${escapeHtml(key.id)}">${renderKeyLimitCell(pool.id,key.id)}</div>` : ''}
-        ${actions ? `<div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}">
-          ${editLimits ? `<button class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
-            ${stale ? 'disabled' : ''} title="${deckT("使用限制")}" aria-label="${deckT("使用限制")}">${controlIcon('sliders-horizontal')}</button>` : ''}
-          ${rotate ? `<button class="icon-btn" type="button" data-member-key-rotate="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
-            title="${deckT("轮换 Key")}" aria-label="${deckT("轮换 Key")}">${controlIcon('refresh-cw')}</button>` : ''}
-          ${remove ? `<button class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
-            ${lastKey ? 'disabled' : ''} title="${deleteLabel}" aria-label="${deleteLabel}">${controlIcon('trash-2')}</button>` : ''}
-        </div>` : ''}</div>`).join('')}</div></div>`;
-  }).join('');
+function memberKeyRows(member, alias, edit) {
+  const slug = member.sourcePool, values = member.keys;
+  const pool = poolDefinitions[slug];
+  const usage = !deckOptions.standalone || pool.ledger !== false;
+  const limits = deckAllows('limits') && (deckOptions.standalone ? pool.billing : deckFeature('billing'));
+  const stale = memberKeyDirectory.get(slug)?.stale || directoryReads.has(slug);
+  const writable = !stale && deckFeature('keys') && (!deckOptions.standalone ||
+    (pool.writable && keyWritesReady(memberKeyDirectory.get(slug))));
+  const lastKey = memberKeyDirectory.get(slug)?.keys.length === 1;
+  const deleteLabel = lastKey ? deckT("不能删除该池最后一个 API key；请先创建替代 Key。") : deckT("删除 CPA Key");
+  const remove = writable && deckAllows('revoke');
+  const rotate = remove && mayIssueKey(pool.id) && member.selectable && memberKeyDirectory.get(slug)?.templateVersion;
+  const editLimits = limits && deckAllows('limits') && (deckOptions.standalone ? pool.limits : deckFeature('billing'));
+  const actions = editLimits || remove;
+  const reveal = !stale && mayOpenPoolTool(pool.id, 'key');
+  const columns = ['API Key', ...(usage ? [deckT("近 24h 用量"), deckT("近 72h 用量")] : []),
+    ...(limits ? [deckT("使用限制")] : []), ...(actions ? [deckT("操作")] : [])];
+  const create = writable && deckAllows('issue') && member.selectable ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
+    data-member-pool="${pool.id}" title="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}" aria-label="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}">${controlIcon('plus')}</button>` : '';
+  return `<div class="member-key-pool" data-member-key-pool="${slug}">
+    <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong>${alias}<span>${deckT("{0} 把 Key", values.length)}</span>${edit}${create}</div>
+    <div class="member-key-rows${usage ? '' : ' no-usage'}${limits ? '' : ' no-limits'}${actions ? '' : ' no-actions'}" role="table" aria-label="${escapeHtml(pool.name)} CPA Key">
+    <div class="member-key-column-head" role="row">${columns.map(title=>`<span role="columnheader">${title}</span>`).join('')}</div>
+    ${values.map(key => `<div class="member-key-row" role="row" data-member-key="${escapeHtml(key.id)}" data-member-key-scope="${slug}">
+      <div class="member-key-value" role="cell" data-field-label="API Key"><code>${escapeHtml(key.maskedKey)}</code>${reveal ?
+        `<button class="key-reveal" type="button" data-member-key-reveal="${escapeHtml(key.id)}" data-member-pool="${pool.id}">${deckT("查看完整 Key")}</button>` : ''}</div>
+      ${usage ? `<div class="member-key-usage usage-24h" role="cell" data-field-label="${deckT("近 24h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage24h', 24)))}</div>
+      <div class="member-key-usage usage-72h" role="cell" data-field-label="${deckT("近 72h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage72h', 72)))}</div>` : ''}
+      ${limits ? `<div class="member-key-budget" role="cell" data-field-label="${deckT("使用限制")}" data-key-limit-pool="${pool.id}" data-key-limit-cell="${escapeHtml(key.id)}">${renderKeyLimitCell(pool.id,key.id)}</div>` : ''}
+      ${actions ? `<div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}">
+        ${editLimits ? `<button class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+          ${stale ? 'disabled' : ''} title="${deckT("使用限制")}" aria-label="${deckT("使用限制")}">${controlIcon('sliders-horizontal')}</button>` : ''}
+        ${rotate ? `<button class="icon-btn" type="button" data-member-key-rotate="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+          title="${deckT("轮换 Key")}" aria-label="${deckT("轮换 Key")}">${controlIcon('refresh-cw')}</button>` : ''}
+        ${remove ? `<button class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
+          ${lastKey ? 'disabled' : ''} title="${deleteLabel}" aria-label="${deleteLabel}">${controlIcon('trash-2')}</button>` : ''}
+      </div>` : ''}</div>`).join('')}</div></div>`;
 }
 
 function loadVisibleBudgets(root, reason = 'render', waiting = null) {
@@ -486,47 +532,48 @@ function renderMembers(updateWorkspace = true) {
     held.length ? deckT("{0} 有待核实操作，Key 和限制暂时只读。请联系总管理员。", names(held)) : '',
     unversioned.length ? deckT("{0} 未提供 Key 列表版本，暂时只读。", names(unversioned)) : '',
   ].filter(Boolean).join(' ');
-  const inventory = memberInventory();
-  const hints = memberHints(inventory.values());
+  const rows = memberRows(pool);
+  const hints = memberHints(Array.from(rows.values(),parts=>parts[0].member));
   const shown = [];
-  let inactive = 0;
-  for (const [identifier, member] of inventory) {
-    const keys = pool ? member.keys.filter(key => key.slug === pool) : member.keys;
-    if (!keys.length) {
-      if (!member.inactiveSince || !member.selectable || (pool && pool !== member.sourcePool)) continue;
+  let inactive = 0, keyCount = 0;
+  for (const [identifier, parts] of rows) {
+    const member = parts[0].member;
+    const count = parts.reduce((total,part)=>total+part.member.keys.length,0);
+    if (!count) {
       inactive++;
       if (!search && !showInactive) continue;
     }
-    if (search) {
-      const text = [member.alias,memberFullname(member),hints.get(member),poolDefinitions[member.sourcePool]?.name,
-        ...keys.flatMap(key=>[key.maskedKey,poolDefinitions[key.slug].name])].filter(Boolean).join(' ');
-      const normalized = text.normalize('NFKC').toLocaleLowerCase();
-      if (!words.every(word=>normalized.includes(word))) continue;
-    }
-    shown.push({identifier, member, keys});
+    const hint = hints.get(member);
+    if (search && !parts.some(({member:m})=>{
+      const text = [m.alias,memberFullname(m),hint,poolDefinitions[m.sourcePool]?.name,
+        ...m.keys.map(key=>key.maskedKey)].filter(Boolean).join(' ').normalize('NFKC').toLocaleLowerCase();
+      return words.every(word=>text.includes(word));
+    })) continue;
+    keyCount += count;
+    const {commonAlias,shared} = memberHeading(parts);
+    const label = commonAlias ? memberDisplayName(member) : memberFullname(member);
+    shown.push({identifier,parts,member,count,hint,label,commonAlias,shared});
   }
-  shown.sort((a,b) => labelOrder.compare(a.member.alias,b.member.alias));
-  const keyCount = shown.reduce((count,row)=>count+row.keys.length,0);
+  shown.sort((a,b) => labelOrder.compare(a.label,b.label));
   const deferDetails = !memberRange || Math.max(shown.length,keyCount) > directoryPageSize;
   const page = memberRange ? directoryPage(shown,memberRange) : {items:shown,controls:''};
-  const markup = page.items.map(({identifier,member,keys}) => {
-    const lazy = !!keys.length && deferDetails && !expandedMembers.has(identifier);
-    const editable = deckAllows('members') && deckFeature('members') && member.memberId && member.canEditMember === true;
-    const hint = hints.get(member);
-    return `<details class="member-person" data-member-row="${escapeHtml(identifier)}"${expandedMembers.has(identifier) ? ' open' : ''}>
+  const markup = page.items.map(({identifier,parts,member,count,hint,label,commonAlias,shared}) => {
+    const open = expandedMembers.has(identifier);
+    const lazy = !open && (parts.length > 1 || (count && deferDetails));
+    const edit = shared && parts.find(p=>p.member.canEditMember);
+    const note = commonAlias && member.fullname ? memberFullname(member) : '';
+    const info = parts.length > 1 ? deckT("{0} 个号池 · {1} 把 Key",parts.length,count) : hint;
+    return `<details class="member-person" data-member-row="${escapeHtml(identifier)}"${open ? ' open' : ''}>
       <summary class="member-person-head">
         <span class="member-toggle-icon" aria-hidden="true">${controlIcon('chevron-down')}</span>
-        <div class="member-person-identity"><strong>${escapeHtml(memberDisplayName(member))}${keys.length ? '' : `<small class="history-key">${deckT("无有效 Key")}</small>`}${hint ? ` <small class="member-disambiguator">${escapeHtml(hint)}</small>` : ''}</strong>
-          ${member.fullname ? `<span class="member-person-note">${escapeHtml(memberFullname(member))}</span>` : ''}
+        <div class="member-person-identity"><strong>${escapeHtml(label)}${count ? '' : `<small class="history-key">${deckT("无有效 Key")}</small>`}${info ? ` <small class="member-disambiguator">${escapeHtml(info)}</small>` : ''}</strong>
+          ${note ? `<span class="member-person-note">${escapeHtml(note)}</span>` : ''}
         </div>
-        <span class="member-head-actions">
-        ${editable ? `<button class="icon-btn" type="button" data-member-edit="${escapeHtml(identifier)}"
-          title="${deckT("修改成员资料")}" aria-label="${deckT("修改成员资料")}">${controlIcon('pencil')}</button>` : ''}
-        </span>
+        <span class="member-head-actions">${edit ? memberEditButton(edit) : ''}</span>
       </summary>
       <div class="member-inventory">
         <section class="member-cpa-section member-access-panel" aria-label="CPA Key"${lazy ? ' data-load-keys' : ''}>
-          ${lazy ? '' : keys.length ? memberKeyRows(member,keys) : inactiveActions(identifier,member)}
+          ${lazy ? '' : memberDetails(parts)}
         </section>
       </div>
     </details>`;
@@ -751,12 +798,12 @@ document.addEventListener('toggle', event => {
     expandedMembers.add(member.dataset.memberRow);
     const section = member.querySelector('[data-load-keys]');
     if (section && memberScope()?.context === directoryScope) {
-      const row = memberInventory().get(member.dataset.memberRow);
-      if (!row) return;
-      const slug = selectedMemberPool();
-      const keys = row.keys.filter(key => !slug || key.slug === slug);
-      setMarkup(section, memberKeyRows(row,keys) || `<p class="member-section-empty">${deckT("当前范围没有 CPA Key")}</p>`);
+      const parts = memberRows(selectedMemberPool()).get(member.dataset.memberRow);
+      if (!parts) return;
+      setMarkup(section, memberDetails(parts));
       section.removeAttribute('data-load-keys');
+      // A lazy expansion changes the cached parent even if the summary is unchanged.
+      lastMarkup.delete(document.getElementById('peerMembers'));
     }
     loadVisibleBudgets(member, opened ? 'open' : 'render');
   } else expandedMembers.delete(member.dataset.memberRow);

@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.11.0.tar.gz &&
-cd cpa-deck-0.11.0 &&
+tar -xzf cpa-deck-0.11.1.tar.gz &&
+cd cpa-deck-0.11.1 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -65,7 +65,7 @@ In the terminal, enter the admin hostname, team slug, application AUD and sole o
 | Feature | Connection |
 | --- | --- |
 | Per-key budgets and concurrency limits | Key Billing. Editing requires `billing_write` |
-| 24/72-hour request counts, tokens, costs and usage by member and model, optional public rankings | Read-only Billing `ledger`. Plugin writes are optional. Public views require separate authorization and sufficient samples |
+| 24/72-hour request counts, tokens, costs and usage by member and model, optional public rankings | Read-only Billing `ledger`. Plugin writes are optional. Public rankings require separate authorization and can show one member |
 | Bulk account quotas, breakdowns by plan and optional public weekly quotas | Usage Keeper quota cache. Set `keeper_port`, `keeper_file` and `keeper_db` |
 
 ## 2B. New host
@@ -90,7 +90,9 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
 4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 
-**What counts.** Deck reads requests with a client key identifier from the Billing ledger. Internal checks without one do not count toward usage, timing or rankings. Past usage from revoked keys stays in pool and model totals. Public rankings include only active keys linked to known members. Multiple keys from one member count once toward the minimum. Deck leaves the original ledger intact.
+**Members & keys.** In the all-pools view, expand a matching name to see each pool’s keys. Check the pool name before acting. Grouping leaves assignments, profiles and per-key budgets and concurrency limits unchanged.
+
+**What counts.** Deck reads requests with a client key identifier from the Billing ledger. Internal checks without one do not count toward usage, timing or rankings. Rankings combine a member’s keys within each pool. After revocation, attributable usage in the selected window stays marked as historical. Unmatched records count toward totals only. An enabled public ranking can show one member. Published aliases also apply to historical rows.
 
 **Compare usage.** For more than 40 rows, search the full list by display name or jump to a range. Switching between 24 and 72 hours keeps a name search. Public numbers can refer to different people in a new report, so switching periods clears a number search. Totals and shares still cover the entire period for the selected model. If that model disappears from the latest data, the page keeps your selection and filter. Choose **All models** to see overall figures.
 

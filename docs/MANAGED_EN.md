@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.11.0.tar.gz
-cd cpa-deck-0.11.0
+tar -xzf cpa-deck-0.11.1.tar.gz
+cd cpa-deck-0.11.1
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.11.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.11.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.11.0
+  --wheel ../cpa_deck-0.11.1-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.11.1-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.11.1
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.11.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.11.1`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -191,12 +191,14 @@ Open **Pool overview → Provider keys** and select a provider such as DeepSeek.
 
 | Entry | Model list | Optional test |
 | --- | --- | --- |
-| DeepSeek, OpenAI, Moonshot, Moonshot CN, Kimi, xAI | Selected provider | Chat Completions |
-| Codex provider key | OpenAI | Responses |
+| DeepSeek, GLM (BigModel or Z.ai), OpenAI, Kimi (including Moonshot), xAI · Chat Completions | Selected provider | Chat Completions |
+| Codex, DeepSeek · Codex | OpenAI, DeepSeek | Responses |
 | Claude, Gemini | Selected provider | Messages or GenerateContent |
 | Upstream account | Models registered in CPA for that account | Billing uses the account's current test model |
 
-All new presets allow fetching models and testing an entered key or a saved credential. Existing grants stay in effect. Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable request. You can save without testing. A successful save does not verify model availability.
+Deck matches the CPA family and official API address. A key replacement preserves the selected DeepSeek API, native connection pooling, model aliases and individual settings. For existing Gemini Interactions, Vertex AI, Meta and recognized GLM Coding or Kimi Code groups, you can manage keys as permitted. Direct model lookup and tests are unavailable for these groups. See below for custom addresses and special transports.
+
+All new presets allow fetching models and testing an entered key or a saved credential on supported APIs. Existing grants stay in effect. Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable request. You can save without testing. A successful save does not verify model availability.
 
 - [Provider permissions](ACCESS_EN.md#4-assign-and-check-a-pool) cover adding, replacing, revealing, deleting and editing the routing models separately. Set initial models on creation or directly enter a replacement key. Changing existing models needs its own permission.
 - Deck uses fixed HTTPS destinations. Custom endpoints, proxies, special headers and shared routing may require the native console. The owner can open the pool's CPA provider page from the notice when connected. Otherwise check the pool's CPA configuration. Provider checks ignore environment proxies and never follow redirects or retry automatically.
@@ -243,7 +245,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.11.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.11.1",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

@@ -1576,6 +1576,16 @@ def _provider_snapshot(handler, forward):
     return snapshot, {"If-Match": tag}
 
 
+def _check_provider_bindings(previous, changes):
+    try:
+        existing = provider_checks.bindings(previous)
+        for token, targets in provider_checks.bindings(changes).items():
+            if token in existing and not targets <= existing[token]:
+                _deny("Cannot move an existing credential to another destination")
+    except (ValueError, TypeError):
+        _deny("Invalid provider configuration")
+
+
 def _check_pool_changes(
     patch, before=None, *, granted=permissions.MANAGED, replace_groups=False, append_only=False
 ):
@@ -1593,13 +1603,7 @@ def _check_pool_changes(
                 _deny("Invalid provider configuration")
             if replace_groups:
                 changes = {**dict.fromkeys(previous), **changes}
-            try:
-                existing = provider_checks.bindings(previous)
-                for token, targets in provider_checks.bindings(changes).items():
-                    if token in existing and not targets <= existing[token]:
-                        _deny("Cannot move an existing credential to another destination")
-            except (ValueError, TypeError):
-                _deny("Invalid provider configuration")
+            _check_provider_bindings(previous, changes)
         for key, value in changes.items():
             if not re.fullmatch(r"[a-z][a-z0-9-]*", key) or (
                 allowed is not None and key not in allowed

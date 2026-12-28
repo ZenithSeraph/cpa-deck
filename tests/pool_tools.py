@@ -61,6 +61,48 @@ class PoolTools:
         self.model_ids = [self.model, "example-2"]
         self.mismatch = False
 
+    def official_groups(self):
+        """Non-default routes and inherited options from CPA's public v8 schema."""
+        self.groups = {
+            self.family: [
+                {
+                    "base-url": base,
+                    "keys": [
+                        {
+                            "api-key": "fixture-" + label.replace(" ", "-"),
+                            "connection-pool": {"enabled": False},
+                        }
+                    ],
+                    "name": label,
+                    "connection-pool": {
+                        "enabled": True,
+                        "max-idle-conns-per-host": 3,
+                        "idle-conn-timeout": "45s",
+                    },
+                    "models": [{"name": self.model, "alias": "catalog-alias"}],
+                }
+                for label, base in (
+                    ("Example North", "https://api.moonshot.cn/v1/"),
+                    ("Example East", "https://open.bigmodel.cn/api/paas/v4"),
+                    ("Example South", "https://api.z.ai/api/paas/v4/"),
+                )
+            ],
+            "codex": [
+                {
+                    "base-url": "https://api.deepseek.com",
+                    "keys": [
+                        {
+                            "api-key": "fixture-responses",
+                            "websockets": False,
+                            "disable-codex-cloaking": True,
+                        }
+                    ],
+                    "disable-image-generation": False,
+                    "models": [{"name": self.model, "alias": "catalog-alias"}],
+                },
+            ],
+        }
+
     @property
     def etag(self):
         return f'"{self.generation:064x}"'

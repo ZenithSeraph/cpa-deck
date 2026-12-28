@@ -397,8 +397,77 @@ def inspect_directory_order(page):
         choose('');
         document.getElementById('peerSearch').value='Ｒｅａｄｅｒ２';
         renderMembers(false);
-        const marks=[...document.querySelectorAll('#peerMembers .member-disambiguator')].map(el=>el.textContent);
-        check(marks.length===2 && new Set(marks).size===2, 'same name and ID need scoped labels');
+        const list=document.getElementById('peerMembers');
+        const single=()=>list.querySelectorAll('details.member-person').length===1;
+        const parts=()=>[...list.querySelectorAll('[data-member-key-pool]')];
+        check(single() && !parts().length, 'all pools need one collapsed summary');
+        const summary=list.querySelector('summary');
+        check(summary.innerText.includes('READER2') &&
+          summary.innerText.includes(deckT("{0} 个号池 · {1} 把 Key",2,2)), 'pool and key count');
+        summary.click();
+        await new Promise(resolve=>setTimeout(resolve,30));
+        check(parts().length===2 && parts().every(p=>p.querySelectorAll('[data-member-key]').length===1),
+          'expanded pool sections');
+        for (const section of parts()) {
+          const slug=section.dataset.memberKeyPool;
+          check(section.querySelector('[data-member-edit]')?.dataset.memberEdit===memberGroupId(slug,memberId),
+            'profile edit crossed pools');
+          check(section.querySelector('[data-member-key-scope]')?.dataset.memberKeyScope===slug,
+            'key crossed pools');
+        }
+        remote.alias='Reader3';
+        remote.fullname='  Ｅxample ';
+        otherPool.keys.at(-1).id=key(2).id;
+        renderMembers(false);
+        check(single() && parts().length===2 && list.querySelectorAll('.member-pool-alias').length===2,
+          'independent aliases or equal key IDs lost');
+        remote.fullname='Other';
+        remote.alias='Reader2';
+        renderMembers(false);
+        check(list.querySelectorAll('details.member-person').length===2,'joined by alias or ID alone');
+        remote.fullname='Example';
+        remote.generatedName=true;
+        renderMembers(false);
+        check(!single(),'joined generated name');
+        remote.generatedName=false;
+        const beforeMode=deckOptions;
+        deckOptions={managed:true,features:{members:true,keys:true}};
+        remote.version=2;
+        renderMembers(false);
+        check(single() && list.querySelectorAll('summary [data-member-edit]').length===1 &&
+          !list.querySelector('.member-inventory [data-member-edit]'),'shared profile duplicated');
+        const foreignId='member-'+'f'.repeat(32);
+        remote.memberId=otherPool.keys[0].memberId=foreignId;
+        renderMembers(false);
+        check(single() && !list.querySelector('summary [data-member-edit]'),'joined edits for distinct profiles');
+        const expand=async () => {
+          if (!list.querySelector('details').open) list.querySelector('summary').click();
+          await new Promise(resolve=>setTimeout(resolve,30));
+        };
+        await expand();
+        const second=parts().find(el=>el.dataset.memberKeyPool===b.publicSlug);
+        check(second?.querySelector('[data-member-edit]')?.dataset.memberEdit===memberGroupId(b.publicSlug,foreignId),
+          'distinct record lost its own id');
+        for (const section of parts()) {
+          const id=poolDefinitions[section.dataset.memberKeyPool].id;
+          check([...section.querySelectorAll('[data-member-pool]')].every(btn=>btn.dataset.memberPool===String(id)),
+            'crossed action scope');
+        }
+        const hiddenKey=otherPool.keys.pop();
+        remote.inactiveSince=Math.floor(Date.now()/1000)-5;
+        renderMembers(false);
+        await expand();
+        check(single() && parts().length===1 && !!list.querySelector('.inactive-member'),
+          'active and retained profiles require one heading and separate actions');
+        remote.inactiveSince=null;
+        remote.memberId=hiddenKey.memberId=memberId;
+        remote.version=1;
+        otherPool.keys.push(hiddenKey);
+        deckOptions=beforeMode;
+        choose(b.publicSlug);
+        renderMembers(false);
+        check(single() && parts().length===1 && parts()[0].dataset.memberKeyPool===b.publicSlug,
+          'filter exposed another pool');
         document.getElementById('peerSearch').value='';
         otherPool.keys.pop();
         remote.alias='Reader1';
@@ -4905,6 +4974,7 @@ def inspect_managed_logins(browser):
 
 def inspect_pool_tools(browser):
     """The existing HTTP gateway supplies proofs. No external provider or user traffic."""
+    from cpa_deck.managed.deck_providers import TYPES
     from tests.pool_portal import portal
     from cpa_deck.permissions import LEGACY_DAILY as DAILY
 
@@ -4987,7 +5057,7 @@ def inspect_pool_tools(browser):
             kind = modal.locator("[name=type]")
             model = modal.locator("[name=model]")
             expect(key).to_have_attribute("type", "password")
-            expect(kind.locator("option")).to_have_count(9)
+            assert kind.locator("option").evaluate_all("els=>els.map(o=>o.value)") == list(TYPES)
             key.fill("sample-temporary")
             kind.select_option("gemini")
             expect(key).to_have_value("")
@@ -5123,6 +5193,60 @@ def inspect_pool_tools(browser):
                     assert not modal.locator("[name=displaySecret]").count()
                 close()
             assert visible == expected, (right, visible)
+        original_groups = api.groups
+        original_account = test.accounts["single@example.com"]
+        api.official_groups()
+
+        def profile(name):
+            page.goto("about:blank")
+            test.accounts["single@example.com"] = original_account
+            test.preset("single", name)
+            page.goto(url)
+            page.wait_for_function("() => !!lastPayload && !!workspacePool")
+
+        api.groups["vertex"] = [{"keys": [{"api-key": "fixture-vertex"}]}]
+        for lang in ("zh", "en"):
+            url = path + ("?lang=en" if lang == "en" else "")
+            profile("daily")
+            providers.click()
+            opened("provider-add")
+            expect(control("provider-models")).to_have_count(4)
+            expect(control("provider-test")).to_have_count(4)
+            expect(control("provider-append")).to_have_count(5)
+            for action in ("provider-edit", "provider-delete", "provider-reveal"):
+                expect(control(action)).to_have_count(0)
+            expect(modal).to_contain_text("DeepSeek · Codex")
+            expect(modal).to_contain_text("GLM")
+            expect(modal).to_contain_text("Kimi")
+            expect(modal).not_to_contain_text("fixture-")
+            if lang == "en":
+                english_ui(page)
+            for width in (320, 760, 1280):
+                page.set_viewport_size(dict(width=width, height=780))
+                opened("provider-add")
+            choose("provider-add")
+            types = modal.locator("[name=type]")
+            expect(types.locator("option[value=vertex]")).to_have_count(0)
+            types.select_option("glm")
+            expect(modal).to_contain_text("open.bigmodel.cn")
+            modal.locator("[name=apiKey]").fill("fixture-not-submitted")
+            types.select_option("deepseekCodex")
+            expect(modal.locator("[name=apiKey]")).to_have_value("")
+            expect(modal).to_contain_text("api.deepseek.com")
+            close()
+            profile("lead")
+            providers.click()
+            opened("provider-edit")
+            expect(control("provider-edit")).to_have_count(5)
+            expect(control("provider-delete")).to_have_count(5)
+            expect(control("provider-reveal")).to_have_count(5)
+            control("provider-edit").last.click()
+            opened("provider-review")
+            expect(control("fetch-models")).to_have_count(0)
+            expect(control("try-model")).to_have_count(0)
+            close()
+        test.accounts["single@example.com"] = original_account
+        api.groups = original_groups
         # A tester sees neither key nor suffix. The selected group must still
         # be identifiable, including during the billable confirmation.
         original = api.groups[api.family][0]

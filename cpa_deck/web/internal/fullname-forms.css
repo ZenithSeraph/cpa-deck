@@ -69,13 +69,18 @@
 #peerMembers .member-key-pool { min-width: 0; margin: 0; padding: 0; }
 #peerMembers .member-key-pool + .member-key-pool { margin-top: 22px; border: 0; }
 #peerMembers .member-key-pool-head, #peerMembers .member-pane-head {
-  display: flex; align-items: center; gap: 10px; min-height: 36px; margin-bottom: 8px; min-width: 0;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-height: 36px; margin-bottom: 8px; min-width: 0;
+  overflow-wrap: anywhere;
 }
 #peerMembers .member-key-pool-head > strong, #peerMembers .member-pane-head > h4 {
   margin: 0; color: var(--text); font-size: 14px; line-height: 21px; font-weight: 600;
 }
 #peerMembers .member-key-pool-head > span { color: var(--muted); font-size: 13px; line-height: 20px; }
 #peerMembers .member-key-pool-head > .icon-btn, #peerMembers .member-pane-head > .icon-btn { margin-left: auto; }
+#peerMembers .member-key-pool-head > .icon-btn + .icon-btn { margin-left: 0; }
+#peerMembers .member-pool-alias { overflow-wrap: anywhere; }
+#peerMembers .member-access-panel > .inactive-member:not(:first-child),
+#peerMembers .inactive-member + .member-key-pool { margin-top: 18px; }
 #peerMembers .member-key-column-head, #peerMembers .member-key-row {
   display: grid; grid-template-columns: var(--member-key-columns); gap: 12px; align-items: center; min-width: 0;
 }

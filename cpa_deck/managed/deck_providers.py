@@ -15,21 +15,50 @@ _GROUP = "openai-compatibility"
 # The client selects an identifier, never a destination, header or request body.
 TYPES = {
     "deepseek": (_GROUP, "https://api.deepseek.com/v1", "DeepSeek"),
+    "deepseekCodex": ("codex", probes.DEEPSEEK_RESPONSES, "DeepSeek · Codex"),
+    "glm": (_GROUP, probes.GLM, "GLM"),
+    "glmGlobal": (_GROUP, probes.GLM_GLOBAL, "GLM · Z.ai"),
     "openai": (_GROUP, "https://api.openai.com/v1", "OpenAI"),
-    "moonshot": (_GROUP, "https://api.moonshot.ai/v1", "Moonshot"),
-    "moonshotCN": (_GROUP, "https://api.moonshot.cn/v1", "Moonshot CN"),
+    "moonshot": (_GROUP, "https://api.moonshot.ai/v1", "Kimi · Moonshot"),
+    "moonshotCN": (_GROUP, "https://api.moonshot.cn/v1", "Kimi · Moonshot CN"),
     "kimi": (_GROUP, "https://api.kimi.com/v1", "Kimi"),
     "xai": ("xai", "https://api.x.ai/v1", "xAI"),
+    "xaiChat": (_GROUP, "https://api.x.ai/v1", "xAI · Chat Completions"),
     "codex": ("codex", "https://api.openai.com/v1", "Codex"),
     "claude": ("claude", "https://api.anthropic.com/v1", "Claude"),
     "gemini": ("gemini", "https://generativelanguage.googleapis.com/v1beta", "Gemini"),
 }
 
 
+# These CPA families have their own transport or account requirements. Keep
+# the stored type and options. Do not simulate a check with a different API.
+_STORED = {
+    "interactions": (
+        "interactions",
+        "https://generativelanguage.googleapis.com/v1beta",
+        "Gemini Interactions",
+    ),
+    "vertex": ("vertex", "https://aiplatform.googleapis.com", "Vertex AI"),
+    "meta": ("meta", "", "Meta"),
+    "glmCoding": (_GROUP, "https://open.bigmodel.cn/api/coding/paas/v4", "GLM Coding"),
+    "glmCodingGlobal": (_GROUP, "https://api.z.ai/api/coding/paas/v4", "GLM Coding · Z.ai"),
+    "kimiCode": (_GROUP, "https://api.kimi.com/coding/v1", "Kimi Code CN"),
+    "kimiCodeGlobal": (_GROUP, "https://api.kimi.ai/coding/v1", "Kimi Code"),
+}
+_ROUTES = {**TYPES, **_STORED}
+_DEFAULTS = {"codex", "claude", "gemini", "xai", "interactions", "vertex", "meta"}
+
+
 def catalogue():
     return [
-        {"id": code, "name": name, "base": base, "group": family == _GROUP}
-        for code, (family, base, name) in TYPES.items()
+        {
+            "id": code,
+            "name": name,
+            "base": base,
+            "group": family == _GROUP,
+            **({"existingOnly": True} if code in _STORED else {}),
+        }
+        for code, (family, base, name) in _ROUTES.items()
     ]
 
 
@@ -47,15 +76,24 @@ def _snapshot(access):
 
 
 def _target(family, group):
-    base = group.get("base-url") or group.get("base_url") or ""
-    if not isinstance(base, str) or "base-url" in group and "base_url" in group:
+    if "base-url" in group and "base_url" in group:
         return None
-    base = base.rstrip("/")
-    for code, (key, address, _) in TYPES.items():
-        if key != family:
+    supplied = group.get("base-url", group.get("base_url", ""))
+    if supplied in ("", None):
+        return family if family in _DEFAULTS else None
+    base = probes.canonical_base(supplied)
+    if not base:
+        return None
+    for code, (key, address, _) in _ROUTES.items():
+        if family != key:
             continue
-        if base in (address, address.rsplit("/", 1)[0]) or not base and family != _GROUP:
+        if base == address:
             return code
+        # Only the original single-segment APIs accept their host root.
+        # Stripping the last segment of a versioned vendor path is unsafe.
+        if address.count("/") == 3 and address.endswith(("/v1", "/v1beta")):
+            if base == address.rsplit("/", 1)[0]:
+                return code
     return None
 
 
@@ -87,32 +125,90 @@ def _locked_models(family, group, item):
     )
 
 
+_FROZEN_FLAGS = {
+    "gemini": "allow-vertex-signatures",
+    "interactions": "allow-vertex-signatures",
+    "vertex": "stream-function-call-arguments",
+    "codex": "disable-image-generation",
+}
+
+
+def _pool_options(value):
+    if not isinstance(value, dict) or value.keys() - {
+        "enabled",
+        "idle-conn-timeout",
+        "max-idle-conns-per-host",
+    }:
+        return False
+    return (
+        type(value.get("enabled", True)) is bool
+        and type(value.get("max-idle-conns-per-host", 0)) is int
+        and text(value.get("idle-conn-timeout", ""), 64)
+    )
+
+
 def _group_problem(family, group, kind):
     if not kind:
         return "target"
     if any(group.get(k) for k in ("headers", "proxy-url", "proxy_url")):
         return "transport"
-    if group.get("api-key-entries") or group.get("api_key"):
+    if any(field in group for field in ("api-key-entries", "api_key", "api-key")):
         return "format"
     entries = group.get("keys")
     if not isinstance(entries, list) or not entries or len(entries) > 4096:
         return "entries"
-    if _model_list(group) is None or not text(group.get("name", ""), 100):
+    models = _model_list(group)
+    if models is None or not text(group.get("name", ""), 100):
         return "format"
+    # These are CPA's own immutable settings. The form cannot supply them.
+    # Validate them here, then check the remaining shape using the native guard.
+    # Never use this projection for the actual write or its read-back.
+    guarded = group.copy()
+    # Check each key separately so one proxy does not hide its direct siblings.
+    guarded.pop("keys")
+    guarded.pop("base-url", None)
+    guarded.pop("base_url", None)
+    if not _pool_options(guarded.pop("connection-pool", {})):
+        return "advanced"
+    if not text(guarded.pop("account-id", ""), 256):
+        return "advanced"
+    flag = _FROZEN_FLAGS.get(family)
+    if flag and type(guarded.pop(flag, False)) is not bool:
+        return "advanced"
     try:
-        native._check_provider_list(family, [], [group])
+        native._check_provider_list(family, [], [guarded])
     except native.NativeError:
         return "advanced"
-    # Never display a label containing an existing credential.
-    if group.get("name") and any(
-        isinstance(entry, dict)
-        and isinstance(entry.get("api-key"), str)
-        and entry["api-key"]
-        and not _separate_label(entry["api-key"], group["name"])
-        for entry in entries
-    ):
-        return "format"
+    # A name or a model pasted into the wrong field must not reveal a key,
+    # including one belonging to a sibling that is hidden in the list.
+    labels = {group.get("name", ""), *models}
+    for entry in entries:
+        if isinstance(entry, dict) and _overrides(family, entry):
+            labels.update(_model_list(entry) or ())
+    visible = "\n".join(labels)
+    for entry in entries:
+        key = entry.get("api-key") if isinstance(entry, dict) else None
+        if isinstance(key, str) and key and (key in labels or not _separate_label(key, visible)):
+            return "format"
     return None
+
+
+def _direct_entry(family, item):
+    if (
+        not isinstance(item, dict)
+        or not isinstance(item.get("api-key"), str)
+        or not probes._TOKEN.fullmatch(item["api-key"])
+        or "api_key" in item
+        or not _pool_options(item.get("connection-pool", {}))
+        or (_overrides(family, item) and _model_list(item) is None)
+        or any(item.get(k) for k in ("proxy-url", "proxy_url", "base-url", "base_url", "headers"))
+    ):
+        return False
+    try:
+        native._guard_values(item)
+    except native.NativeError:
+        return False
+    return True
 
 
 def _entries(access, doc, tag):
@@ -135,17 +231,7 @@ def _entries(access, doc, tag):
                     omitted["unknown"] += 1
                 continue
             for j, item in enumerate(row["keys"]):
-                if (
-                    not isinstance(item, dict)
-                    or not isinstance(item.get("api-key"), str)
-                    or not probes._TOKEN.fullmatch(item["api-key"])
-                    or item.get("api_key")
-                    or (_overrides(family, item) and _model_list(item) is None)
-                    or any(
-                        item.get(k)
-                        for k in ("proxy-url", "proxy_url", "base-url", "base_url", "headers")
-                    )
-                ):
+                if not _direct_entry(family, item):
                     omitted["individual"] += 1
                     continue
                 ref = access.ref("provider", tag, family, i, j)
@@ -160,7 +246,7 @@ def _inventory(access, records, omitted, tag):
     positions = {}
     named_groups = {}
     for ref, (kind, i, j, group, entry) in records.items():
-        family, _, label = TYPES[kind]
+        family, _, label = _ROUTES[kind]
         count = len(group["keys"])
         row = {
             "ref": ref,
@@ -258,7 +344,11 @@ def _new(kind, data, rows):
         )
         return {"name": name, "base-url": base, "keys": [{"api-key": key}], "models": models}
     check(data["name"] == "")
-    return {"keys": [{"api-key": key}], **({"models": models} if models else {})}
+    return {
+        "keys": [{"api-key": key}],
+        **({"base-url": base} if kind not in _DEFAULTS else {}),
+        **({"models": models} if models else {}),
+    }
 
 
 def _comparable(rows):
@@ -281,8 +371,8 @@ def _change(access, data, doc, tag, current):
         kind = data["type"]
     else:
         kind, i, j, old, entry = current
-    check(isinstance(kind, str) and kind in TYPES)
-    family = TYPES[kind][0]
+    check(isinstance(kind, str) and kind in (TYPES if addition else _ROUTES))
+    family = _ROUTES[kind][0]
     rows = copy.deepcopy(doc.get("api-keys", {}).get(family) or [])
     if addition or action == "providerAppend" or data.get("key") != "" and action == "providerEdit":
         token = data["key"]
@@ -298,6 +388,7 @@ def _change(access, data, doc, tag, current):
             "key",
         )
     if addition:
+        check(len(rows) < 4096, 403, "shared")
         rows.append(_new(kind, data, rows))
     elif action == "providerAppend":
         rows[i]["keys"].append({"api-key": data["key"]})
@@ -346,9 +437,17 @@ def _change(access, data, doc, tag, current):
             target["api-key"] = data["key"]
         check(not native._same_setting(group, old))
     try:
-        # The typed action and every changed field were authorized separately.
-        # Only the reconstructed provider section enters the native safety check.
-        native._check_pool_changes({"api-keys": {family: rows}}, doc, granted=("providers",))
+        # The reference selects one group from this exact snapshot. Only that
+        # group can be added, edited or removed. An adjacent custom group may
+        # shift after deletion, but never originates in the request.
+        if action != "providerDelete" or len(old["keys"]) > 1:
+            changed = rows[-1 if addition else i]
+            check(_target(family, changed) == kind, 403, "shared")
+            check(not _group_problem(family, changed, kind), 403, "shared")
+            if action != "providerDelete":
+                index = -1 if addition or action == "providerAppend" else j
+                check(_direct_entry(family, changed["keys"][index]), 403, "shared")
+        native._check_provider_bindings(doc.get("api-keys", {}), {family: rows})
     except native.NativeError:
         raise Refused(403, "shared") from None
     access.local(CONFIG + "/api-keys/" + family, "PUT", rows, {"If-Match": tag})
@@ -391,7 +490,7 @@ def _form(kind, key, model):
 def _probe(access, doc, tag, data, current):
     if current:
         kind, _, _, row, item = current
-        check(not (row.get("disabled") or item.get("disabled")), 403, "denied")
+        check(kind in TYPES and not (row.get("disabled") or item.get("disabled")), 403, "denied")
         key = item["api-key"]
     else:
         kind, key = data["type"], data["key"]
@@ -402,8 +501,8 @@ def _probe(access, doc, tag, data, current):
     check(not testing or (model_id(model) and _separate_label(key, model)))
     try:
         request = _form(kind, key, model)
-        probe, _, body = probes.prepare(request, access.secret, native._parse_json)
-        probes.check_origin(doc, body["url"], key)
+        probe, _, body = probes.prepare(request, access.secret, native._parse_json, deck=True)
+        probes.check_origin(doc, body["url"], key, base=TYPES[kind][1])
     except ValueError:
         raise Refused(403, "denied") from None
 
@@ -440,12 +539,15 @@ def perform(access, data):
     action = data["action"]
     doc, tag = _snapshot(access)
     current = None
-    if action == "providers" or "ref" in data:
+    if action in ("providers", "providerAdd") or "ref" in data:
         records, omitted = _entries(access, doc, tag)
         if action == "providers":
             return _inventory(access, records, omitted, tag)
-        current = records.get(data["ref"])
-        check(current, 409, "changed")
+        if action in ("providerAdd", "providerAppend"):
+            check(len(records) < 4096, 403, "shared")
+        if "ref" in data:
+            current = records.get(data["ref"])
+            check(current, 409, "changed")
     if action == "providerReveal":
         key = current[-1]["api-key"]
         _check_key(access, key, doc)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.1
+
+- Show a single entry for matching member names across pools in **Members & keys**. Expand it to manage each pool's keys. Profiles, grants, budgets and usage stay separate.
+- Recognize additional official provider configurations in both deployment modes. Review existing provider grants before upgrading. See the [upgrade guide](docs/UPGRADE_EN.md).
+
 ## 0.11.0
 
 - Start from three pool admin presets. Adjust 18 actions per person or review changes for a batch. Existing assignments retain their previous permissions on upgrade. An owner can explicitly switch them to a new preset.

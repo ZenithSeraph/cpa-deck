@@ -91,6 +91,37 @@ class ProviderFormTests(unittest.TestCase):
             json.loads,
         )
 
+    def test_deck_routes_do_not_open_the_native_relay_or_cross_api_prefixes(self):
+        from cpa_deck.managed import deck_providers as providers
+
+        for kind in ("glm", "glmGlobal", "deepseekCodex"):
+            form = providers._form(kind, "fixture-entered", "demo")
+            with self.assertRaises(checks.UnsupportedEndpoint):
+                checks.prepare(form, "example", json.loads)
+            _, _, request = checks.prepare(form, "example", json.loads, deck=True)
+            self.assertEqual(form["url"], request["url"])
+            for bad in ("?foo=1", "/extra", "#", "%2F"):
+                with self.assertRaises(ValueError):
+                    checks.prepare(
+                        dict(form, url=form["url"] + bad), "example", json.loads, deck=True
+                    )
+
+        key = "bound-example"
+        base = checks.GLM
+        url = base + "/models"
+        row = {"keys": [{"api-key": key}], "base-url": base + "/"}
+        config = {"api-keys": {"openai-compatibility": [row]}}
+        checks.check_origin(config, url, key, base=base)
+        for change in (
+            {"base-url": base.replace("/paas/", "/coding/paas/")},
+            {"base-url": base + "/subpath"},
+            {"headers": {"User-Agent": "fixture"}},
+            {"proxy-url": "https://example.com"},
+        ):
+            config["api-keys"]["openai-compatibility"] = [{**row, **change}]
+            with self.assertRaises(ValueError):
+                checks.check_origin(config, url, key, base=base)
+
     def test_native_model_lists_use_their_own_headers_and_routes(self):
         for kind, url, headers in [
             (

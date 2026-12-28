@@ -283,7 +283,8 @@ export function show({root, active, slug, pool, tool, key}) {
     const model = modelInput();
     const models = el('textarea',{name:'models',rows:3,autocomplete:'off',spellcheck:'false',maxlength:41216,
       placeholder:deckT("每行一个模型 ID，或用逗号分隔。")});
-    const types = deckOptions.providerForms;
+    const types = deckOptions.providerForms.filter(t=>creating ? !t.existingOnly : t.id === item.type);
+    if (!types.length) return render(hint(reasons.changed));
     const select = el('select',{name:'type'},...types.map(t=>el('option',{value:t.id},t.name)));
     const key = input('apiKey',{type:'password',autocomplete:'new-password',maxlength:1024,autocapitalize:'none'});
     const title = input('name',{maxlength:80});
@@ -340,7 +341,7 @@ export function show({root, active, slug, pool, tool, key}) {
     }
     const canSelect = deckAllows('test') || (edit && !append && !models.readOnly);
     model.placeholder = deckT("要测试的模型 ID");
-    const probe = line(
+    const probe = current().existingOnly ? null : line(
       deckAllows('models') ? control('fetch-models',deckT("获取模型"),()=>{
         if (!required()) return;
         void send('models',{type:select.value,key:key.value.trim()},result=>{
@@ -406,7 +407,8 @@ export function show({root, active, slug, pool, tool, key}) {
         }
       }
       summary.append(hint(deckT("保存会影响本池请求分配。")));
-      change(action,values,(item ? rowTitle(item) : values.name || current().name) + ' · ' + current().base,summary);
+      const subject = item ? rowTitle(item) : values.name || current().name;
+      change(action,values,[subject,current().base].filter(Boolean).join(' · '),summary);
     }
     render(el('div',{class:'tool-form'},
       item ? el('strong',{},rowTitle(item)) : null,
@@ -437,9 +439,11 @@ export function show({root, active, slug, pool, tool, key}) {
   }
   function providerRow(item, rows, visibleGroups) {
     const actions = [];
-    if (!item.disabled && deckAllows('models'))
+    const info = deckOptions.providerForms.find(t=>t.id === item.type);
+    const canProbe = !item.disabled && info && !info.existingOnly;
+    if (canProbe && deckAllows('models'))
       actions.push(control('provider-models',deckT("获取模型"),()=>savedEditor(item,true)));
-    if (!item.disabled && deckAllows('testSaved'))
+    if (canProbe && deckAllows('testSaved'))
       actions.push(control('provider-test',deckT("测试"),()=>savedEditor(item,false)));
     if (deckAllows('providerReveal'))
       actions.push(control('provider-reveal',deckT("查看完整 Key"),()=>void send('providerReveal',{ref:item.ref},result=>displaySecret(result,rowTitle(item)))));
@@ -456,8 +460,8 @@ export function show({root, active, slug, pool, tool, key}) {
       actions.push(control('provider-delete',deckT("删除"),()=>change('providerDelete',{ref:item.ref},rowTitle(item),
         item.count === 1 ? deckT("将删除本组最后一把 Key 及其供应商组。")
           : deckT("只删除选中的 Key。同组其他 Key 将保留。"),true)));
-    const info = deckOptions.providerForms.find(t=>t.id === item.type);
-    return detail(rowTitle(item),[info.name,item.disabled ? deckT("已停用") : null,
+    return detail(rowTitle(item),[info?.name !== item.name ? info?.name : null,item.disabled ? deckT("已停用") : null,
+      info?.existingOnly && (deckAllows('models') || deckAllows('testSaved')) ? deckT("此类型暂不支持直接取模型或测试") : null,
       item.ownModels ? deckT("单独配置模型") : null, item.models?.length ? deckT("{0} 个模型",item.models.length) : null].filter(Boolean).join(' · '),actions);
   }
 

@@ -72,6 +72,39 @@ class StandaloneToolTests(TestCase):
                 self.assertEqual(reply.json()["refreshStatus"], status)
             self.assertEqual(send.call_count, 3)
 
+    def test_fixed_provider_routes_respect_person_and_pool_in_standalone(self):
+        from tests.pool_tools import PoolTools
+
+        with site(upstream=True) as s, PoolTools().standalone(s.a) as tools:
+            tools.official_groups()
+            s.grant(permissions=[])
+            edit(s, "daily", "Set")
+
+            def send(action, **values):
+                body = dict(pool=s.a.number, action=action, **values)
+                return s.request(PREFIX + "upstream", MEMBER, body=body)
+
+            result = send("providers").json()["result"]
+            seen = {p["type"]: p["ref"] for p in result["providers"]}
+            self.assertEqual(set(seen), {"moonshotCN", "glm", "glmGlobal", "deepseekCodex"})
+            self.assertNotIn("fixture-", str(result))
+            for ref in seen.values():
+                self.assertEqual(send("providerReveal", ref=ref).status_code, 403)
+                self.assertEqual(send("savedModels", ref=ref).status_code, 200)
+            self.assertEqual(len(tools.probes), len(seen))
+            edit(s, "lead", "Set")
+            ref = send("providers").json()["result"]["providers"][-1]["ref"]
+            self.assertEqual(
+                send("providerEdit", ref=ref, key="updated-test", models=None).status_code, 200
+            )
+            entry = tools.groups["codex"][0]["keys"][0]
+            self.assertEqual(
+                entry,
+                {"api-key": "updated-test", "websockets": False, "disable-codex-cloaking": True},
+            )
+            self.assertEqual(send("providerDelete", ref=ref).status_code, 409)
+            self.assertEqual(tools.generation, 1)
+
     def test_supplier_and_account_controls_follow_pool_and_person(self):
         import json
         from tests.pool_tools import PoolTools

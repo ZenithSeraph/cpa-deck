@@ -21,6 +21,11 @@ _CHAT_HOSTS = (
     "api.kimi.com",
     "api.x.ai",
 )
+# Deck routes are fixed by the server. A port, a similar host or the same host
+# with a different API prefix does not select one of these endpoints.
+GLM = "https://open.bigmodel.cn/api/paas/v4"
+GLM_GLOBAL = "https://api.z.ai/api/paas/v4"
+DEEPSEEK_RESPONSES = "https://api.deepseek.com"
 _MODELS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}")
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{1,1024}")
 _HI = [{"role": "user", "content": "Hi"}]
@@ -34,7 +39,25 @@ _DEFAULTS = {
 }
 
 
-def bindings(groups):
+def canonical_base(base):
+    """Compare approved base URLs without accepting arbitrary URL rewrites."""
+    if not isinstance(base, str):
+        return None
+    return re.sub(r"^(https://[a-z0-9.-]+):443(?=/|$)", r"\1", base.removesuffix("/"))
+
+
+def _scope(base):
+    base = canonical_base(base)
+    if base and base.endswith("/v1"):
+        root = base.removesuffix("/v1")
+        if root.removeprefix("https://") in (*_CHAT_HOSTS, _DEFAULTS["claude"]):
+            return root
+    if base == "https://generativelanguage.googleapis.com/v1beta":
+        return base.removesuffix("/v1beta")
+    return base
+
+
+def bindings(groups, *, scoped=False):
     """Index explicit keys by their original destination, never by a browser id."""
     if not isinstance(groups, dict):
         raise ValueError
@@ -84,11 +107,16 @@ def bindings(groups):
                 proxied = any(
                     item.get("proxy-url") or item.get("proxy_url") for item in (row, entry)
                 )
+                if scoped:
+                    # A saved key is not a hand-entered credential for a different
+                    # route on the same service. Never bypass its custom transport.
+                    host = _scope(base) if base else ("https://" + host if host else None)
+                    proxied = proxied or any(item.get("headers") for item in (row, entry))
                 result.setdefault(key.strip(), set()).add((host, bool(proxied)))
     return result
 
 
-def check_origin(config, url, key):
+def check_origin(config, url, key, *, base=None):
     """Do not bypass a configured proxy or retarget a stored key."""
     settings = config.get("requests") or {}
     access = config.get("access") or {}
@@ -104,8 +132,11 @@ def check_origin(config, url, key):
         or any(key == value.strip() for value in clients)
     ):
         raise ValueError
-    current = bindings(config.get("api-keys", {}))
-    if key in current and (urlsplit(url).hostname, False) not in current[key]:
+    if base is not None and not url.startswith(base + "/"):
+        raise ValueError
+    target = _scope(base) if base is not None else urlsplit(url).hostname
+    current = bindings(config.get("api-keys", {}), scoped=base is not None)
+    if key in current and (target, False) not in current[key]:
         raise ValueError
 
 
@@ -188,11 +219,19 @@ class UnsupportedEndpoint(ValueError):
     """The panel selected a route outside the fixed list of direct checks."""
 
 
-def _target(method, url):
+def _target(method, url, *, deck=False):
     # Compare the entire URL. No normalization, query, redirect parameter,
     # alternate port, user info, path escaping or browser-selected hostname.
     if not isinstance(url, str):
         raise ValueError
+    if deck:
+        for base in (GLM, GLM_GLOBAL):
+            if method == "GET" and url == base + "/models":
+                return "models"
+            if method == "POST" and url == base + "/chat/completions":
+                return "chat"
+        if method == "POST" and url == DEEPSEEK_RESPONSES + "/responses":
+            return "responses"
     for host in _CHAT_HOSTS:
         for base in (f"https://{host}", f"https://{host}:443"):
             if method == "GET" and url in (base + "/models", base + "/v1/models"):
@@ -250,10 +289,10 @@ def _sample(kind, data):
     return json.dumps(fixed, separators=(",", ":"))
 
 
-def prepare(call, management_secret, parse):
+def prepare(call, management_secret, parse, *, deck=False):
     """Use only an explicit form key. Never resolve a CPA credential or a proxy."""
     method, url = call.get("method"), call.get("url")
-    kind = _target(method, url)
+    kind = _target(method, url, deck=deck)
     expected = {"method", "url", "header"}
     if method == "POST":
         expected.add("data")

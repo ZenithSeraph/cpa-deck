@@ -2231,6 +2231,207 @@ class AccessTests(unittest.TestCase):
         assigned = [p for p, role in permissions.managed_roles(row).items() if role == "admin"]
         self.accounts[email] = with_policy(row, assigned, policy)
 
+    def test_provider_routes_are_tied_to_family_and_preserve_native_options(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            custom = deepcopy(tools.groups[tools.family][1])
+            tools.official_groups()
+            tools.groups[tools.family].append(custom)
+            expected = {
+                "moonshotCN": "https://api.moonshot.cn/v1",
+                "glm": "https://open.bigmodel.cn/api/paas/v4",
+                "glmGlobal": "https://api.z.ai/api/paas/v4",
+                "deepseekCodex": "https://api.deepseek.com",
+            }
+
+            def listing():
+                code, data = self.deck_command(dict(action="providers"))
+                self.assertEqual(code, 200)
+                result = data["result"]
+                self.assertEqual(result["skipped"], 1)
+                for hidden in ("fixture-", "other.example.com", "connection-pool", "websockets"):
+                    self.assertNotIn(hidden, str(result))
+                return {p["type"]: p["ref"] for p in result["providers"]}
+
+            for role in ("daily", "advanced", "lead"):
+                self.preset("single", role)
+                seen = listing()
+                self.assertEqual(set(seen), set(expected))
+                for kind, ref in seen.items():
+                    with self.subTest(kind=kind, role=role):
+                        self.assertEqual(
+                            self.deck_command(dict(action="providerReveal", ref=ref))[0],
+                            200 if role == "lead" else 403,
+                        )
+                        if role != "lead":
+                            self.assertEqual(
+                                self.deck_command(dict(action="providerDelete", ref=ref))[0], 403
+                            )
+                            self.assertEqual(
+                                self.deck_command(
+                                    dict(action="providerEdit", ref=ref, key="", models=["other"])
+                                )[0],
+                                403,
+                            )
+                        self.assertEqual(
+                            self.deck_command(dict(action="savedModels", ref=ref))[0], 200
+                        )
+                        base = expected[kind]
+                        self.assertEqual(tools.probes[-1], ("GET", base + "/models"))
+                        args = dict(action="savedTest", ref=ref, model=tools.model)
+                        ticket = self.deck_command(args)[1]["result"]["ticket"]
+                        args.update(ticket=ticket)
+                        self.assertEqual(self.deck_command(args)[0], 200)
+                        path = "/responses" if kind == "deepseekCodex" else "/chat/completions"
+                        self.assertEqual(tools.probes[-1], ("POST", base + path))
+                        self.assertEqual(self.deck_command(args)[0], 409)
+            self.assertEqual(len(tools.probes), 3 * 2 * len(expected))
+            self.assertEqual(tools.generation, 0)
+            for kind in expected:
+                family = "codex" if kind == "deepseekCodex" else tools.family
+                want = deepcopy(tools.groups)
+                change = dict(
+                    action="providerEdit",
+                    ref=listing()[kind],
+                    key="replacement-" + kind,
+                    models=[tools.model, "extra"],
+                )
+                self.assertEqual(self.deck_command(change)[0], 200)
+                self.assertEqual(self.deck_command(change)[0], 409)
+                want[family][0]["keys"][0]["api-key"] = change["key"]
+                want[family][0]["models"].append({"name": "extra"})
+                self.assertEqual(tools.groups, want)
+                self.assertEqual(
+                    self.deck_command(dict(action="providerDelete", ref=listing()[kind]))[0], 200
+                )
+                del want[family][0]
+                self.assertEqual(tools.groups, want)
+            self.assertEqual(tools.groups[tools.family], [custom])
+
+    def test_provider_native_only_types_and_invalid_extensions_cannot_send_or_override(self):
+        from tests.pool_tools import PoolTools
+        from cpa_deck.managed import deck_providers as providers
+
+        with PoolTools().running(server) as tools:
+            self.preset("single", "lead")
+            for name, (family, base, _) in providers._STORED.items():
+                group = {"keys": [{"api-key": "private-sample"}]}
+                if base:
+                    group["base-url"] = base
+                if family == tools.family:
+                    group.update(name="Check", models=[{"name": "example"}])
+                tools.groups = {family: [group]}
+                query = self.deck_command(dict(action="providers"))[1]["result"]
+                (row,) = query["providers"]
+                self.assertEqual(row["type"], name)
+                command = dict(
+                    action="providerAdd",
+                    type=name,
+                    key="entry",
+                    name="Other",
+                    models=["demo"],
+                    version=query["version"],
+                )
+                self.assertEqual(self.deck_command(command)[0], 400)
+                for action in ("savedModels", "savedTest"):
+                    args = dict(action=action, ref=row["ref"])
+                    if action == "savedTest":
+                        args.update(model="demo")
+                    self.assertEqual(self.deck_command(args)[0], 403)
+                self.assertEqual(
+                    self.deck_command(
+                        dict(
+                            action="providerEdit", ref=row["ref"], key="fixture-update", models=None
+                        )
+                    )[0],
+                    200,
+                )
+                self.assertEqual(tools.groups[family][0]["keys"][0]["api-key"], "fixture-update")
+            tools.official_groups()
+            original = deepcopy(tools.groups[tools.family][1])
+            for bad in (
+                {"connection-pool": {"proxy-url": "https://other.example.com"}},
+                {"connection-pool": {"enabled": 1}},
+                {"connection-pool": {"max-idle-conns-per-host": False}},
+                {"connection-pool": {"idle-conn-timeout": ["invalid"]}},
+                {"base_url": "https://open.bigmodel.cn/api/paas/v4"},
+                {"headers": {"user-agent": "demo"}},
+                {"account-id": {"key": "hidden"}},
+                {"base-url": "https://open.bigmodel.cn/api/paas"},
+                {"base-url": "https://open.bigmodel.cn/api/paas/v4?"},
+                {"base-url": "https://open.bigmodel.cn.example.com/api/paas/v4"},
+            ):
+                tools.groups = {tools.family: [{**original, **bad}]}
+                value = self.deck_command(dict(action="providers"))[1]["result"]
+                self.assertEqual(value["providers"], [])
+                self.assertEqual(value["skipped"], 1)
+            self.assertFalse(tools.probes)
+
+    def test_custom_key_is_not_a_write_target_or_a_reason_to_hide_its_sibling(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.preset("single", "lead")
+            group = tools.groups[tools.family][0]
+            private = {"api-key": "via-gateway", "proxy-url": "https://other.example.com"}
+            group["keys"].insert(0, deepcopy(private))
+            group["connection-pool"] = {"enabled": False}
+
+            def sole():
+                listing = self.deck_command(dict(action="providers"))[1]["result"]
+                self.assertNotIn("via-gateway", str(listing))
+                self.assertNotIn("other.example.com", str(listing))
+                (item,) = listing["providers"]
+                self.assertEqual((item["position"], item["count"]), (2, 2))
+                self.assertTrue(item["modelsLocked"])
+                return item["ref"]
+
+            ref = sole()
+            self.assertEqual(
+                self.deck_command(dict(action="providerEdit", key="", models=["demo"], ref=ref))[0],
+                403,
+            )
+            self.assertEqual(
+                self.deck_command(dict(action="models", type="deepseek", key=private["api-key"]))[
+                    0
+                ],
+                403,
+            )
+            self.assertFalse(tools.probes)
+            self.assertEqual(
+                self.deck_command(
+                    dict(action="providerEdit", key="example-new", models=None, ref=ref)
+                )[0],
+                200,
+            )
+            self.assertEqual(self.deck_command(dict(action="providerDelete", ref=sole()))[0], 200)
+            self.assertEqual(tools.groups[tools.family][0]["keys"], [private])
+            self.assertEqual(tools.groups[tools.family][0]["connection-pool"], {"enabled": False})
+            self.assertEqual(
+                self.deck_command(dict(action="providers"))[1]["result"]["providers"], []
+            )
+
+    def test_provider_names_and_model_overrides_do_not_disclose_an_existing_key(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.preset("single", "daily")
+            private = "fixture-secret-label"
+            for extra in (
+                {"name": private},
+                {"models": [{"name": "prefix-" + private}]},
+                {"keys": [{"api-key": "demo-public", "models": [private]}]},
+            ):
+                group = {"keys": [{"api-key": "demo-public"}], **extra}
+                group["keys"].append({"api-key": private, "proxy-url": "https://other.example.com"})
+                tools.groups = {"codex": [group]}
+                code, reply = self.deck_command(dict(action="providers"))
+                self.assertEqual(code, 200)
+                self.assertNotIn(private, str(reply))
+                self.assertEqual(reply["result"]["providers"], [])
+            self.assertTrue(all(method == "GET" for method, _ in tools.native))
+
     def test_provider_custom_entries_help_owner_and_hide_raw_values(self):
         from tests.pool_tools import PoolTools
 
@@ -2238,9 +2439,17 @@ class AccessTests(unittest.TestCase):
             tools.groups[tools.family].pop(0)
             tools.groups.update(
                 {
-                    "interactions": [{"keys": [{"api-key": "a-private-key"}] * 3}],
+                    "interactions": [
+                        {
+                            "base-url": "https://other.example.com",
+                            "keys": [{"api-key": "a-private-key"}] * 3,
+                        }
+                    ],
                     "codex": [
-                        {"keys": [{"api-key": "private-codex"}], "disable-image-generation": False}
+                        {
+                            "keys": [{"api-key": "private-codex"}],
+                            "disable-image-generation": "invalid",
+                        }
                     ],
                     "claude": [
                         {
