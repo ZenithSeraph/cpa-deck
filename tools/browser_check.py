@@ -7146,6 +7146,8 @@ def inspect_pool_profiles(browser):
 
 
 def inspect_notice_and_controls(browser):
+    from tests.test_issuance import edit
+
     errors = []
     with (
         patch("cpa_deck.reset_notice._read", return_value=int(time.time()) + 3600),
@@ -7166,13 +7168,13 @@ def inspect_notice_and_controls(browser):
         page.evaluate("workspaceNavigate('members')")
         check_member_toolbar(page, 0)
         page.close()
-        server.grant(permissions=["template"])
+        edit(server, "advanced", "Set", permissions=["template"])
         page = authenticated(browser, server, MEMBER, 360, errors)
         page.goto(ORIGIN + "/pools/spruce/?lang=en#members")
         expect(page.locator("#issueTemplate")).to_be_visible()
         check_member_toolbar(page, 1)
         page.close()
-        server.grant(permissions=["template", "issue"])
+        edit(server, "advanced", "Set", permissions=["template", "issue"])
         for lang in ("zh", "en"):
             page = authenticated(browser, server, MEMBER, 320, errors)
             page.goto(ORIGIN + f"/pools/spruce/?lang={lang}#members")
