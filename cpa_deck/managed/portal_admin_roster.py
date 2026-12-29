@@ -324,6 +324,25 @@ def execute(request, actor_member_id=None):
         after = _batch(request, accounts, pool_names, owner_id, registry)
         before = {address: accounts[address] for address in after}
         updates = after
+    elif request["action"] == "Delete":
+        # Removing a row is distinct from revoking access. A conflict or a
+        # suspended assignment can also look inactive in a browser.
+        if actor_member_id != owner_id:
+            raise PermissionError("需要总管理员权限")
+        if (
+            request["phase"] != "Apply"
+            or set(request) != {"action", "email", "version", "digest", "phase"}
+            or request["version"] != digest
+        ):
+            raise ValueError("请核对邮箱和操作内容")
+        email = canonical_email(request["email"])
+        before = accounts.get(email)
+        if before is None:
+            raise RosterConflict("管理员名单已有更新，请刷新后重试")
+        if before["memberId"] == owner_id or before.get("enabled") is not False:
+            raise ValueError("只能删除已撤销权限的池管理员。")
+        after = None
+        updates = {}
     else:
         email = canonical_email(request.get("email"))
         before = accounts.get(email)
@@ -332,7 +351,10 @@ def execute(request, actor_member_id=None):
     if request["phase"] == "Apply" and after != before:
         if roster_version(data, registry) != digest:
             raise RosterConflict("管理员名单或号池已变化，请刷新后重试。")
-        accounts.update(updates)
+        if request["action"] == "Delete":
+            del accounts[email]
+        else:
+            accounts.update(updates)
         write_roster(data, accounts)
         try:
             if read_roster()[1] != accounts:

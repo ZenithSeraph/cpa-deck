@@ -32,8 +32,8 @@ sudo apt-get install python3 python3-venv ca-certificates util-linux passwd
 
 ## 2. Prepare Cloudflare Access
 
-1. Follow the [sign-in and portal guide](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Enable App Launcher, initially allowing only the owner’s email. Sign in to the portal and enroll an authenticator under Account → Account.
-2. Create a self-hosted application covering all admin paths, including the API, assets and `/ops-access`. Set separate Allow policies for passkeys and for an email PIN plus an authenticator code. Check overlapping paths. Avoid Bypass, Everyone and service tokens.
+1. Follow [Deck's recommended sign-in setup](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Create a single email rule group with just the owner to start. Allow this group into App Launcher. Sign in to the portal and enroll an authenticator under **Account**.
+2. Create a self-hosted application covering all admin paths, including the API, assets and `/ops-access`. Use the same group in two Allow policies. Require a passkey in one and an email PIN plus an authenticator code in the other. Keep the group-only policy on the portal. Check overlapping paths. Avoid Bypass, Everyone and service tokens.
 3. Record the short team name before `.cloudflareaccess.com` and the application's 64-character hexadecimal audience tag (AUD). Keep tokens, cookies and private keys out of the configuration.
 4. Leave the ingress disabled until step 7. Deck also checks its own owner and pool assignments.
 
@@ -43,24 +43,24 @@ See [application token fields](https://developers.cloudflare.com/cloudflare-one/
 
 Download the two named artifacts and `SHA256SUMS` from the **same GitHub Release** into an empty directory. Choose the project archives listed below. The automatically generated source archives have different hashes. Check the publisher, repository and version separately. A checksum from the same source verifies consistency.
 
-- `cpa-deck-0.13.0.tar.gz` contains the guide, source, tools and configuration templates.
-- `cpa_deck-0.13.0-py3-none-any.whl` contains the server, dashboards and translations.
+- `cpa-deck-0.14.0.tar.gz` contains the guide, source, tools and configuration templates.
+- `cpa_deck-0.14.0-py3-none-any.whl` contains the server, dashboards and translations.
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.13.0.tar.gz
-cd cpa-deck-0.13.0
+tar -xzf cpa-deck-0.14.0.tar.gz
+cd cpa-deck-0.14.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-linux.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.13.0-py3-none-any.whl &&
-sudo bash deploy/stage.sh ../cpa_deck-0.13.0-py3-none-any.whl wheelhouse
+  --wheel ../cpa_deck-0.14.0-py3-none-any.whl &&
+sudo bash deploy/stage.sh ../cpa_deck-0.14.0-py3-none-any.whl wheelhouse
 ```
 
 Both files must report `OK`. Stop if either fails. For an offline host, prepare the wheelhouse on a compatible machine with the same architecture and Python version. Transfer the complete wheelhouse and verified release files. Start with an empty wheelhouse for each release.
 
-The staging script installs from local files, creates the dedicated service account and release directory, and places a template for a first install. Check for name conflicts before running it. Expect `Staged 0.13.0`. The service remains stopped at this point.
+The staging script installs from local files, creates the dedicated service account and release directory, and places a template for a first install. Check for name conflicts before running it. Expect `Staged 0.14.0`. The service remains stopped at this point.
 
 ## 4. Connect a pool
 
@@ -80,7 +80,7 @@ Leave `keys_write`, `billing` and `billing_write` off. Omit `public_host` and th
 Replace `owner@example.com` with the email allowed in step 2. Check the spelling. Initialization runs once against an empty state database. Run Deck as its service account.
 
 ```bash
-DECK=/opt/cpa-deck/releases/0.13.0/bin/cpa-deck
+DECK=/opt/cpa-deck/releases/0.14.0/bin/cpa-deck
 sudo -u cpa-deck "$DECK" init --owner owner@example.com
 sudo -u cpa-deck "$DECK" check
 sudo -u cpa-deck "$DECK" probe
@@ -91,12 +91,12 @@ sudo -u cpa-deck "$DECK" probe
 ## 6. Start and verify the login boundary
 
 ```bash
-sudo bash deploy/activate.sh 0.13.0
+sudo bash deploy/activate.sh 0.14.0
 sudo systemctl is-active cpa-deck
 sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
 ```
 
-Expect `active` and `OK verify 0.13.0`. The local check requires a **401** from the current version for an unauthenticated admin request. Keep port 8740 bound to IPv4 loopback.
+Expect `active` and `OK verify 0.14.0`. The local check requires a **401** from the current version for an unauthenticated admin request. Keep port 8740 bound to IPv4 loopback.
 
 ## 7. Connect the hostname
 

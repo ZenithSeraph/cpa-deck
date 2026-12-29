@@ -122,7 +122,9 @@ const aliasLabel = pool => (deckOptions.standalone ? deckPool(pool)?.publicAlias
   ? deckT("简称（公开）") : deckT("简称（仅管理端）");
 const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
+  if (data.displayTimeZone) applyDeckZone(data.displayTimeZone);
   deckOptions = data.capabilities || {};
+  if (deckOptions.tibosay !== true) poolNotices.clear();
   isPortalOwner = data.role === 'full-admin';
   operationGrants = data.permissions ?? null;
   accessRevision = data.accessRevision || null;
@@ -477,6 +479,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   document.getElementById('opsAdministratorsLink').hidden = scopedAdmin || !httpsAccess;
   if (alreadyVerified) {
     lastPayload = operationsPayload = null;
+    poolNotices.clear();
     usagePositions.clear();
     usagePeriods.clear();
     usageModels.clear();
@@ -539,6 +542,7 @@ function clearManagementView(message) {
     window.clearAdminView?.();
     managementRequests.forEach(controller => controller.abort());
     lastPayload = null;
+    poolNotices.clear();
     operationsPayload = null;
     actionMap.clear();
     keyLimitsByPool.clear();
@@ -1011,7 +1015,7 @@ function timestampDate(value) {
   return Number.isFinite(date.getTime()) ? date : null;
 }
 
-const opsTimeOptions = { timeZone: document.querySelector('meta[name="deck-zone"]')?.content || undefined, hourCycle: 'h23' };
+const opsTimeOptions = { timeZone: deckResetNotice.zone(), hourCycle: 'h23' };
 
 function timeFormats(timeZone) {
   const base = {timeZone,hourCycle:'h23',hour:'2-digit',minute:'2-digit'};
@@ -1021,7 +1025,7 @@ function timeFormats(timeZone) {
     short: deckLocale.dateTime({...base, month:'2-digit',day:'2-digit'}),
   };
 }
-const pageTime = timeFormats(opsTimeOptions.timeZone);
+let pageTime = timeFormats(opsTimeOptions.timeZone);
 let extraTime;
 function timeAt(zone) {
   if (!zone || zone === pageTime.timeZone) return pageTime;
@@ -2203,7 +2207,7 @@ function renderQuotaSummary(stack) {
     summary = deckT("预计可用 {0} / {1} 个账号", fmtNumber(capacity.readyAccounts), fmtNumber(capacity.totalAccounts));
     facts.push([deckT("受限"), fmtNumber(capacity.limitedAccounts)], [deckT("过期"), fmtNumber(capacity.staleAccounts)],
       [deckT("未知"), fmtNumber(capacity.unknownAccounts)]);
-    if (capacity.nextResetAt) facts.push([deckT("下次额度重置"), fmtShortTs(capacity.nextResetAt)]);
+    if (capacity.nextResetAt) facts.push([deckT("受限窗口最早自然重置"), fmtShortTs(capacity.nextResetAt)]);
   }
   if (freshness.ok === false || (quota.codexAccounts > 0 && quota.cachedAccounts < quota.codexAccounts)) {
     summary = (capacity.available ? summary + ' · ' : '') + deckT("缓存 {0} · {1}", facts[2][1], freshnessLabel);
@@ -3841,9 +3845,17 @@ function priceHealth(price) {
       <p>${deckT("仅核对当时的模型目录和价格。实际调用还受上游、路由和额度限制。")}</p></div>`};
 }
 
-const incidentTime = deckLocale.dateTime({
+const incidentFormatter = () => deckLocale.dateTime({
   ...opsTimeOptions, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit',
 });
+let incidentTime = incidentFormatter();
+function applyDeckZone(zone) {
+  if (!deckResetNotice.setZone(zone)) return;
+  opsTimeOptions.timeZone = deckResetNotice.zone();
+  pageTime = timeFormats(opsTimeOptions.timeZone);
+  incidentTime = incidentFormatter();
+  deckResetNotice.render();
+}
 
 function fmtIncident(start, end) {
   const first = timestampDate(start), last = timestampDate(end);
@@ -4184,6 +4196,108 @@ function statusPaused() {
   return document.hidden || (accessCheck && document.body.classList.contains('access-pending'));
 }
 
+// The notice is shared. Its switch belongs to exactly one authorized pool.
+const poolNotices = (() => {
+  const host = document.getElementById('poolNoticeSetting');
+  const button = document.getElementById('poolNoticeToggle');
+  const feedback = document.getElementById('poolNoticeStatus');
+  let current, saving = false, serial = 0, uncertain = false, checkedAccess = false;
+  function target() {
+    if (!button || !host || !feedback || deckOptions.tibosay !== true || deckOptions.demo ||
+        !httpsAccess || managementAccessBlocked || !['pools','usage'].includes(workspaceView)) return '';
+    if (scopedAdmin) return scopedPoolId;
+    return (deckPool(workspacePool) || poolDefinitions[workspacePool] || Object.values(poolDefinitions)[0])?.id || '';
+  }
+  function clear(keepResult = false) {
+    serial++;
+    saving = false;
+    current = null;
+    if (!keepResult) uncertain = false;
+    deckResetNotice.clear();
+    if (host) host.hidden = true;
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = '';
+  }
+  function reread() {
+    if (loadPromise) queuedStatus ||= 'notice';
+    else void load();
+  }
+  // A switch or a new workspace invalidates any status read already in flight.
+  function navigate() {
+    clear();
+    if (target() && (lastPayload || loadPromise)) reread();
+    else if (queuedStatus === 'notice') queuedStatus = null;
+  }
+  function begin() {
+    return {pool:target(), serial, started:performance.now(), saving};
+  }
+  function active(read) {
+    return read.serial === serial && !saving && !read.saving;
+  }
+  function failed(read) {
+    if (active(read)) clear(!!read.pool && read.pool === target());
+  }
+  async function checkAccess(read) {
+    // An older standalone server can reject noticePool before reporting its UI revision.
+    if (checkedAccess || !read.pool || !active(read) || read.pool !== target()) return;
+    checkedAccess = true;
+    await verifyManagementAccess();
+  }
+  function receive(data, read) {
+    if (!active(read)) return;
+    if (read.pool !== target()) return navigate();
+    checkedAccess = false;
+    const row = data.tibosay;
+    if (read.pool && row === undefined) return clear(true);
+    if (!read.pool || row?.pool !== read.pool || typeof row.enabled !== 'boolean' ||
+        typeof row.version !== 'string' || !/^[a-f0-9]{32}$/.test(row.version)) return clear();
+    const name = deckPool(read.pool)?.name;
+    if (!name) return clear();
+    if (!current || current.version !== row.version) {
+      current = {pool:read.pool, enabled:row.enabled, version:row.version};
+      button.setAttribute('aria-checked', String(row.enabled));
+      button.setAttribute('aria-label', deckT("{0} 的 Codex 额外重置预告", name));
+      button.title = deckT("同步控制本池管理端和已启用的公开用量页。");
+      button.disabled = host.hidden = false;
+      feedback.textContent = uncertain ? deckT("上次提交结果未知，当前显示最新设置。") : '';
+    }
+    deckResetNotice.update(row.enabled ? data.codexReset : null, read.started);
+  }
+  async function toggle() {
+    if (!current || saving || current.pool !== target() || renewalPending) return;
+    const {pool, enabled, version} = current;
+    const slug = poolSlugById[pool];
+    if (!slug || (scopedAdmin && slug !== scopedPoolSlug)) return;
+    const guard = ++serial;
+    button.disabled = saving = true;
+    uncertain = false;
+    feedback.textContent = deckT("保存中…");
+    let result = 'unknown';
+    try {
+      const res = await fetchWithTimeout('/ops-pool-api/' + slug + '/quota/notice', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({pool, enabled:!enabled, version}),
+      });
+      if (res.ok && res.data?.ok === true) result = 'saved';
+      else if (res.status === 409) result = 'conflict';
+    } catch {
+      // A failed response is not proof the write failed. Only reread the setting.
+    }
+    if (guard !== serial) return;
+    if (pool !== target()) return navigate();
+    serial++;
+    current = null;
+    saving = false;
+    deckResetNotice.clear();
+    uncertain = result === 'unknown';
+    feedback.textContent = uncertain ? deckT("未确认设置结果，请刷新后核对。")
+      : result === 'conflict' ? deckT("设置已变化，正在重新读取…") : deckT("正在读取状态…");
+    reread();
+  }
+  button?.addEventListener('click', toggle);
+  return {begin, receive, clear, navigate, failed, checkAccess};
+})();
+
 function load(force = false) {
   if (force) queuedStatus = 'force';
   if (loadPromise || statusPaused()) return loadPromise || Promise.resolve();
@@ -4201,6 +4315,7 @@ async function readStatus(force = false) {
   if (renewalPending && !await verifyManagementAccess()) return;
   const timeoutMs = force ? 45000 : 20000;
   const read = ++operationsRead;
+  const notice = poolNotices.begin();
   try {
     setRefreshBusy('status', true);
     if (force || !lastPayload) {
@@ -4209,18 +4324,29 @@ async function readStatus(force = false) {
     }
     const since = !force && !els.syncStatus.classList.contains('bad') && lastPayload?.snapshotId;
     const ranking = deckOptions.managed ? '&modelRows=summary' : '';
-    const url = `${apiBase}/status?compact=2` + ranking + (force ? `&refresh=1&t=${Date.now()}` : since ? `&since=${encodeURIComponent(since)}` : '');
+    const selected = notice.pool ? '&noticePool=' + encodeURIComponent(notice.pool) : '';
+    const url = `${apiBase}/status?compact=2` + ranking + selected + (force ? `&refresh=1&t=${Date.now()}` : since ? `&since=${encodeURIComponent(since)}` : '');
     const res = await fetchWithTimeout(url, { cache: 'no-store' }, timeoutMs);
+    if (res.status === 400 && notice.pool) await poolNotices.checkAccess(notice);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = res.data;
+    let data = res.data;
+    let zoneOnly = false;
     requireCurrentUi(data);
     if (data.unchanged && since && data.snapshotId === since && data.snapshotId === lastPayload?.snapshotId && data.role === lastPayload.role
         && (!scopedAdmin || (data.scope?.pool === scopedPoolId && data.scope.name === scopedPoolName))) {
-      window.resumeMemberLimits?.('deferred');
-      if (data.operations) renderOperations(data.operations, read);
-      else if (!operationsTimer && (pendingDiagnostics.size ||
-        operationsPayload?.jobs?.some(job => ['queued', 'running'].includes(job.status)))) void loadOperations();
-      return;
+      if (data.displayTimeZone && data.displayTimeZone !== lastPayload.displayTimeZone) {
+        // Reformat the last authorized snapshot. Ephemeral fields only come from this response.
+        const {operations,codexReset,tibosay,...snapshot} = lastPayload;
+        data = {...snapshot, ...data, unchanged:false};
+        zoneOnly = true;
+      } else {
+        poolNotices.receive(data, notice);
+        window.resumeMemberLimits?.('deferred');
+        if (data.operations) renderOperations(data.operations, read);
+        else if (!operationsTimer && (pendingDiagnostics.size ||
+          operationsPayload?.jobs?.some(job => ['queued', 'running'].includes(job.status)))) void loadOperations();
+        return;
+      }
     }
     if (data.unchanged || (!scopedAdmin && data.role !== 'full-admin') || (scopedAdmin && (data.role !== 'pool-admin' || data.scope?.pool !== scopedPoolId ||
       !Array.isArray(data.cliproxyStacks) || data.cliproxyStacks.length !== 1 ||
@@ -4242,20 +4368,22 @@ async function readStatus(force = false) {
         if (!samePools()) throw new Error(deckT("号池列表正在更新，请稍后刷新。"));
       }
     }
+    if (data.displayTimeZone) applyDeckZone(data.displayTimeZone);
     const openDetails = new Set([...els.stackList.querySelectorAll('details[open][data-detail-id]')].map(item => item.dataset.detailId));
     const usageScroll = new Map([...els.stackList.querySelectorAll('[data-usage-scope]')].map(scope => [scope.dataset.usageScope, [...scope.querySelectorAll('.usage-column-list')].map(list => list.scrollTop)]));
     const focused = document.activeElement;
     const restore = els.stackList.contains(focused) ? rememberFocus(focused) : null;
     lastPayload = data;
-    statusRevision++;
+    if (!zoneOnly) statusRevision++;
     restoreLanguageFilters(data.cliproxyStacks || []);
     workspaceSelectPool(workspacePool);
+    poolNotices.receive(data, notice);
     actionMap = new Map((canRunServiceActions() ? data.actions || [] : []).map(action => [action.key, action]));
     if (!scopedAdmin && deckHost()) renderHost(data);
     renderOverview(data);
     renderStacks(data.cliproxyStacks || []);
     renderOperations(data.operations || operationsPayload, data.operations ? read : 0);
-    if (!data.operations) void loadOperations();
+    if (!zoneOnly && !data.operations) void loadOperations();
     renderAlerts(data.alerts || []);
     if (!scopedAdmin && deckHost()) {
       renderResources(data);
@@ -4270,6 +4398,7 @@ async function readStatus(force = false) {
     if (restore && document.activeElement === document.body) restore()?.focus({preventScroll:true});
   } catch (err) {
     if (managementAccessBlocked || renewalPending || err?.name === 'ManagementAccessChanged') return;
+    poolNotices.failed(notice);
     const isAbort = err?.name === 'AbortError' || /timeout|aborted/i.test(String(err?.message || ''));
     const detail = isAbort
       ? deckT("状态读取超过 {0} 秒，已停止本次请求；面板会保留上一轮数据。", Math.round(timeoutMs / 1000))
@@ -4581,6 +4710,7 @@ let workspaceStarted = false;
 let workspacePoll = null;
 async function refreshVisibleView(event) {
   const returning = event?.type === 'visibilitychange';
+  if (!document.hidden) deckResetNotice.render();
   if (returning) {
     // Stop the old tick too. It could request status during the access check.
     clearInterval(workspacePoll);

@@ -13,8 +13,10 @@
 - 管理请求必须通过 Cloudflare Access。后端从配置的团队域名经 HTTPS 获取签名公钥，不跟随重定向。验证 RS256 签名、密钥标识、颁发方、应用受众、签发时间、有效时间、过期时间、应用令牌类型、用户标识和邮箱。公钥缓存最多 5 分钟，短时间内限制重复刷新。没有有效公钥就拒绝访问。详见 [Cloudflare 的签名验证说明](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)。
 - 不信任邮箱头、转发用户头、本地密码或仅有的 Cookie。所有管理页面、资源和 API 均受控。服务不向公网直接监听。入口需固定 Host、禁用共享缓存，并禁止绕开 Access 的其他入口。
 - 管理权限绑定已核实邮箱。只在空站初始化时指定一位总管理员。托管模式和独立模式都只允许总管理员分配具体号池，无法在网页新增或替换总管理员。每人一组操作权限，按请求核对身份、池和操作。查看供应商密钥明文需单独授权。仅有更换权限时可以提交新值，看不到原值。密钥测试和诊断可能产生费用。撤权先撤销 Deck 授权，再处理 Access、原生面板和已签发的客户端 Key。已开始的请求与已打开的页面可能仍持有旧信息。参见[角色与入口验收](docs/ACCESS.md)和[旧站升级](docs/UPGRADE.md)。
+- 按 [Deck 推荐的 Cloudflare 配置](docs/ACCESS.md#2-用-cloudflare-access-保护整个管理域名)，团队门户和管理应用共用邮箱组。撤销 Deck 权限后，如需移除组内邮箱或撤销 Access 会话，请先核对对其他应用的影响。托管模式下，总管理员可以删除已撤销的名单记录。此操作不清理历史备份，也不更改成员、Key、用量或 Cloudflare 设置。
 - 写入要求同源 HTTPS、JSON 和指定请求头。限制请求体大小、检查路径和参数。UI 显隐不承担权限验证。不要把审批、管理员权限或额外服务仅放在前端判断。
 - 公共域名只提供显式开启的页面与允许字段，禁止变更。公开总量、套餐、模型和匿名排行仍可能被关联推断。请按需要最小化展示，关闭后检查所有中间缓存。
+- [TiboSay 预告](docs/CONFIGURATION.md#codex-额外重置预告)默认关闭。站点许可开启后，访问已开启号池的管理端或公开用量页可以触发服务端查询。对方会看到服务器出口 IP。请求不含身份、密钥、号池或用量数据。每位本池管理员都能切换本池显示，公开访客没有写权限。
 
 ## 凭据与操作
 
@@ -51,12 +53,15 @@ Deck verifies the Cloudflare Access assertion using the configured team's signin
 
 Both profiles have one designated owner. Bootstrap on empty state only. The owner assigns pools and selects one set of permitted operations per person. Reading a saved provider secret requires an explicit grant. An admin with only replacement permission can submit a new key without seeing the old value. Tests and diagnostics can incur charges. The web UI cannot grant ownership or replace the owner. Revoke Deck grants first, then review Access, native panels and client keys. Open pages or in-flight requests may retain previously authorized data. Keep public statistics minimal. Even anonymous totals can reveal activity. Review the [access checks](docs/ACCESS_EN.md) and [legacy upgrade requirements](docs/UPGRADE_EN.md).
 
+With [Deck’s recommended Cloudflare setup](docs/ACCESS_EN.md#2-protect-the-entire-admin-hostname), the team portal and Deck share an email group. After revoking access in Deck, check the impact on other applications before removing a group member or revoking Access sessions. In managed mode the owner can delete a revoked roster entry. This leaves prior backups, members, keys, usage and Cloudflare settings intact.
+
 ### Data handling
 
 - Separate the runtime account, secrets, state, source and backups. Keep the standalone user away from sudo, container sockets and host service controls. A read-only UI cannot reduce the underlying management secret's privileges.
 - Use restricted files for credentials. Avoid leaking them in URLs, shell history, logs, screenshots or clipboard capture. Audit extensions on admin devices.
 - Newly issued keys appear once. Standalone state excludes plaintext keys. Upstream files and backups may contain secrets. Deck stores member and permission records. Browsers can retain request details for retries. Language selection stores a site preference and uses local translations.
 - Keep backups private and include any custom credential paths. Resolve [unconfirmed operations](docs/UPGRADE_EN.md#unconfirmed-operations) against upstream state before resuming writes. Stop on authentication failures and investigate before retrying.
+- [TiboSay notices](docs/CONFIGURATION_EN.md#extra-codex-reset-notices) default to off. After site opt-in, viewing an enabled pool’s admin or public usage page can trigger a server lookup. The service sees the server’s outbound IP address. Requests contain no identity, key, pool or usage data. Any admin for that pool can toggle its notices. Public visitors cannot change settings.
 
 ### Managed hosts
 

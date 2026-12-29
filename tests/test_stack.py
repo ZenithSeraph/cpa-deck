@@ -706,6 +706,7 @@ class FirstInstall(unittest.TestCase):
                 owner="owner@example.com",
                 cfg=cfg,
                 connections=frozenset(options),
+                tibosay=not options,
                 bundle=(Path("example"), Path("wheel"), Path("house")),
             )
             with (
@@ -731,9 +732,13 @@ class FirstInstall(unittest.TestCase):
                 )
                 attach.assert_called_once()
                 links = attach.call_args.args[-1]
-                text = first.standalone(cfg.site, "spruce", 8317, True, links)
+                site = attach.call_args.args[2]
+                text = first.standalone(site, "spruce", 8317, True, links)
+                parsed = tomllib.loads(text)
+                self.assertIs(parsed["site"].get("tibosay"), None if options else True)
+                self.assertNotIn("tibosay", parsed["pools"][0])
                 self.assertNotIn("example password", text + repr(links))
-                row = tomllib.loads(text)["pools"][0]
+                row = parsed["pools"][0]
                 self.assertEqual(row["billing"], "billing" in options)
                 self.assertEqual("ledger" in row, "billing" in options)
                 self.assertEqual("keeper_db" in row, "keeper" in options)

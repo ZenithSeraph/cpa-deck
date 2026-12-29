@@ -721,7 +721,7 @@ class Agent:
                             or self.hook_allowed(state, desired.get("window")),
                             "window_unsupported",
                         )
-                        schedules.apply(self.timers, self.clocks, current, desired)
+                        applied = schedules.apply(self.timers, self.clocks, current, desired)
                 else:
                     self.authorize(actor)
                     if action == "enable_manual":
@@ -732,7 +732,10 @@ class Agent:
             except Exception as exc:
                 self.finish(state, reason(exc))
                 raise
-            reply(200, dict(ok=True, job=m.public_job(state["job"])))
+            response = dict(ok=True, job=m.public_job(state["job"]))
+            if action == "schedule" and isinstance(applied, dict):
+                response["displayTimeZone"] = applied["timezone"]
+            reply(200, response)
             return True
 
     def scheduled(self):

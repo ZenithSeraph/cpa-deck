@@ -117,7 +117,7 @@ def limit_version(directory_version, policy_version):
     return version([directory_version, policy_version]) if directory_version else None
 
 
-def budget(pool, key, records, plans, *, bindings=None):
+def budget(pool, key, records, plans, *, bindings=None, project=None):
     sid = scope(key)
     rid = "ops-key-" + (pool.billing_namespace or pool.id) + "-" + sid
     record = records.get(sid)
@@ -139,6 +139,8 @@ def budget(pool, key, records, plans, *, bindings=None):
         "version": version([pool.id, sid, concurrency, bound, plan, owners]),
         "managed": False,
     }
+    if project is not None:
+        output["projectedVersion"] = version([pool.id, sid, project, bound, plan, owners])
     if (bound and bound != rid) or (bound and not plan) or any(s != sid for s in owners):
         return output
     if plan is not None:
@@ -330,6 +332,7 @@ class Native:
                 expect(self.keys(), (keys, tag))
             state.prepare(actor, pid, cmd, kid)
             writing_keys = False
+            next_version = None
             try:
                 if changing:
                     updated = keys + [key] if issuing else [k for k in keys if k != key]
@@ -361,7 +364,7 @@ class Native:
                     path, method, body, verify = policy
                     self.call(BILLING + path, method, body)
                     records, plans = self.policies()
-                    verify(budget(self.pool, key, records, plans), plans)
+                    next_version = verify(budget(self.pool, key, records, plans), plans)
                     check(self.keys() == (keys, tag))
                 retired = None
                 if action in ("revoke", "rotate"):
@@ -379,6 +382,8 @@ class Native:
                     state.finish(cmd["request"], pid, kid, status="conflict")
                     raise
                 raise Problem("pending") from None
+            if next_version:
+                return {"kid": kid, "nextVersion": next_version}
             return {"key": key, "kid": kid, "alias": profile[1]} if issuing else {"kid": kid}
 
     def sync(self, keys, tag, preserved):
@@ -393,21 +398,26 @@ class Native:
             check(previous == (row.get("concurrency_limit", 0), plan_binding(row, plans)))
 
     def policy_edit(self, key, cmd, directory_version):
+        concurrent = cmd["action"] == "concurrency"
+        value = cmd["concurrency"] if concurrent else None
+        if concurrent:
+            check(type(value) is int and 0 <= value <= 10000)
         records, plans = self.policies()
         with reading("billing-unavailable"):
-            current = budget(self.pool, key, records, plans)
+            current = budget(self.pool, key, records, plans, project=value)
         if not current or (cmd["action"] == "budget" and not current["managed"]):
             raise Problem("external-plan")
         expect(limit_version(directory_version, current["version"]), cmd["version"])
         sid = scope(key)
         rid = "ops-key-" + (self.pool.billing_namespace or self.pool.id) + "-" + sid
         plan = plans.get(rid)
-        if cmd["action"] == "concurrency":
-            value = cmd["concurrency"]
-            check(type(value) is int and 0 <= value <= 10000)
+        if concurrent:
 
             def verify(row, _):
                 check(row and row["concurrency"] == value and row["binding"] == current["binding"])
+                # A second edit may only follow the exact projected change.
+                if row["version"] == current["projectedVersion"]:
+                    return limit_version(directory_version, row["version"])
 
             return "/keys/concurrency", "POST", {"scope": sid, "concurrency_limit": value}, verify
 

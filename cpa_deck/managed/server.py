@@ -50,6 +50,7 @@ from ..cpa_api import (
 )
 from ..assets import MANAGEMENT_UI as UI_REVISION
 from ..assets import PUBLIC_UI
+from ..reset_notice import ResetNotices
 from ..plans import PLANS as QUOTA_PLAN_LABELS
 from ..plans import (
     latest_samples,
@@ -103,6 +104,7 @@ from .rankings import (
 
 CONFIG = current()
 S, P, F, PUBLIC = CONFIG.site, CONFIG.paths, CONFIG.features, CONFIG.public
+RESET_NOTICES = ResetNotices(ops_runtime.db) if S.tibosay else None
 USER_API_HOST = S.api_host
 USER_API_ORIGIN = "https://" + USER_API_HOST
 USER_API_PORT = 443
@@ -244,6 +246,7 @@ POOL_BUILD_LOCKS = {}
 POOL_USAGE_BUILD_LOCKS = {}
 KEY_META_PATH = P.key_meta
 MUTATION_LOCK = threading.RLock()
+LIMIT_BATCH_SALT = secrets.token_hex(16)
 KEY_LOCK = MUTATION_LOCK
 QUOTA_REFRESH_LOCK = threading.Lock()
 QUOTA_REFRESH_STATE = {}
@@ -669,11 +672,14 @@ class KeyOperationError(RuntimeError):
         super().__init__(message)
         self.request_id, self.status, self.http_status = request_id, status, http_status
         self.code = code
+        self.target = None
 
     def payload(self):
         data = dict(
             ok=False, error=str(self), requestId=self.request_id, operationStatus=self.status
         )
+        if self.target:
+            data.update(self.target)
         if self.code:
             data["code"] = self.code
         return data
@@ -1752,7 +1758,7 @@ def limit_bindings(snapshot, plan_id):
     return bindings.get(plan_id, [])
 
 
-def limit_version(cfg, api_key, snapshot, note=None):
+def limit_version(cfg, api_key, snapshot, note=None, *, concurrency=None):
     if note is None:
         note = key_meta_for(cfg["id"], api_key)
     scope = billing_scope(api_key)
@@ -1770,8 +1776,10 @@ def limit_version(cfg, api_key, snapshot, note=None):
         "plan": snapshot["plans"].get(row.get("plan_id") or plan_id),
         "bindings": limit_bindings(snapshot, plan_id),
     }
-    if row.get("concurrency_limit"):
-        value["concurrency"] = row["concurrency_limit"]
+    if concurrency is None:
+        concurrency = row.get("concurrency_limit")
+    if concurrency:
+        value["concurrency"] = concurrency
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()
@@ -1919,6 +1927,8 @@ def key_limits_payload(cfg, native_keys, snapshot=None):
         "writePending": error is not None or cfg["id"] in held,
         "keys": rows,
     }
+    if snapshot is not None and not result["writePending"]:
+        result["configVersion"] = key_issuance.versions(cfg, meta)["configVersion"]
     if not available:
         result["error"] = "金额限额暂不可读取；不会将未知用量当作零或不限额。"
     return result
@@ -1937,12 +1947,12 @@ def get_key_limits(pool_id):
         return key_limits_payload(cfg, keys, None)
 
 
-def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
+def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batch_guard=None):
     cfg = limit_cfg(pool_id)
     policy = normalize_limit_policy(policy)
     concurrent = "concurrency" in policy
     label = "并发限制" if concurrent else "美元预算"
-    if not isinstance(request_id, str):
+    if not isinstance(request_id, str) or (batch_guard and not request_id):
         raise ValueError("requestId required")
     request_id = normalize_request_id(request_id)
     if not isinstance(kid, str) or not re.fullmatch("[0-9a-f]{18}", kid):
@@ -1954,6 +1964,8 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
     ).hexdigest()
     with MUTATION_LOCK:
         meta = load_key_meta(strict=True)
+        if batch_guard and not batch_guard(cfg, meta):
+            raise KeyOperationError("权限或成员已变化，请重新核对。", request_id, "conflict")
         if request_id in meta.get("_operations", {}):
             raise KeyOperationError("操作编号已使用。", request_id, "conflict")
         journal = meta.setdefault("_limitOperations", {})
@@ -1970,7 +1982,7 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                     request_id,
                     previous.get("status") or "reconcile_required",
                 )
-            result = get_key_limits(cfg["id"])
+            result = {"pool": cfg["id"]} if batch_guard else get_key_limits(cfg["id"])
             result.update(
                 ok=True, requestId=request_id, operationStatus="succeeded", replayed=True, keyId=kid
             )
@@ -1988,6 +2000,8 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
         if before_row["version"] != expected_version:
             raise KeyOperationError("成员或限额已改变，请刷新后重试。", request_id, "conflict")
         scope = billing_scope(api_key)
+        if batch_guard and before_row["concurrencyLimit"] is None:
+            raise KeyOperationError("请等待 Billing 同步后重试。", request_id, "conflict")
         plan = None
         if concurrent:
             # A native per-Key limit is independent of any plan, including shared plans.
@@ -2002,7 +2016,7 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                 ) from exc
             own_id = billing_plan_id(cfg, scope)
             if before_row["state"] == "syncing" and (
-                not before_row["version"] or not policy["enabled"]
+                batch_guard or not before_row["version"] or not policy["enabled"]
             ):
                 raise KeyOperationError("请等待 Billing 同步后重试。", request_id, "conflict")
             if before_row["state"] == "unavailable":
@@ -2025,6 +2039,8 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
         attempted = False
         try:
             if scope not in snapshot["records"] or snapshot["records"][scope].get("deleted_at"):
+                if batch_guard:
+                    raise RuntimeError("batch cannot synchronize keys")
                 # A budget may be edited before background reconciliation finishes.
                 if set(cpa_api_keys(cfg)) != set(keys) or set(
                     read_api_keys(cfg["configPath"])
@@ -2039,6 +2055,7 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                 or set(read_api_keys(cfg["configPath"])) != set(keys)
                 or limit_version(cfg, api_key, current, key_meta_for(cfg["id"], api_key, meta))
                 != expected_version
+                or (batch_guard and not batch_guard(cfg, meta))
             ):
                 raise RuntimeError("policy changed before write")
             attempted = not concurrent or policy["concurrency"] != before_row["concurrencyLimit"]
@@ -2083,6 +2100,8 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
                 "syncing",
             ):
                 raise RuntimeError("quota policy read-back failed")
+            elif batch_guard and after_row["concurrencyLimit"] != before_row["concurrencyLimit"]:
+                raise RuntimeError("concurrency changed during a budget update")
             if policy.get("enabled") and plan is not None:
                 after_window = after["plans"][own_id]["windows"][0]
                 if after_window["id"] != plan["windows"][0]["id"]:
@@ -2157,7 +2176,18 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id):
             {"title": f"Key {label}已更新", "detail": detail},
             request_id,
         )
-        result = key_limits_payload(cfg, keys, after)
+        result = {"pool": cfg["id"]} if batch_guard else key_limits_payload(cfg, keys, after)
+        if batch_guard and concurrent:
+            # Continue only if concurrency was the sole configuration change.
+            projected = limit_version(
+                cfg,
+                api_key,
+                snapshot,
+                key_meta_for(cfg["id"], api_key, meta),
+                concurrency=policy["concurrency"],
+            )
+            if after_row["version"] == projected:
+                result["nextVersion"] = projected
         result.update(
             ok=True, requestId=request_id, operationStatus="succeeded", replayed=False, keyId=kid
         )
@@ -3416,7 +3446,7 @@ def read_config_counts(config_path, snapshot=None):
 
 
 def usage_window_cutoffs():
-    now = datetime.now().astimezone()
+    now = datetime.now(timezone.utc)
     return {
         24: (now - timedelta(hours=24)).isoformat(timespec="seconds"),
         72: (now - timedelta(hours=72)).isoformat(timespec="seconds"),
@@ -6080,6 +6110,13 @@ def pool_limit_row(value):
     return result
 
 
+def _action_time():
+    from zoneinfo import ZoneInfo
+
+    zone = updates.display_zone(CONFIG)
+    return datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M:%S %z")
+
+
 def run_action(action_key):
     from .maintenance import allowed
 
@@ -6096,7 +6133,7 @@ def run_action(action_key):
                 "finishedAt": None,
                 "code": None,
                 "ok": None,
-                "log": f"[{time.strftime('%F %T')}] 开始执行：{spec['title']}\n$ {' '.join(spec['cmd'])}\n",
+                "log": f"[{_action_time()}] 开始执行：{spec['title']}\n$ {' '.join(spec['cmd'])}\n",
             }
         )
     emit_event(
@@ -6116,7 +6153,7 @@ def run_action(action_key):
             ACTION_STATE["code"] = code
             ACTION_STATE["ok"] = ok
             ACTION_STATE["log"] += output.strip() or "(无输出)"
-            ACTION_STATE["log"] += f"\n\n[{time.strftime('%F %T')}] 执行结束。"
+            ACTION_STATE["log"] += f"\n\n[{_action_time()}] 执行结束。"
             ACTION_HISTORY.append(
                 {
                     "name": action_key,
@@ -6270,7 +6307,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/ops-api/keys/limits":
             values = parse_qs(parsed.query or "", keep_blank_values=True).get("pool", [])
             try:
-                limits = get_key_limits(values[0] if len(values) == 1 else None)
+                limits = self._review_limits(values[0] if len(values) == 1 else None)
             except ValueError:
                 self._send(400, {"ok": False, "error": "one current pool required"})
                 return
@@ -6284,6 +6321,9 @@ class Handler(BaseHTTPRequestHandler):
         if public_match:
             directory = CLIPROXY_STACKS
             try:
+                notice_pool = (
+                    _public_pool(public_match.group(1), directory) if RESET_NOTICES else None
+                )
                 payload = build_public_status_payload(public_match.group(1))
             except ValueError:
                 self._send(404, {"ok": False, "error": "unknown public pool"})
@@ -6295,6 +6335,8 @@ class Handler(BaseHTTPRequestHandler):
                     payload,
                     compact=parse_qs(parsed.query).get("compact") == ["1"],
                     public_directory=directory,
+                    notice_pool=notice_pool,
+                    is_status=True,
                 )
             return
         if parsed.path in ("/keys", "/ops-api/keys"):
@@ -6347,20 +6389,14 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return
         if parsed.path == "/ops-api/keys/limits":
-            if set(data) != {"pool", "keyId", "policy", "expectedVersion", "requestId"}:
+            if not self._limit_fields(data):
                 self._send(
                     400,
                     {"ok": False, "error": "unexpected quota fields", "operationStatus": "failed"},
                 )
                 return
             try:
-                result = mutate_key_limit(
-                    data["pool"],
-                    data["keyId"],
-                    data["policy"],
-                    data["expectedVersion"],
-                    data["requestId"],
-                )
+                result = self._apply_limit(data, data["pool"])
             except KeyOperationError as exc:
                 self._send(exc.http_status, exc.payload())
             except ValueError:
@@ -6674,6 +6710,16 @@ def pool_stack(value, cfg, *, summary=False):
 
 
 def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False, diagnostics=True):
+    if "pool" in payload and "requestId" in payload and "keyId" in payload:
+        # Never turn a mismatch into a confirmation by rewriting the pool or
+        # removing contradictory fields from the scoped reply.
+        status = payload.get("operationStatus")
+        rejected = status == "conflict" and any(
+            key in payload for key in ("code", "replayed", "nextVersion")
+        )
+        invalid = status == "succeeded" and ("code" in payload or "error" in payload)
+        if payload["pool"] != cfg["id"] or rejected or invalid:
+            return {"ok": False, "unconfirmed": True}
     result = pool_fields(
         payload,
         (
@@ -6741,6 +6787,11 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
         result["managementUrl"] = cfg["managementUrl"]
     if "pool" in payload:
         result.update(pool=cfg["id"], poolName=cfg["name"])
+    if code == 200 and payload.get("pool") == cfg["id"]:
+        for field in ("batchVersion", "nextVersion"):
+            value = payload.get(field)
+            if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value):
+                result[field] = value
     if payload.get("pool") == cfg["id"] and type(payload.get("writePending")) is bool:
         result["writePending"] = payload["writePending"]
     if code == 200 and payload.get("pool") == cfg["id"] and "latency" in payload:
@@ -7305,6 +7356,13 @@ class Handler(RequestBoundary, LegacyHandler):
 
     def _send_status(self, parsed, build, *args):
         qs = parse_qs(parsed.query, keep_blank_values=True)
+        notice_pool = None
+        if RESET_NOTICES and "noticePool" in qs:
+            values = qs["noticePool"]
+            notice_pool = args[0] if args else stack_by_id(values[0])
+            if not notice_pool or values != [notice_pool["id"]]:
+                self._send(403, {"ok": False})
+                return
         force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
         mode = qs.get("compact")
         compact = 2 if mode == ["2"] else 1 if mode == ["1"] else 0
@@ -7349,7 +7407,9 @@ class Handler(RequestBoundary, LegacyHandler):
             data = dict(data, cliproxyStacks=stacks)
         if prefix and data.get("snapshotId"):
             data = dict(data, snapshotId=prefix + data["snapshotId"])
-        self._send(200, data, compact=compact, summary=summary)
+        self._send(
+            200, data, compact=compact, summary=summary, notice_pool=notice_pool, is_status=True
+        )
 
     def _send(
         self,
@@ -7361,6 +7421,8 @@ class Handler(RequestBoundary, LegacyHandler):
         summary=False,
         deck_result=None,
         public_directory=None,
+        notice_pool=None,
+        is_status=False,
     ):
         cfg = getattr(self, "_pool_scope", None)
         response_scope = getattr(self, "_response_scope", None)
@@ -7378,6 +7440,7 @@ class Handler(RequestBoundary, LegacyHandler):
             else:
                 payload = {
                     "ok": True,
+                    "displayTimeZone": updates.display_zone(CONFIG),
                     "role": "full-admin" if peer["globalAdmin"] else "pool-admin",
                     "permissions": peer.get("permissions", permissions.MANAGED),
                     "pools": pools,
@@ -7411,6 +7474,10 @@ class Handler(RequestBoundary, LegacyHandler):
                         payload["capabilities"]["loginProviders"] = codex_login.PROVIDERS
                     if F.native and F.native_write and permissions.permits(peer, "fast"):
                         payload["capabilities"]["fastControl"] = True
+                    if F.billing and permissions.permits(peer, "limits"):
+                        payload["capabilities"]["batchLimits"] = True
+                    if RESET_NOTICES:
+                        payload["capabilities"]["tibosay"] = True
                     if (
                         F.native
                         and F.native_write
@@ -7471,7 +7538,34 @@ class Handler(RequestBoundary, LegacyHandler):
                     stack.pop(field, None)
                 if "guard" not in self._request_grant[2]:
                     stack.pop("quotaGuard", None)
+        if code == 200 and is_status:
+            payload = dict(payload, displayTimeZone=updates.display_zone(CONFIG))
+        notices = RESET_NOTICES if notice_pool and code == 200 else None
+        choice = None
+        if notices:
+            key = ops_runtime.pool_ref(notice_pool)
+            choice = notices.choice(key)
+            if public_directory is None:
+                pool = notice_pool["id"]
+                if cfg != notice_pool and response_scope != "global":
+                    return self._send(403, {"ok": False})
+                if choice:
+                    try:
+                        binding = (self._grant_revision(), portal_admin_roster.access_stamp())
+                    except OSError:
+                        choice = None
+                    else:
+                        payload = dict(payload, tibosay=notices.control(key, choice, pool, binding))
+            if choice and choice.enabled:
+                payload = notices.cached(payload)
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if choice and not notices.current(key, choice):
+            # A switch committed during encoding. Recheck the directory after the final encode.
+            choice = None
+            payload = dict(payload)
+            payload.pop("codexReset", None)
+            payload.pop("tibosay", None)
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         # Directory reloads replace the list. Recheck just the requested pool
         # after encoding, without holding a write lock during a public read.
         if public_directory is not None and public_directory is not CLIPROXY_STACKS:
@@ -7484,6 +7578,14 @@ class Handler(RequestBoundary, LegacyHandler):
                 unchanged = False
             if not unchanged:
                 return self._send(404, {"ok": False, "error": "unknown public pool"})
+        if (
+            notices
+            and public_directory is None
+            and (stack_by_id(pool) != notice_pool or not self._can_admin_pool(notice_pool["slug"]))
+        ):
+            return self._send(403, {"ok": False})
+        if choice and choice.enabled:
+            notices.refresh_if_due(key, choice)
         self.send_response(code)
         for name, value in (
             ("Content-Type", "application/json; charset=utf-8"),
@@ -7892,6 +7994,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         "accounts": accounts,
                         **permissions.catalogue(),
                         "canEditOwner": actor_id == owner_id,
+                        "canDeleteRevoked": F.administrators and actor_id == owner_id,
                         "pools": [
                             {"id": slug, "name": directory[slug]["name"]} for slug in state["pools"]
                         ],
@@ -7928,7 +8031,8 @@ class Handler(RequestBoundary, LegacyHandler):
                     "permissions",
                     "profile",
                 }
-                or data.get("action") not in ("Add", "Set", "Remove")
+                or data.get("action") not in ("Add", "Set", "Remove", "Delete")
+                or (data.get("action") == "Delete" and set(data) != {"action", "email", "version"})
                 or not isinstance(data.get("email"), str)
                 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data["email"])
             ):
@@ -8008,6 +8112,90 @@ class Handler(RequestBoundary, LegacyHandler):
             return False
         self._pool_scope = cfg
         return True
+
+    def _configure_notice(self, cfg):
+        notices = RESET_NOTICES
+        if (
+            not notices
+            or self.path != f"/ops-pool-api/{cfg['slug']}/quota/notice"
+            or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
+        ):
+            self._send(403, {"ok": False})
+            return
+        data = self._read_json_body(max_bytes=1024)
+        if data is None:
+            return
+        try:
+            with MUTATION_LOCK:
+                stamp = portal_admin_roster.access_stamp()
+                binding = (self._grant_revision(), stamp)
+
+                def authorized():
+                    peer = self._principal()
+                    return (
+                        peer is not None
+                        and peer.get("accessMode") == "https"
+                        and peer_policy.can_admin(peer, cfg["slug"])
+                        and stack_by_id(cfg["id"]) == cfg
+                        and portal_admin_roster.access_stamp() == stamp
+                    )
+
+                code = notices.save(ops_runtime.pool_ref(cfg), cfg["id"], data, binding, authorized)
+        except OSError:
+            code = 503
+        self._send(code, {"ok": code == 200})
+
+    @staticmethod
+    def _limit_fields(data):
+        fields = {"pool", "keyId", "policy", "expectedVersion", "requestId"}
+        return set(data) in (fields, fields | {"batchVersion"})
+
+    def _limit_grant(self, cfg):
+        peer = self._principal()
+        if not (
+            F.billing
+            and peer
+            and peer.get("accessMode") == "https"
+            and peer_policy.can_admin(peer, cfg["slug"])
+            and permissions.permits(peer, "limits")
+            and stack_by_id(cfg["id"]) == cfg
+        ):
+            return None
+        try:
+            stamp = portal_admin_roster.access_stamp()
+        except OSError:
+            return None
+        return state_version(
+            [LIMIT_BATCH_SALT, ops_runtime.pool_ref(cfg), self._grant_revision(), stamp]
+        )
+
+    def _review_limits(self, pool_id):
+        cfg = limit_cfg(pool_id)
+        grant = self._limit_grant(cfg)
+        result = get_key_limits(pool_id)
+        if grant and result.get("configVersion") and self._limit_grant(cfg) == grant:
+            result["batchVersion"] = state_version([grant, result["configVersion"]])
+        return result
+
+    def _apply_limit(self, data, pool_id):
+        args = (pool_id, data["keyId"], data["policy"], data["expectedVersion"], data["requestId"])
+        if "batchVersion" not in data:
+            return mutate_key_limit(*args)
+        if pool_id != data["pool"] or not isinstance(data["batchVersion"], str):
+            raise ValueError("invalid batch")
+
+        def current(cfg, meta):
+            grant = self._limit_grant(cfg)
+            if not grant:
+                return False
+            directory = key_issuance.versions(cfg, meta)["configVersion"]
+            return data["batchVersion"] == state_version([grant, directory])
+
+        try:
+            return mutate_key_limit(*args, batch_guard=current)
+        except KeyOperationError as exc:
+            exc.target = dict(pool=pool_id, keyId=data["keyId"])
+            raise
 
     def _read_template(self, cfg):
         peer = self._principal()
@@ -8663,7 +8851,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     if not permissions.permits(self._principal(), "limits"):
                         self._send(403, {"ok": False})
                         return
-                    self._send(200, get_key_limits(cfg["id"]))
+                    self._send(200, self._review_limits(cfg["id"]))
                 elif suffix == "models" and self._access_role() == "full-admin" and F.native:
                     # The native UI asks its root origin for /v1/models. Never trust a
                     # browser-supplied key or base URL when selecting this pool.
@@ -8770,6 +8958,9 @@ class Handler(RequestBoundary, LegacyHandler):
             return
         if suffix in ("upstream", "keys/reveal"):
             self._deck_action(cfg, suffix)
+            return
+        if suffix == "quota/notice":
+            self._configure_notice(cfg)
             return
         required = permissions.ROUTES.get(suffix)
         if not required or not permissions.permits(self._principal(), required):
@@ -8915,15 +9106,9 @@ class Handler(RequestBoundary, LegacyHandler):
                         raise ValueError("unexpected key fields")
                     result = delete_api_key(cfg["id"], data.get("keyId"), data.get("requestId"))
                 else:
-                    if set(data) != {"pool", "keyId", "policy", "expectedVersion", "requestId"}:
+                    if not self._limit_fields(data):
                         raise ValueError("unexpected quota fields")
-                    result = mutate_key_limit(
-                        cfg["id"],
-                        data["keyId"],
-                        data["policy"],
-                        data["expectedVersion"],
-                        data["requestId"],
-                    )
+                    result = self._apply_limit(data, cfg["id"])
         except KeyOperationError as error:
             self._send(error.http_status, error.payload())
         except native_management.NativeError as error:

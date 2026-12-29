@@ -72,6 +72,7 @@ def page(english, pool, state, ticket="", failed_at="", issue=""):
     status = ""
     if state == "ready":
         body = f"""<p>{t("从原项目下载并核对固定版本。启动 CPA、Billing、Keeper 及本机中继，创建独立凭据。不会配置公网入口。")}</p>
+        <p>{t("请在两分钟内确认。超时后请重新核对。")}</p>
         <form action="{path}" method="post">
         <input type="hidden" name="ticket" value="{ticket}">
         <label><input type="checkbox" name="confirm" value="yes" required>{t("我确认在这台新主机上安装并启用开机启动。")}</label>
@@ -129,6 +130,20 @@ class Setup:
             self.failed_at,
             self.storage_message(english),
         )
+
+    @staticmethod
+    def conflict(english):
+        def t(zh):
+            return TRANSLATIONS[zh] if english else zh
+
+        title = t("此表单已失效")
+        hint = t("请返回当前步骤重新核对。这次请求未启动安装。")
+        link = t("返回引导")
+        path = ROUTE + ("?lang=en" if english else "")
+        return f"""<!doctype html><html lang="{"en" if english else "zh-Hans"}"><head>
+        <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <link rel="icon" href="{FAVICON}"><title>{title} · CPA Deck</title><style>{STYLE}</style></head>
+        <body><main><h1>{title}</h1><p>{hint}</p><a href="{path}">{link}</a></main></body></html>""".encode()
 
     def actor(self, token):
         peer = self.auth.principal(token)
@@ -267,8 +282,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403)
         raw = self.rfile.read(int(sizes[0]))
         if len(raw) != int(sizes[0]) or not app.start(actor, tokens[0], raw):
-            message = getattr(app, "conflict", None)
-            return self.reply(409, message(self.path.endswith("lang=en")) if message else b"")
+            return self.reply(409, app.conflict(self.path.endswith("lang=en")))
         self.reply(303)
 
     do_GET = do_POST = handle_setup

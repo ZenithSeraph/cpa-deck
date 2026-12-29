@@ -17,7 +17,7 @@ Review [examples/managed.toml](../examples/managed.toml). Set absolute paths und
 | Area | Requirements |
 | --- | --- |
 | Hostnames | Use separate `portal_host`, `api_host` and optional `public_host`. Leave the public hostname empty for a private installation. |
-| Access | [Enable the team portal and protect the entire admin hostname](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Use the team's HTTPS origin without a trailing `/` for `issuer`. Use the admin application's 64-character lowercase hex AUD for `audience`. Require a user identity with email. |
+| Access | [Use one email group for the team portal and Deck](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Require a passkey or an email PIN plus an authenticator code for the entire admin hostname. Use the team's HTTPS origin without a trailing `/` for `issuer`. Use the admin application's 64-character lowercase hex AUD for `audience`. Require a user identity with email. |
 | `paths.config_root/<slug>/config.yaml` | CPA v8, `config-version: 8`, `server.host` set to `127.0.0.1`, `server.port` matching the registry and a nonempty `access.api-keys` list. |
 | `paths.data_root/<slug>/` | Accounts under `auths/`, ledger at `billing/key-billing-v1.db` and installed plugin at `plugins/cpa-key-billing.so`. |
 | `paths.keeper_root/cpa-usage-keeper-<port>/` | Running Keeper with `.env`, `data/app.db` and `compose.yaml`. The protected environment file provides `CPA_MANAGEMENT_KEY` and `LOGIN_PASSWORD`. Base path is `/cpa-usage-<port>`. |
@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.13.0.tar.gz
-cd cpa-deck-0.13.0
+tar -xzf cpa-deck-0.14.0.tar.gz
+cd cpa-deck-0.14.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.13.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.13.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.13.0
+  --wheel ../cpa_deck-0.14.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.14.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.14.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.13.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.14.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -185,6 +185,12 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 **Lifecycle prerequisites** include a verified reference pool, trusted plugin and panel files, and a JSON-formatted Keeper `compose.yaml` with `services.keeper.image` pinned to an installed `sha256` image ID. Check Docker Compose, `systemd-run`, `socat`, Nginx, ports, private work paths and names `<slug>.service`, `<slug>-relay.service` and `cpa-usage-keeper-<port>`. New pools receive independent secrets. `gateway.disable_fast` and `filter_image_tools` set new-pool defaults. Existing per-pool settings are retained. Operations check registry versions, gateway changes and concurrent jobs. Applying a change can reload Nginx. Leave this off without a full test host.
 
+### Extra Codex reset notices
+
+Pages and reset notices follow the confirmed [maintenance time zone](SCHEDULES_EN.md). Without a bound schedule, they use the existing managed `[site].timezone`. Check all next run times when changing it.
+
+**Allow TiboSay lookups** defaults to off in the [setup guide](GUIDE_EN.md). For an existing site, use the [managed configuration and privacy instructions](CONFIGURATION_EN.md#extra-codex-reset-notices). No standalone configuration is needed. Once enabled, pool admins can toggle **Extra Codex reset** in **Pool overview** or **Usage**. Each pool has one setting for its dashboard and any existing public usage page.
+
 ### Accounts and pool settings
 
 New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins open the admin root `/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
@@ -215,7 +221,9 @@ Deck allows one sign-in at a time per pool. After a reload or disconnect, the sa
 3. **Test an entered key** is optional. Choose **Test field only** before clicking a model, or enter the test model directly. Only **Test → Run test** sends a short model request that may incur charges. Testing leaves the client selection unchanged.
 4. Click **Save**, review the endpoint, group and model changes, then **Save changes**.
 
-For existing keys, expand the provider row and check the channel, group number and any visible key suffix. **Add key to group** keeps the group settings. The count shows configured models. Expanding a row makes no provider request.
+For existing keys, expand the provider row and check the channel, group number and any visible key suffix. The count shows configured models. Expanding a row makes no provider request.
+
+**Where does a second key go?** Suppose your DeepSeek group already has key A. If key B uses the same endpoint and group defaults, expand the first available row in the group, click **Add key to group**, enter B and confirm. A stays in place. B inherits the group defaults, excluding any models set specifically for A. To configure separate model lists for A and B, create a second group with **Add provider**. Groups do not assign keys to individual clients.
 
 **Models for clients** covers this group in the current pool. Other groups can offer the same model. The catalog may be incomplete. Missing entries stay configured. Access still depends on provider permissions, quotas and price protection. The owner manages lists shared by multiple keys in the native CPA console.
 
@@ -277,7 +285,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.13.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.14.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```
@@ -304,7 +312,7 @@ printf 'Previous release %s\n' "$OLD"
 sudo ln -sT "$VENV" "$ACTIVE.next" && sudo mv -T "$ACTIVE.next" "$ACTIVE"
 ```
 
-**Rollback**. If verification fails, restrict writes. Before returning to 0.12.0 or earlier, restore the compatible admin template and its approved digest using the [full gateway](#migrate-the-admin-entry) or [wizard portal](#private-portal-installed-by-the-wizard) procedure. Verify the old routes first. If the gateway did not change, skip replacement and reload.
+**Rollback**. If verification fails, restrict writes. Before reverting to 0.13.0 or earlier, remove `tibosay` from `[site]` even if set to `false`. Verify the matching configuration digest and check the configuration with the target release. Retain pool preferences. Before returning to 0.12.0 or earlier, restore the compatible admin template and its approved digest using the [full gateway](#migrate-the-admin-entry) or [wizard portal](#private-portal-installed-by-the-wizard) procedure. Verify the old routes first. If the gateway did not change, skip replacement and reload.
 
 Stop the new service. Confirm the previous version reads current state. Restore the recorded target, unit, matching UI and pointer, then start and verify again. For a first migration restore the original launch command and files. Avoid overwriting newer data. A program rollback cannot undo accepted upstream changes.
 

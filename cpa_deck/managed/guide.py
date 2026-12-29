@@ -165,6 +165,7 @@ class Guide(setup.Setup):
         self.times = dict(settings.DEFAULT_MAINTENANCE_TIMES)
         self.price_time = ""
         self.codex_login = False
+        self.tibosay = False
         self.invalid = False
         self.clock_errors = {}
         self.port_unavailable = False
@@ -264,7 +265,8 @@ class Guide(setup.Setup):
             <button class="route" name="go" value="new"><strong>{t("新主机，从零安装", "Start on a new host")}</strong>
             <small>{t("安装 Deck、CPA、Billing、Keeper 和官方管理页面。", "Install Deck, CPA, Billing, Keeper and the native management UI.")}</small></button></form>
             <details class="prep"><summary>{t("域名与 Cloudflare Access 怎么接？", "Domains and Cloudflare Access")}</summary>
-            <p>{t("先启用 App Launcher，在门户右上角 Account → Account 登记验证器。Access 应用保护整个管理域，先只允许总管理员的邮箱。团队短名与应用 AUD 在终端填写。", "Enable App Launcher and enroll an authenticator under Account → Account in the portal. Protect the entire admin hostname with Access. Start with the owner’s email only. Enter the team name and application AUD in the terminal.")}</p>
+            <p>{t("Deck 推荐让团队门户（App Launcher）和管理应用共用一个邮箱组。先只加总管理员，保护整个管理域。团队短名和应用 AUD 在终端填写。", "Deck recommends one email group for the App Launcher and the admin app. Start with the owner only and protect the entire admin hostname. Enter the team name and application AUD in the terminal.")}</p>
+            <p>{t("已有通行密钥可直接登录。用邮箱时，先用邮箱验证码进入团队门户，在 Account → Account 登记验证器，再用邮箱验证码和动态码登录 Deck。", "Sign in with an existing passkey. For email sign-in, enter the team portal with an email PIN, enroll an authenticator under Account → Account, then sign in to Deck with your PIN and authenticator code.")}</p>
             <p>{t("向导临时使用本机 18742 端口。安装后按完成页切换 Tunnel。模型 API 用独立域名，公开用量页可选且默认关闭。", "This wizard uses local port 18742. Change the Tunnel destination after installation. Use a separate API hostname. The optional public usage page starts off.")}</p>
             {instructions(english)}</details>"""
         elif state in ("new", "existing"):
@@ -305,7 +307,7 @@ class Guide(setup.Setup):
                 f"{'UTC' if zone == 'Etc/UTC' else escape(zone)}</option>"
                 for zone in timezones()
             )
-            zone_field = f'<label class="field">{t("任务时区", "Schedule time zone")}<select name="timezone">{zones}</select></label>'
+            zone_field = f'<label class="field">{t("Deck 时区", "Deck time zone")}<select name="timezone">{zones}</select></label>'
             if fresh:
                 note = t(
                     "需要 Linux x86-64、systemd、Docker Compose、socat 和 Nginx。仅准备本机入口，不修改 DNS 或申请证书。",
@@ -323,7 +325,6 @@ class Guide(setup.Setup):
                     <label class="field">{t("时间", "Time")}{clock_input(key, self.times[key][:5])}</label></div>"""
                 sources = "".join(project(name) for name in UPSTREAM)
                 extra = f"""<div class="upstream">{sources}</div><small>{t("登录使用 Cloudflare Access。每个池自动生成独立的 CPA 和 Keeper 强凭据，无需另设密码。", "Sign in with Cloudflare Access. Each pool gets separate, randomly generated CPA and Keeper credentials. No extra password to set.")}</small><label class="field">{t("模型 API 域名", "Model API hostname")}<input name="api" required maxlength="253" placeholder="api.example.com" autocapitalize="none" spellcheck="false" value="{escape(inputs.get("api", ""))}"><small>{t("只填域名，须与管理域分开。模型请求经网关进入对应号池。", "Enter a hostname only. Use a different domain from the admin portal. Your gateway routes model traffic to the pool.")}</small></label>
-                {zone_field}
                 <fieldset><legend>{t("可选权限", "Optional permissions")}</legend>
                 <small>{t("默认仅查看。要在 Deck 添加 Codex 账号并发放 Key，请同时选择下方前两项。", "View only by default. To add Codex accounts and issue keys in Deck, select both of the first two permissions.")}</small>
                 <div class="permissions">{choices}</div></fieldset>
@@ -371,10 +372,16 @@ class Guide(setup.Setup):
                 f'<option value="{key}" {"selected" if key == draft.get("deck_mode", self.deck_mode) else ""}>{label}</option>'
                 for key, label in modes.items()
             )
-            extra += f"""<fieldset class="deck-plan"><legend>{t("Deck 自身更新", "Deck updates")}</legend>
+            extra += f"""{zone_field}
+            <small>{t("管理端、公开用量页和自动维护共用此时区。", "The dashboard, public usage pages and maintenance share this time zone.")}</small>
+            <fieldset><legend>{t("Codex 额外重置预告", "Extra Codex reset notices")}</legend>
+            <label><input type="checkbox" name="tibosay" value="yes" {checked("tibosay")}><span>{t("允许查询 TiboSay", "Allow TiboSay lookups")}
+            <small>{t("各池共用查询，最多每 10 分钟一次。TiboSay 会看到服务器出口 IP，不会收到账号或 Key。", "Pools share one lookup at most every 10 minutes. TiboSay sees the server’s outgoing IP address but receives no accounts or keys.")}</small>
+            <small>{t("开启后默认在管理端和已启用的公开用量页显示。管理员可按池关闭。", "Show notices by default in the dashboard and on existing public usage pages. Admins can turn them off per pool.")}</small></span></label></fieldset>
+            <fieldset class="deck-plan"><legend>{t("Deck 自身更新", "Deck updates")}</legend>
             <label class="field">{t("更新方式", "Update mode")}<select name="deck_mode">{options}</select></label>
             <small>{t("仅总管理员可用。只检查时由你决定何时安装。自动更新从 GitHub 获取稳定版，安装会短暂重启 Deck。", "Owner only. Daily checks leave installation to you. Auto-update installs stable releases from GitHub and briefly restarts Deck.")}</small>
-            <div class="optional-clock">{"" if fresh else zone_field}
+            <div class="optional-clock">
             <label class="field">{t("每日时间 · 5 分钟一档", "Daily time · 5-minute steps")}{clock_input("deck_time", self.deck_time)}</label></div></fieldset>"""
             error = ""
             if self.invalid == "slug":
@@ -419,6 +426,7 @@ class Guide(setup.Setup):
                 (t("管理域", "Admin domain"), self.cfg.site.portal_host),
                 (t("池代号", "Pool ID"), slug),
                 ("CPA Deck", __version__),
+                (t("Deck 时区", "Deck time zone"), self.timezone),
             ]
             if fresh:
                 rows += [
@@ -435,7 +443,6 @@ class Guide(setup.Setup):
                     (t("已有插件", "Existing add-ons"), connections or t("仅 CPA", "CPA only"))
                 )
             if fresh:
-                rows.append((t("站点时区", "Site time zone"), self.timezone))
                 enabled = [
                     title
                     for name, (title, _) in permissions.items()
@@ -478,11 +485,13 @@ class Guide(setup.Setup):
                             self.price_time[:5],
                         )
                     )
+            notices = t("允许查询 · 各池默认显示", "Allowed · shown by default per pool")
+            rows.append(("TiboSay", notices if self.tibosay else t("关闭", "Off")))
             rows.append((t("Deck 自身更新", "Deck updates"), deck))
             rows += [
                 (t("管理入口", "Admin endpoint"), "127.0.0.1:" + ("18743" if fresh else "8740")),
                 (
-                    t("访问权限", "Permissions"),
+                    t("CPA 与插件权限", "CPA and plugin access"),
                     t("管理读写", "Management writes")
                     if writes or self.options - {"host", "quota_refresh"}
                     else t("仅添加 Codex 账号", "Add Codex accounts only")
@@ -516,8 +525,8 @@ class Guide(setup.Setup):
                     )
                     if fresh and (self.plan[3] or self.options)
                     else t(
-                        "号池为只读。写入、组件维护、公网 API 与证书需单独启用。",
-                        "Read-only pool. Enable writes, component maintenance, public API and TLS separately.",
+                        "CPA 与插件为只读。写入、组件维护、公网 API 与证书需单独启用。",
+                        "CPA and plugins are read-only. Enable writes, maintenance, public API and TLS separately.",
                     )
                     if fresh
                     else t(
@@ -532,8 +541,13 @@ class Guide(setup.Setup):
                     )
                 if not fresh and self.codex_login:
                     next_step = t(
-                        "进入「号池概览」点击「添加 Codex 账号」，按提示完成授权。其余功能仍为只读。",
-                        "Choose Add Codex account in Pool overview to authorize an account. Everything else remains read-only.",
+                        "进入「号池概览」点击「添加 Codex 账号」。CPA 与插件的其余操作仍为只读。",
+                        "Choose Add Codex account in Pool overview. Other CPA and plugin operations remain read-only.",
+                    )
+                if self.tibosay:
+                    next_step += t(
+                        " 各池管理员可在「号池概览」开关本池的 TiboSay 预告。",
+                        " Each pool admin can toggle TiboSay notices in Pool overview.",
                     )
                 path = "/?lang=" + ("en" if english else "zh") + "#guide"
                 body = f"""<div class="destination">
@@ -621,20 +635,6 @@ class Guide(setup.Setup):
         <a href="{other}">{t("English", "中文")}</a></header><p class="muted">{t("初始引导", "Getting started")} · {step} / 4</p>
         <h1 role="status">{title}</h1>{body}</main></body></html>""".encode()
 
-    def conflict(self, english):
-        title = "This form is out of date" if english else "此表单已失效"
-        hint = (
-            "Return to review the current step. This request did not start an installation."
-            if english
-            else "请返回当前步骤重新核对。这次请求未启动安装。"
-        )
-        link = "Return to setup" if english else "返回引导"
-        path = setup.ROUTE + ("?lang=en" if english else "")
-        return f"""<!doctype html><html lang="{"en" if english else "zh-Hans"}"><head>
-        <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>{title}</title><style>{STYLE}</style></head>
-        <body><main><h1>{title}</h1><p>{hint}</p><a href="{path}">{link}</a></main></body></html>""".encode()
-
     def remember_form(self, fields):
         """Retain display inputs only. A draft cannot create a plan or grant permissions."""
         daily = {f"{key}_{suffix}" for key in COMPONENTS for suffix in ("backups", "updates")}
@@ -644,6 +644,7 @@ class Guide(setup.Setup):
             if new
             else {"billing", "keeper", "codex_login"}
         )
+        checks = checks | {"tibosay"}
         clocks = {"deck_time"}
         if new:
             clocks.update(COMPONENTS)
@@ -678,7 +679,7 @@ class Guide(setup.Setup):
             return False
         try:
             pairs = parse_qsl(
-                body.decode("ascii"), max_num_fields=26, strict_parsing=True, keep_blank_values=True
+                body.decode("ascii"), max_num_fields=27, strict_parsing=True, keep_blank_values=True
             )
             fields = dict(pairs)
             stamp = fields["ticket"].split(".")[0]
@@ -712,6 +713,7 @@ class Guide(setup.Setup):
                 self.deck_mode = "off"
                 self.deck_time = update_setup.DEFAULT_TIME
             self.plan = None
+            self.tibosay = False
             self.connections = frozenset()
             self.options = frozenset()
             self.schedule = {}
@@ -724,6 +726,9 @@ class Guide(setup.Setup):
             mode = fields.pop("deck_mode", "off")
             if mode not in ("off", "manual", "check", "upgrade"):
                 return False
+            if "tibosay" in fields and fields["tibosay"] != "yes":
+                return False
+            self.tibosay = fields.pop("tibosay", None) == "yes"
             self.codex_login = False
             if self.state == "existing" and "codex_login" in fields:
                 if fields.pop("codex_login") != "yes":
@@ -791,6 +796,8 @@ class Guide(setup.Setup):
                 self.connections = frozenset(fields.keys() - {"slug"})
                 if self.codex_login:
                     self.inputs["codex_login"] = "yes"
+            if self.tibosay:
+                self.inputs["tibosay"] = "yes"
             # Validate only enabled clocks. An invalid review must not turn a
             # blank or off-grid value into an accepted default on the next click.
             self.inputs.update(clocks)
@@ -855,8 +862,8 @@ def main():
     require(wheel.name == f"cpa_deck-{__version__}-py3-none-any.whl", "wrong release")
     print(
         "One owner per site · 每个站点仅一位总管理员\n"
-        "1. Enable App Launcher and enroll your authenticator in the team portal.\n"
-        "   启用 App Launcher，在团队门户登记验证器。\n"
+        "1. Use one email group for App Launcher and Deck. Sign in with a passkey or email PIN and TOTP.\n"
+        "   团队门户和 Deck 共用一个邮箱组。用通行密钥，或邮箱验证码加验证器动态码登录。\n"
         "   Protect the entire admin hostname with Cloudflare Access. Allow your login email only.\n"
         "   用 Cloudflare Access 保护整个管理域，先只允许自己的登录邮箱。\n"
         "2. Route the admin Tunnel to http://127.0.0.1:18742 for setup. Preserve the Host header.\n"

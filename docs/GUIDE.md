@@ -15,7 +15,7 @@
 
 1. **共同依赖**包括 Linux、Python 3.11–3.14 与 venv、CA 证书、时区数据、systemd、bash、flock、runuser 和用户管理工具。向导以 root 运行。接入已有 CPA v8 前先核对本机端口与管理密钥。
 2. **新主机路线**还需要 Linux x86-64、Docker Engine、Compose 2.30+、socat、带 auth_request、gzip_static 和 sub 模块的 Nginx（含 `-e` 参数）及 www-data 用户。默认适配 Debian 系布局。确认本机 Docker 默认网桥地址为私有 IPv4，隔离不可信容器。需要能访问 PyPI、GitHub、GHCR 与 Access 公钥端点。首池端口及桥接限制见[首池细节](SETUP.md)。
-3. 用 [Cloudflare Access](ACCESS.md#2-用-cloudflare-access-保护整个管理域名) 开通团队门户、登记验证器并保护整个管理域名，先只放行总管理员。将 Tunnel 临时指向 `http://127.0.0.1:18742`，保留 Host、HTTPS 转发标志和 Access JWT。源站端口保持私有，关闭绕过规则。
+3. 按 [Deck 推荐配置](ACCESS.md#2-用-cloudflare-access-保护整个管理域名)启用 Cloudflare Access。先只把总管理员加入共用邮箱组。到团队门户登记验证器，再验证整个管理域只允许通行密钥或邮箱验证码加动态码。将 Tunnel 临时指向 `http://127.0.0.1:18742`，保留 Host、HTTPS 转发标志和 Access JWT。源站端口保持私有，关闭绕过规则。
 4. 在演示目录之外重新解压可信源码。向导拒绝链接，并检查目录树及上级路径的 root 所有权和写权限。`/tmp` 等共享目录无法通过检查。
 
 **使用发行包（推荐）**
@@ -24,8 +24,8 @@
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.13.0.tar.gz &&
-cd cpa-deck-0.13.0 &&
+tar -xzf cpa-deck-0.14.0.tar.gz &&
+cd cpa-deck-0.14.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -50,6 +50,12 @@ python3 -I -B tools/first_run.py --source
 在终端指定管理域名、团队短名、应用 AUD 和唯一总管理员邮箱。使用该身份登录管理域的 `/ops/setup/?lang=zh`。保持向导进程运行。会话有效期 15 分钟，每步确认时限 2 分钟，过期后需重新核对。安装不会创建默认登录账号。
 
 [Deck 自身更新](UPDATES.md)默认关闭。两条路线均可选仅手动、每日检查或自动安装。
+
+**可选的 Codex 预告**
+
+新装和接入已有 CPA 都要核对 **Deck 时区**。它用于管理端、公开用量页、重置预告和自动任务。即使关闭自动更新，也可单独选择时区。完成安装后按[时区设置](CONFIGURATION.md#deck-时区)调整。
+
+新装和接入已有 CPA 时，**允许查询 TiboSay** 都默认不勾选。勾选后，服务器会按需查询公开预告，对方能看到服务器出口 IP。各池默认显示，管理员可在自己的池关闭。确认前可点返回修改。详见[查询频率和隐私](CONFIGURATION.md#codex-额外重置预告)。
 
 ## 2A. 已有 CPA
 

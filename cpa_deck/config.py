@@ -8,6 +8,8 @@ import re
 import stat
 import tomllib
 
+from .managed.settings import ValidationError, validate_timezone
+
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,35}")
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 HOST = rf"(?:{LABEL}\.)+[a-z]{{2,63}}"
@@ -133,6 +135,8 @@ class Config:
     state: Path
     port: int
     pools: dict
+    tibosay: bool = False
+    timezone: str = "Etc/UTC"
 
 
 def pool_config(row):
@@ -237,7 +241,16 @@ def load(path):
     strict(data, {"site", "pools"}, {"site", "pools"})
     site = data["site"]
     required = {"admin_host", "team", "audience", "state"}
-    strict(site, required | {"port", "public_host"}, required)
+    strict(site, required | {"port", "public_host", "tibosay", "timezone"}, required)
+    check(type(site.get("tibosay", False)) is bool, "expected boolean site.tibosay")
+    zone = site.get("timezone", "Etc/UTC")
+    if zone == "UTC":
+        zone = "Etc/UTC"
+    if zone != "Etc/UTC":
+        try:
+            validate_timezone(zone)
+        except ValidationError:
+            raise ConfigError("invalid site.timezone") from None
     admin, public = site["admin_host"], site.get("public_host")
     check(
         re.fullmatch(HOST, admin)
@@ -265,4 +278,6 @@ def load(path):
         absolute(site["state"]),
         listen,
         {p.id: p for p in pools},
+        tibosay=site.get("tibosay", False),
+        timezone=zone,
     )

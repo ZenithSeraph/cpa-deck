@@ -1064,6 +1064,63 @@ class ClientTests(TestCase):
 
 
 class BillingTests(TestCase):
+    def test_batch_limits_chain_only_verified_versions_for_each_key(self):
+        with site() as s:
+            path = "/ops-api/keys/limits"
+            s.data("/ops-api/keys/create", body=s.create())
+            preview = s.data(path + "?pool=" + s.a.number)
+            self.assertTrue(s.data("/ops-access")["capabilities"]["batchLimits"])
+            self.assertEqual(preview["configVersion"], s.directory()["configVersion"])
+            self.assertEqual(len(preview["keys"]), 2)
+            for i, row in enumerate(preview["keys"], 1):
+                change = dict(
+                    pool=s.a.number,
+                    requestId=rid(),
+                    keyId=row["keyId"],
+                    policy=dict(concurrency=5),
+                    expectedVersion=row["version"],
+                    batchVersion=preview["batchVersion"],
+                )
+                result = s.data(path, body=change)
+                self.assertFalse(result["replayed"])
+                self.assertEqual(result["requestId"], change["requestId"])
+                self.assertNotIn("keys", result)
+                change.update(
+                    requestId=rid(), policy=dict(enabled=True, amount="10.00", period="weekly")
+                )
+                conflict = s.request(path, body=change)
+                self.assertEqual(conflict.status_code, 409)
+                self.assertEqual(conflict.json()["operationStatus"], "conflict")
+                for field in ("requestId", "keyId", "pool"):
+                    self.assertEqual(conflict.json()[field], change[field])
+                change.update(requestId=rid(), expectedVersion=result["nextVersion"])
+                self.assertEqual(s.data(path, body=change)["operationStatus"], "succeeded")
+                self.assertEqual(len(s.cpa.plans), i)
+            final = s.data(path + "?pool=" + s.a.number)
+            for row in final["keys"]:
+                self.assertEqual(row["concurrencyLimit"], 5)
+                self.assertEqual(row["policy"], change["policy"])
+            self.assertEqual(final["batchVersion"], preview["batchVersion"])
+
+    def test_batch_limits_bind_actor_and_grant_even_after_reinstatement(self):
+        with site() as s:
+            s.grant(permissions=["limits"])
+            path = "/ops-pool-api/spruce/keys/limits"
+            preview = s.data(path + "?pool=" + s.a.number, MEMBER)
+            cmd = s.policy(key_id(s.cpa.keys[0]), concurrency=3)
+            cmd["batchVersion"] = preview["batchVersion"]
+            owner = "/ops-api/keys/limits"
+            self.assertEqual(s.request(owner, body=cmd).status_code, 409)
+            s.grant(permissions=[])
+            self.assertEqual(s.request(path, MEMBER, cmd).status_code, 403)
+            s.grant(permissions=["limits"])
+            self.assertEqual(s.request(path, MEMBER, cmd).status_code, 409)
+            self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
+            cmd["batchVersion"] = s.data(path + "?pool=" + s.a.number, MEMBER)["batchVersion"]
+            changed = s.data(path, MEMBER, cmd)
+            self.assertEqual(changed["operationStatus"], "succeeded")
+            self.assertEqual(sum(method == "POST" for method, _ in s.cpa.trace), 1)
+
     def test_one_bad_limit_does_not_hide_other_keys_or_enable_unsafe_writes(self):
         with site() as s:
             s.cpa.keys.append(rid())

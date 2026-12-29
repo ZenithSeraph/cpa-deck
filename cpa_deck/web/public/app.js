@@ -93,16 +93,14 @@ function usageMoney(usage) {
 }
 
 function makePublicTime() {
-  const zone = document.querySelector('meta[name="deck-zone"]')?.content;
+  const zone = deckResetNotice.zone();
   const fmt = deckLocale.dateTime({
-    timeZone:zone || undefined, hourCycle:'h23', year:'numeric', month:'numeric', day:'numeric',
+    timeZone:zone, hourCycle:'h23', year:'numeric', month:'numeric', day:'numeric',
     hour:'2-digit', minute:'2-digit', second:'2-digit',
   });
   const footer = document.querySelector('[data-timezone-footer]');
   if (footer) {
-    const supplied = footer.dataset.timezoneFooter;
-    const label = deckLocale.english && /[\u3400-\u9fff]/.test(supplied) ? zone : supplied;
-    const display = fmt.resolvedOptions().timeZoneName ? 'UTC' : label || zone || deckT('浏览器本地时间');
+    const display = fmt.resolvedOptions().timeZoneName || zone === 'Etc/UTC' ? 'UTC' : zone;
     footer.textContent = deckT('每 30 秒自动更新 · {0}', display);
   }
   return fmt;
@@ -239,7 +237,7 @@ function renderUsage(stack, change = '') {
   const history = model?.billingCoverage || stack.billingCoverage;
   if (!sectionChanged('usage', [selectedPeriod, selectedModel, ready, Boolean(selectedModel && !model),
     summary.available, total, sourceItems, model?.label, model?.model,
-    history])) return;
+    history, deckResetNotice.zone()])) return;
   if (summary.available !== true || !total || total.available === false
       || !Number.isSafeInteger(total.requests) || total.requests < 0) {
     updateMarkup(els.content, `<p class="empty">${deckT("用量暂不可用，请稍后刷新。")}</p>`);
@@ -336,6 +334,7 @@ function setPublicReadState(state) {
 
 function clearUnavailablePool() {
   lastPayload = null;
+  deckResetNotice.clear();
   pendingRank = null;
   modelOptionsDeferred = false;
   selectedModel = '';
@@ -368,6 +367,7 @@ deckLocale.onChange(() => {
   labelOrder = new Intl.Collator(deckLocale.tag, {numeric:true});
   publicPageTitle = document.title;
   publicTime = makePublicTime();
+  deckResetNotice.render();
   usagePercentFormatter = new Intl.NumberFormat(deckLocale.tag, { maximumFractionDigits: 1 });
   const state = els.updateStatus?.dataset.state || 'loading';
   setPublicReadState(state);
@@ -395,6 +395,7 @@ async function readStatus(interactive) {
   els.refresh.setAttribute('aria-busy', 'true');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
+  const noticeStart = performance.now();
   try {
     const response = await fetch(`/ops-public-api/${publicSlug}/status?compact=1&t=${Date.now()}`,
       { cache: 'no-store', redirect:'manual', signal: controller.signal });
@@ -419,7 +420,9 @@ async function readStatus(interactive) {
     if (lastPayload?.stacks[0].name !== stack.name || lastPayload?.demo !== data.demo) {
       showPoolTitle(stack, data.demo);
     }
+    if (data.displayTimeZone && deckResetNotice.setZone(data.displayTimeZone)) publicTime = makePublicTime();
     lastPayload = data;
+    deckResetNotice.update(delayed ? null : data.codexReset, noticeStart);
     els.weekly.hidden = !stack.weeklyQuota?.groups?.length;
     els.controls.hidden = false;
     els.error.hidden = !delayed;
@@ -428,6 +431,7 @@ async function readStatus(interactive) {
     setPublicReadState(delayed ? 'delayed' : 'current');
     renderStatus();
   } catch (error) {
+    deckResetNotice.clear();
     setPublicReadState(lastPayload ? 'stale' : 'failed');
     els.error.textContent = lastPayload ? deckT("同步失败，保留上次数据。可点击刷新重试。") : deckT("暂时无法读取用量，请点击刷新重试。");
     els.error.hidden = false;
@@ -503,6 +507,7 @@ if (publicSlug) {
   function updatePolling() {
     clearInterval(pollTimer);
     if (document.hidden) return;
+    deckResetNotice.render();
     pollIfDue();
     pollTimer = setInterval(pollIfDue, POLL_MS);
   }

@@ -10,10 +10,32 @@ Begin with [examples/deck.toml](../examples/deck.toml). The standalone systemd s
 | --- | --- |
 | `admin_host` | Required lowercase DNS name. The only Host allowed on admin routes. |
 | `public_host` | Optional, distinct hostname for read-only anonymous routes. |
-| `team` | Short Access team name, such as `example-team`. Signing keys and Sign-in security use this team's `cloudflareaccess.com` hostname. [Enable the portal](ACCESS_EN.md#2-protect-the-entire-admin-hostname) first. |
+| `team` | Short Access team name, such as `example-team`. Signing keys and Sign-in security use this team's `cloudflareaccess.com` hostname. [Set up the portal, shared email group and both Deck sign-in methods](ACCESS_EN.md#2-protect-the-entire-admin-hostname) first. |
 | `audience` | The 64 lowercase hexadecimal characters of the single admin application's AUD. |
 | `state` | Private directory owned by the service user, mode `0700`. Keep `/var/lib/cpa-deck` for the supplied unit. |
 | `port` | IPv4 loopback port, default `8740`. Update the ingress when changing it. |
+| `timezone` | Optional IANA name such as `Europe/Paris`. Defaults to UTC. A confirmed maintenance time zone takes precedence. |
+| `tibosay` | Optional boolean, off by default. Allow Deck to look up extra Codex reset announcements on demand. Each pool controls display separately. |
+
+### Deck time zone
+
+The dashboard, public usage pages and reset notices share a single time zone. Both setup paths offer this choice even with updates disabled. If a schedule is bound, the owner can change **Deck time zone** under **Updates & maintenance → Scheduled tasks → Edit schedule**. Changing the zone changes the actual run times. Check the next run for each task.
+
+Without a bound schedule, set `timezone = "Europe/Paris"` in `[site]`, validate the configuration and restart Deck. Update any installer-managed configuration digest using the installer's procedure. Changing languages leaves the time zone in place. The offset on each notice reflects daylight saving time on the date of the expected reset. Rolling usage windows, budget cycles and ledger timestamps stay intact.
+
+### Extra Codex reset notices
+
+**On first installation**, select **Allow TiboSay lookups** in the [setup guide](GUIDE_EN.md) on a version that supports it. Both setup paths leave the box unchecked. Deck v0.13.0 and earlier do not recognize this option.
+
+**For existing deployments**, add `tibosay = true` to the active `[site]` section. Remove the line to disable lookups site-wide. After either change, validate the configuration and restart the corresponding Deck service. If an installer tracks the configuration digest, update and verify it through that installer. Public access and permissions stay unchanged.
+
+Once the site opts in, **each pool starts with notices on**. In **Pool overview** or **Usage**, toggle **Extra Codex reset**. Any admin assigned to the pool can do this. The owner can manage all pools. No separate grant is needed. The change appears on the admin dashboard and any existing public usage page for that pool at the next normal refresh. Visitors have read-only access. Deck keeps each pool's preference and hides all notices while site permission is off.
+
+**Enabled pools share one lookup.** Suppose pools A and B are on and C is off. Admin and public status views for A and B use the same [TiboSay result](https://tibosay.com/cli). Pool C neither displays notices nor triggers a request. Each Deck service process allows one lookup at a time and waits at least 10 minutes after completion before another. A restart clears the announcement cache. The first status response does not wait for TiboSay. A valid notice appears on a later refresh.
+
+Allow the server to reach `https://tibosay.com/api/codex/v1/status`. TiboSay sees the server's outbound IP address. Deck sends no accounts, keys, pool names, usage or visitor data. Usage pages include no source link. Visitors’ browsers make no requests to the feed.
+
+A notice such as **Extra Codex reset　Expected by Dec 31, 20:00 GMT+8** gives the announced deadline in the Deck time zone. Natural resets remain separate. Actual availability may differ. Missing, failed or expired notices stay hidden. Deck ignores prediction scores and never uses notices to refresh quotas, change account status or affect billing.
 
 ## Pool settings
 

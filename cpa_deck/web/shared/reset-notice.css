@@ -1,0 +1,13 @@
+.codex-reset-notice:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 12px;
+  margin: 0 0 16px;
+  padding: 8px 0 8px 12px;
+  border-left: 2px solid var(--caution);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.codex-reset-notice time { color: var(--text); font-weight: 550; }

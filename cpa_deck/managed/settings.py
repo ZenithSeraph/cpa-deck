@@ -56,6 +56,7 @@ class Site:
     price_time: str = ""
     maintenance_window: str = ""
     maintenance_minutes: dict[str, int] = field(default_factory=dict)
+    tibosay: bool = False
 
 
 @dataclass(frozen=True)

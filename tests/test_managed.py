@@ -1801,6 +1801,111 @@ class AccessTests(unittest.TestCase):
             response = self.request("/ops-api/admins", self.headers("owner"), "POST", command)
             self.assertEqual(response[0], 200)
 
+    def test_only_owner_can_delete_an_explicitly_revoked_administrator(self):
+        from dataclasses import replace
+
+        roster = server.portal_admin_roster
+        path, owner = "/ops-api/admins", self.headers("owner")
+        email = "multi@example.com"
+        member_id = self.accounts[email]["memberId"]
+        self.accounts[email]["enabled"] = False
+        self.accounts["viewer@example.com"]["poolRoles"] = {"spruce": "user"}
+        original = deepcopy(self.document)
+
+        def read():
+            return json.dumps(self.document).encode(), deepcopy(self.accounts)
+
+        def persist(previous, accounts):
+            self.assertEqual(json.loads(previous), self.document)
+            saved = json.loads(roster.roster_bytes(previous, accounts))
+            self.accounts.clear()
+            self.accounts.update(saved["accounts"])
+
+        def submit(data, headers=owner):
+            return self.request(path, headers, "POST", data)[0]
+
+        with (
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster", side_effect=persist) as write,
+        ):
+            status, form = self.request(path, owner)
+            self.assertEqual(status, 200)
+            self.assertIs(form["canDeleteRevoked"], True)
+            cmd = dict(action="Delete", email=email, version=form["version"])
+            config = replace(server.CONFIG, features=replace(server.F, administrators=False))
+            with (
+                patch.object(server, "CONFIG", config),
+                patch.object(server, "F", config.features),
+                patch.object(settings, "_active", config),
+            ):
+                status, readonly = self.request(path, owner)
+                self.assertEqual(status, 200)
+                self.assertIs(readonly["canDeleteRevoked"], False)
+                self.assertEqual(submit(cmd), 403)
+                write.assert_not_called()
+                self.assertEqual(self.document, original)
+            for headers in (self.headers(), {**owner, "Origin": "https://other.example.com"}):
+                self.assertEqual(submit(cmd, headers), 403)
+            for address in ("owner", "single", "viewer"):
+                with self.subTest(address=address):
+                    self.assertEqual(submit(dict(cmd, email=address + "@example.com")), 400)
+            for field in ("profile", "pools", "permissions", "global", "memberId", "emails"):
+                with self.subTest(field=field):
+                    self.assertEqual(submit({**cmd, field: []}), 400)
+            self.assertEqual(submit(dict(cmd, email="unknown@example.com")), 409)
+            with self.assertRaises(PermissionError):
+                roster.execute(dict(cmd, phase="Apply", digest=cmd["version"]))
+            self.accounts[email]["enabled"] = True
+            self.assertEqual(submit(cmd), 409)
+            self.accounts[email]["enabled"] = False
+            write.assert_not_called()
+            self.assertEqual(self.document, original)
+            self.assertEqual(submit(cmd), 200)
+            self.assertEqual(submit(cmd), 409)
+            write.assert_called_once()
+            original["accounts"].pop(email)
+            self.assertEqual(self.document, original)
+            _, fresh = self.request(path, owner)
+            self.assertNotIn(email, {a["email"] for a in fresh["accounts"]})
+            self.assertNotEqual(fresh["version"], cmd["version"])
+            add = dict(
+                action="Add",
+                email=email,
+                version=fresh["version"],
+                pools=["spruce"],
+                alias="orchid",
+                fullname="Orchid",
+                permissions=["issue"],
+            )
+            self.assertEqual(submit({**add, "global": False}), 200)
+            self.assertNotEqual(self.accounts[email]["memberId"], member_id)
+            self.assertEqual(self.accounts[email]["deckActions"], ["issue"])
+            self.assertEqual(self.accounts[email]["deckPools"], ["spruce"])
+            self.assertEqual(submit(cmd), 409)
+            self.assertEqual(write.call_count, 2)
+
+    def test_delete_admin_does_not_retry_an_unconfirmed_roster_write(self):
+        roster = server.portal_admin_roster
+        path, owner = "/ops-api/admins", self.headers("owner")
+        email = "single@example.com"
+        self.accounts[email]["enabled"] = False
+        with (
+            patch.object(
+                roster,
+                "read_roster",
+                side_effect=lambda: (json.dumps(self.document).encode(), deepcopy(self.accounts)),
+            ),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster") as write,
+        ):
+            _, form = self.request(path, owner)
+            cmd = dict(action="Delete", email=email, version=form["version"])
+            self.assertEqual(self.request(path, owner, "POST", cmd)[0], 503)
+            write.assert_called_once()
+            self.assertIn(email, self.accounts)
+            self.assertNotIn(email, write.call_args.args[1])
+
     def test_admin_edits_bind_the_same_pool_directory_as_the_form(self):
         from cpa_deck.managed import (
             peer_policy,
@@ -2251,6 +2356,46 @@ class AccessTests(unittest.TestCase):
         safe = plan({}, "owner", registry)[1]["beforeRollback"]
         self.assertEqual((safe["unresolved"], safe["coverage"]), (0, "classified"))
 
+    def test_advanced_preset_requires_a_new_preview_and_keeps_old_grants(self):
+        from cpa_deck import permissions
+        from cpa_deck.managed import portal_admin_roster as roster
+
+        route = "/ops-api/admins"
+        owner = self.headers("owner")
+        email = "single@example.com"
+        old = [k for k in permissions.PRESETS["advanced"] if k not in {"deleteMember", "template"}]
+        self.assertEqual(len(old), 10)
+        self.assertIn("limits", old)
+        self.preset("single", "advanced", *old)
+        original = deepcopy(self.document)
+
+        def read():
+            return json.dumps(self.document).encode(), deepcopy(self.accounts)
+
+        with (
+            patch.object(roster, "read_roster", side_effect=read),
+            patch.object(roster, "apply_change", side_effect=roster.execute),
+            patch.object(roster, "write_roster") as write,
+        ):
+            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v3"):
+                previous = self.request(route, owner)[1]["version"]
+            form = self.request(route, owner)[1]
+            self.assertNotEqual(form["version"], previous)
+            account = next(row for row in form["accounts"] if row["email"] == email)
+            self.assertEqual(set(account["permissions"]), {*old, *permissions.BASIC})
+            self.assertEqual(set(form["profiles"]["advanced"]), {*old, "template", "deleteMember"})
+            cmd = dict(
+                action="Batch",
+                emails=[email],
+                profile="advanced",
+                add=[],
+                remove=[],
+                version=previous,
+            )
+            self.assertEqual(self.request(route, owner, "POST", cmd)[0], 409)
+            write.assert_not_called()
+            self.assertEqual(self.document, original)
+
     def test_profiles_round_trip_legacy_adjustments_scopes_and_rollback(self):
         from cpa_deck import permissions as grants
         from cpa_deck.managed import portal_admin_roster as roster
@@ -2282,7 +2427,7 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(set(changes[multi]["poolPolicy"]["pools"]), {"ocean", "spruce"})
         advanced = grants.current_policy(changes[single])
         self.assertEqual(advanced["profile"], "advanced")
-        self.assertIn("limits", advanced["actions"])
+        self.assertTrue({"limits", "deleteMember", "template"} <= set(advanced["actions"]))
         self.assertNotIn("issue", advanced["actions"])
         self.assertTrue(set(grants.BASIC) <= set(advanced["actions"]))
         self.accounts.update(changes)
@@ -4248,20 +4393,20 @@ class AccessTests(unittest.TestCase):
         mock.keys = [secrets.token_hex(22)]
         self.assertEqual(remove(inactiveSince=101)[0], 409)
         self.assertEqual(remove(pool="8402")[0], 400)
-        self._profile("advanced")
+        self._profile("advanced", ["limits", "template"])
         self.assertEqual(remove()[0], 403)
-        self._profile("lead")
+        self._profile("advanced")
         snapshot = server.cpa_api_key_snapshot
 
         def withdraw(pool):
             data = snapshot(pool)
-            self._profile("advanced")
+            self._profile("advanced", ["limits"])
             return data
 
         with patch.object(server, "cpa_api_key_snapshot", side_effect=withdraw):
             self.assertEqual(remove()[0], 403)
         self.assertEqual(server.load_key_meta(strict=True), meta)
-        self._profile("lead")
+        self._profile("advanced")
         self.assertEqual(remove()[0], 200)
         self.assertEqual(remove()[0], 409)
         final = server.load_key_meta(strict=True)
@@ -4754,6 +4899,210 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(timeline["jobs"], [job])
             self.assertEqual(timeline["events"], [job, notice])
 
+    def test_reset_notices_follow_authorized_status_only_without_changing_cached_data(self):
+        data = dict(ok=True, cached=True, snapshotId="spruce", operations={}, generatedAt=20)
+        url = "/ops-pool-api/spruce/status?compact=2&noticePool=8317"
+        public = "/ops-public-api/spruce/status?compact=1"
+        h, visitor = self.headers(), self._public_headers()
+        feed = server.ResetNotices(server.ops_runtime.db)
+        self.assertIsNone(server.RESET_NOTICES)
+        by = int(time.time()) + 3600
+        with (
+            patch.object(server, "RESET_NOTICES", feed),
+            patch.object(server.updates, "display_zone", return_value="Europe/Paris") as zone,
+            patch.object(server, "build_status_payload", return_value=data),
+            patch.object(server, "build_pool_status_payload", return_value=data),
+            patch.object(server, "get_pool_usage", return_value={}),
+            patch.object(feed, "refresh_if_due", wraps=feed.refresh_if_due) as refresh,
+            patch("cpa_deck.reset_notice.HTTPSConnection") as transport,
+        ):
+            feed._finish(by)
+            self.assertEqual(self.request(url, self.headers("viewer"))[0], 403)
+            self.assertEqual(self.request("/ops-public-api/ocean/status", visitor)[0], 404)
+            for path, headers in (("/ops-access", h), ("/ops-public-api/pools", visitor)):
+                self.assertNotIn("codexReset", self.request(path, headers)[1])
+            refresh.assert_not_called()
+            for path, headers in (
+                ("/ops-api/status?compact=2&noticePool=8317", self.headers("owner")),
+                (url, h),
+                (url + "&since=spruce", h),
+                (public, visitor),
+            ):
+                code, result = self.request(path, headers)
+                self.assertEqual(code, 200)
+                self.assertEqual(result["displayTimeZone"], "Europe/Paris")
+                self.assertEqual(set(result["codexReset"]), {"by", "validFor"})
+                self.assertEqual(result["codexReset"]["by"], by)
+                self.assertEqual("tibosay" in result, path != public)
+            self.assertNotIn("codexReset", data)
+            self.assertNotIn("tibosay", data)
+            self.assertNotIn("displayTimeZone", data)
+            zone.return_value = "America/New_York"
+            feed._finish(None)
+            poll = self.request(url + "&since=spruce", h)[1]
+            self.assertTrue(poll["unchanged"])
+            self.assertEqual(poll["displayTimeZone"], "America/New_York")
+            self.assertNotIn("codexReset", poll)
+            self.assertNotIn("codexReset", self.request(public, visitor)[1])
+            transport.assert_not_called()
+
+    def test_batch_limits_require_the_same_live_grant_and_verify_each_result(self):
+        path = "/ops-pool-api/spruce/keys/limits"
+        owner = "/ops-api/keys/limits"
+        self.restrict("single", "limits")
+        h = self.headers()
+        key = secrets.token_hex(24)
+        sid = server.billing_scope(key)
+        record = dict(scope=sid, in_config=True, concurrency_limit=2)
+        meta = {}
+
+        def snapshot(_):
+            return dict(records={sid: dict(record)}, plans={})
+
+        def apply(_, method, url, body):
+            self.assertEqual((method, url), ("POST", "/keys/concurrency"))
+            self.assertEqual(body["scope"], sid)
+            record["concurrency_limit"] = body["concurrency_limit"]
+
+        with (
+            patch.object(server, "load_key_meta", return_value=meta),
+            patch.object(server, "save_key_meta"),
+            patch.object(server, "emit_event"),
+            patch.object(server, "billing_snapshot", side_effect=snapshot),
+            patch.object(server, "read_api_keys", return_value=[key]),
+            patch.object(server, "cpa_api_keys", return_value=[key]),
+            patch.object(server, "billing_request", side_effect=apply) as send,
+        ):
+            self.assertTrue(self.request("/ops-access", h)[1]["capabilities"]["batchLimits"])
+            read = path + "?pool=8317"
+            status, preview = self.request(read, h)
+            self.assertEqual(status, 200)
+            row = preview["keys"][0]
+            cmd = dict(
+                requestId=secrets.token_hex(16),
+                pool="8317",
+                policy=dict(concurrency=3),
+                keyId=row["keyId"],
+                batchVersion=preview["batchVersion"],
+                expectedVersion=row["version"],
+            )
+            blank = dict(cmd, requestId="")
+            self.assertEqual(self.request(path, h, "POST", blank)[0], 400)
+            self.assertEqual(self.request(owner, self.headers("owner"), "POST", blank)[0], 400)
+            self.assertEqual(self.request(owner, self.headers("owner"), "POST", cmd)[0], 409)
+            self.assertEqual(self.request(path, h, "POST", dict(cmd, pool="8402"))[0], 403)
+            self.restrict("single")
+            self.assertEqual(self.request(path, h, "POST", cmd)[0], 403)
+            self.restrict("single", "limits")
+            Path(cfg.paths.roster).write_bytes(json.dumps(self.document).encode() + b" ")
+            code, stale = self.request(path, h, "POST", cmd)
+            self.assertEqual(code, 409)
+            self.assertEqual(stale["operationStatus"], "conflict")
+            for field in ("requestId", "keyId", "pool"):
+                self.assertEqual(stale[field], cmd[field])
+            send.assert_not_called()
+            cmd["batchVersion"] = self.request(read, h)[1]["batchVersion"]
+            status, done = self.request(path, h, "POST", cmd)
+            self.assertEqual(status, 200)
+            self.assertEqual(done["requestId"], cmd["requestId"])
+            self.assertFalse(done["replayed"])
+            self.assertNotIn("keys", done)
+            latest = self.request(read, h)[1]
+            self.assertEqual(latest["keys"][0]["version"], done["nextVersion"])
+            self.assertEqual(latest["keys"][0]["concurrencyLimit"], 3)
+            replay = self.request(path, h, "POST", cmd)[1]
+            self.assertTrue(replay["replayed"])
+            self.assertNotIn("nextVersion", replay)
+            self.assertNotIn("keys", replay)
+            send.assert_called_once()
+
+    def test_pool_notice_is_a_display_setting_for_all_current_admins_only(self):
+        route = "/ops-pool-api/spruce/quota/notice"
+        a = "/ops-pool-api/spruce/status?compact=2&noticePool=8317"
+        b = "/ops-pool-api/ocean/status?compact=2&noticePool=8402"
+        global_status = "/ops-api/status?compact=2&noticePool="
+        public = "/ops-public-api/spruce/status?compact=1"
+        admin, owner, visitor = self.headers(), self.headers("owner"), self._public_headers()
+        self.assertNotIn("tibosay", self.request("/ops-access", admin)[1]["capabilities"])
+        self.assertEqual(self.request(route, admin, "POST", {})[0], 403)
+        data = dict(ok=True, cached=True, snapshotId="current", operations={}, generatedAt=20)
+        self.restrict("single")
+        feed = server.ResetNotices(server.ops_runtime.db)
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(server.ops_runtime, "DB_PATH", str(Path(temp) / "notice.db")),
+            patch.object(server.ops_runtime, "_ready_path", None),
+            patch.object(server, "RESET_NOTICES", feed),
+            patch.object(server, "build_pool_status_payload", return_value=data),
+            patch.object(server, "build_status_payload", return_value=data),
+            patch.object(server, "get_pool_usage", return_value={}),
+            patch.object(feed, "refresh_if_due") as trigger,
+        ):
+            feed._finish(int(time.time()) + 3600)
+            for name in ("single", "multi", "owner"):
+                access = self.request("/ops-access", self.headers(name))[1]
+                self.assertTrue(access["capabilities"]["tibosay"])
+                self.assertNotIn("tibosay", access["permissions"])
+            row = self.request(a, admin)[1]["tibosay"]
+            self.assertEqual(set(row), {"pool", "enabled", "version"})
+            self.assertEqual(row["pool"], "8317")
+            self.assertTrue(row["enabled"])
+            disable = dict(row, enabled=False)
+            for target, actor in (
+                (b, admin),
+                (a + "&noticePool=8317", admin),
+                (a.replace("8317", "8402"), admin),
+                (a, self.headers("viewer")),
+            ):
+                self.assertEqual(self.request(target, actor)[0], 403)
+            for case, target, actor, change in (
+                ("viewer", route, self.headers("viewer"), disable),
+                ("public", route, visitor, disable),
+                ("foreign", route, dict(admin, Origin="https://foreign.example.com"), disable),
+                ("missing", route, {k: v for k, v in admin.items() if k != "Origin"}, disable),
+                ("cross", route, {**admin, "Sec-Fetch-Site": "cross-site"}, disable),
+                ("conflict", route, admin, dict(disable, pool="8402")),
+                ("other", route.replace("spruce", "ocean"), admin, disable),
+                ("global", "/ops-api/quota/notice", owner, disable),
+                ("query", route + "?pool=8317", admin, disable),
+            ):
+                with self.subTest(case=case):
+                    self.assertIn(self.request(target, actor, "POST", change)[0], (403, 404))
+                    self.assertEqual(self.request(a, admin)[1]["tibosay"], row)
+            for extra in (dict(url="bad"), dict(enabled=0), dict(version=None)):
+                self.assertEqual(self.request(route, admin, "POST", dict(disable, **extra))[0], 400)
+            self.assertEqual(self.request(route, owner, "POST", disable)[0], 409)
+            self.assertEqual(self.request(route, admin, "POST", disable)[0], 200)
+            self.assertEqual(self.request(route, admin, "POST", disable)[0], 409)
+            trigger.reset_mock()
+            for path, actor in (
+                (a + "&since=current", admin),
+                (global_status + "8317", owner),
+                (public, visitor),
+            ):
+                code, result = self.request(path, actor)
+                self.assertEqual(code, 200)
+                self.assertNotIn("codexReset", result)
+                if path != public:
+                    self.assertFalse(result["tibosay"]["enabled"])
+                else:
+                    self.assertNotIn("tibosay", result)
+            trigger.assert_not_called()
+            self.assertIn("codexReset", self.request(b, self.headers("multi"))[1])
+            trigger.assert_called_once()
+            other = server.ops_runtime.pool_ref(server.stack_by_id("8402"))
+            self.assertEqual(trigger.call_args.args[0], other)
+            change = dict(self.request(global_status + "8317", owner)[1]["tibosay"], enabled=True)
+            path = Path(cfg.paths.roster)
+            replacement = Path(temp) / "roster"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+            self.assertEqual(self.request(route, owner, "POST", change)[0], 409)
+            change = dict(self.request(global_status + "8317", owner)[1]["tibosay"], enabled=True)
+            self.assertEqual(self.request(route, owner, "POST", change)[0], 200)
+            self.assertIn("codexReset", self.request(public, visitor)[1])
+            self.assertNotIn("tibosay", data)
+
     def test_status_grant_hint_is_per_request_even_if_pool_data_is_unchanged(self):
         data = dict(ok=True, cached=True, snapshotId="spruce", operations={}, generatedAt=20)
         url = "/ops-pool-api/spruce/status?compact=2"
@@ -5116,7 +5465,12 @@ class AccessTests(unittest.TestCase):
             call.assert_called_once()
 
     def test_rejection_precedes_a_split_body_without_dispatching_it(self):
-        headers = self.headers("single", Origin="https://other.example.com")
+        foreign = dict(self.headers("owner"), Origin="https://other.example.com")
+        for headers in (self.headers("single"), foreign):
+            with self.subTest(origin=headers["Origin"]):
+                self._reject_split_body(headers)
+
+    def _reject_split_body(self, headers):
         head = (
             "POST /ops-api/maintenance HTTP/1.1\r\nContent-Length: 2\r\n"
             + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
@@ -6227,13 +6581,14 @@ class AccessTests(unittest.TestCase):
         path = "/ops-public-api/spruce/status?compact=1"
 
         encode = json.dumps
-        for phase in ("usage", "encode"):
+        for phase in ("usage", "encode", "second-encode"):
             for change, after in (
                 ("renamed", [renamed]),
                 ("disabled", []),
                 ("unrelated", [dict(current)]),
             ):
                 with self.subTest(phase=phase, change=change):
+                    writes = 0
 
                     def read(*args):
                         if phase == "usage":
@@ -6241,21 +6596,39 @@ class AccessTests(unittest.TestCase):
                         return {}
 
                     def serialize(value, **kwargs):
+                        nonlocal writes
                         raw = encode(value, **kwargs)
-                        if phase == "encode" and isinstance(value, dict) and value.get("public"):
-                            server.CLIPROXY_STACKS = after
+                        if isinstance(value, dict) and value.get("public"):
+                            writes += 1
+                            if phase == "encode" or (phase == "second-encode" and writes == 2):
+                                server.CLIPROXY_STACKS = after
                         return raw
 
                     with (
                         patch.object(server, "CLIPROXY_STACKS", [current]),
                         patch.object(server, "get_pool_usage", side_effect=read),
                         patch.object(server.json, "dumps", serialize),
+                        patch.object(
+                            server, "RESET_NOTICES", server.ResetNotices(server.ops_runtime.db)
+                        ) as feed,
+                        patch.object(feed, "refresh_if_due") as refresh,
+                        patch.object(feed, "current", return_value=phase != "second-encode"),
                     ):
                         code, body = self.request(path, headers)
+                        if phase == "second-encode":
+                            self.assertEqual(writes, 2)
                         if change == "unrelated":
+                            if phase == "second-encode":
+                                refresh.assert_not_called()
+                            else:
+                                refresh.assert_called_once()
+                                self.assertEqual(
+                                    refresh.call_args.args[0], server.ops_runtime.pool_ref(current)
+                                )
                             self.assertEqual(code, 200)
                             self.assertEqual(body["stacks"][0]["publicSlug"], "spruce")
                             continue
+                        refresh.assert_not_called()
                         self.assertEqual(code, 404)
                         self.assertNotIn("stacks", body)
                         self.assertNotIn("brook", str(body).lower())
@@ -7048,6 +7421,27 @@ class MemberConsistencyTests(unittest.TestCase):
         with self.assertRaises(identity.NameConflict):
             server.prepare_member_edit(self.mid, "Gamma", "Example Member 2")
         self.save.assert_not_called()
+
+    def test_pool_projection_does_not_relabel_another_pools_receipt(self):
+        for status, code in (("succeeded", 200), ("conflict", 409)):
+            reply = dict(
+                pool=self.a["id"],
+                requestId="sample-operation",
+                keyId=self.kid,
+                operationStatus=status,
+                ok=code == 200,
+            )
+            other = server.pool_response_payload(reply, code, self.b)
+            self.assertEqual(other, {"ok": False, "unconfirmed": True})
+            local = server.pool_response_payload(reply, code, self.a)
+            for name in reply:
+                self.assertEqual(local[name], reply[name])
+            for reason in ("pool-held", "unexpected"):
+                mixed = dict(reply, code=reason)
+                if code == 409:
+                    mixed["error"] = "conflict"
+                projected = server.pool_response_payload(mixed, code, self.a)
+                self.assertEqual(projected, {"ok": False, "unconfirmed": True})
 
     def test_hold_and_retained_revision_are_private_and_local_to_the_pool(self):
         pid = self.a["id"]

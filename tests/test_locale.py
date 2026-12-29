@@ -90,7 +90,7 @@ class LanguageTests(TestCase):
             (
                 "internal",
                 "app.js",
-                ["index.html", "app.js", "members.js", "workspace.js"],
+                ["index.html", "app.js", "members.js", "batch-limits.js", "workspace.js"],
             ),
             ("internal", "admins.js", ["admins.js"]),
             ("internal", "upstream.js", ["upstream.js"]),
@@ -99,7 +99,7 @@ class LanguageTests(TestCase):
         ):
             labels = Labels()
             if entry == "app.js":
-                files.append("../shared/ranking.js")
+                files.extend(["../shared/ranking.js", "../shared/reset-notice.js"])
             for file in files:
                 source = (WEB / area / file).read_text(encoding="utf8")
                 if file.endswith(".html"):
@@ -151,6 +151,7 @@ class LanguageTests(TestCase):
                 served, _ = asset(area, entry)
                 self.assertEqual(served, (Path(target) / area / entry).read_bytes())
                 self.assertEqual(served.count(b"const deckLocale ="), 1)
+                self.assertEqual(served.count(b"const deckResetNotice ="), int(entry == "app.js"))
                 self.assertEqual(served.count(b"const deckPages ="), int(area == "internal"))
                 if area == "public":
                     self.assertNotIn(b"deckShellCheck", served)
@@ -163,6 +164,12 @@ class LanguageTests(TestCase):
                     self.assertNotIn("已删除 CPA Key", phrases(area, entry))
                     self.assertNotIn("预算周期未确认", phrases(area, entry))
             self.assertEqual(len(list(Path(target).glob("*/*"))), 17)
+            for area in ("internal", "public"):
+                ui = Path(target) / area
+                html = (ui / "index.html").read_bytes()
+                self.assertEqual(html.count(b'id="codexResetNotice"'), 1)
+                self.assertIn(b".codex-reset-notice", (ui / "styles.css").read_bytes())
+                self.assertNotIn(b"/api/codex/v1/status", (ui / "app.js").read_bytes())
             for name in ("index.html", "app.js", "workspace.js"):
                 bundle = (Path(target) / "internal" / name).read_bytes()
                 self.assertEqual(bundle.count(b"window.deckShellCheck = true;"), 1)

@@ -145,10 +145,14 @@
       </div>
     </header>
     <details class="admin-help">
-      <summary>如何更新 Cloudflare 登录名单</summary>
-      <p>在 Cloudflare Zero Trust 中检查<strong data-access-rule>本应用的 Access 规则</strong>。</p>
-      <p>确认团队门户和 CPA Deck 都允许该邮箱。在共用管理员组中更新 <strong>Include → Emails</strong>。CPA Deck 不会自动同步这份名单。</p>
-      <p>首次邀请只发送团队门户根地址，让对方先登记验证器，再点 CPA Deck。撤权后移除相应的 Access 授权并撤销会话。</p>
+      <summary>添加或移除管理员，Cloudflare 要改哪里？</summary>
+      <p>Cloudflare 决定谁能登录，Deck 决定登录后能管理哪些池。两边的名单需要分别更新。</p>
+      <p>在 Cloudflare Zero Trust 打开 <b>Access controls → Policies → Rule groups</b>，找到 <strong data-access-rule>本应用的 Access 规则</strong>。</p>
+      <p>按 Deck 推荐配置，团队门户和 Deck 共用这个组。邮箱只需在组内改一次。</p>
+      <p><strong>添加管理员</strong>　先在 Deck 分配号池，再到组内的 <b>Include → Emails</b> 添加同一个邮箱并保存。把团队门户地址发给对方。</p>
+      <p><strong>移除管理员</strong>　先在 Deck 撤权。若对方不再需要通过共用组登录，再由 Cloudflare 管理员从组内删除邮箱并保存。</p>
+      <p><strong>撤销会话（可选）</strong>　如需立即退出，在 Team &amp; Resources → Users 选中此人，点 Action → Revoke。此人会退出该账号下的所有 Access 应用。</p>
+      <p>只改号池或操作权限，在 Deck 保存即可。</p>
     </details>
     <p class="admin-message" id="page-message" role="status" aria-live="polite">正在读取管理员名单…</p>
     <div class="admin-filter" hidden>
@@ -195,17 +199,21 @@
     <section class="panel peer-panel workspace-view" data-workspace-section="members" aria-labelledby="peerTitle" hidden>
       <h2 class="sr-only" id="peerTitle">成员与密钥</h2>
       <div class="member-toolbar">
-        <label class="member-search">
-          <span class="sr-only">搜索成员与密钥</span>
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
-          <input id="peerSearch" type="search" placeholder="搜索成员或尾号" title="按简称、姓名或 Key 尾号查找，无需粘贴完整 Key" autocomplete="off" spellcheck="false" maxlength="160">
-        </label>
-        <label class="member-pool" data-global-view>
-          <select id="peerPoolFilter" aria-label="成员号池筛选"></select>
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-        </label>
-        <select id="memberRange" aria-label="显示成员范围" hidden></select>
-        <button class="btn btn-primary" id="createCpaKey" type="button" disabled><span>新建 CPA Key</span></button>
+        <div class="member-filters">
+          <label class="member-search">
+            <span class="sr-only">搜索成员与密钥</span>
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+            <input id="peerSearch" type="search" placeholder="搜索成员或尾号" title="按简称、姓名或 Key 尾号查找，无需粘贴完整 Key" autocomplete="off" spellcheck="false" maxlength="160">
+          </label>
+          <label class="member-pool" data-global-view>
+            <select id="peerPoolFilter" aria-label="成员号池筛选"></select>
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </label>
+          <select id="memberRange" aria-label="显示成员范围" hidden></select>
+        </div>
+        <div class="member-actions">
+          <button class="btn btn-primary" id="createCpaKey" type="button" disabled><span>新建 CPA Key</span></button>
+        </div>
       </div>
       <div class="pending-key-list" id="pendingKeyList"></div>
       <div id="peerMembers" class="peer-members" aria-live="polite">
@@ -215,6 +223,15 @@
 
     <section class="dashboard-grid workspace-view" id="poolsView" data-workspace-section="pools">
       <main class="primary-column">
+        <div class="pool-reset-bar">
+          <p class="codex-reset-notice" id="codexResetNotice" role="status" hidden></p>
+          <div id="poolNoticeSetting" hidden>
+            <button type="button" id="poolNoticeToggle" class="notice-switch" role="switch" aria-checked="false" disabled>
+              <span>Codex 额外重置预告</span><i aria-hidden="true"></i>
+            </button>
+            <span role="status" id="poolNoticeStatus"></span>
+          </div>
+        </div>
         <div class="overview-grid" id="overviewGrid"><div class="loading-state">正在读取号池…</div></div>
         <section class="panel">
           <div class="panel-header sr-only">

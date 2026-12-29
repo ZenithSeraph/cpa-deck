@@ -34,7 +34,7 @@ PATHS = re.compile(
     r"(?:\.github/workflows/ci\.yml|cpa_deck/(?:managed/)?[a-z_]+\.py|"
     r"cpa_deck/locales/(?:en\.json|language\.js)|"
     r"cpa_deck/web/(?:internal|public)/[a-z-]+\.(?:html|css|js)|"
-    r"cpa_deck/web/shared/ranking\.(?:css|js)|"
+    r"cpa_deck/web/shared/(?:ranking|reset-notice)\.(?:css|js)|"
     r"deploy/(?:update-contract\.json|compat/(?:pool_registry|management_check)\.py|cpa-deck-managed\.service|managed-stage\.sh|activate\.sh|stage\.sh|credential\.py|cpa-deck\.service|tunnel\.example\.yml)|"
     r"docs/[A-Z_]+\.md|docs/images/(?:coffee|members|(?:setup|console|maintenance)(?:-mobile|-en)?|"
     r"(?:quick-start|pool-guide|pool-admin)(?:-en)?|usage(?:-mobile|-en-mobile)?)\.png|"
@@ -162,10 +162,21 @@ def audit(files):
     # document is returned by the web server, never a new static export.
     private = {
         "cpa_deck/web/internal/" + name
-        for name in ("upstream.js", "upstream.css", "navigation.js", "entry.html", "shell-check.js")
+        for name in (
+            "upstream.js",
+            "upstream.css",
+            "navigation.js",
+            "entry.html",
+            "shell-check.js",
+            "batch-limits.js",
+        )
     }
     web = {name for name in files if name.startswith("cpa_deck/web/")}
-    shared = {"cpa_deck/web/shared/ranking.js", "cpa_deck/web/shared/ranking.css"}
+    shared = {
+        f"cpa_deck/web/shared/{name}.{suffix}"
+        for name in ("ranking", "reset-notice")
+        for suffix in ("js", "css")
+    }
     require(len(exported) == 17 and web == exported | private | shared, "unexpected UI assets")
     for path, data in files.items():
         require(path in TOP or PATHS.fullmatch(path), "unexpected path: " + path)

@@ -203,9 +203,12 @@ function renderGuide() {
     const providers = mayOpenPoolTool(pool.id, 'providers');
     const accounts = mayOpenPoolTool(pool.id, 'accounts') && canListAccounts(pool.id);
     if (providers || accounts) {
-      if (providers && deckAllows('providerAdd')) upstream.push(deckAllows('models')
-        ? deckT("在「供应商 Key」添加供应商。填写 Key，获取模型并选择下游可用模型，核对后保存。也可同组加 Key。")
-        : deckT("在「供应商 Key」添加供应商并手动填写模型，或在已有组加 Key。"));
+      if (providers && deckAllows('providerAdd')) {
+        upstream.push(deckAllows('models')
+          ? deckT("在「供应商 Key」新建一组，填入 Key，获取模型并选择下游可用模型。")
+          : deckT("在「供应商 Key」新建一组，填入 Key 和下游可用模型。"));
+        upstream.push(deckT("想沿用接口和组默认模型？展开该组第一条可用记录，点「同组加 Key」。原 Key 会保留。"));
+      }
       if (accounts && deckAllows('accountEdit')) upstream.push(deckT("在「上游设置」编辑账号备注和优先级。"));
       if (accounts && deckAllows('accountStatus')) upstream.push(deckT("在「上游设置」启用或停用指定账号。"));
       if (accounts && deckAllows('deleteAccounts')) upstream.push(deckT("在「上游设置」删除账号会移除该池的登录凭据。"));
@@ -218,8 +221,9 @@ function renderGuide() {
     if (!scopedAdmin) {
       const assign = deckFeature('administrators');
       step(deckT("邀请池管理员"), assign ? [
-        deckT("在「管理员权限」分配号池，选择日常管理员、高级管理员或号池负责人。可逐项微调，对此人获分配的所有池生效。将同一邮箱加入 Access 管理员组。"),
-        deckT("发送团队门户根地址。请对方先登记验证器，再点 CPA Deck，核对只能进入获授池。撤权时先移除 Deck 权限，再撤回 Access 授权和会话。")
+        deckT("在「管理员权限」填入邮箱、分配号池并选择角色。点权限行勾选或取消，点「?」看说明。保存后对该管理员的所有池生效。"),
+        deckT("按 Deck 推荐配置，在 Cloudflare 的共用管理员组添加同一邮箱，再发送团队门户地址。请对方登录 CPA Deck，核对可见号池。"),
+        deckT("只改权限，在 Deck 保存即可。移除管理员时先在 Deck 撤权。如果对方不再需要通过共用组登录，再请 Cloudflare 管理员移除邮箱。")
       ] : [deckT("本机未开启管理员分配。需要邀请时，请先在托管配置开启此功能。")], assign ? jump('admins') : '');
     }
     const keyHelp = [];
@@ -229,12 +233,15 @@ function renderGuide() {
     if (limitsEnabled && deckAllows('limits')) keyHelp.push(deckT("在 Key 的使用限制里设置预算和并发。若 Billing 尚未同步，请先核对再交付。"));
     if (keyHelp.length) step(issue ? deckT("发放个人 Key") : deckT("成员与密钥"), keyHelp, jump('members'));
   }
-  step(deckT("核对用量与公开范围"), [
+  const usageHelp = [
     ledger ? deckT("首笔请求后，在内页按成员、Key 或模型核对用量和费用。仅查看模型列表不会产生推理用量。")
       : deckT("本池未连接 Billing 账本，无法在 Deck 查看请求量和费用。"),
     external ? deckT("从侧栏打开「用量查询」。知道地址的人都能查看，分享前请用隐私窗口核对单人用量、历史记录和公开简称。")
       : deckT("当前池没有公开页入口。需要时由总管理员单独配置，使用者无需登录 Deck。")
-  ], ledger ? jump('usage') : '');
+  ];
+  if (deckOptions.tibosay === true && !demo) usageHelp.push(
+    deckT("在「号池概览」切换「Codex 额外重置预告」，本池管理端和已开放的公开用量页会同步更新。预告时间仅供参考。"));
+  step(deckT("核对用量与公开范围"), usageHelp, ledger ? jump('usage') : '');
   if (!scopedAdmin && !demo && canMaintain) {
     step(deckT("安排维护"), [deckOptions.deckUpdates
       ? deckT("先核对站点时区和执行时间。每日检查不会安装，自动安装会短暂重启 Deck。")
@@ -245,7 +252,7 @@ function renderGuide() {
   if (!demo && deckOptions.accountSecurity === true) {
     step(deckT("登录安全"), [
       deckT("从菜单打开「登录安全」，在团队门户右上角选择 Account → Account。MFA Devices 管理验证器，Passkeys 管理通行密钥。"),
-      deckT("首次使用验证器时，先用邮箱验证码进入门户，添加验证器应用，扫码后输入六位动态码。以后可用通行密钥，或按站点要求用邮箱验证码和动态码登录。"),
+      deckT("按 Deck 推荐配置，已有通行密钥可直接登录。用邮箱登录时，先在团队门户登记验证器，再用邮箱验证码和验证器动态码进入 Deck。"),
       deckT("选择门户中的 CPA Deck 返回管理页。请只收藏管理域首页 /。若登录安全页提示无权访问，从首页重新登录。")
     ], scopedAdmin ? manual : '');
   }
@@ -371,11 +378,16 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
   if ((view !== previousView || previousPool !== workspacePool) &&
       els.modalBody.querySelector('.pool-tool, #quotaGuardForm, .reset-confirm, .reset-notice')) closeModal();
   pendingSection = section;
+  const leavingAdmin = window.isAdminView() && !window.isAdminView(view);
   if (window.isAdminView() && workspaceView !== view) {
     window.clearAdminView?.();
-    if (!window.isAdminView(view) && (!lastPayload || Date.now() - lastPayload.generatedAt * 1000 > 15000)) void load();
   }
   workspaceView = view;
+  if (deckOptions.tibosay === true && typeof poolNotices !== 'undefined' &&
+      (previousPool !== workspacePool || ['pools','usage'].includes(previousView) !== ['pools','usage'].includes(view))) {
+    poolNotices.navigate();
+  }
+  if (leavingAdmin && (!lastPayload || Date.now() - lastPayload.generatedAt * 1000 > 15000)) void load();
   workspaceApplyView();
   if (window.isAdminView() && httpsAccess) {
     void loadAdmins();

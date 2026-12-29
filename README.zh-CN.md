@@ -32,15 +32,17 @@ python3 -m venv .venv
 | 新 Linux x86-64 主机 | [安装整套服务](docs/GUIDE.md#2b-新主机)，含 CPA、原生管理页、Billing 和 Keeper。托管模式下 Deck 以 root 运行。 |
 | 已安装 Deck | [原地升级](docs/UPGRADE.md)，保留原总管理员和数据。 |
 
-先在 Cloudflare Access [开通团队门户并保护管理域名](docs/ACCESS.md#2-用-cloudflare-access-保护整个管理域名)。源站端口保持私有。首装向导需在全新目录中以 root 运行。
+先按 [Deck 官方推荐方式配置 Cloudflare Access](docs/ACCESS.md#2-用-cloudflare-access-保护整个管理域名)。团队门户和 Deck 共用一个邮箱组。为 Deck 配置两条 Access 登录策略，分别允许通行密钥、邮箱验证码加验证器动态码。源站端口保持私有。首装向导需在全新目录中以 root 运行。
 
-已有 CPA 可按需接入 [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 管理预算、并发和用量，或接入 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 查看账号额度。两者均可选。可为每个池设置新 Key 的默认预算和并发。用量在同一池内按成员合并，Billing 仍逐把 Key 限制。
+已有 CPA 可按需接入 [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 管理预算、并发和用量，或接入 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 查看账号额度。两者均可选。可为每个池设置新 Key 的默认预算和并发。用量在同一池内按成员合并，Billing 仍逐把 Key 限制。 已发放的 Key 可在[批量限制](docs/ACCESS.md#4-分配和验收池权限)中调整预算和并发，每次同池最多 50 把。
 
 [添加账号](docs/GUIDE.md#3-检查与使用) · [按池授权与发放 Key](docs/ACCESS.md#4-分配和验收池权限) · [客户端接入](docs/ACCESS.md#5-测试客户端) · [允许 Fast](docs/MAINTENANCE.md#允许-fast) · [日常维护](docs/DAILY.md) · [版本记录](CHANGELOG.md)
 
 ## 致谢
 
 CPA Deck 是独立的第三方项目，感谢 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 和 [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center)。截图使用虚构数据。请遵守上游服务条款。
+
+感谢 [TiboSay](https://tibosay.com/zh) 整理 Codex 额外重置预告并提供公开 JSON 接口。
 
 [MIT 协议](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [安全说明](SECURITY.md) · [参与项目](CONTRIBUTING.md)
 

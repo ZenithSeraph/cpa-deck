@@ -55,6 +55,7 @@ function updateCreateKeyControl(scope) {
     memberKeyDirectory.get(poolSlugById[templates[0].id])?.writePending === true;
   button.hidden = !deckAllows('issue') || !deckFeature('keys') || !!deckOptions.demo || !canCreate;
   button.disabled = button.hidden || !availableKeyPools(scope).some(stack => !slug || stack.publicSlug === slug);
+  if (typeof window !== 'undefined') window.updateBatchLimits?.(scope);
 }
 
 function clearKeyDirectory() {

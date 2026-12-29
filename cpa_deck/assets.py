@@ -53,13 +53,16 @@ def language_script(area, name):
     if area == "internal":
         script += (WEB / "internal" / "navigation.js").read_bytes() + b"\n"
     if name == "app.js":
-        script += (WEB / "shared" / "ranking.js").read_bytes() + b"\n"
+        for part in ("ranking.js", "reset-notice.js"):
+            script += (WEB / "shared" / part).read_bytes() + b"\n"
     return script
 
 
 def asset_bytes(area, name):
     """Callers must supply the route's fixed, allowlisted asset name."""
     source = (WEB / area / name).read_bytes()
+    if area == "internal" and name == "members.js":
+        source += b"\n" + (WEB / area / "batch-limits.js").read_bytes()
     if area == "internal" and name in ("index.html", "app.js", "workspace.js"):
         # The markup and either deferred script may be the only new file
         # during a switch. The first copy installs a single capture handler.
@@ -75,7 +78,8 @@ def asset_bytes(area, name):
     if name in {"app.js", "pool-select.js", "admins.js", "upstream.js"}:
         return language_script(area, name) + source
     if name == "styles.css":
-        return source + b"\n" + (WEB / "shared" / "ranking.css").read_bytes()
+        for part in ("ranking.css", "reset-notice.css"):
+            source += b"\n" + (WEB / "shared" / part).read_bytes()
     return source
 
 

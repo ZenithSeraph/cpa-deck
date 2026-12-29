@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.13.0 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.14.0 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -17,7 +17,7 @@
 | 对象 | 约定 |
 | --- | --- |
 | `site` | 管理域 `portal_host`、API 域 `api_host`、可选的公开域 `public_host` 必须相互独立。无需公开站点时留空 `public_host` |
-| Access | 先[开通团队门户并保护整个管理域](ACCESS.md#2-用-cloudflare-access-保护整个管理域名)。`issuer` 填团队 HTTPS 地址，末尾不加 `/`。`audience` 填管理应用的 64 位小写十六进制 AUD。使用可返回邮箱的身份 |
+| Access | [推荐配置](ACCESS.md#2-用-cloudflare-access-保护整个管理域名)使用同一个邮箱组，团队门户可登记验证器，整个管理域要求通行密钥或邮箱验证码加动态码。`issuer` 填团队 HTTPS 地址，末尾不加 `/`。`audience` 填管理应用的 64 位小写十六进制 AUD。使用可返回邮箱的身份 |
 | `paths.config_root/<slug>/config.yaml` | CPA v8，`config-version: 8`，`server.host` 为 `127.0.0.1`，`server.port` 对应注册表，`access.api-keys` 非空 |
 | `paths.data_root/<slug>/` | 账号目录 `auths/`、Billing 账本 `billing/key-billing-v1.db` 和已安装插件 `plugins/cpa-key-billing.so` |
 | `paths.keeper_root/cpa-usage-keeper-<port>/` | 已运行 Keeper 的 `.env`、`data/app.db` 和 `compose.yaml`。从受保护的 `.env` 读取 `CPA_MANAGEMENT_KEY` 和 `LOGIN_PASSWORD`，基础路径为 `/cpa-usage-<port>` |
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.13.0.tar.gz
-cd cpa-deck-0.13.0
+tar -xzf cpa-deck-0.14.0.tar.gz
+cd cpa-deck-0.14.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.13.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.13.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.13.0
+  --wheel ../cpa_deck-0.14.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.14.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.14.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.13.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.14.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -187,6 +187,12 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 **生命周期的额外要求**　已有至少一个验收过的参考池，插件与原生页面是本机可信文件，Keeper 的 `compose.yaml` 使用 JSON 格式且 `services.keeper.image` 为已安装的 `sha256` 镜像 ID。需要 Docker Compose、`systemd-run`、`socat`、Nginx 以及可用的端口和受保护的工作目录。检查 `<slug>.service`、`<slug>-relay.service` 和 `cpa-usage-keeper-<port>` 命名。新池使用独立凭据。`gateway.disable_fast` 与 `filter_image_tools` 用于新池配置，既有池保留各自的设置。池变更会检查目录版本、网关漂移与并行任务，应用后可能重载 Nginx。没有完整测试主机时保持关闭。
 
+### Codex 额外重置预告
+
+页面与预告沿用已确认的[自动维护时区](SCHEDULES.md)。没有绑定计划时，使用本模式原有的 `[site].timezone`。变更计划前核对所有任务的下次执行时刻。
+
+[初始引导](GUIDE.md)中的**允许查询 TiboSay** 默认关闭。已有站点可按[配置与隐私说明](CONFIGURATION.md#codex-额外重置预告)设置托管配置，无需创建独立模式配置。允许后，各池管理员可在**号池概览**或**用量统计**切换 **Codex 额外重置预告**。同一池的管理端和已开放的公开用量页共用这个设置。
+
 ### 添加账号与设置
 
 每个新池由服务器分别生成随机的 CPA 管理密钥和 Keeper 登录密码。只有总管理员可从 Deck 进入 CPA、Billing、Keeper 原面板和对应代理。池管理员从管理域根地址 `/` 进入获准的池，在 Deck 内操作。不要公开原生管理端口。独立模式的外部链接仍需目标站点自行鉴权。
@@ -217,7 +223,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 3. 可选的**测试手填 Key**需要单独确认。选**仅填入测试框**再点模型，或直接填写测试模型。点**测试 → 确认测试**才会发一笔可能计费的短请求，测试不会增加下游模型。
 4. 点**保存**，核对接口、组名和模型增删，再点**确认保存**。
 
-管理已有 Key 时，点供应商所在行展开操作。先核对通道、组号和可见的 Key 尾号。**同组加 Key** 沿用组设置。列表中的模型数只表示已配置的数量。展开不会请求供应商。
+管理已有 Key 时，点供应商所在行展开操作。先核对通道、组号和可见的 Key 尾号。列表中的模型数只表示已配置的数量。展开不会请求供应商。
+
+**两把 Key 怎么选组？** 假设 DeepSeek 组已有 A。若 B 也用同一接口和组默认模型，展开该组第一条可用记录，点**同组加 Key**，填写 B 并确认。A 会保留，A 单独指定的模型不会复制给 B。若 A、B 需要分别配置模型，点**添加供应商**另建一组。分组不会把 Key 分配给指定下游用户。
 
 **下游可用模型**指本池通过这组凭据配置的范围。其他组可提供同名模型。目录可能不完整，未列出也不会删除原配置。实际调用仍受供应商权限、额度和定价保护限制。多把 Key 共用的模型列表请由总管理员在 CPA 原生面板维护。
 
@@ -279,7 +287,7 @@ DeepSeek 的 Chat Completions 和 Codex（Responses）是两个入口。新增�
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.13.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.14.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```
@@ -306,7 +314,7 @@ printf 'Previous release %s\n' "$OLD"
 sudo ln -sT "$VENV" "$ACTIVE.next" && sudo mv -T "$ACTIVE.next" "$ACTIVE"
 ```
 
-**回滚**　验收异常先限制写入。回到 0.12.0 或更早版本时，若已切换管理网关，先按[完整网关](#迁移管理入口)或[向导专用入口](#向导安装的专用入口)恢复兼容模板和对应摘要，确认旧入口可用。网关未变则跳过替换和重载。
+**回滚**　验收异常先限制写入。回到 0.13.0 或更早版本前，从 `[site]` 删除 `tibosay` 行，即使值为 `false` 也要删除。同步核验对应的配置摘要，用目标版本检查配置，保留池偏好。回到 0.12.0 或更早版本时，若已切换管理网关，先按[完整网关](#迁移管理入口)或[向导专用入口](#向导安装的专用入口)恢复兼容模板和对应摘要，确认旧入口可用。网关未变则跳过替换和重载。
 
 停用新服务后，确认同格式旧版本仍可读取当前状态后，用上面的切换命令将目标换为已核实的 `"$OLD"`，同时恢复原单元、原页面和兼容指针，再启动并复验。首次接管已有管理系统则恢复原启动命令与配套文件。不要直接用旧快照覆盖切换后产生的有效数据，程序回滚也不会撤销已执行的上游写入。
 

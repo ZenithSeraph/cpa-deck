@@ -14,6 +14,7 @@ from .metrics import collect, Keeper
 from .cpa_api import plan_members
 from .native import Native, budget, key_id, limit_version, reading, scope
 from .managed import codex_login
+from .reset_notice import ResetNotices
 from .state import KEY_RESULTS, State, Problem, expect, member_revision, request_id, version
 
 PERIODS = issuance.PERIODS
@@ -80,7 +81,7 @@ class StatusRead(NamedTuple):
     """Only the pool jobs can be shared. The final projection belongs to one reader."""
 
     jobs: list[Future]
-    finish: Callable[[], dict]
+    finish: Callable[[], object]
 
 
 class Service:
@@ -88,6 +89,7 @@ class Service:
         self.config = config
         self.state = State(config)
         self.state.validate()
+        self.reset_notices = ResetNotices(self.state.db) if config.tibosay else None
         self.native = {p.id: Native(p) for p in config.pools.values()}
         self.keeper = {p.id: Keeper(p) for p in config.pools.values()}
         self.locks = {p: threading.Lock() for p in config.pools}
@@ -364,6 +366,32 @@ class Service:
             raise Problem("missing", 404)
         return self.protection[slug].configure(actor, body, verify_actor)
 
+    def configure_notice(self, actor, slug, body, verify_actor):
+        notices = self.reset_notices
+        pool = self.config.pools.get(slug)
+        if not notices or not pool:
+            raise Problem("missing", 404)
+        generation = self.directory_generation
+        grant = self.state.access(actor)
+
+        def allowed():
+            try:
+                return (
+                    slug in grant[1]
+                    and generation == self.directory_generation
+                    and verify_actor() == actor
+                    and self.state.access(actor) == grant
+                )
+            except Exception:
+                return False
+
+        binding = (self._access_revision(actor, *grant), generation)
+        with self.mutation:
+            code = notices.save(self._notice_key(pool), pool.number, body, binding, allowed)
+        if not allowed():
+            raise Problem("forbidden", 403)
+        return {"ok": code == 200}, code
+
     def refresh_quota(self, actor, slug, body, verify_actor):
         pool = self.config.pools.get(slug)
         if not pool or not pool.keeper_refresh or not pool.keeper_db:
@@ -436,13 +464,43 @@ class Service:
             raise Problem("forbidden", 403)
         return result, 200
 
-    def public(self, slug):
+    @staticmethod
+    def _notice_key(pool):
+        return version([pool.id, pool.number])[:24]
+
+    def _status_encoder(self, encode, generation, public_pool=None):
+        if not encode:
+            return None
+
+        def checked(data):
+            response = encode(data)
+            if generation != self.directory_generation:
+                if public_pool is None:
+                    raise Problem("changed")
+                # A different pool or grant can change during a public status read.
+                if not self.state.enabled(public_pool):
+                    raise Problem("missing", 404)
+            return response
+
+        return checked
+
+    def public(self, slug, *, encode=None):
         for pool in self.config.pools.values():
-            if pool.public_slug == slug and self.state.enabled(pool):
+            if pool.public_slug != slug:
+                continue
+            notices = self.reset_notices
+            key = self._notice_key(pool) if notices else None
+            choice = notices.choice(key) if notices else None
+            generation = self.directory_generation
+            if self.state.enabled(pool):
                 cached = self.published.get(pool.id)
                 if not cached or time.monotonic() - cached[0] > 120:
                     raise Problem("not-ready", 503)
-                return cached[1]
+                data = dict(cached[1], displayTimeZone=updates.display_zone(self.config))
+                output = self._status_encoder(encode, generation, pool)
+                if choice and choice.enabled:
+                    return notices.project(data, key, choice, output)
+                return output(data) if output else data
         raise Problem("missing", 404)
 
     def authorized(self, actor, permission=None):
@@ -465,6 +523,10 @@ class Service:
             list(permissions.ALL if owner else permissions.STANDALONE) if rights is None else rights
         )
         options = {}
+        if "limits" in grants and any(p.billing_write for p in allowed):
+            options["batchLimits"] = True
+        if self.reset_notices:
+            options["tibosay"] = True
         if any(p.upstream for p in allowed):
             from .managed import deck_providers
 
@@ -476,6 +538,7 @@ class Service:
                 options["providerForms"] = deck_providers.catalogue()
         return dict(
             role="full-admin" if owner else "pool-admin",
+            displayTimeZone=updates.display_zone(self.config),
             permissions=grants,
             accessRevision=self._access_revision(actor, owner, (p.id for p in allowed), grants),
             accessMode="https",
@@ -592,8 +655,15 @@ class Service:
             raise Problem("forbidden", 403)
         return active, rights
 
-    def start_status(self, actor, slug, params):
+    def start_status(self, actor, slug, params, *, encode=None):
         owner, pools = self._read_scope(actor, slug)
+        notices = self.reset_notices
+        selected = params.get("noticePool")
+        target = None
+        if notices and selected is not None:
+            target = next((p for p in pools if p.number == selected), None)
+            if target is None:
+                raise Problem("forbidden", 403)
         force = params.get("refresh") == "1"
         jobs = [self._snapshot_job(p, force) for p in pools]
 
@@ -619,6 +689,9 @@ class Service:
                 cliproxyStacks=stacks,
                 operations=self.events(pools, owner, actor),
             )
+            key = self._notice_key(target) if target else None
+            choice = notices.choice(key) if target else None
+            generation = self.directory_generation
             active, rights = self._confirm_scope(actor, owner, pools)
             if live_resets and "reset" not in rights:
                 raise Problem("forbidden", 403)
@@ -648,7 +721,15 @@ class Service:
                 ]
                 if "guard" not in self._confirm_scope(actor, owner, pools)[1]:
                     raise Problem("forbidden", 403)
-            return result
+            result["displayTimeZone"] = updates.display_zone(self.config)
+            output = self._status_encoder(encode, generation)
+            # An independent site announcement can change on an unchanged pool snapshot.
+            if choice and notices.current(key, choice):
+                revision = self._access_revision(actor, owner, active, rights)
+                binding = (revision, generation)
+                result["tibosay"] = notices.control(key, choice, target.number, binding)
+                return notices.project(result, key, choice, output)
+            return output(result) if output else result
 
         return StatusRead(jobs, finish)
 
@@ -684,6 +765,7 @@ class Service:
             pools = [pool]
             if route == "keys/limits":
                 self.state.role(actor, "limits")
+            generation = self.directory_generation
             result = self.directory(pool, route == "keys/limits", owner=owner)
             if owner and slug is None and route == "keys" and params.get("view") == "members":
                 result["members"] = self.state.owner_choices(actor, result["members"])
@@ -700,7 +782,17 @@ class Service:
             self._can_read_template(pool, rights)
         if route in ("keys", "keys/limits", "keys/template"):
             result["accessRevision"] = self._access_revision(actor, owner, active, rights)
+        if (
+            route == "keys/limits"
+            and pool.billing_write
+            and generation == self.directory_generation
+            and not result.get("writePending")
+        ):
+            result["batchVersion"] = self._limit_batch_version(pool, result["accessRevision"])
         return result
+
+    def _limit_batch_version(self, pool, revision):
+        return version([self.directory_generation, pool.id, revision])
 
     @staticmethod
     def _can_read_template(pool, rights):
@@ -1053,7 +1145,11 @@ class Service:
                     strict(body, base | {"keyId", "configVersion"})
                     cmd.update(action="revoke", kid=body["keyId"], version=body["configVersion"])
                 elif route == "keys/limits":
-                    strict(body, base | {"keyId", "expectedVersion", "policy"})
+                    fields = base | {"keyId", "expectedVersion", "policy"}
+                    strict(body, fields | {"batchVersion"}, fields)
+                    if "batchVersion" in body:
+                        revision = self._access_revision(actor, *self.state.access(actor))
+                        expect(self._limit_batch_version(p, revision), body["batchVersion"])
                     policy = body["policy"]
                     if "concurrency" in policy:
                         strict(policy, {"concurrency"})
@@ -1076,6 +1172,10 @@ class Service:
                     raise Problem("missing", 404)
                 native = client.change(self.state, actor, cmd)
                 result = dict(operationStatus="succeeded", pool=p.number, keyId=native["kid"])
+                if route == "keys/limits" and "batchVersion" in body:
+                    result.update(requestId=body["requestId"], replayed=False)
+                    if "nextVersion" in native:
+                        result["nextVersion"] = native["nextVersion"]
                 if route in ("keys/create", "keys/rotate"):
                     result.update(
                         apiKey=native["key"],

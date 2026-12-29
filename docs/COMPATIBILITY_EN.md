@@ -31,7 +31,7 @@ Keep the routes and resources registered by the plugin itself. Check external ma
 - Group by `billing_model` with `upstream_model` as fallback. Missing tables or columns, timeouts, invalid records and grouping limits may make data unavailable. Configured history and retention indicate coverage but cannot prove uninterrupted collection.
 - General quota windows follow the cached plan and [shared usage rules](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits). Pro variants and Business Premium show the weekly general window. Plus and Business Standard can show both five-hour and weekly windows. A generic Business label alone does not identify Premium. Separate feature windows remain distinct. Deck groups accounts by plan and reports the available sample count.
 - Billing defines the budget window. A 30-day period is a fixed interval. Use the native plugin for complex or shared limits. A change to the amount in an existing window retains its ID and anchor. A concurrency limit of zero removes the cap.
-- Times use the browser's zone by default. Changing the display zone or language leaves the underlying time intervals unchanged.
+- Both views use the [Deck time zone](CONFIGURATION_EN.md#deck-time-zone). Browsers without that zone fall back to labeled UTC. Usage intervals stay absolute.
 
 ## Export the dashboards
 
@@ -44,7 +44,7 @@ python3 tools/export_ui.py --output ./exported \
   --access-group "Example Team"
 ```
 
-`--public-origin` supplies the bare HTTPS public origin for links and previews. `--timezone` accepts an IANA zone. `--timezone-label` and `--access-group` only change display text. They cannot change Access policy. Keep credentials out of the arguments.
+`--public-origin` supplies the bare HTTPS public origin for links and previews. `--timezone` sets the initial IANA zone for static pages. The first successful status response supplies the Deck time zone. `--timezone-label` remains for older assets. `--access-group` only changes help text and cannot change Access policy. Keep credentials out of the arguments.
 
 Expect 14 files in `internal/` and three in `public/`. Asset version parameters derive from the combined content. The exporter prints each SHA-256 digest with its relative path. The same commit and settings produce the same export. Keep deployments with real settings private.
 
@@ -86,6 +86,10 @@ Standalone reports `capabilities.standalone=true` and pool-level `links`, `billi
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
 The signed-in person's `permissions` apply to every assigned pool. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
+
+In 0.14.0 the Advanced admin preset adds `deleteMember` and `template` to the ten existing actions, including `limits`. Both modes include the policy revision in the roster version. Reload stale forms and review changes again after a version conflict (HTTP 409). Upgrading does not rewrite explicit permissions.
+
+In managed mode the owner can clean up revoked entries only when the response includes `canDeleteRevoked: true`. Send only `action: "Delete"`, `email` and the current roster `version` to `POST /ops-api/admins`. The service rechecks ownership, roster version and explicit revocation. Older servers without this capability get no Delete button. Standalone revocation already removes the entry. Both modes leave Cloudflare unchanged.
 
 - Modern Add and Set clients supply the current roster version and a `profile` of `daily`, `advanced` or `lead`. List distinct selected IDs from the 19 switches in `permissions`. Omit the list for preset defaults or send an empty list for basic actions only. Omitting both fields on Add selects Daily admin.
 - Keep an existing `legacy` profile to retain earlier restrictions. A read-only assignment can stay read-only. Explicitly select a profile on reassignment. Omit both fields for owner edits and revocation.

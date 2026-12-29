@@ -6,6 +6,8 @@
 
 如果主机上已有 CPA、注册表、成员、任务或运行数据，请走接入或[升级流程](UPGRADE.md)。下面是全新的托管模式安装。总管理员在临时 Deck 页面确认一次后，向导会下载并验证以下固定版本，创建首池并检查服务。
 
+这条手动建池流程沿用已校验的站点配置，不会开启或覆盖 [TiboSay 查询](CONFIGURATION.md#codex-额外重置预告)。如需在首次部署时选择此项，请使用[初始引导](GUIDE.md)。
+
 [CLIProxyAPI 8.1.31](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.31) · [Key Billing 1.5.6](https://github.com/haowang02/cpa-plugin-key-billing/releases/tag/v1.5.6) · [CPAMC 1.29.8](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/releases/tag/v1.29.8) · [Usage Keeper 2.2.3](https://github.com/Willxup/cpa-usage-keeper/pkgs/container/cpa-usage-keeper)
 
 ## 1. 准备环境
@@ -17,7 +19,7 @@ sudo /usr/bin/docker compose version
 sudo /usr/bin/docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' bridge
 ```
 
-先按[管理登录配置](ACCESS.md#2-用-cloudflare-access-保护整个管理域名)开通团队门户，并创建覆盖整个管理域的 Cloudflare Access 应用。在[托管指南第 2 节](MANAGED.md#2-安装版本并只读预检)只执行第一个命令块，校验和安装同版 wheel，保留当前终端里的 `deck_managed` 函数。**不要创建注册表。** 仅在以下两个目录均未使用时执行。
+先按[推荐登录配置](ACCESS.md#2-用-cloudflare-access-保护整个管理域名)开通团队门户，并创建覆盖整个管理域的 Cloudflare Access 应用。共用一个邮箱组，进入 Deck 时用通行密钥或邮箱验证码加动态码。在[托管指南第 2 节](MANAGED.md#2-安装版本并只读预检)只执行第一个命令块，校验和安装同版 wheel，保留当前终端里的 `deck_managed` 函数。**不要创建注册表。** 仅在以下两个目录均未使用时执行。
 
 ```bash
 sudo install -d -m 0700 /etc/cpa-deck /var/lib/cpa-deck-managed

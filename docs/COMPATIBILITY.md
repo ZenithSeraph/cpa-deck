@@ -31,7 +31,7 @@
 - 按 `billing_model` 分组，空值回退到 `upstream_model`。数据库缺表、字段不符、查询超时、记录异常或超过分组上限时，用量可能不可用。覆盖状态取决于配置的接入日期与保留期，不证明采集过程中从未中断。
 - Keeper 按套餐显示实际缓存窗口。按 [OpenAI 共享用量规则](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)，Pro 各档和 Business Premium 的通用额度只展示周窗口。Plus 和 Business Standard 可同时展示 5 小时与周窗口。独立模型或功能限制不折入通用额度。同一账号同一窗口的重复项只计一次，互相冲突的窗口不作有效读数。普通页面刷新只读取已有数据。两种模式都可另行开启主动刷新和账号自动启停。网络错误、上游服务错误事件与账本失败记录代表不同的指标。
 - 预算周期按 Billing 处理，30 天不是自然月。独占单一美元窗口以外的复杂限制在原生插件处理。修改同一周期的金额需保留窗口 ID 和已有周期锚点。并发 0 表示不设上限。
-- 默认通过浏览器本地时区显示时间。统计窗口按绝对时刻计算，不随显示时区变化。
+- 两端按 [Deck 时区](CONFIGURATION.md#deck-时区)显示，浏览器无法识别时使用标有 UTC 的时间。统计窗口按绝对时刻计算。
 
 ## 导出共享页面
 
@@ -44,7 +44,7 @@ python3 tools/export_ui.py --output ./exported \
   --access-group "Example Team"
 ```
 
-`--output` 必填，选择不存在或为空的目录。其余均可省略。`--public-origin` 是公开站点的 HTTPS 根地址，供管理页链接和预览使用。`--timezone` 使用 IANA 名称，`--timezone-label` 只改变文字。`--access-group` 只替换帮助文案，不向 Cloudflare 写策略。不要传入密码或令牌。
+`--output` 必填，选择不存在或为空的目录。其余均可省略。`--public-origin` 是公开站点的 HTTPS 根地址，供管理页链接和预览使用。`--timezone` 为静态页提供初始 IANA 时区。成功读取状态后以 Deck 时区为准。`--timezone-label` 仅保留给旧资源。`--access-group` 只替换帮助文案，不向 Cloudflare 写策略。不要传入密码或令牌。
 
 导出结果包含 `internal/` 下 14 个文件、`public/` 下 3 个文件。版本参数按整体内容摘要生成，标准输出逐一列出 SHA-256 与相对路径。同一提交和同一组选项可重复导出。使用真实主机名、时区或分组导出的资源只供该部署使用，不要回传到公共仓库。
 
@@ -86,6 +86,10 @@ python3 tools/export_ui.py --output ./exported \
 `portal-native-scope.js` 仅供已有受保护代理集成，处理浏览器路径与存储前缀。脚本中的会话标记是公开常量，不能作为认证依据。代理必须自己验证 Access、实际身份、池权限和上游目标，并在服务端处理凭据。独立后端不提供该代理，不会用此标记登录。
 
 登录者的 `permissions` 适用于本人获分配的所有池。`GET /ops-api/admins` 仅向所有者提供 `profiles`、`basicPermissions`、`permissionOptions` 和当前名单。见[授权说明](ACCESS.md#4-分配和验收池权限)。
+
+0.14.0 的 `advanced` 预设保留含 `limits` 在内的原 10 项，增加 `deleteMember` 和 `template`。两种模式都将权限策略代次计入名单版本。遇到旧表单版本冲突（HTTP 409），请重读名单并重新核对。升级不会改写已有的显式权限。
+
+托管模式下，总管理员只有在收到 `canDeleteRevoked: true` 时才可清理已撤销的记录。向 `POST /ops-api/admins` 仅提交 `action: "Delete"`、`email` 和最新名单的 `version`。服务端再次核对总管理员身份、名单版本和明确的撤销状态。旧版未声明此能力时不显示「删除」。独立模式撤权已移除记录。两种模式都不会代改 Cloudflare。
 
 - 新客户端用当前名单版本提交 Add 或 Set。`profile` 取 `daily`、`advanced` 或 `lead`。`permissions` 只填 19 项可选操作中实际选择的标识，不能重复。省略时沿用所选预设，空数组仍有基础操作。新建省略两项时默认日常管理员。
 - 保留旧授权时使用本人原有的 `legacy` 档。旧格式可保留只读，不会自动获得基础操作。重新授权时要明确选择。编辑所有者或撤权时不传这两个字段。

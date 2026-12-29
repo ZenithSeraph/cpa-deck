@@ -288,6 +288,26 @@ def set_deck_timer(timers, preview, enable):
     ensure(checked(), "review")
 
 
+def deck_timer(clock, zone):
+    """The generated base unit is also the read-only fallback on single-timer sites."""
+    validate_timezone(zone)
+    ensure(re.fullmatch(STAMP, clock, re.ASCII), "invalid")
+    calendar = f"{clock} {'UTC' if zone == 'Etc/UTC' else zone}"
+    return f"""[Unit]
+Description=Check the CPA Deck update policy
+
+[Timer]
+OnCalendar=*-*-* {calendar}
+Persistent=false
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=cpa-deck-update.service
+
+[Install]
+WantedBy=timers.target
+""".encode()
+
+
 def dropin(clock, zone):
     validate_timezone(zone)
     ensure(re.fullmatch(STAMP, clock, re.ASCII), "invalid")

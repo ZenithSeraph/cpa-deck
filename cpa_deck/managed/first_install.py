@@ -330,14 +330,17 @@ def terminal_connections(links):
 
 
 def standalone(site, slug, number, legacy=False, links=Connections()):
+    settings.validate_timezone(site.timezone)
     team = site.issuer.removeprefix("https://").split(".")[0]
+    notice = "tibosay = true\n" if site.tibosay else ""
     body = f"""[site]
 admin_host = "{site.portal_host}"
 team = "{team}"
 audience = "{site.audience}"
 state = "/var/lib/cpa-deck"
 port = 8740
-
+timezone = "{site.timezone}"
+{notice}
 [[pools]]
 id = "{slug}"
 name = "{slug.upper()}"
@@ -403,6 +406,7 @@ def managed(site, api, bridge, writes, times=None, options=frozenset(), *, price
     schedule = ", ".join(
         f'{key} = "{times[key]}"' for key in settings.DEFAULT_MAINTENANCE_TIMES if key in times
     )
+    notice = "tibosay = true\n" if site.tibosay else ""
     body = f"""[site]
 portal_host = "{site.portal_host}"
 api_host = "{api}"
@@ -411,7 +415,7 @@ audience = "{site.audience}"
 portal_port = 18743
 bridge = "{bridge}"
 timezone = "{site.timezone}"
-maintenance_times = {{ {schedule} }}
+{notice}maintenance_times = {{ {schedule} }}
 {pricing}
 [paths]
 maintenance_adapter = "/etc/cpa-deck/adapter"
@@ -708,6 +712,11 @@ def install(app, approve, progress):
         mode in ("new", "existing") and re.fullmatch("[a-z][a-z0-9]{1,19}", slug), "invalid target"
     )
     price_time = getattr(app, "price_time", "") if fresh else ""
+    site = replace(
+        app.cfg.site,
+        timezone=getattr(app, "timezone", app.cfg.site.timezone),
+        tibosay=getattr(app, "tibosay", False) is True,
+    )
     check_empty(fresh, True) if price_time else check_empty(fresh)
     require(approve(), "grant changed")
     if fresh:
@@ -719,7 +728,6 @@ def install(app, approve, progress):
             "{{(index .IPAM.Config 0).Gateway}}",
             "bridge",
         )
-        site = replace(app.cfg.site, timezone=app.timezone)
         body, cfg = managed(
             site, api, bridge, writes, app.times, app.options, price_time=price_time
         )
@@ -770,7 +778,7 @@ def install(app, approve, progress):
         )
         progress("deck")
         links = replace(links, codex_login=getattr(app, "codex_login", False))
-        attach(src, app.owner, app.cfg.site, slug, number, key, links)
+        attach(src, app.owner, site, slug, number, key, links)
         updater(app, False, approve)
         return
     CONF.mkdir(mode=0o700)

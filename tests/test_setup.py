@@ -144,6 +144,55 @@ class PortalTests(unittest.TestCase):
         self.assertIn("CPAMC", page)
         self.assertIn("127.0.0.1:18743", self.http()[1])
 
+    def test_zone_is_always_chosen_even_without_updates(self):
+        for branch in ("existing", "new"):
+            with self.subTest(branch=branch):
+                self.use_guide()
+                self.step("go=" + branch)
+                page = self.http()[1]
+                self.assertEqual(page.count('name="timezone"'), 1)
+                self.assertLess(page.index('name="timezone"'), page.index('class="optional-clock"'))
+                review = "go=review&slug=spruce&deck_mode=off&timezone=Europe%2FParis"
+                if branch == "new":
+                    review += "&api=api.example.com"
+                self.step(review)
+                self.assertEqual(self.app.timezone, "Europe/Paris")
+                self.assertEqual(self.app.deck_mode, "off")
+                summary = self.http(setup.ROUTE + "?lang=en")[1]
+                self.assertIn("Deck time zone<span>Europe/Paris</span>", summary)
+                self.assertIn("Deck 时区", self.http()[1])
+                zone = replace(self.app.cfg.site, timezone=self.app.timezone)
+                text = first_install.standalone(zone, "spruce", 8317)
+                self.assertIn('timezone = "Europe/Paris"', text)
+
+    def test_notice_consent_is_optional_and_separate_from_cpa_access(self):
+        checked = 'name="tibosay" value="yes" checked'
+        for branch in ("existing", "new"):
+            with self.subTest(branch=branch):
+                self.use_guide()
+                self.step("go=" + branch)
+                review = "go=review&slug=spruce"
+                if branch == "new":
+                    review += "&api=api.example.com"
+                page = self.http()[1]
+                self.assertIn("允许查询 TiboSay", page)
+                self.assertNotIn(checked, page)
+                self.step(review + "&tibosay=true", 409)
+                self.step(review + "&tibosay=yes&tibosay=yes", 409)
+                self.assertFalse(self.app.tibosay)
+                page = self.step(review.replace("spruce", "root") + "&tibosay=yes")
+                self.assertIn("Allow TiboSay lookups", page)
+                self.assertIn(checked, self.step(review + "&tibosay=yes"))
+                self.assertTrue(self.app.tibosay)
+                self.assertFalse(self.app.connections or self.app.options or self.app.schedule)
+                self.assertFalse(self.app.codex_login or self.app.plan[-1])
+                self.step("go=install&confirm=yes&tibosay=yes", 409)
+                self.assertIn("shown by default per pool", self.step("go=back"))
+                self.assertIn(checked, self.step(review))
+                self.assertFalse(self.app.tibosay)
+                self.assertIn("TiboSay<span>Off</span>", self.step("go=back"))
+                self.assertNotIn(checked, self.step("go=back"))
+
     def test_relay_conflict_stops_before_staging_or_owner_creation(self):
         self.use_guide()
         self.app.bundle = (Path("demo"), Path("deck.whl"), Path("wheels"))
@@ -179,22 +228,34 @@ class PortalTests(unittest.TestCase):
 
     def test_deck_updates_remain_visible_after_both_read_only_installations(self):
         for mode, args in (("new", "&api=api.example.com"), ("existing", "")):
-            self.use_guide()
-            self.step("go=" + mode)
-            self.step(
-                "go=review&slug=spruce&deck_mode=upgrade&deck_time=04:25&timezone=Europe%2FParis"
-                + args
-            )
-            with patch.object(first_install, "install"):
-                review = self.step("go=install&confirm=yes")
-                self.app.worker.join(2)
-            self.assertEqual(self.app.state, "done")
-            en = self.http(setup.ROUTE + "?lang=en")[1]
-            for source in (review, en):
-                self.assertIn("Daily auto-update · 04:25 Europe/Paris", source)
-            self.assertIn("每天检查并安装 · 04:25 Europe/Paris", self.http()[1])
-            if mode == "new":
-                self.assertIn("Read-only pool", en)
+            for notify in (False, True):
+                with self.subTest(mode=mode, tibosay=notify):
+                    self.use_guide()
+                    self.step("go=" + mode)
+                    self.step(
+                        "go=review&slug=spruce&deck_mode=upgrade&deck_time=04:25"
+                        "&timezone=Europe%2FParis" + args + ("&tibosay=yes" if notify else "")
+                    )
+                    with patch.object(first_install, "install") as install:
+                        review = self.step("go=install&confirm=yes")
+                        self.app.worker.join(2)
+                    self.assertEqual(self.app.state, "done")
+                    install.assert_called_once()
+                    self.assertIn("CPA and plugin access<span>Read only</span>", review)
+                    self.assertIs(self.app.tibosay, notify)
+                    en = self.http(setup.ROUTE + "?lang=en")[1]
+                    zh = self.http()[1]
+                    for source in (review, en):
+                        self.assertIn("Daily auto-update · 04:25 Europe/Paris", source)
+                    self.assertIn("每天检查并安装 · 04:25 Europe/Paris", zh)
+                    if mode == "new":
+                        self.assertIn("CPA and plugins are read-only", en)
+                        self.assertIn("CPA 与插件为只读", zh)
+                    else:
+                        self.assertIn("Clients keep their existing URL", en)
+                        self.assertIn("发放 Key 需另开写入权限", zh)
+                    self.assertEqual("toggle TiboSay notices" in en, notify)
+                    self.assertEqual("开关本池的 TiboSay 预告" in zh, notify)
 
     def test_new_host_confirmed_plan_reaches_the_installer_and_first_owner(self):
         self.use_guide()
@@ -205,6 +266,7 @@ class PortalTests(unittest.TestCase):
             "go=review&slug=spruce&api=api.example.com&timezone=Europe%2FParis"
             "&writes=yes&native_write=yes&quota_refresh=yes&quota_guard=yes"
             "&maintenance=yes&keeper_backups=yes&prices=yes&price_time=02:35&deck_mode=manual"
+            "&tibosay=yes"
         )
         self.assertFalse(self.app.invalid)
         conf = root / "config"
@@ -259,6 +321,7 @@ class PortalTests(unittest.TestCase):
             self.assertTrue(cfg.features.keys and cfg.features.native_write)
             self.assertTrue(cfg.features.quota_guard and cfg.features.quota_refresh)
             self.assertTrue(cfg.features.prices)
+            self.assertTrue(cfg.site.tibosay)
             self.assertEqual(cfg.site.price_time, "02:35:00")
             self.assertEqual(len(first_install.timer_names(cfg)), 4)
             self.install.assert_called_once()
@@ -443,8 +506,12 @@ class PortalTests(unittest.TestCase):
             self.assertIn("必需" if page == zh else "Required", page)
             self.assertIn("Key Billing", page)
             self.assertIn("Usage Keeper", page)
-            self.assertEqual(page.count('type="checkbox"'), 3)
-            self.assertNotIn('name="codex_login" value="yes" checked', page)
+            self.assertCountEqual(
+                re.findall('type="checkbox" name="([^"]+)"', page),
+                ["billing", "keeper", "codex_login", "tibosay"],
+            )
+            for option in ("codex_login", "tibosay"):
+                self.assertNotIn(f'name="{option}" value="yes" checked', page)
             for addon in ("billing", "keeper"):
                 self.assertIn(f'name="{addon}" value="yes" checked', page)
             for name in ("CLIProxyAPI", "Key Billing", "Usage Keeper"):
@@ -502,6 +569,30 @@ class PortalTests(unittest.TestCase):
         self.step("go=review&slug=spruce&api=api.example.com&keeper=yes", 409)
         self.assertFalse(self.app.connections)
 
+    def test_expired_manual_setup_is_readable_and_cannot_enable_notices(self):
+        actor = self.roster[OWNER]["memberId"]
+        stale = self.app.ticket(actor, int(time.time()) - 125)
+        fresh = self.app.ticket(actor, int(time.time()))
+        for lang, title, link in (
+            ("zh", "此表单已失效", setup.ROUTE),
+            ("en", "This form is out of date", setup.ROUTE + "?lang=en"),
+        ):
+            route = setup.ROUTE + "?lang=" + lang
+            self.assertNotIn("tibosay", self.http(route)[1])
+            for body in (
+                f"ticket={stale}&confirm=yes",
+                f"ticket={fresh}&confirm=yes&tibosay=yes",
+            ):
+                code, page = self.http(route, body=body)
+                self.assertEqual(code, 409)
+                self.assertIn(title, page)
+                self.assertIn(f'href="{link}"', page)
+                for marker in (stale, fresh, "<form", "tibosay", OWNER):
+                    self.assertNotIn(marker, page)
+        self.assertEqual(self.app.state, "ready")
+        self.assertFalse(self.cfg.site.tibosay)
+        self.install.assert_not_called()
+
     def test_expired_guide_ticket_offers_safe_get_without_echo_or_replay(self):
         self.use_guide()
         self.step("go=existing")
@@ -554,9 +645,9 @@ class PortalTests(unittest.TestCase):
             "&banked_reset=yes&host=yes&maintenance=yes&cpa_backups=yes&cpa_updates=yes"
             "&keeper_backups=yes&keeper_updates=yes&billing_backups=yes&billing_updates=yes"
             "&cpa=02:25&keeper=02:55&billing=03:25&prices=yes&price_time=03:55"
-            "&deck_mode=upgrade&deck_time=04:25"
+            "&deck_mode=upgrade&deck_time=04:25&tibosay=yes"
         )
-        self.assertEqual(len(body.split("&")), 26)
+        self.assertEqual(len(body.split("&")), 27)
         code, conflict = self.http(body=body)
         self.assertEqual(code, 409)
         self.assertNotIn("spruce", conflict)
@@ -571,7 +662,9 @@ class PortalTests(unittest.TestCase):
             page = self.http(setup.ROUTE + "?lang=" + lang)[1]
             self.assertIn('value="spruce"', page)
             self.assertIn('value="api.example.com"', page)
-            self.assertEqual(page.count('value="yes" checked'), 15)
+            self.assertEqual(page.count('value="yes" checked'), 16)
+            self.assertIn('name="tibosay" value="yes" checked', page)
+            self.assertFalse(self.app.tibosay)
             self.assertIn("selected>Europe/Paris", page)
             for v in ("02:25", "02:55", "03:25", "03:55", "04:25"):
                 self.assertIn(f'value="{v}"', page)
@@ -593,7 +686,7 @@ class PortalTests(unittest.TestCase):
         actor = self.roster[OWNER]["memberId"]
         stamp = int(time.time()) - 130
         stale = self.app.ticket(actor, stamp)
-        body = f"ticket={stale}&go=review&slug=spruce&codex_login=yes&keeper=yes"
+        body = f"ticket={stale}&go=review&slug=spruce&codex_login=yes&keeper=yes&tibosay=yes"
         for bad in (
             body.replace(stale, self.app.ticket("other", stamp)),
             body.replace(stale, self.app.ticket(actor, stamp - 1000)),
@@ -602,6 +695,7 @@ class PortalTests(unittest.TestCase):
             body + "&extra=ignored",
             body + "&slug=spruce",
             body.replace("keeper=yes", "keeper=no"),
+            body.replace("tibosay=yes", "tibosay=1"),
         ):
             self.assertEqual(self.http(body=bad)[0], 409)
             self.assertIsNone(self.app.draft)
@@ -610,6 +704,7 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.http(body=body)[0], 409)
         restored = self.step("go=back")
         self.assertIn('name="codex_login" value="yes" checked', restored)
+        self.assertIn('name="tibosay" value="yes" checked', restored)
         self.assertNotIn('name="billing" value="yes" checked', restored)
         self.assertNotIn("ticket=", restored)
         self.assertIsNone(self.app.draft)

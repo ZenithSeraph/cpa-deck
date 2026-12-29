@@ -9,9 +9,11 @@ import stat
 import struct
 
 from . import __version__
+from .site_time import DisplayZone
 
 SOCKET = Path("/run/cpa-deck-update.sock")
 LIMIT = 32768
+_DISPLAY = DisplayZone()
 
 
 def identity(email):
@@ -31,6 +33,20 @@ def bound():
         )
     except OSError:
         return False
+
+
+def _binding():
+    if not bound():
+        return None
+    try:
+        info = SOCKET.lstat()
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+    except OSError:
+        return None
+
+
+def display_zone(config):
+    return _DISPLAY.current(config, _binding)
 
 
 def peer(sock):
@@ -67,6 +83,7 @@ def exchange(profile, actor, data, token=""):
         + b"\n"
     )
     m.ensure(len(raw) <= LIMIT, "invalid")
+    binding, revision = _binding(), _DISPLAY.revision
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(12 if data else 5)
         sock.connect(str(SOCKET))
@@ -74,6 +91,14 @@ def exchange(profile, actor, data, token=""):
         sock.sendall(raw)
         reply = receive(sock)
     m.ensure(reply["code"] in (200, 202, 400, 403, 409, 503) and type(reply["body"]) is dict)
+    if binding and reply["code"] == 200 and reply["body"].get("ok") is True:
+        committed = reply["body"].pop("displayTimeZone", None)
+        if binding == _binding():
+            if committed:
+                _DISPLAY.observe(binding, committed, None)
+            elif data is None:
+                clock = reply["body"].get("schedule") or {}
+                _DISPLAY.observe(binding, clock.get("timezone"), revision)
     return reply["code"], reply["body"]
 
 

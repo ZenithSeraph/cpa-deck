@@ -620,9 +620,7 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   .quota-account-filters input { flex-basis:100%; max-width:100%; }
   .quota-account-filters select { flex:1 0 auto; }
 }
-.member-toolbar:has(#memberRange:not([hidden])) { flex-wrap:wrap; }
-.member-toolbar:has(#memberRange:not([hidden])) .member-search { flex:1 1 180px; }
-.member-toolbar #memberRange { width:auto; max-width:100%; appearance:auto; padding:0 8px; }
+
 .directory-controls {
   display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:8px 16px;
   margin-top:8px; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums;

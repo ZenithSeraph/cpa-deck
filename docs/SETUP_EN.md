@@ -6,6 +6,8 @@ For a first installation, use the [setup guide](GUIDE_EN.md) to connect to exist
 
 For hosts with CPA, a registry, members, jobs or existing data, use the connection or [upgrade guide](UPGRADE_EN.md). On a new managed host the owner can confirm the following fixed releases in a temporary Deck page. The installer retrieves and verifies them, creates the pool and checks its services.
 
+Manual pool setup keeps the validated site configuration. It leaves [TiboSay lookups](CONFIGURATION_EN.md#extra-codex-reset-notices) unchanged. Use the [setup guide](GUIDE_EN.md) to choose this option at first installation.
+
 [CLIProxyAPI 8.1.31](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.31) · [Key Billing 1.5.6](https://github.com/haowang02/cpa-plugin-key-billing/releases/tag/v1.5.6) · [CPAMC 1.29.8](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/releases/tag/v1.29.8) · [Usage Keeper 2.2.3](https://github.com/Willxup/cpa-usage-keeper/pkgs/container/cpa-usage-keeper)
 
 ## 1. Prepare the host
@@ -17,7 +19,7 @@ sudo /usr/bin/docker compose version
 sudo /usr/bin/docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' bridge
 ```
 
-First [enable App Launcher and configure a Cloudflare Access application](ACCESS_EN.md#2-protect-the-entire-admin-hostname) covering the entire admin host. Run only the first command block of [section 2 in the managed guide](MANAGED_EN.md) to verify and stage the release. Keep the `deck_managed` function in this terminal. **Leave the registry absent.** Run this block only if both directories are unused.
+First [enable App Launcher and configure a Cloudflare Access application](ACCESS_EN.md#2-protect-the-entire-admin-hostname) covering the entire admin host. Share one email group and require a passkey or an email PIN plus an authenticator code for Deck. Run only the first command block of [section 2 in the managed guide](MANAGED_EN.md) to verify and stage the release. Keep the `deck_managed` function in this terminal. **Leave the registry absent.** Run this block only if both directories are unused.
 
 ```bash
 sudo install -d -m 0700 /etc/cpa-deck /var/lib/cpa-deck-managed

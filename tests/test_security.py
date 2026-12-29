@@ -12,6 +12,7 @@ from anyio.to_thread import current_default_thread_limiter
 from cpa_deck.auth import Access, parse
 from cpa_deck.demo import demo
 from cpa_deck.http import application
+from cpa_deck.reset_notice import Choice
 from cpa_deck.service import Service
 from cpa_deck.state import Problem, State
 from tests.support import (
@@ -309,6 +310,212 @@ class PublicRefreshTests(unittest.TestCase):
         self.service = Service(replace(s.cfg, pools={p.id: p for p in (self.a, self.b)}))
         self.addCleanup(self.service.shutdown)
 
+    def test_display_zone_can_change_on_the_same_public_and_compact_snapshot(self):
+        service = self.service
+        with patch("cpa_deck.updates.display_zone", return_value="Europe/Paris") as zone:
+            first = service.read(OWNER, None, "status", {"compact": "2"})
+            self.assertEqual(first["displayTimeZone"], "Europe/Paris")
+            self.assertEqual(service.public("one")["displayTimeZone"], "Europe/Paris")
+            zone.return_value = "Asia/Singapore"
+            query = dict(compact="2", since=first["snapshotId"])
+            same = service.read(OWNER, None, "status", query)
+            self.assertTrue(same["unchanged"])
+            self.assertEqual(same["displayTimeZone"], "Asia/Singapore")
+            self.assertEqual(service.public("one")["displayTimeZone"], "Asia/Singapore")
+            self.assertNotIn("displayTimeZone", service.published[self.a.id][1])
+            self.assertNotIn("tibosay", same)
+
+    def test_reset_notice_does_not_enter_pool_cache_or_authorize_any_read(self):
+        service = self.service
+        self.assertIsNone(service.reset_notices)
+        enabled = Service(replace(service.config, tibosay=True))
+        self.addCleanup(enabled.shutdown)
+        feed = enabled.reset_notices
+        by = int(time.time()) + 7200
+        with patch("cpa_deck.reset_notice.HTTPSConnection") as transport:
+            normal = service.read(OWNER, None, "status", {"compact": "2"})
+            self.assertNotIn("codexReset", normal)
+            self.assertNotIn("codexReset", service.public("one"))
+            feed._finish(by)
+            full = enabled.read(OWNER, None, "status", dict(compact="2", noticePool=self.a.number))
+            self.assertEqual(full["codexReset"]["by"], by)
+            for name in ("one", "two"):
+                notice = enabled.public(name)["codexReset"]
+                self.assertEqual(set(notice), {"by", "validFor"})
+                self.assertEqual(notice["by"], by)
+            self.assertNotIn("codexReset", enabled.published[self.a.id][1])
+            with self.assertRaises(Problem):
+                enabled.public("missing")
+            with self.assertRaises(Problem):
+                enabled.read(MEMBER, self.a.id, "status", {})
+            feed._finish(None)
+            poll = dict(compact="2", since=full["snapshotId"], noticePool=self.a.number)
+            unchanged = enabled.read(OWNER, None, "status", poll)
+            self.assertTrue(unchanged["unchanged"])
+            self.assertNotIn("codexReset", unchanged)
+            self.assertNotIn("codexReset", enabled.public("one"))
+            transport.assert_not_called()
+
+    def test_notice_refresh_requires_successful_encoding_and_the_original_choice(self):
+        enabled = Service(replace(self.service.config, tibosay=True))
+        self.addCleanup(enabled.shutdown)
+        feed = enabled.reset_notices
+        params = dict(compact="2", noticePool=self.a.number)
+        feed._finish(int(time.time()) + 3600)
+
+        def fail(data):
+            self.assertIn("codexReset", data)
+            raise ValueError("encoding failed")
+
+        def status(encode):
+            return enabled.start_status(OWNER, None, params, encode=encode).finish()
+
+        def change_directory(data):
+            encoded = json.dumps(data)
+            enabled.directory_generation = str(enabled.directory_generation) + "x"
+            return encoded
+
+        def public(encode):
+            return enabled.public("one", encode=encode)
+
+        with patch.object(feed, "refresh_if_due") as refresh:
+            for read in (status, public):
+                with self.assertRaisesRegex(ValueError, "encoding failed"):
+                    read(fail)
+                if read is status:
+                    with self.assertRaises(Problem) as problem:
+                        read(change_directory)
+                    self.assertEqual(problem.exception.code, "changed")
+                refresh.assert_not_called()
+                states = [True, False] if read is status else [False]
+                with patch.object(feed, "current", side_effect=states):
+                    result = json.loads(read(json.dumps))
+                self.assertNotIn("codexReset", result)
+                self.assertNotIn("tibosay", result)
+                refresh.assert_not_called()
+                self.assertIn("codexReset", json.loads(read(json.dumps)))
+                refresh.assert_called_once()
+                refresh.reset_mock()
+
+    def test_final_scope_check_covers_disabled_missing_and_active_notices(self):
+        service = self.service
+        params = dict(compact="2", noticePool=self.a.number)
+        service.snapshot(self.a)
+        enabled = Service(replace(service.config, tibosay=True))
+        self.addCleanup(enabled.shutdown)
+        enabled.snapshot(self.a)
+        feed = enabled.reset_notices
+        key = enabled._notice_key(self.a)
+        feed._finish(int(time.time()) + 3600)
+
+        def change(pool, value):
+            with active.state.db() as db:
+                db.execute("INSERT OR REPLACE INTO pools VALUES(?,?)", (pool.id, int(value)))
+            active.directory_generation = rid()
+
+        def disable(pool):
+            def encode(data):
+                result = json.dumps(data)
+                change(pool, False)
+                return result
+
+            return encode
+
+        cases = (
+            (service, None),
+            (enabled, None),
+            (enabled, Choice(False, "off")),
+            (enabled, Choice(True, "on")),
+        )
+        for active, choice in cases:
+            with self.subTest(enabled=active is enabled, choice=choice):
+                feed.choices[key] = choice
+                with patch.object(feed, "refresh_if_due") as refresh:
+                    try:
+                        raw = active.public("one", encode=disable(self.b))
+                        visible = bool(choice and choice.enabled)
+                        self.assertEqual("codexReset" in json.loads(raw), visible)
+                        self.assertEqual(refresh.call_count, int(visible))
+                        refresh.reset_mock()
+                        with self.assertRaises(Problem) as missing:
+                            active.public("one", encode=disable(self.a))
+                        self.assertEqual(missing.exception.status, 404)
+                        refresh.assert_not_called()
+                        change(self.a, True)
+                        change(self.b, True)
+                        read = active.start_status(OWNER, None, params, encode=disable(self.a))
+                        with self.assertRaisesRegex(Problem, "changed"):
+                            read.finish()
+                        refresh.assert_not_called()
+                    finally:
+                        change(self.a, True)
+                        change(self.b, True)
+
+    def test_notice_scope_persists_independently_and_keeps_public_responses_minimal(self):
+        path = "/ops-pool-api/spruce/quota/notice"
+        other = "/ops-pool-api/ocean/quota/notice"
+        with (
+            patch("cpa_deck.reset_notice._read", return_value=None) as fetch,
+            patch("cpa_deck.reset_notice.ResetNotices.refresh_if_due") as trigger,
+            site(public_slug="one", public_name="One", tibosay=True) as s,
+        ):
+            a, b = s.a.number, s.b.number
+            mine = "/ops-pool-api/spruce/status?compact=2&noticePool=" + a
+            owner = "/ops-api/status?compact=2&noticePool="
+            self.assertEqual(s.request(mine, MEMBER).status_code, 403)
+            s.grant(permissions=[])
+            access = s.data("/ops-access", MEMBER)
+            self.assertTrue(access["capabilities"]["tibosay"])
+            start = s.data(mine, MEMBER)
+            enabled = start["tibosay"]
+            self.assertTrue(enabled["enabled"])
+            self.assertEqual(enabled["pool"], a)
+            command = dict(enabled, enabled=False)
+            self.assertEqual(s.request(other, MEMBER, body=command).status_code, 403)
+            self.assertEqual(s.request(owner + b, MEMBER).status_code, 403)
+            self.assertEqual(s.request(mine.replace(a, b), MEMBER).status_code, 403)
+            self.assertEqual(s.request(path, OWNER, body=command).status_code, 409)
+            self.assertEqual(s.request(path, MEMBER, body=dict(command, pool=b)).status_code, 403)
+            self.assertEqual(s.request(path, MEMBER, body=dict(command, extra=1)).status_code, 400)
+            for bad in (1, "true", None):
+                self.assertEqual(
+                    s.request(path, MEMBER, body=dict(command, enabled=bad)).status_code, 400
+                )
+            for headers in (
+                {"Origin": "https://example.org"},
+                {"Sec-Fetch-Site": "cross-site"},
+                {"X-Deck-Request": ""},
+            ):
+                result = s.request(path, MEMBER, body=command, headers=headers)
+                self.assertEqual(result.status_code, 403)
+            self.assertTrue(s.data(path, MEMBER, body=command)["ok"])
+            self.assertEqual(s.request(path, MEMBER, body=command).status_code, 409)
+            trigger.reset_mock()
+            updated = s.data(mine + "&since=" + start["snapshotId"], MEMBER)
+            self.assertTrue(updated["unchanged"])
+            self.assertFalse(updated["tibosay"]["enabled"])
+            self.assertFalse(s.data(owner + a)["tibosay"]["enabled"])
+            self.assertNotIn("tibosay", s.data("/ops-api/status"))
+            public = s.data("/ops-public-api/one/status", None, headers={"Host": PUBLIC})
+            self.assertNotIn("tibosay", public)
+            self.assertNotIn("codexReset", public)
+            trigger.assert_not_called()
+            self.assertTrue(s.data(owner + b)["tibosay"]["enabled"])
+            trigger.assert_called_once()
+            self.assertEqual(trigger.call_args.args[0], Service._notice_key(s.b))
+            restarted = Service(s.cfg)
+            self.addCleanup(restarted.shutdown)
+            persisted = restarted.read(OWNER, None, "status", dict(noticePool=a))
+            self.assertFalse(persisted["tibosay"]["enabled"])
+            stale = dict(updated["tibosay"], enabled=True)
+            s.grant(permissions=["issue"])
+            s.grant(permissions=[])
+            self.assertEqual(s.request(path, MEMBER, body=stale).status_code, 409)
+            current = s.data(mine, MEMBER)["tibosay"]
+            self.assertTrue(s.data(path, MEMBER, body=dict(current, enabled=True))["ok"])
+            self.assertTrue(s.data(owner + a)["tibosay"]["enabled"])
+            fetch.assert_not_called()
+
     def test_repeated_admin_polls_reuse_only_current_generations(self):
         service = self.service
         params = dict(compact="2")
@@ -388,8 +595,8 @@ class PublicRefreshTests(unittest.TestCase):
             service.scheduler()
             service.shutdown()
         self.assertEqual(rounds, 2)
-        self.assertEqual(service.public("one"), {"pool": "One"})
-        self.assertEqual(service.public("two"), {"pool": "Two"})
+        self.assertEqual(service.public("one"), {"pool": "One", "displayTimeZone": "Etc/UTC"})
+        self.assertEqual(service.public("two"), {"pool": "Two", "displayTimeZone": "Etc/UTC"})
 
     def test_idle_members_change_only_the_private_retention_signal(self):
         service = self.service
@@ -484,7 +691,9 @@ class PublicRefreshTests(unittest.TestCase):
                 service.queue_public(self.b)
                 fast = service._snapshot_job(self.b)
                 self.assertEqual(fast.result(timeout=3), {"id": self.b.number})
-                self.assertEqual(service.public("two"), {"pool": "Two"})
+                self.assertEqual(
+                    service.public("two"), {"pool": "Two", "displayTimeZone": "Etc/UTC"}
+                )
                 self.assertFalse(waiting[0].done())
                 self.assertEqual(submit.call_count, 2)
             finally:
@@ -1084,6 +1293,62 @@ class ScopeTests(unittest.TestCase):
             self.assertNotIn(other, s.state.roster()["admins"])
             self.assertNotIn("issue", s.state.access(MEMBER)[2])
 
+    def test_advanced_upgrade_needs_an_explicit_choice(self):
+        from cpa_deck import permissions
+
+        extra = {"deleteMember", "limits", "template"}
+        self.assertTrue(extra.isdisjoint(permissions.DAILY))
+        self.assertTrue(extra <= set(permissions.PRESETS["advanced"]))
+        self.assertEqual(len(permissions.PRESETS["advanced"]), 12)
+        self.assertEqual(permissions.PRESETS["lead"], permissions.ACTIONS)
+        with site() as s:
+            path = "/ops-api/admins"
+            initial = s.data(path)
+            old = [k for k in permissions.PRESETS["advanced"] if k not in extra]
+            cmd = dict(
+                email=MEMBER,
+                alias="elm",
+                fullname="Elm",
+                pools=[s.a.number],
+                profile="advanced",
+                permissions=old,
+                **{"global": False},
+            )
+            s.data(path, body=dict(cmd, action="Add", version=initial["version"]))
+            expected = {*old, *permissions.BASIC}
+            self.assertEqual(set(s.state.access(MEMBER)[2]), expected)
+            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v3"):
+                stale = s.data(path)["version"]
+            preset = dict(
+                action="Batch",
+                emails=[MEMBER],
+                profile="advanced",
+                add=[],
+                remove=[],
+                version=stale,
+            )
+            self.assertEqual(s.request(path, body=preset).status_code, 409)
+            self.assertEqual(set(s.state.access(MEMBER)[2]), expected)
+
+            def submit(**body):
+                s.data(path, body={**body, "version": s.data(path)["version"]})
+                return set(s.state.access(MEMBER)[2])
+
+            change = dict(cmd, action="Set", fullname="Renamed", pools=[s.a.number, s.b.number])
+            self.assertEqual(submit(**change), expected)
+            adjusted = dict(preset, profile="adjust", add=["fast"])
+            self.assertEqual(submit(**adjusted), expected | {"fast"})
+            self.assertEqual(submit(**preset), expected | extra)
+            self.assertEqual(submit(**change), expected)
+            self.assertEqual(s.state.access(MEMBER)[1], {"spruce", "ocean"})
+
+            # The original 0.13 role already included limits. Reapplying adds just two.
+            original = dict(change, permissions=[*old, "limits"])
+            kept = submit(**original)
+            self.assertEqual(kept, expected | {"limits"})
+            self.assertEqual(submit(**preset) - kept, {"deleteMember", "template"})
+            self.assertEqual(submit(**original), kept)
+
     def test_presets_adjust_independently_and_downgrade_without_reviving_grants(self):
         from cpa_deck import permissions
 
@@ -1457,6 +1722,7 @@ class ScopeTests(unittest.TestCase):
         with (
             patch("cpa_deck.native.exchange", side_effect=AssertionError),
             patch("cpa_deck.auth.fetch", side_effect=AssertionError),
+            patch("cpa_deck.reset_notice._read", side_effect=AssertionError) as notice,
         ):
             with (
                 local_server(demo(8741)) as address,
@@ -1470,7 +1736,9 @@ class ScopeTests(unittest.TestCase):
                         denied = client.get(f"/ops-pool-api/{slug}/{route}", headers=h)
                         self.assertEqual(denied.status_code, 404)
                         self.assertTrue({"accounts", "pools"}.isdisjoint(denied.json()))
-                view = client.get("/ops-pool-api/demo/status", headers=h).json()
+                response = client.get("/ops-pool-api/demo/status", headers=h)
+                self.assertEqual(response.status_code, 200)
+                view = response.json()
                 self.assertEqual(view["role"], "pool-admin")
                 self.assertEqual([s["publicSlug"] for s in view["cliproxyStacks"]], ["demo"])
                 self.assertEqual(
@@ -1478,10 +1746,18 @@ class ScopeTests(unittest.TestCase):
                 )
                 accounts = view["cliproxyStacks"][0]["quotaSummary"]["accounts"]
                 self.assertEqual(sum(a["capacityStatus"] == "limited" for a in accounts), 1)
-                public = client.get("/ops-public-api/demo/status", headers=h).json()
+                response = client.get("/ops-public-api/demo/status", headers=h)
+                self.assertEqual(response.status_code, 200)
+                public = response.json()
                 self.assertTrue(public["demo"])
                 self.assertNotIn("capacityStatus", json.dumps(public))
                 self.assertNotIn(accounts[0]["label"], json.dumps(public))
+                global_view = client.get("/ops-api/status?compact=2&noticePool=8001", headers=h)
+                self.assertEqual(global_view.status_code, 200)
+                self.assertEqual(global_view.json()["role"], "full-admin")
+                for result in (view, public, global_view.json()):
+                    self.assertTrue({"tibosay", "codexReset"}.isdisjoint(result))
+                notice.assert_not_called()
                 self.assertEqual(client.post("/ops-api/keys/create", headers=h).status_code, 405)
                 with (
                     patch("cpa_deck.updates.exchange", side_effect=AssertionError),

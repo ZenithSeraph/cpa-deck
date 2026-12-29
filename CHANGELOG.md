@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.14.0
+
+- Choose whether Deck may check TiboSay for announced Codex resets during [initial setup](docs/GUIDE_EN.md) or in [site configuration](docs/CONFIGURATION_EN.md#extra-codex-reset-notices). Lookups default to off. When allowed, each pool starts with notices enabled and its admins can switch them off for both the console and the public usage page.
+- Share an on-demand lookup across enabled pools in the same process. Notices expire independently of usage, never trigger a quota reset and do not change billing. The provider can see the server's outbound IP address.
+- Select one [Deck time zone](docs/CONFIGURATION_EN.md#deck-time-zone) for both pages, notices and scheduled maintenance. Both setup paths offer it even with updates off. A bound maintenance schedule takes precedence.
+- Set budgets, concurrency or both for up to 50 keys in one pool. Review per-key changes, keep existing cycles or explicitly choose a new period. Writes run in sequence and stop on the first conflict or unconfirmed result.
+- Toggle permissions directly in the administrator editor. Use the separate help buttons for details. For batch changes, choose people, adjust permissions or replace all selected grants, then review the effect on each person.
+- Include member removal and issuance templates in the Advanced admin preset alongside per-key limits. Existing grants stay unchanged. Reopen permission forms after an upgrade or rollback.
+- Allow a managed site owner to remove a revoked admin from Deck. Cloudflare Access and its sessions remain separate. Follow the [recommended sign-in setup](docs/ACCESS_EN.md) for the team portal, email group and second factor.
+- Separate member filters from issuance controls on small screens. Clarify when adding a provider key uses a group's defaults. Keep the offline demo independent of live state.
+- [Upgrade first](docs/UPGRADE_EN.md) before enabling lookups. Remove the `tibosay` setting before returning to 0.13.0 or earlier, even if it is `false`. Standalone sites must also remove the new site time zone setting. Managed sites keep their original time zone field. Keep pool preferences and current operational data.
+
 ## 0.13.0
 
 - Bookmark the admin root. Owners enter **Site admin**. Pool admins go to their only workspace or choose from their assigned pools. Public usage links and model endpoints stay the same.

@@ -7,6 +7,7 @@ import re
 import secrets
 import stat
 import tempfile
+import tomllib
 
 from . import schedules, update_agent as agent, update_install as install, updates
 from .managed import daily, settings
@@ -53,7 +54,6 @@ KillMode=control-group
 TimeoutStopSec=120
 """
     group = "SocketMode=0600" if managed else "SocketMode=0660\nSocketGroup=cpa-deck"
-    calendar = f"{validate_time(clock)} {'UTC' if zone == 'Etc/UTC' else zone}"
     return {
         SOCKET: f"""[Unit]
 Description=Local CPA Deck update requests
@@ -90,19 +90,7 @@ Type=oneshot
 {service}TimeoutStartSec=2400
 ExecStart={start} daily{binding}
 """,
-        TIMER: f"""[Unit]
-Description=Check the CPA Deck update policy
-
-[Timer]
-OnCalendar=*-*-* {calendar}
-Persistent=false
-AccuracySec=1s
-RandomizedDelaySec=0
-Unit={BASE}.service
-
-[Install]
-WantedBy=timers.target
-""",
+        TIMER: schedules.deck_timer(validate_time(clock), zone).decode(),
     }
 
 
@@ -210,7 +198,10 @@ def provision(
             jobs.mkdir(mode=0o700, exist_ok=True)
             trusted(jobs, directory=True)
     else:
-        zone = schedules.canonical_zone(zone or "Etc/UTC")
+        if not zone:
+            with Path(config).open("rb") as src:
+                zone = tomllib.load(src).get("site", {}).get("timezone", "Etc/UTC")
+        zone = schedules.canonical_zone(zone)
         timers = {}
     profiles = dict(
         profile="managed" if managed else "standalone",

@@ -45,7 +45,7 @@ function permissionGroups() {
       deleteMember: [deckT("移除无 Key 成员"), deckT("从本池移除没有有效 Key 的成员。保留其他池的身份和历史用量。")],
     }],
     [deckT("预算与并发"), {
-      limits: [deckT("管理单把 Key 的限制"), deckT("查看并调整单把 Key 的预算与并发，可设为不限。同周期调额保留已用，换周期或取消再设可能重新起算。")],
+      limits: [deckT("管理 Key 预算与并发"), deckT("可逐把或批量设置、解除本池 Key 的预算与并发限制。同周期调额保留已用，换周期或取消再设可能重新起算。")],
       template: [deckT("设置发放模板"), deckT("设置本池以后发放的 Key 默认限制，不会改变已有 Key。")],
     }],
     [deckT("基础功能"), {
@@ -71,6 +71,8 @@ const delta = document.getElementById('permission-delta');
 const poolList = document.getElementById('pool-list');
 const retainedPools = account => account?.enabled ? account.suspendedPools || [] : [];
 const sameGrants = (a, b) => a.length === b.length && a.every(key => b.includes(key));
+const sameAdministrator = (original, current) => deckOptions.standalone ||
+  (typeof original.memberId === 'string' && original.memberId.length > 0 && original.memberId === current?.memberId);
 let readGrants;
 
 function describeGrants(selected, profile) {
@@ -79,7 +81,8 @@ function describeGrants(selected, profile) {
     const exact = sameGrants(selected, [...state.profiles[profile], ...state.basicPermissions]);
     return exact ? title : deckT("{0} · 已调整",title);
   }
-  return selected.length ? deckT("旧版授权 · {0} 项", selected.length) : deckT("旧版只读");
+  if (selected.length) return deckT("旧版授权 · {0} 项", selected.length);
+  return deckOptions.tibosay ? deckT("旧版 · 0 项业务操作") : deckT("旧版只读");
 }
 
 function validPermissions(keys, options) {
@@ -143,7 +146,7 @@ function catalogue() {
     })));
 }
 
-// The checkboxes and detail view edit the same draft, independent of search.
+// One checkbox per action. Reading its inline help never changes the draft.
 function actionPicker(actions, allowed, change) {
   const query = document.createElement('input');
   query.type = 'search';
@@ -165,88 +168,68 @@ function actionPicker(actions, allowed, change) {
   const tools = label('', 'div', 'permission-tools');
   tools.append(query, filter);
   const results = label('', 'div', 'permission-results');
-  const detail = label('', 'div', 'permission-detail');
-  detail.hidden = true;
-  const status = key => label(allowed.get(key) ? deckT("已允许") : deckT("未允许"), 'small');
-  const items = actions.map(action => {
+  let visible = [];
+  const items = actions.map(({key, group, text, description, terms}) => {
     const item = label('', 'div', 'permission-choice');
+    const line = label('', 'label');
     const box = document.createElement('input');
     box.type = 'checkbox';
-    box.checked = allowed.get(action.key);
-    box.setAttribute('aria-label', action.text);
+    box.dataset.grant = key;
+    box.setAttribute('aria-label', text);
+    const help = label(description, 'p', 'permission-help');
+    help.id = 'grant-help-' + key;
+    help.hidden = true;
+    box.setAttribute('aria-describedby', help.id);
+    const info = button('', () => {
+      help.hidden = !help.hidden;
+      info.setAttribute('aria-expanded', String(!help.hidden));
+      if (!help.hidden) item.scrollIntoView({block:'nearest'});
+    });
+    info.append(label('?'));
+    info.setAttribute('aria-label', deckT("说明 · {0}", text));
+    info.setAttribute('aria-controls', help.id);
+    info.setAttribute('aria-expanded', 'false');
+    box.checked = allowed.get(key);
     box.onchange = () => {
-      if (!saving) change(action.key);
+      if (!saving && box.checked !== allowed.get(key)) change(key);
+      box.checked = allowed.get(key);
       updateCounts();
-      box.checked = allowed.get(action.key);
-      open.lastElementChild.replaceWith(status(action.key));
+      if (!filter.value || box.checked === (filter.value === 'yes')) return;
+      // A changed row leaves its filter. Keep the next match in reach.
+      const index = visible.findIndex(row => row.key === key);
+      const offset = results.scrollTop;
+      search();
+      results.scrollTop = offset;
+      (visible[Math.min(index, visible.length - 1)]?.box || filter).focus();
     };
-    const open = button('', () => inspect(action, open));
-    open.dataset.grant = action.key;
-    open.append(label(action.text), status(action.key));
-    item.append(box, open);
-    return {item, key: action.key, group: action.group, terms: [...action.terms, normalize(action.group)]};
+    line.append(box, label(text));
+    item.append(line, info, help);
+    return {item, key, group, box, info, terms:[...terms, normalize(group)]};
   });
   function search() {
-    detail.hidden = true;
-    detail.replaceChildren();
-    results.hidden = false;
     const words = query.value.trim().split(/\s+/).map(normalize);
-    const options = items.filter(({key, terms}) =>
+    visible = items.filter(({key, terms}) =>
       (!filter.value || allowed.get(key) === (filter.value === 'yes')) &&
       matchesAction(terms, words));
     const rows = [];
     let lastGroup;
-    for (const {item, group} of options) {
-      if (options.length > 4 && group !== lastGroup) rows.push(label(group, 'strong', 'permission-group'));
+    for (const {item, group} of visible) {
+      if (visible.length > 4 && group !== lastGroup) rows.push(label(group, 'strong', 'permission-group'));
       lastGroup = group;
       rows.push(item);
     }
     results.replaceChildren(...rows);
-    if (!options.length) results.append(label(deckT("没有匹配的操作，请调整筛选条件。"), 'p', 'permission-help'));
+    if (!visible.length) results.append(label(deckT("没有匹配的操作，请调整筛选条件。"), 'p', 'permission-help'));
     results.scrollTop = 0;
-  }
-  function inspect(action, item) {
-    const {key, text, description} = action;
-    results.hidden = true;
-    detail.hidden = false;
-    const heading = label('', 'div', 'permission-heading');
-    const title = label(text, 'strong');
-    title.id = 'permission-action';
-    heading.append(title, status(key));
-    const help = label(description, 'p', 'permission-help');
-    help.id = 'permission-description';
-    const back = button(deckT("返回列表"), () => {
-      if (filter.value && allowed.get(key) !== (filter.value === 'yes')) {
-        search();
-        (results.querySelector('button') || filter).focus();
-      } else {
-        detail.hidden = true;
-        results.hidden = false;
-        item.focus();
-      }
-    });
-    const confirm = button(allowed.get(key) ? deckT("收回此项") : deckT("允许此项"), () => {
-      if (saving) return;
-      change(key);
-      updateCounts();
-      item.previousElementSibling.checked = allowed.get(key);
-      item.lastElementChild.replaceWith(status(key));
-      inspect(action, item);
-    });
-    confirm.classList.add('btn-primary');
-    confirm.setAttribute('aria-describedby', title.id + ' ' + help.id);
-    const controls = label('', 'div', 'admin-actions');
-    controls.append(back, confirm);
-    detail.replaceChildren(heading, help, controls);
-    back.focus();
   }
   query.oninput = filter.onchange = search;
   picker.onkeydown = event => {
     if (event.isComposing) return;
     const {key, target} = event;
-    if (key === 'Escape' && !detail.hidden) {
+    const row = target.closest('.permission-choice');
+    if (key === 'Escape' && row && !row.querySelector('p').hidden) {
       event.preventDefault();
-      detail.querySelector('button').click();
+      row.querySelector('button').click();
     } else if (key === 'Escape' && (query.value || filter.value)) {
       event.preventDefault();
       if (query.value) query.value = '';
@@ -254,33 +237,32 @@ function actionPicker(actions, allowed, change) {
       search();
       query.focus();
     } else if (target === query && (key === 'Enter' || key === 'ArrowDown')) {
-      // Enter in a filter must not submit the administrator form.
+      // Search only moves focus. It never changes permissions.
       event.preventDefault();
-      const item = results.querySelector('button');
-      if (!detail.hidden) detail.querySelector('button').focus();
-      else if (key === 'Enter' && results.childElementCount === 1) item?.click();
-      else item?.focus();
-    } else if (results.contains(target) && (key === 'ArrowDown' || key === 'ArrowUp')) {
+      visible[0]?.box.focus();
+    } else if (row && (key === 'ArrowDown' || key === 'ArrowUp')) {
       event.preventDefault();
-      const row = target.closest('.permission-choice');
-      const step = key === 'ArrowDown' ? 'nextElementSibling' : 'previousElementSibling';
-      let next = row[step];
-      if (next?.classList.contains('permission-group')) next = next[step];
-      (next?.querySelector(target.tagName) || query).focus();
+      const i = visible.findIndex(entry => entry.item === row);
+      const next = visible[i + (key === 'ArrowDown' ? 1 : -1)];
+      (next ? (target.tagName === 'BUTTON' ? next.info : next.box) : query).focus();
     }
   };
-  picker.replaceChildren(tools, results, detail);
+  picker.replaceChildren(tools, results);
   search();
 }
 
-function permissionWarnings(available, chosen) {
+function permissionWarnings(available, chosen, batch = false) {
   const risks = [];
   if (chosen.includes('keyView')) risks.push(deckT("查看已发 Key 明文"));
   if (chosen.some(key => ['test','testSaved'].includes(key))) risks.push(deckT("发起可能收费的测试"));
   if (chosen.includes('guard')) risks.push(deckT("关闭 Credit 保护"));
   if (chosen.includes('reset')) risks.push(deckT("使用额度重置次数"));
   if (chosen.includes('deleteAccounts')) risks.push(deckT("删除账号"));
-  const notes = risks.length ? [deckT("保存后，此人可{0}。", risks.join(deckT("、")))] : [];
+  const notes = [];
+  if (risks.length) {
+    const actions = risks.join(deckT("、"));
+    notes.push(batch ? deckT("本批次新增权限涉及{0}，请逐人核对。", actions) : deckT("保存后，此人可{0}。", actions));
+  }
   if (chosen.includes('providerReveal')) notes.unshift(available.find(a => a.key === 'providerReveal').description);
   if (chosen.includes('template')) notes.push(deckT("发放模板影响以后发出的 Key。"));
   return notes;
@@ -308,7 +290,6 @@ function editPermissions(account) {
   const allowed = new Map(options.map(key => [key, original.includes(key)]));
   const grants = () => options.filter(key => allowed.get(key));
   readGrants = () => ({profile:plan, permissions:grants()});
-  let previous;
   const pools = [...poolList.querySelectorAll('input')];
   const suspended = retainedPools(account).length;
   const person = tally.querySelector('strong');
@@ -319,73 +300,47 @@ function editPermissions(account) {
   field.email.oninput = showPerson;
   showPerson();
 
-  function showActions(open) {
-    picker.hidden = !open;
-    presets.querySelector('[data-plan=custom]').setAttribute('aria-expanded', String(open));
-    if (!open) return;
-    if (!picker.firstElementChild) actionPicker(available, allowed, key => {
-      allowed.set(key, !allowed.get(key));
-      previous = null;
-      refresh();
-    });
-    if (editor.open) permissionOptions.scrollIntoView({block: 'start'});
-  }
+  const originalPlan = plan;
+  const marker = label('', 'span');
+  const restore = button(deckT("还原权限"), () => {
+    choose(originalPlan, original);
+    (presets.querySelector('[aria-pressed=true]') || picker.querySelector('input')).focus();
+  });
+  restore.id = 'permission-restore';
+  permissionList.append(marker, restore);
+  permissionList.hidden = false;
+  picker.hidden = false;
 
   function choose(next, values) {
     if (saving) return;
-    if (values) {
-      const old = grants();
-      if (plan === 'legacy' || !sameGrants(old, state.profiles[plan])) previous = {plan, values:old};
-      for (const key of options) allowed.set(key, values.includes(key));
-    }
     plan = next;
-    for (const btn of presets.children) {
-      if (btn.dataset.plan !== 'custom') btn.setAttribute('aria-pressed', String(btn.dataset.plan === plan));
+    for (const key of options) allowed.set(key, values.includes(key));
+    for (const btn of presets.children) btn.setAttribute('aria-pressed', String(btn.dataset.plan === plan));
+    if (plan === 'legacy') {
+      const names = actions.filter(a => state.basicPermissions.includes(a.key) && before.includes(a.key));
+      basicInfo.textContent = deckT("原有基础功能 · {0}。选择角色会启用全部基础功能。", names.map(a => a.text).join(deckT("、")) || deckT("无基础功能"));
+    } else {
+      basicInfo.textContent = deckT("基础功能含用量查询、成员编辑、模型列表和短测。");
     }
-    picker.replaceChildren();
-    picker.onkeydown = null;
-    showActions(false);
+    actionPicker(available, allowed, key => {
+      allowed.set(key, !allowed.get(key));
+      refresh();
+    });
     refresh();
   }
 
-  function summarize(chosen) {
-    permissionList.replaceChildren();
-    permissionList.hidden = false;
-    const names = keys => actions.filter(a => keys.includes(a.key)).map(a => a.text).join(deckT("、"));
-    basicInfo.textContent = plan === 'legacy'
-      ? deckT("沿用旧版授权。选择等级后会启用基础功能。")
-      : deckT("基础功能包括查看用量、编辑成员、获取模型和短测。操作范围受号池分配和站点设置限制。");
-    const summary = label('', 'details');
-    const count = chosen.filter(k => options.includes(k)).length;
-    summary.append(label(deckT("{0} · {1} 项可选操作", describeGrants(chosen,plan), count), 'summary'));
-    for (const [group, entries] of permissionGroups()) {
-      const keys = Object.keys(entries).filter(k => chosen.includes(k));
-      if (!keys.length) continue;
-      const row = label('', 'p', 'permission-line');
-      row.append(label(group, 'strong'), label(names(keys)));
-      summary.append(row);
-    }
-    permissionList.append(summary);
-  }
   function refresh() {
-    const chosen = implied(plan, before, grants());
-    summarize(chosen);
-    const reset = previous || {plan:editing ? account.profile : 'daily', values:original};
-    if (reset.plan !== plan || !sameGrants(reset.values, grants())) {
-      const restore = button(deckT("还原选择"), () => {
-        choose(reset.plan, reset.values);
-        previous = null;
-        refresh();
-      });
-      restore.id = 'permission-restore';
-      permissionList.append(restore);
-    }
+    const selected = grants();
+    const chosen = implied(plan, before, selected);
+    const custom = plan !== 'legacy' && !sameGrants(selected, state.profiles[plan]);
+    marker.textContent = plan === 'legacy' ? describeGrants(chosen, plan) : custom ? deckT("已自定义") : '';
+    restore.hidden = plan === originalPlan && sameGrants(original, selected);
     const checked = pools.filter(box => box.checked);
     const active = checked.filter(box => !box.dataset.paused).length;
     const retained = suspended + checked.length - active;
     tally.querySelector('span').textContent = retained
-      ? deckT("启用 {0} · 停用保留 {1} · 操作 {2}", active, retained, grants().length)
-      : deckT("{0} 个池 · {1} 项操作", active, grants().length);
+      ? deckT("启用 {0} · 停用保留 {1} · 操作 {2}", active, retained, selected.length)
+      : deckT("{0} 个池 · {1} 项操作", active, selected.length);
     if (account?.enabled) {
       const lines = [];
       const counts = [];
@@ -402,29 +357,31 @@ function editPermissions(account) {
           lines.push(add ? deckT("新增操作 · {0}", names) : deckT("收回操作 · {0}", names));
         }
       }
+      if (editing && !counts.length && originalPlan !== plan) {
+        lines.push(deckT("角色 · {0} → {1}", describeGrants(before, originalPlan), describeGrants(chosen, plan)));
+      }
+      if (delta.hidden) delta.open = true;
       delta.hidden = !lines.length;
       delta.querySelector('summary').textContent = [deckT("核对权限变更"), ...counts].join(' · ');
       delta.querySelector('div').replaceChildren(...lines.map(text => label(text, 'p')));
     }
-    const notes = permissionWarnings(actions, chosen);
+    const expanding = pools.some(box => box.checked && !box.defaultChecked);
+    const notes = permissionWarnings(actions, expanding ? chosen : chosen.filter(key => !before.includes(key)));
     if (account?.needsReview) notes.unshift(deckT("此人的旧授权存在冲突。保存将替换旧记录，请重新核对号池。"));
     if (!active && retained) notes.push(deckT("停用池恢复后仍会应用本次权限。如需完全撤权，请在管理员名单选择「撤销权限」。"));
     const note = document.getElementById('permission-note');
     note.textContent = notes.join(' ');
     note.hidden = !notes.length;
   }
-  presets.replaceChildren(...[...Object.entries(profileNames), ['custom', deckT("微调")]].map(([id, title]) => {
+  presets.replaceChildren(...Object.entries(profileNames).map(([id, title]) => {
     const btn = button(title, () => {
-      if (id === 'custom') showActions(picker.hidden);
-      else if (id !== plan || !sameGrants(grants(), state.profiles[id])) choose(id, state.profiles[id]);
+      if (id !== plan || !sameGrants(grants(), state.profiles[id])) choose(id, state.profiles[id]);
     });
-    if (id === 'custom') btn.setAttribute('aria-controls', picker.id);
     btn.dataset.plan = id;
     return btn;
   }));
   poolList.onchange = refresh;
-  // Editing a name or an assignment does not require a list of every action.
-  choose(plan, null);
+  choose(plan, original);
 }
 
 function message(target, text = '', error = false) {
@@ -471,11 +428,11 @@ function button(text, callback) {
 
 
 // This picker only narrows the roster. Its value never enters a grant draft.
-function grantedFilter(actions, current) {
+function grantedFilter(actions, current, selectingPeople = false) {
   const select = document.createElement('select');
   select.className = 'granted-filter';
   select.setAttribute('aria-label', deckT("按已有权限筛选"));
-  select.append(new Option(deckT("不限已有权限"), ''));
+  select.append(new Option(selectingPeople ? deckT("按已有权限筛选") : deckT("不限已有权限"), ''));
   let group;
   for (const action of actions) {
     if (group?.label !== action.group) {
@@ -483,7 +440,8 @@ function grantedFilter(actions, current) {
       group.label = action.group;
       select.append(group);
     }
-    group.append(new Option(deckT("已授权 · {0}", action.text), action.key, false, current === action.key));
+    const text = selectingPeople ? deckT("筛选 · {0}", action.text) : deckT("已授权 · {0}", action.text);
+    group.append(new Option(text, action.key, false, current === action.key));
   }
   select.hidden = select.options.length < 2;
   return select;
@@ -626,32 +584,50 @@ function openBatch() {
   const actions = label('', 'div', 'batch-choices');
   const groupFilter = document.createElement('select');
   groupFilter.className = 'batch-filter';
-  groupFilter.setAttribute('aria-label', deckT("按工作筛选"));
+  groupFilter.setAttribute('aria-label', deckT("筛选操作"));
   groupFilter.append(new Option(deckT("全部操作"), ''), new Option(deckT("已调整"), 'picked'));
   const headings = new Map();
-  const picks = available.filter(item => options.includes(item.key)).map(({key, group, text}) => {
+  const picks = available.filter(item => options.includes(item.key)).map(({key, group, text, description}) => {
     if (!headings.has(group)) {
       groupFilter.append(new Option(group, group));
       const heading = label(group, 'strong', 'permission-group');
       headings.set(group, heading);
       actions.append(heading);
     }
-    const row = label('', 'label', 'batch-choice');
-    const select = document.createElement('select');
-    select.append(new Option(deckT("保持不变"), ''), new Option(deckT("授予"), 'add'),
-      new Option(deckT("收回"), 'remove'));
-    select.dataset.permission = key;
-    select.setAttribute('aria-label', text);
-    select.onchange = () => {
-      if (groupFilter.value === 'picked' && !select.value) {
-        filterChoices();
-        groupFilter.focus();
-      }
-      update();
-    };
-    row.append(label(text), select);
+    const row = label('', 'div', 'batch-choice');
+    const choices = label('', 'div', 'batch-options');
+    choices.dataset.permission = key;
+    choices.setAttribute('role', 'group');
+    choices.setAttribute('aria-label', text);
+    const access = label('', 'small', 'batch-access');
+    access.id = 'batch-access-' + key;
+    choices.setAttribute('aria-describedby', access.id);
+    const item = {key, text, row, group, access, value:''};
+    for (const [value, name] of [['', deckT("不变")], ['add', deckT("允许")], ['remove', deckT("收回")]]) {
+      const option = label('', 'label');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'batch-' + key;
+      radio.value = value;
+      radio.checked = !value;
+      radio.onchange = () => {
+        if (saving || !radio.checked) return;
+        item.value = value;
+        if (groupFilter.value === 'picked' && !value) {
+          filterChoices();
+          groupFilter.focus();
+        }
+        update();
+      };
+      option.append(radio, label(name));
+      choices.append(option);
+    }
+    const name = label(text);
+    name.title = description;
+    name.append(access);
+    row.append(name, choices);
     actions.append(row);
-    return {key, text, select, row, group};
+    return item;
   });
   const noChanges = label(deckT("还没有调整操作。选择一个工作分组开始。"), 'p', 'permission-help');
   actions.append(noChanges);
@@ -659,27 +635,39 @@ function openBatch() {
     const scope = groupFilter.value;
     for (const heading of headings.values()) heading.hidden = Boolean(scope);
     for (const item of picks) {
-      item.row.hidden = scope === 'picked' ? !item.select.value : Boolean(scope && item.group !== scope);
+      item.row.hidden = scope === 'picked' ? !item.value : Boolean(scope && item.group !== scope);
     }
-    noChanges.hidden = scope !== 'picked' || picks.some(item => item.select.value);
+    noChanges.hidden = scope !== 'picked' || picks.some(item => item.value);
     actions.scrollTop = 0;
   }
   groupFilter.onchange = filterChoices;
-  let mode = 'custom';
+  let mode = 'custom', role = '';
   const how = label('', 'p', 'permission-help');
-  const shortcuts = label('', 'div', 'batch-shortcuts');
-  for (const [id, text] of [['custom', deckT("按项调整")], ...Object.entries(profileNames)]) {
+  const methods = label('', 'div', 'batch-methods');
+  const roles = label('', 'div', 'batch-roles');
+  const detail = label('', 'p', 'permission-help');
+  for (const [id, text] of [['custom', deckT("按项调整")], ['replace', deckT("替换整套权限")]]) {
     const btn = button(text, () => {
       if (saving) return;
       mode = id;
       update();
     });
     btn.dataset.batch = id;
-    shortcuts.append(btn);
+    methods.append(btn);
+  }
+  for (const [id, name] of Object.entries(profileNames)) {
+    const btn = button(name, () => {
+      if (saving || mode !== 'replace') return;
+      role = id;
+      update();
+    });
+    btn.dataset.batch = id;
+    roles.append(btn);
   }
   function changes() {
-    return picks.map(({key, text, select}) => ({
-      key, text, mode: mode === 'custom' ? select.value : (snapshot.profiles[mode].includes(key) ? 'add' : 'remove')
+    if (mode === 'replace' && !role) return [];
+    return picks.map(({key, value}) => ({
+      key, mode: mode === 'custom' ? value : (snapshot.profiles[role].includes(key) ? 'add' : 'remove')
     })).filter(item => item.mode);
   }
   const active = new Set(snapshot.pools.filter(pool => pool.enabled !== false).map(pool => pool.id));
@@ -692,7 +680,7 @@ function openBatch() {
     update();
   });
   const search = label('', 'div', 'batch-search');
-  const granted = grantedFilter(available, directoryGrant?.value);
+  const granted = grantedFilter(available, directoryGrant?.value, true);
   search.append(query, granted, chooseAll);
   const empty = label(deckT("没有匹配的管理员。"), 'p', 'permission-help');
   empty.setAttribute('role', 'status');
@@ -706,22 +694,44 @@ function openBatch() {
   });
   showSelected.dataset.batchSelected = '';
   heading.append(headingText, showSelected);
-  const formView = label('', 'div', 'batch-fields');
+  const rosterView = label('', 'div', 'batch-fields');
+  rosterView.append(heading, search, empty, people);
+  const permissionsView = label('', 'div', 'batch-fields');
   const review = label('', 'div', 'batch-review');
-  const back = button(deckT("返回修改"), () => {
+  const step = (index, title) => label(index + ' / 3　' + title, 'strong');
+  const selectAgain = button(deckT("重选人员"), choosePeople);
+  const second = label('', 'div', 'batch-heading');
+  second.append(step(2, deckT("设置权限")), selectAgain);
+  permissionsView.append(second, methods, how, roles, detail, groupFilter, actions);
+  const back = button(deckT("返回修改"), choosePermissions);
+
+  function choosePeople() {
     if (saving) return;
-    formView.hidden = false;
-    review.hidden = true;
-    review.replaceChildren();
-    batchStep = preview;
+    batchStep = choosePermissions;
+    rosterView.hidden = false;
+    permissionsView.hidden = review.hidden = true;
     update();
-    (selectedOnly ? showSelected : query).focus();
-  });
-  formView.append(heading, search, empty, people,
-    label(deckT("调整操作权限"), 'strong'), shortcuts,
-    how, groupFilter, actions);
+    editor.scrollTop = 0;
+    (selectedOnly ? showSelected : search.hidden ? recipients[0].box : query).focus();
+  }
+  function choosePermissions() {
+    if (saving) return;
+    const selected = recipients.filter(item => item.box.checked);
+    if (!selected.length) return;
+    for (const {key, access} of picks) {
+      const n = selected.filter(item => item.account.permissions.includes(key)).length;
+      access.textContent = deckT("已有 {0}/{1} 人获准", n, selected.length);
+    }
+    batchStep = preview;
+    permissionsView.hidden = false;
+    rosterView.hidden = review.hidden = true;
+    review.replaceChildren();
+    update();
+    editor.scrollTop = 0;
+    methods.querySelector('[aria-pressed=true]').focus();
+  }
   function filterPeople() {
-    search.hidden = selectedOnly;
+    search.hidden = selectedOnly || (recipients.length === 1 && !query.value && !granted.value);
     if (selectedOnly) {
       for (const {row, box, match} of recipients) {
         if (row.hidden && box.checked) {
@@ -741,41 +751,55 @@ function openBatch() {
   function update() {
     const selected = recipients.filter(item => item.box.checked);
     const hidden = selected.filter(item => item.row.hidden).length;
-    const count = changes().length;
-    headingText.textContent = selectedOnly ? deckT("已选 {0} 人", selected.length) : deckT("选择池管理员");
-    showSelected.hidden = !selected.length;
-    showSelected.textContent = selectedOnly ? deckT("返回筛选") : deckT("查看已选（{0}）", selected.length);
-    const visible = visibleActive();
-    chooseAll.disabled = !visible.length;
-    const all = visible.length && visible.every(item => item.box.checked);
-    chooseAll.textContent = all ? deckT("取消全选（{0}）", visible.length) : deckT("全选在用（{0}）", visible.length);
-    chooseAll.title = all ? deckT("取消选择可见的在用管理员") : deckT("选择可见的在用管理员");
-    groupFilter.hidden = mode !== 'custom';
-    if (mode === 'custom') groupFilter.options[1].text = deckT("已调整") + ' (' + count + ')';
-    for (const b of shortcuts.children) b.setAttribute('aria-pressed', String(b.dataset.batch === mode));
-    actions.hidden = mode !== 'custom';
-    how.textContent = mode !== 'custom'
-      ? deckT("将替换为{0}，包括基础功能。保留每人的分池，保存前请核对增减。",profileNames[mode])
-      : deckT("按人调整，适用于每个人的所有号池。筛选只改变可见名单。");
-    tally.querySelector('strong').textContent = deckT("已选 {0} 人", selected.length);
-    const summary = mode !== 'custom' ? profileNames[mode] : deckT("调整 {0} 项操作", count);
-    tally.querySelector('span').textContent = hidden ? deckT("含筛选外 {0} 人 · {1}", hidden, summary) : summary;
-    save.disabled = !selected.length || !count;
-    save.textContent = deckT("核对变更");
+    const n = selected.length;
+    const summary = tally.querySelector('span');
+    tally.querySelector('strong').textContent = deckT("已选 {0} 人", n);
     message(formMessage);
+    if (!rosterView.hidden) {
+      headingText.textContent = selectedOnly ? deckT("已选 {0} 人", n) : '1 / 3　' + deckT("选择池管理员");
+      showSelected.hidden = !n || recipients.length < 2;
+      showSelected.textContent = selectedOnly ? deckT("返回筛选") : deckT("查看已选（{0}）", n);
+      const visible = visibleActive();
+      chooseAll.disabled = !visible.length;
+      const all = visible.length && visible.every(item => item.box.checked);
+      chooseAll.textContent = all ? deckT("取消全选（{0}）", visible.length) : deckT("全选在用（{0}）", visible.length);
+      chooseAll.title = all ? deckT("取消选择可见的在用管理员") : deckT("选择可见的在用管理员");
+      summary.textContent = hidden ? deckT("含筛选外 {0} 人", hidden) : '';
+      save.disabled = !n;
+      save.textContent = deckT("下一步");
+      return;
+    }
+    const custom = mode === 'custom';
+    const count = changes().length;
+    actions.hidden = groupFilter.hidden = !custom;
+    roles.hidden = custom;
+    detail.hidden = custom || !role;
+    if (custom) groupFilter.options[1].text = deckT("已调整") + ' (' + count + ')';
+    for (const b of methods.children) b.setAttribute('aria-pressed', String(b.dataset.batch === mode));
+    for (const b of roles.children) b.setAttribute('aria-pressed', String(b.dataset.batch === role));
+    how.textContent = deckT("对所选人员的所有号池生效。") + ' ' + (custom
+      ? deckT("只改指定项。「不变」保留每个人原来的设置。")
+      : deckT("选择角色后，将覆盖已选人员的单项调整。"));
+    if (!detail.hidden) {
+      const names = available.filter(a => snapshot.profiles[role].includes(a.key)).map(a => a.text);
+      detail.textContent = deckT("包含基础功能和以下权限") + ' · ' + names.join(deckT("、"));
+    }
+    summary.textContent = custom ? deckT("调整 {0} 项操作", count) : profileNames[role] || deckT("请选择角色");
+    save.disabled = !n || !count;
+    save.textContent = deckT("核对变更");
   }
   function preview() {
     const selected = recipients.filter(item => item.box.checked);
     const chosen = changes();
     if (!selected.length || !chosen.length) return;
     const body = {action: 'Batch', emails: selected.map(item => item.account.email), add: [], remove: []};
-    body.profile = mode === 'custom' ? 'adjust' : mode;
+    body.profile = mode === 'custom' ? 'adjust' : role;
     if (mode === 'custom') for (const item of chosen) body[item.mode].push(item.key);
     const updated = account => {
-      const profile = mode === 'custom' ? account.profile : mode;
+      const profile = mode === 'custom' ? account.profile : role;
       const selected = mode === 'custom'
         ? options.filter(k => body.add.includes(k) || (!body.remove.includes(k) && account.permissions.includes(k)))
-        : snapshot.profiles[mode];
+        : snapshot.profiles[role];
       return {profile, permissions:implied(profile, account.permissions, selected)};
     };
     if (new TextEncoder().encode(JSON.stringify({...body, version})).length > 16384) {
@@ -785,7 +809,9 @@ function openBatch() {
     let count = 0;
     const added = new Set();
     const warnings = label('', 'div', 'batch-warnings');
-    review.replaceChildren(label(deckT("核对变更"), 'strong'),
+    const reviewHeading = label('', 'div', 'batch-heading');
+    reviewHeading.append(step(3, deckT("核对变更")), back);
+    review.replaceChildren(reviewHeading,
       label(deckT("操作权限适用于此人所有已分配池，停用池恢复后也会生效。不会更改号池或身份资料。"), 'p', 'permission-help'), warnings);
     for (const {title, names, account} of selected) {
       const row = label('', 'article');
@@ -812,12 +838,11 @@ function openBatch() {
       }
       review.append(row);
     }
-    for (const warning of permissionWarnings(available, [...added])) {
+    for (const warning of permissionWarnings(available, [...added], true)) {
       warnings.append(label(warning, 'p'));
     }
     warnings.hidden = !warnings.childElementCount;
-    review.append(back);
-    formView.hidden = true;
+    permissionsView.hidden = true;
     review.hidden = false;
     save.textContent = deckT("确认保存（{0} 人）", count);
     save.disabled = !count;
@@ -828,7 +853,8 @@ function openBatch() {
         selected.every(({account}) => {
           const now = latest.accounts.find(item => item.email === account.email);
           const expected = updated(account);
-          return now?.enabled && !now.owner && now.profile === expected.profile &&
+          return now?.enabled && !now.owner && !now.global && !now.needsReview &&
+            sameAdministrator(account, now) && now.profile === expected.profile &&
             sameGrants(now.permissions, expected.permissions) &&
             sameGrants(now.pools, account.pools) && sameGrants(retainedPools(now), retainedPools(account));
         }));
@@ -836,19 +862,19 @@ function openBatch() {
     editor.scrollTop = 0;
     review.focus({preventScroll: true});
   }
-  batchStep = preview;
+  batchStep = choosePermissions;
+  permissionsView.hidden = true;
   filterChoices();
   query.oninput = granted.onchange = filterPeople;
   review.hidden = true;
   review.tabIndex = -1;
-  batchArea.replaceChildren(formView, review);
+  batchArea.replaceChildren(rosterView, permissionsView, review);
   batchArea.hidden = false;
   tally.hidden = false;
   filterPeople();
   editor.showModal();
   window.addEventListener('resize', keepFocusVisible);
-  editor.scrollTop = 0;
-  query.focus();
+  choosePeople();
 }
 
 function poolLabel(pool) {
@@ -890,6 +916,12 @@ function drawRoster(required) {
         () => openEditor(account)));
     }
     if (editable && account.enabled && !account.owner) actions.append(button(deckT("撤销权限"), () => revoke(account)));
+    if (editable && canDeleteRevoked(account)) {
+      const remove = button(deckT("删除"), () => deleteRevoked(account));
+      remove.classList.add('admin-delete');
+      remove.setAttribute('aria-label', deckT("删除管理员 {0}", account.email));
+      actions.append(remove);
+    }
     const grants = eligibleAdmin(account) && Array.isArray(account.permissions)
       ? account.permissions.map(key => actionsByKey.get(key)).filter(Boolean) : [];
     const match = label('', 'small');
@@ -1030,13 +1062,29 @@ async function apply(data, status, notice, version = state.version, verify = nul
   }
 }
 
+function canDeleteRevoked(account) {
+  return !deckOptions.standalone && state?.canDeleteRevoked === true && !account.owner && !account.global &&
+    account.enabled === false && !account.needsReview;
+}
+
+function deleteRevoked(account) {
+  if (saving || managementAccessBlocked || !canDeleteRevoked(account) ||
+      !state.accounts.includes(account)) return;
+  const {version} = state;
+  if (!window.confirm(deckT("从 Deck 名单删除 {0}？以后需要重新添加。不会删除成员、Key、用量记录或 Cloudflare 授权。", account.email))) return;
+  apply({action:'Delete', email:account.email}, pageMessage,
+    deckT("已从 Deck 名单删除。Cloudflare 登录权限需单独管理。"),
+    version, latest => !latest.accounts.some(item => item.email === account.email));
+}
+
 function revoke(account) {
   if (saving || !window.confirm(deckT("撤销 {0} 的管理权限？现有管理会话也会失权。", account.email))) return;
   apply({ action: 'Remove', email: account.email }, pageMessage,
-    deckT("CPA Deck 权限已撤销。请同步检查 Cloudflare 的「{0}」并撤销该用户的会话。", deckLocale.accessRule),
+    deckT("已撤销 Deck 权限。如对方不再需要通过「{0}」登录，请联系 Cloudflare 管理员移除邮箱。", deckLocale.accessRule),
     state.version, latest => {
       const now = latest.accounts.find(item => item.email === account.email);
-      return deckOptions.standalone ? !now : now?.enabled === false && !now.needsReview;
+      return deckOptions.standalone ? !now : now?.enabled === false && !now.needsReview &&
+        !now.owner && !now.global && sameAdministrator(account, now);
     });
 }
 
@@ -1097,7 +1145,7 @@ save.addEventListener('click', event => {
   const expectedAlias = data.alias == null ? current?.alias : deckOptions.standalone ? data.alias : data.alias.toLowerCase();
   const expectedName = data.fullname ?? current?.fullname;
   const notice = existing ? deckT("管理员资料与权限已保存。")
-    : deckT("分池已保存。请在 Cloudflare 的「{0}」核对门户和 Deck 均已放行该邮箱，再发送团队门户根地址。", deckLocale.accessRule);
+    : deckT("已保存。请 Cloudflare 管理员把同一邮箱加入「{0}」，再把团队门户地址发给对方。", deckLocale.accessRule);
   apply(data, formMessage, notice, editorVersion, latest => {
     const now = latest.accounts.find(item => item.email === email.toLowerCase());
     return now?.enabled && !now.needsReview && Boolean(now.owner) === global &&
@@ -1933,13 +1981,13 @@ function editClock(item,clock,focusDeck=false) {
   resetEditor();
   dialog.classList.add('editing-time');
   maint('title').textContent=deckT("自动任务时间");
-  maint('target').textContent=deckT("按当地时间每日运行。修改时间不会开启任务。");
+  maint('target').textContent=deckT("页面和自动任务共用 Deck 时区。修改时区会改变任务的实际执行时刻，已关闭的任务保持关闭。");
   maint('impact').textContent='';
   editor.hidden=false;
-  const timezone=label(deckT("时区"),'label','clock-zone');
+  const timezone=label(deckT("Deck 时区"),'label','clock-zone');
   const zones = new Set([displayZone(clock.timezone),'UTC',displayZone(Intl.DateTimeFormat().resolvedOptions().timeZone)]);
   try { Intl.supportedValuesOf('timeZone').forEach(zone=>zones.add(displayZone(zone))); } catch {}
-  const zone=timeSelect(deckT("时区"),[...zones].filter(Boolean).sort(),displayZone(clock.timezone));
+  const zone=timeSelect(deckT("Deck 时区"),[...zones].filter(Boolean).sort(),displayZone(clock.timezone));
   zone.name='timezone';
   timezone.append(zone);
   editor.append(timezone);
@@ -2113,6 +2161,7 @@ function holdMaintenanceActions() {
   maint('list').querySelectorAll('button:not(.maintenance-toggle)').forEach(node=>node.disabled=true);
 }
 function drawMaintenance({items,job,deckJob,pools=[],schedule,componentError,dailySummary}) {
+  if (schedule?.timezone && typeof applyDeckZone === 'function') applyDeckZone(schedule.timezone);
   const status = maint('status'), list = maint('list');
   const jobs=[job,deckJob].filter(Boolean).sort((a,b)=>b.updated-a.updated);
   const running=jobs.find(jobRunning);

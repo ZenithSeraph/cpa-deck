@@ -615,7 +615,8 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       el('summary',{},deckT("当前模型（只读）")),models) : null;
     if (retained) models.setAttribute('aria-label',deckT("当前模型（只读）"));
     render(el('div',{class:'tool-form provider-editor','data-provider-title':editorTitle},
-      fields, keyField, routing, retained,
+      fields, append ? hint(deckT("保留原 Key，新 Key 沿用组默认模型。")) : null,
+      keyField, routing, retained,
       !forwarding && fetchModels ? el('div',{class:'provider-picker'},fetchModels,picker) : null,
       testOptions || trial,
       el('div',{class:'tool-line provider-footer'},canList() ? back() : null,

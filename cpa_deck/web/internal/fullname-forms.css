@@ -18,8 +18,7 @@
   font: inherit;
   padding: 10px 12px;
 }
-.member-toolbar { flex-wrap: wrap; }
-.member-toolbar #issueTemplate { height:40px; white-space:nowrap; font-size:14px; }
+
 .key-form:has(.issue-override,.issue-default) { grid-template-columns: minmax(0,1fr) minmax(0,1.4fr); }
 .key-form.select-existing > .member-choice { grid-column:1/-1; }
 .key-form:is(.issue-template,.select-existing) { grid-template-columns:minmax(0,1fr); }

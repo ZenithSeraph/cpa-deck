@@ -2,7 +2,7 @@
 
 [中文](SCHEDULES.md) · [Updates & maintenance](UPDATES_EN.md) · [Backups and upgrades](DAILY_EN.md)
 
-The **owner** can open **Updates & maintenance → Automatic tasks → Adjust times** to select the site timezone, times and optional window. Preview your changes and verify the next dates after saving. Editing a clock never grants automatic installation. The preset for a disabled Deck timer can overlap a running timer. Choose a distinct time before enabling it.
+The **owner** can open **Updates & maintenance → Scheduled tasks → Edit schedule** to select the Deck time zone, times and optional window. Preview your changes and verify the next dates after saving. Editing a clock never grants automatic installation. The preset for a disabled Deck timer can overlap a running timer. Choose a distinct time before enabling it. The dashboard, public usage pages and notices adopt the confirmed time zone on their next status read.
 
 ## When a task can start
 

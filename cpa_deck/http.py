@@ -164,7 +164,7 @@ def public_page(path, service):
         return page("public", path[1:])
     stats = re.fullmatch(r"/ops-public-api/(" + NAME + r")/status", path)
     if stats:
-        return answer(service.public(stats[1]), revision=PUBLIC_UI)
+        return service.public(stats[1], encode=lambda data: answer(data, revision=PUBLIC_UI))
     home = re.fullmatch(r"/(" + NAME + r")/(?:index\.html)?", path)
     if home and any(
         p.public_slug == home[1] and service.state.enabled(p) for p in service.config.pools.values()
@@ -217,21 +217,28 @@ def admin_read(path, service, actor, params, *, defer_status=False):
         return answer(service.read(actor, None, "access", params))
     if path.startswith(("/ops-api/", "/ops-pool-api/")):
         slug, route = api_route(path)
-        if route in ("codex/connect", "keys/reveal", "upstream", "quota/refresh", "quota/guard"):
+        if route in (
+            "codex/connect",
+            "keys/reveal",
+            "upstream",
+            "quota/refresh",
+            "quota/guard",
+            "quota/notice",
+        ):
             raise Problem("method", 405)
         allowed_params = {
-            "status": {"compact", "t", "refresh", "since"},
+            "status": {"compact", "t", "refresh", "since", "noticePool"},
             "keys": {"pool", "t", "view"},
             "keys/limits": {"pool", "t"},
             "keys/template": {"pool", "t"},
             "latency": {"pool", "hours"},
         }
         check(params.keys() <= allowed_params.get(route, set()))
-        if defer_status and route == "status":
-            request = service.start_status(actor, slug, params)
-            return (
-                request if any(not job.done() for job in request.jobs) else answer(request.finish())
-            )
+        if route == "status":
+            request = service.start_status(actor, slug, params, encode=answer)
+            if defer_status and any(not job.done() for job in request.jobs):
+                return request
+            return request.finish()
         return answer(service.read(actor, slug, route, params))
     return _console(path, *service.authorized(actor), params.get("lang"))
 
@@ -240,7 +247,7 @@ def api_route(path):
     m = re.fullmatch(
         r"/(?:ops-api|ops-pool-api/("
         + NAME
-        + r"))/(status|latency|keys(?:/limits|/create|/delete|/rotate|/template|/reveal)?|upstream|members/(?:update|delete)|operations|admins|pools|quota/(?:reset|refresh|guard)|codex/connect)",
+        + r"))/(status|latency|keys(?:/limits|/create|/delete|/rotate|/template|/reveal)?|upstream|members/(?:update|delete)|operations|admins|pools|quota/(?:reset|refresh|guard|notice)|codex/connect)",
         path,
     )
     if not m:
@@ -319,21 +326,29 @@ def application(config):
                 if pending:
                     await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
                 # finish() reads each original result and rechecks this caller's grant.
-                return await run_in_threadpool(lambda: answer(result.finish()))
+                return await run_in_threadpool(result.finish)
             return result
         slug, route = api_route(path)
         check(not req.url.query)
-        command = await body(req, host, limit=65536 if route == "upstream" else 16384)
+        limit = 65536 if route == "upstream" else 1024 if route == "quota/notice" else 16384
+        command = await body(req, host, limit=limit)
         if route in ("upstream", "keys/reveal"):
             token = one(req, "cf-access-jwt-assertion")
             result, code = await run_in_threadpool(
                 service.deck_action, actor, slug, route, command, lambda: access.verify(token)
             )
             return answer(result, code)
-        if route in ("quota/reset", "quota/refresh", "quota/guard", "codex/connect"):
+        if route in (
+            "quota/reset",
+            "quota/refresh",
+            "quota/guard",
+            "quota/notice",
+            "codex/connect",
+        ):
             handle_action = {
                 "quota/reset": service.redeem,
                 "quota/guard": service.configure_protection,
+                "quota/notice": service.configure_notice,
                 "quota/refresh": service.refresh_quota,
                 "codex/connect": service.connect_codex,
             }[route]
@@ -346,7 +361,31 @@ def application(config):
                 lambda: access.verify(token),
             )
             return answer(result, code)
-        result = await run_in_threadpool(service.write, actor, slug, route, command)
+        try:
+            result = await run_in_threadpool(service.write, actor, slug, route, command)
+        except Problem as exc:
+            # Only identified conflicts detected before the first Billing write
+            # may clear a batch receipt. Transport and post-write failures cannot.
+            if (
+                route == "keys/limits"
+                and "batchVersion" in command
+                and exc.code in ("changed", "external-plan")
+                and exc.status == 409
+                and re.fullmatch(r"[0-9a-f]{18}", str(command.get("keyId", "")))
+            ):
+                return answer(
+                    dict(
+                        code=exc.code,
+                        version=__version__,
+                        error=MESSAGES[exc.code],
+                        operationStatus="conflict",
+                        requestId=command["requestId"],
+                        pool=command["pool"],
+                        keyId=command["keyId"],
+                    ),
+                    409,
+                )
+            raise
         return answer(result)
 
     return router(handle, lifecycle, public_host=config.public_host)

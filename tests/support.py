@@ -296,7 +296,7 @@ class Site:
 
 
 @contextmanager
-def site(**overrides):
+def site(*, tibosay=False, **overrides):
     s = Site()
     s.cpa = MockCPA()
     s.other = MockCPA()
@@ -330,6 +330,7 @@ def site(**overrides):
             Path(tmp) / "state",
             8740,
             {"spruce": s.a, "ocean": s.b},
+            tibosay=tibosay,
         )
         with running(s):
             yield s

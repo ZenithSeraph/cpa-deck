@@ -8,6 +8,8 @@ audience = "replace-with-the-64-character-application-audience"
 port = 18741
 portal_port = 18742
 timezone = "Etc/UTC"
+# Optional Codex reset notices on both pages. Deck contacts tibosay.com when enabled.
+# tibosay = true
 # Suggested local times. Edit before generating the split timers in docs/DAILY_EN.md.
 # maintenance_times = { cpa = "03:30:00", keeper = "04:00:00", billing = "04:30:00" }
 # Optional with split timers. Size this window and per-target budgets for your host.

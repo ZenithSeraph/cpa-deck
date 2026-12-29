@@ -15,7 +15,7 @@
 
 1. **Both paths** require Linux, Python 3.11–3.14 with venv, CA certificates, time zone data, systemd, bash, flock, runuser and user management tools. Run setup as root. For an existing CPA v8, verify the local port and management key first.
 2. **New host** also requires Linux x86-64, Docker Engine, Compose 2.30+, socat, Nginx with auth_request, gzip_static, sub and `-e` support, and the www-data user. The defaults target a Debian-style layout. Use a private IPv4 Docker bridge and isolate untrusted containers. Allow access to PyPI, GitHub, GHCR and the Access public keys as needed. See [first-pool details](SETUP_EN.md) for ports.
-3. [Enable App Launcher, enroll an authenticator and protect the entire admin hostname](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Start with the owner only. Point the Tunnel temporarily to `http://127.0.0.1:18742`. Preserve Host, forwarded HTTPS and the Access JWT. Keep the origin private and disable bypass rules.
+3. Follow [Deck's recommended Cloudflare Access setup](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Start with just the owner in the shared email group. Enroll an authenticator in the portal. Protect the entire admin hostname with a passkey or an email PIN plus an authenticator code. Point the Tunnel temporarily to `http://127.0.0.1:18742`. Preserve Host, forwarded HTTPS and the Access JWT. Keep the origin private and disable bypass rules.
 4. Use a trusted, clean extraction separate from the demo. The launcher rejects links and checks root ownership and write permissions on the tree and its parents. Shared directories such as `/tmp` fail this check.
 
 **Release files (recommended)**
@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.13.0.tar.gz &&
-cd cpa-deck-0.13.0 &&
+tar -xzf cpa-deck-0.14.0.tar.gz &&
+cd cpa-deck-0.14.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -50,6 +50,12 @@ Source mode builds with pinned dependencies. It requires neither Git nor the rel
 In the terminal, enter the admin hostname, team slug, application AUD and sole owner email. Sign in as that owner at `/ops/setup/?lang=en`. Keep the launcher running. The session expires after 15 minutes. Each step has a two-minute confirmation. Review expired forms again before confirming. Setup creates no default login.
 
 [Deck updates](UPDATES_EN.md) default to off. Both paths support manual updates, daily checks or automatic installation when enabled.
+
+**Optional Codex notices**
+
+Check **Deck time zone** on either setup path, even if updates are off. It applies to the dashboard, public usage, reset notices and scheduled tasks. See [changing your time zone](CONFIGURATION_EN.md#deck-time-zone) for existing sites.
+
+**Allow TiboSay lookups** is unchecked for both new installations and connections to existing CPA instances. If selected, the server looks up public announcements on demand. TiboSay sees its outbound IP. Each pool starts with notices on and its admins can turn them off. Go back to revise your choice before confirming. See [frequency and privacy](CONFIGURATION_EN.md#extra-codex-reset-notices).
 
 ## 2A. Existing CPA
 

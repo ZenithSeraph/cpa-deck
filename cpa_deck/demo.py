@@ -8,6 +8,7 @@ from .http import router, public_page, admin_read, answer, one
 from .ledger import known
 from .metrics import management_usage, publication, quotas
 from .plans import PLANS
+from .service import StatusRead
 from .state import Problem, version
 
 NAMES = ("Atlas", "Birch", "Coral", "Dune", "Ember", "Fern", "Glacier", "Harbor")
@@ -190,10 +191,11 @@ class Examples:
         self.config = SimpleNamespace(pools={p.id: p for p in self.pools})
         self.state = SimpleNamespace(enabled=lambda p: True)
 
-    def public(self, slug):
+    def public(self, slug, *, encode=None):
         for i, p in enumerate(self.pools):
             if slug == p.id:
-                return fixtures(p, i, int(time.time()))[1]
+                data = fixtures(p, i, int(time.time()))[1]
+                return encode(data) if encode else data
         raise Problem("missing", 404)
 
     def maintenance(self):
@@ -295,6 +297,13 @@ class Examples:
 
     def authorized(self, actor):
         return True, self.pools
+
+    def start_status(self, actor, slug, params, *, encode=None):
+        def finish():
+            data = self.read(actor, slug, "status", params)
+            return encode(data) if encode else data
+
+        return StatusRead([], finish)
 
     def read(self, actor, slug, route, params):
         if slug is not None and route in ("access", "admins", "pools"):

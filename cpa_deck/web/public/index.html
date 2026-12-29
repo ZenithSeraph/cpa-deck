@@ -28,6 +28,7 @@
         </div>
       </header>
 
+      <p class="codex-reset-notice" id="codexResetNotice" role="status" hidden></p>
       <section class="weekly-quota" id="weeklyQuota" aria-labelledby="weeklyTitle" hidden>
         <div class="weekly-heading"><h2 id="weeklyTitle">周额度剩余</h2><span class="weekly-note" title="仅统计 Codex OAuth 账号，不含 API Key 供应商。">各套餐账号均值</span></div>
         <div id="weeklyContent" aria-live="polite"><p class="weekly-empty">正在读取周剩余…</p></div>
@@ -52,7 +53,7 @@
       </section>
 
       <footer class="footer" id="statusFooter" hidden>
-        <span data-timezone-footer="">每 30 秒自动更新 · 浏览器本地时间</span>
+        <span data-timezone-footer="">每 30 秒自动更新 · UTC</span>
       </footer>
     </main>
     <script src="/app.js?v=0.3.0" defer></script>
