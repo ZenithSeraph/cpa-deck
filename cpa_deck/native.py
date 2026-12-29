@@ -43,7 +43,7 @@ def scope(key):
     return hashlib.sha256(b"cli-proxy-api:caller-scope:v1\0" + key.encode()).hexdigest()
 
 
-def exchange(port, path, headers, method="GET", body=None):
+def exchange(port, path, headers, method="GET", body=None, *, report_size=None):
     connection = HTTPConnection(
         "127.0.0.1", port, timeout=40 if path == API_CALL or path in DEVICE_STARTS else 4
     )
@@ -61,7 +61,10 @@ def exchange(port, path, headers, method="GET", body=None):
                 raise Problem("upstream", 503)
             raw = read_reply(response, MAX_RESPONSE)
             check(len(raw) <= MAX_RESPONSE)
-            return json.loads(raw or b"{}", object_pairs_hook=unique), response.headers
+            value = json.loads(raw or b"{}", object_pairs_hook=unique)
+            if report_size is not None:
+                report_size(len(raw))
+            return value, response.headers
     finally:
         connection.close()
 
@@ -208,7 +211,7 @@ class Native:
         self.retry = 0
         self.lock = RLock()
 
-    def call(self, path, method="GET", body=None, etag=None):
+    def call(self, path, method="GET", body=None, etag=None, *, report_size=None):
         headers = {"Authorization": "Bearer " + self.pool.secret}
         if etag:
             headers["If-Match"] = etag
@@ -218,7 +221,8 @@ class Native:
             if self.blocked:
                 raise Problem("upstream-auth", 503)
             try:
-                data, fields = exchange(self.pool.port, path, headers, method, body)
+                options = {"report_size": report_size} if report_size is not None else {}
+                data, fields = exchange(self.pool.port, path, headers, method, body, **options)
                 if path.startswith(BILLING + "/"):
                     billing_reply(data)
                 return data, fields

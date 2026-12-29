@@ -31,7 +31,7 @@ class FastTests(TestCase):
             {**self.pool, **cfg}, actor, self.grants, "test", lambda: True, True, client=self
         )
 
-    def call(self, path, method, body, etag):
+    def call(self, path, method, body, etag, *, report_size=None):
         import json
 
         status, fields, raw = self.tools.exchange(
@@ -45,6 +45,9 @@ class FastTests(TestCase):
         )
         self.assertEqual(status, 200)
         result = json.loads(raw)
+        if report_size is not None:
+            self.assertEqual((method, path), ("GET", api.CONFIG))
+            report_size(len(raw))
         return self.reply(result, fields) if method == "PUT" else (result, fields)
 
     def preview(self):
@@ -386,10 +389,101 @@ class FastTests(TestCase):
         doc = {"other": "测试<>&"}
         full = {**doc, "requests": {"payload": {"filter": [BLOCK]}}}
         limit = len(api.wire_body(full)) + 15
-        self.assertEqual(fast_mode._policy(doc, limit - 1), (True, None))
-        self.assertEqual(fast_mode._policy(doc, limit), (True, [BLOCK]))
-        self.assertEqual(fast_mode._policy(full, limit), (False, []))
+        received = len(api.wire_body(doc))
+        self.assertEqual(fast_mode._policy(doc, limit - 1, received), (True, None))
+        self.assertEqual(fast_mode._policy(doc, limit, received), (True, [BLOCK]))
+        self.assertEqual(fast_mode._policy(full, limit, limit), (False, []))
         self.assertEqual(doc, {"other": "测试<>&"})
+
+    def test_config_growth_counts_parents_and_only_the_changed_rule(self):
+        import json
+        from cpa_deck.managed import fast_mode
+
+        def size(doc):
+            return len(json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode())
+
+        def payload(**fields):
+            return {"requests": {"payload": fields}}
+
+        blocked = payload(filter=[BLOCK])
+        mixed = dict(BLOCK, params=["service_tier", "other"])
+        rest = dict(BLOCK, params=["other"])
+        for doc, projected, allowed in (
+            ({"v": 8}, {"v": 8, **blocked}, True),
+            ({"requests": {}}, blocked, True),
+            ({"requests": {"a": 1}}, {"requests": {"a": 1, **blocked["requests"]}}, True),
+            (payload(), blocked, True),
+            (payload(override=[]), payload(override=[], filter=[BLOCK]), True),
+            (payload(filter=[]), blocked, True),
+            (payload(filter=[OTHER]), payload(filter=[OTHER, BLOCK]), True),
+            (blocked, blocked, False),
+            (payload(filter=[mixed]), payload(filter=[rest, BLOCK]), False),
+        ):
+            with self.subTest(doc=doc):
+                count = len(projected["requests"]["payload"]["filter"])
+                self.assertEqual(
+                    fast_mode._growth(doc, allowed, count), size(projected) - size(doc)
+                )
+
+    def test_raw_config_size_survives_decimal_shortening_in_both_modes(self):
+        import json
+        from unittest.mock import patch
+        from cpa_deck import native
+
+        def raw_config(filters, padding=0):
+            # The literal number spellings and byte counts are independent of Deck's writer.
+            numbers = b"0.000001,-0.000001,0.00001,-0.00001," * 60 + b"10000000000000000"
+            return (
+                b'{"config-version":8,"requests":{"payload":{"override":[{"params":{"sample":[['
+                + numbers
+                + b']]}}],"filter":'
+                + json.dumps(filters, separators=(",", ":")).encode()
+                + b'}},"pad":"'
+                + b"x" * padding
+                + b'"}'
+            )
+
+        def get(method, path, *args, **kwargs):
+            self.assertEqual((method, path), ("GET", api.CONFIG))
+            if kwargs.get("before_send"):
+                kwargs["before_send"]()
+            calls.append(method)
+            return 200, {"ETag": self.tools.etag}, raw
+
+        mixed = dict(BLOCK, params=["service_tier", "other"])
+        rest = dict(BLOCK, params=["other"])
+        for backend in (native, api.native):
+            for before, after in (([], [BLOCK]), ([mixed], [rest, BLOCK])):
+                with (
+                    self.subTest(mode=backend.__name__, before=before),
+                    patch.object(self.tools, "exchange", get),
+                    patch.object(api.native, "_exchange", get),
+                ):
+                    calls = []
+                    self.writer = self.access()
+                    if backend is api.native:
+                        self.writer.client = None
+                    pad = 8193 - len(raw_config(after))
+                    raw = raw_config(before, pad)
+                    self.assertEqual(len(raw), 8156 if before else 8142)
+                    self.assertEqual(len(raw_config(after, pad)), 8193)
+                    with patch.object(backend, "MAX_RESPONSE", 8193):
+                        command = self.save()
+                        self.assertEqual(self.writer.config_size, len(raw))
+                    with patch.object(backend, "MAX_RESPONSE", 8192):
+                        self.assertEqual(self.preview(), {"capacity": True})
+                        self.assertEqual(self.denied(command, 409), "changed")
+                    self.assertEqual(calls, ["GET"] * 3)
+                    self.assertFalse(self.writer.dispatched)
+
+    def test_normal_config_does_not_reserialize_unrelated_values(self):
+        from cpa_deck.managed import fast_mode
+
+        # A non-serializable sentinel makes any whole-document encoding fail.
+        doc = {"other": object()}
+        self.assertEqual(fast_mode._policy(doc, 2 << 20, 1024), (True, [BLOCK]))
+        for size in (None, -1, 0, True):
+            self.assertEqual(fast_mode._policy(doc, 2 << 20, size), (True, None))
 
     def test_cannot_create_an_oversized_filter_or_assume_a_malformed_selector(self):
         self.tools.payload["filter"] = [OTHER] * 4096

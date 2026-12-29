@@ -36,6 +36,24 @@ class ReplyTests(TestCase):
             connection.request.assert_called_once()
             connection.close.assert_called_once()
 
+    def test_size_observer_counts_decoded_transfer_bytes_only_on_complete_reads(self):
+        from types import SimpleNamespace
+
+        sizes = []
+        client = Native(SimpleNamespace(port=8001, secret="example"))
+        body = b'{"sample":0.000001}'
+        chunks = b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n"
+        with patch("cpa_deck.native.HTTPConnection") as http:
+            conn = http.return_value
+            conn.getresponse.return_value = self.response(b"Transfer-Encoding: chunked", chunks)
+            data, _ = client.call("/v8/management/config", report_size=sizes.append)
+            self.assertEqual(data["sample"], 1e-6)
+            self.assertEqual(sizes, [len(body)])
+            conn.getresponse.return_value = self.response(b"Content-Length: 100", body)
+            with self.assertRaises(OSError):
+                client.call("/v8/management/config", report_size=sizes.append)
+            self.assertEqual(sizes, [len(body)])
+
     def test_read_limit_preserves_overflow_byte_and_complete_replies(self):
         for framing in (b"Content-Length: 2", b"Connection: close"):
             self.assertEqual(read_reply(self.response(framing, b"{}"), 2), b"{}")

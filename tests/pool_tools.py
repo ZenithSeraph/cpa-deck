@@ -218,7 +218,7 @@ class PoolTools:
 
         original = Native.call
 
-        def send(client, path, method="GET", body=None, etag=None):
+        def send(client, path, method="GET", body=None, etag=None, *, report_size=None):
             if path.startswith(("/v8/management/config/access/", "/v8/management/oauth/")):
                 return original(client, path, method, body, etag)
             if path.startswith(
@@ -235,6 +235,9 @@ class PoolTools:
                     upstream_port=8317,
                 )
                 assert status == 200
+                if report_size is not None:
+                    assert path == "/v8/management/config" and method == "GET"
+                    report_size(len(raw))
                 return json.loads(raw), headers
             return original(client, path, method, body, etag)
 

@@ -126,6 +126,10 @@ class Access:
         self.authorize = authorize
         self.billing = billing
         self.dispatched = False
+        self.config_size = None
+
+    def _measure_config(self, size):
+        self.config_size = size
 
     def verify(self):
         check(self.authorize(), 403, "denied")
@@ -139,12 +143,17 @@ class Access:
         check(len(body) <= native.MAX_BODY)
         self.verify()
         options = {}
+        measure = short and method == "GET" and path == CONFIG
+        if measure:
+            self.config_size = None
         if short and self.client is None:
             # A pool may be busy or paused. Revalidate after admission, and
             # only then distinguish a lost write from an unsent request.
             options = dict(
                 short=True, before_send=self.verify if method == "GET" else self._before_write
             )
+        elif measure:
+            options["report_size"] = self._measure_config
         elif method != "GET":
             self.dispatched = True
         if self.client is not None:
@@ -152,7 +161,7 @@ class Access:
 
             try:
                 value, response = self.client.call(
-                    path, method, data, (headers or {}).get("If-Match")
+                    path, method, data, (headers or {}).get("If-Match"), **options
                 )
             except Problem as exc:
                 if exc.code == "changed":
@@ -175,6 +184,8 @@ class Access:
                 raise Refused(409, "changed")
             check(status == 200, 502, "unconfirmed" if self.dispatched else "unavailable")
             value = native._parse_json(raw)
+            if measure:
+                self._measure_config(len(raw))
         check(
             isinstance(value, dict)
             and value.get("error") in (None, "")

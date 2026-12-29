@@ -10,6 +10,8 @@ _TIER = "service_tier"
 _FILTER = CONFIG + "/requests/payload/filter"
 _MAPPINGS = ("default", "default-raw", "override", "override-raw")
 _LIMIT = 4096
+_BLOCK = {"models": [{"name": "*"}], "params": [_TIER]}
+_BLOCK_SIZE = len(json.dumps(_BLOCK, separators=(",", ":")))
 
 
 def _unrelated(path):
@@ -24,10 +26,35 @@ def _unrelated(path):
     )
 
 
-def _fits_reply(doc, encoded, limit):
-    # A small PUT can still grow the full config beyond the next GET limit.
-    # Estimate CPA's compact JSON conservatively with ASCII escapes, allowing
-    # for Go's HTML escaping. Reuse the encoded filters and count [] only once.
+def _growth(doc, allowed, count):
+    """Extra bytes in CPA's compact config when the tier rule stands alone."""
+    if "requests" not in doc:
+        return _BLOCK_SIZE + len(',"requests":{"payload":{"filter":[]}}')
+    requests = doc["requests"]
+    if "payload" not in requests:
+        return _BLOCK_SIZE + len('"payload":{"filter":[]}') + bool(requests)
+    payload = requests["payload"]
+    if "filter" not in payload:
+        return _BLOCK_SIZE + len('"filter":[]') + bool(payload)
+    original = len(payload["filter"])
+    if allowed:
+        return _BLOCK_SIZE + bool(original)
+    # An existing dedicated rule already fits. Splitting a mixed rule adds
+    # a comma and a rule, but removes a comma and the quoted tier name.
+    return 0 if count == original else _BLOCK_SIZE - len(json.dumps(_TIER))
+
+
+def _fits_reply(doc, encoded, received, growth, limit):
+    # Never replace the actual GET byte count with the size of parsed values.
+    # In particular, 0.000001 can shrink to 1e-06 when re-encoded in Python.
+    if type(received) is not int or received <= 0 or received + growth > limit:
+        return False
+    # Small replies have room even with six-byte escapes and missing parents.
+    # Avoid serializing the rest of an ordinary config just to count it.
+    if received * 6 + 256 <= limit:
+        return True
+    # Near the limit also budget for ASCII and HTML escaping. Reuse the
+    # encoded filters and count the empty list in the projection only once.
     rest = json.dumps({**doc, "requests": _request_settings(doc, [])}, allow_nan=False)
     size = len(rest) - 2 + len(encoded)
     if size > limit:
@@ -36,7 +63,7 @@ def _fits_reply(doc, encoded, limit):
     return size + 5 * escaped <= limit
 
 
-def _policy(doc, limit):
+def _policy(doc, limit, received):
     """Return state and inverse, (state, None) for capacity, or None for custom rules."""
     if "payload" in doc:
         return None
@@ -99,9 +126,11 @@ def _policy(doc, limit):
     # mixed rule. Check both the count and the actual encoded write limit.
     if len(updated) >= _LIMIT:
         return allowed, None
-    updated.append({"models": [{"name": "*"}], "params": [_TIER]})
+    updated.append(_BLOCK)
     encoded = wire_body(updated)
-    if len(encoded) > native.MAX_BODY or not _fits_reply(doc, encoded, limit):
+    if len(encoded) > native.MAX_BODY or not _fits_reply(
+        doc, encoded, received, _growth(doc, allowed, len(updated)), limit
+    ):
         return allowed, None
     if not allowed:
         updated.pop()
@@ -139,7 +168,7 @@ def perform(access, data):
         from ..native import MAX_RESPONSE
 
         limit = MAX_RESPONSE
-    policy = _policy(doc, limit)
+    policy = _policy(doc, limit, access.config_size)
     if policy is None or policy[1] is None:
         check(data["action"] == "fast", 409, "changed")
         return {"custom": True} if policy is None else {"capacity": True}
@@ -162,7 +191,7 @@ def perform(access, data):
         "unconfirmed",
     )
     current, observed = config_snapshot(access, short=True)
-    state = _policy(current, limit)
+    state = _policy(current, limit, access.config_size)
     check(
         observed == new_tag
         and type(current.get("config-version")) is int
