@@ -23,6 +23,8 @@ class PoolTools:
         self.native = []
         self.probes = []
         self.generation = 0
+        self.payload = {"filter": [{"models": [{"name": "*"}], "params": ["service_tier"]}]}
+        self.billing_settings = {"enabled": True, "codex_fast_mode_billing": True}
         self.saved = []
         self.groups = {
             self.family: [
@@ -107,7 +109,25 @@ class PoolTools:
     def etag(self):
         return f'"{self.generation:064x}"'
 
-    def exchange(self, method, target, body, content_type, secret, headers, *, upstream_port):
+    def exchange(
+        self,
+        method,
+        target,
+        body,
+        content_type,
+        secret,
+        headers,
+        *,
+        upstream_port,
+        short=False,
+        before_send=None,
+    ):
+        if short:
+            assert (method, target) in {
+                ("GET", "/v8/management/config"),
+                ("PUT", "/v8/management/config/requests/payload/filter"),
+            }
+            before_send()
         assert upstream_port == 8317
         self.native.append((method, target.partition("?")[0]))
         args = json.loads(body) if body else {}
@@ -119,8 +139,22 @@ class PoolTools:
         path = urlsplit(target)
         query = parse_qs(path.query)
         if method == "GET" and target == cfg:
-            result = {"api-keys": self.groups, "access": {"api-keys": [self.client]}}
+            result = {
+                "config-version": 8,
+                "api-keys": self.groups,
+                "access": {"api-keys": [self.client]},
+                "requests": {"payload": self.payload},
+                "plugins": {"enabled": True, "configs": {"cpa-key-billing": self.billing_settings}},
+            }
             fields["ETag"] = self.etag
+        elif method == "PUT" and target == cfg + "/requests/payload/filter":
+            if headers != {"If-Match": self.etag}:
+                return 412, {}, b"{}"
+            assert type(args) is list
+            self.payload["filter"] = args
+            self.generation += 1
+            fields["ETag"] = self.etag
+            result["config-version"] = 8
         elif method == "PUT" and target.startswith(cfg + "/api-keys/"):
             if headers != {"If-Match": self.etag}:
                 return 412, {}, b"{}"

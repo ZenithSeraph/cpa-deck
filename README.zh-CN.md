@@ -32,7 +32,7 @@ python3 -m venv .venv
 
 已有 CPA 可按需接入 [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) 管理预算、并发和用量，或接入 [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 查看账号额度。两者均可选。可为每个池设置新 Key 的默认预算和并发。用量在同一池内按成员合并，Billing 仍逐把 Key 限制。
 
-[添加账号](docs/GUIDE.md#3-检查与使用) · [按池授权与发放 Key](docs/ACCESS.md#4-分配和验收池权限) · [客户端接入](docs/ACCESS.md#5-测试客户端) · [日常维护](docs/DAILY.md) · [版本记录](CHANGELOG.md)
+[添加账号](docs/GUIDE.md#3-检查与使用) · [按池授权与发放 Key](docs/ACCESS.md#4-分配和验收池权限) · [客户端接入](docs/ACCESS.md#5-测试客户端) · [允许 Fast](docs/MAINTENANCE.md#允许-fast) · [日常维护](docs/DAILY.md) · [版本记录](CHANGELOG.md)
 
 ## 致谢
 

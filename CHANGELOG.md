@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0
+
+- Choose whether a pool forwards client service tiers in **Upstream settings**. [Allow Fast](docs/MAINTENANCE_EN.md#allow-fast) shows the configured Billing policy before confirmation. Disabling forwarding removes all service tiers, including Fast. Billing settings stay unchanged.
+- Grant **Manage Fast** per person or select the pool lead preset. Upgrading retains existing permissions. Check the [rollback notes](docs/UPGRADE_EN.md) before returning to an earlier version.
+- Keep unresolved key operations visible and hold changes when Deck cannot verify the records. Preserve pool boundaries when cleaning up inactive memberships and refreshing member details.
+- Reduce repeated reads and sorting in operation history, large member directories and usage rankings.
+
 ## 0.11.1
 
 - Show a single entry for matching member names across pools in **Members & keys**. Expand it to manage each pool's keys. Profiles, grants, budgets and usage stay separate.

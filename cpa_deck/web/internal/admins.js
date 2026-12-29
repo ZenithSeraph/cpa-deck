@@ -26,11 +26,12 @@ function permissionGroups() {
       providerDelete: [deckT("删除供应商 Key"), deckT("删除最后一把 Key 时同时移除该供应商组。")],
       providerModels: [deckT("修改供应商模型"), deckT("修改已有供应商的转发模型。共享或特殊配置由总管理员在 CPA 中处理。")],
     }],
-    [deckT("上游账号"), {
+    [deckT("上游设置"), {
       oauth: [deckT("添加上游账号"), deckT("通过 OAuth 添加账号。按服务选择浏览器回调或设备码，无需上传凭据文件。")],
       accountEdit: [deckT("编辑账号资料"), deckT("修改账号备注和优先级。")],
       accountStatus: [deckT("启停上游账号"), deckT("手动启用或停用账号。立即恢复自动暂停的账号还需要 Credit 保护权限。")],
       deleteAccounts: [deckT("删除已接入账号"), deckT("从当前池移除账号。仍受自动暂停保护的账号不能直接删除。")],
+      fast: [deckT("管理 Fast"), deckT("允许或过滤本池所有用户的服务档位选择。不会改变 Billing 计费设置。")],
     }],
     [deckT("账号额度"), {
       refresh: [deckT("刷新账号额度"), deckT("查询并更新账号额度。已有自动启停规则仍会生效，不消耗重置次数。")],
@@ -123,6 +124,7 @@ const matchesAction = (terms, words) => words.every(word => terms.some(value => 
 function catalogue() {
   const aliases = {
     providerAdd: deckT("上游 Key 加 Key 供应商密钥 API Key"), guard: deckT("账号自动启停 额度保护"),
+    fast: deckT("加速 快速模式 优先级 service_tier priority"),
     issue: deckT("发 Key 发放 Key 下游密钥"), revoke: deckT("撤销 Key 收回 Key"),
     keyView: deckT("查看 Key 复制 Key"), oauth: deckT("添加账号 授权登录 Codex"),
     accountStatus: deckT("编辑上游账号 停用 启用"), testSaved: deckT("测试上游账号 已存 Key"),

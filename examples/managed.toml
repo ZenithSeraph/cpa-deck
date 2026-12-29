@@ -61,7 +61,7 @@ minimum = 3  # Weekly quota samples per plan only.
 wildcard = false
 extra_api_routes = []
 public_cache = "cpa_usage_ssl"
-disable_fast = true
+disable_fast = true  # New pools only. Existing pools use their own CPA filter.
 filter_image_tools = []
 
 [paths]

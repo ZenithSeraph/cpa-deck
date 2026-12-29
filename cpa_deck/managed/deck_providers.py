@@ -6,11 +6,9 @@ import json
 import re
 
 from .. import permissions
-from ..cpa_api import response_etag
 from . import native_management as native, provider_checks as probes
-from .deck_upstream import Refused, check, model_id, text
+from .deck_upstream import CONFIG, Refused, check, config_snapshot, model_id, text
 
-CONFIG = "/v8/management/config"
 _GROUP = "openai-compatibility"
 # The client selects an identifier, never a destination, header or request body.
 TYPES = {
@@ -63,15 +61,8 @@ def catalogue():
 
 
 def _snapshot(access):
-    doc, headers = access.local(CONFIG)
-    tag = response_etag(headers)
-    check(
-        isinstance(doc.get("api-keys", {}), dict)
-        and isinstance(tag, str)
-        and re.fullmatch(r'"[0-9a-f]{64}"', tag),
-        502,
-        "unavailable",
-    )
+    doc, tag = config_snapshot(access)
+    check(isinstance(doc.get("api-keys", {}), dict), 502, "unavailable")
     return doc, tag
 
 

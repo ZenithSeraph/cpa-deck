@@ -32,7 +32,7 @@ python3 -m venv .venv
 
 On an existing CPA, add [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) for budgets, concurrency limits and usage reports, or [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) for account quotas. Both are optional. Set a default budget and concurrency per pool for new keys. Usage reports combine each member’s keys within a pool while Billing enforces limits per key.
 
-[Add an account](docs/GUIDE_EN.md#3-verify-and-use-deck) · [Delegate a pool and issue keys](docs/ACCESS_EN.md#4-assign-and-check-a-pool) · [Set up a client](docs/ACCESS_EN.md#5-test-the-client) · [Maintenance](docs/DAILY_EN.md) · [Changelog](CHANGELOG.md)
+[Add an account](docs/GUIDE_EN.md#3-verify-and-use-deck) · [Delegate a pool and issue keys](docs/ACCESS_EN.md#4-assign-and-check-a-pool) · [Set up a client](docs/ACCESS_EN.md#5-test-the-client) · [Allow Fast](docs/MAINTENANCE_EN.md#allow-fast) · [Maintenance](docs/DAILY_EN.md) · [Changelog](CHANGELOG.md)
 
 ## Acknowledgments
 

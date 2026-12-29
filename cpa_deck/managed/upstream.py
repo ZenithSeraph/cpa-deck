@@ -35,12 +35,14 @@ class ServiceGate:
             self._until[key] = time.monotonic() + retry_delay((headers or {}).get("Retry-After"))
 
     @contextmanager
-    def attempt(self, service, port):
+    def attempt(self, service, port, *, timeout=-1):
         # Serialise only the upstream call, never a whole Keeper polling session.
         key = service, int(port)
         with self._guard:
             lock = self._locks.setdefault(key, threading.Lock())
-        with lock:
+        if not lock.acquire(timeout=timeout):
+            raise BlockingIOError("Local service busy")
+        try:
             if time.monotonic() < self._until.get(key, 0):
                 raise PausedConnection("check the local service before retrying")
             try:
@@ -48,6 +50,8 @@ class ServiceGate:
             except HTTPError as error:
                 self._result(key, error.code, error.headers)
                 raise
+        finally:
+            lock.release()
 
 
 gate = ServiceGate()

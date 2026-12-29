@@ -10,7 +10,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 | Component | Integration and reference versions |
 | --- | --- |
-| Deck 0.11.1 | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
+| Deck | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
 | [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Supports `credentials/sync` with just `config_ref` as the reference. Optional read-only access to SQLite `request_events`. |
@@ -56,6 +56,8 @@ Deploy both complete directories together. Retain the previous pair. Protect adm
 
 The application version and `2.0.0-portal` UI revision are independent. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/metrics.py) and [synthetic fixtures](../cpa_deck/demo.py).
 
+**Fast compatibility** Version 0.12.0 adds the `fast` grant, bringing the total to 19 adjustable permissions. Tests with CPA 8.1.38 covered strong version checks, conflicts and readback for `PUT /v8/management/config/requests/payload/filter`. The UI checks the capabilities returned by the server and the pool assignment.
+
 | Route | Contract |
 | --- | --- |
 | `/ops/`, `/ops/pools/`, `/ops/pools/<slug>/` | Owner console, pool selector and original pool page. On managed sites the original pool page is owner-only. |
@@ -68,6 +70,7 @@ The application version and `2.0.0-portal` UI revision are independent. See [rou
 | `POST members/update`, `members/delete`, `keys/create`, `keys/delete`, `keys/rotate`, `keys/limits` | Supply the operation ID and applicable versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
 | `GET/POST keys/template` and `POST operations` | Check the key defaults version. Query a lost issuance or rotation result by its original ID. Readback never repeats the write or reveals a raw key. |
 | `POST upstream` and `POST keys/reveal` | Scoped operations and on-demand reveal of one client key. Tests require preview and confirmation. Standalone requires `upstream` and `keys_write` respectively. |
+| `POST upstream` with `fast` or `fastSet` | Requires the `fast` grant. When `GET /ops-access` returns `capabilities.fastControl`, read the pool with `fast`. The `fastSet` action accepts only `pool`, `action`, the returned `version` and a Boolean `enabled`. A custom policy has no editable version. On a lost reply read again without resending the change. |
 | `GET/POST admins` and `GET/POST pools` | Global prefix only. `admins` supports `Batch` to grant or revoke actions for existing admins against one version. Standalone supports delegated roles and previewing a change to an existing pool before applying it. |
 | `POST quota/reset` | Pool prefix only. Both profiles support `banked_reset`. |
 | `POST quota/refresh` | Request a Codex quota refresh through Keeper. Standalone requires `keeper_refresh`. Acceptance does not confirm completion. |
@@ -81,9 +84,9 @@ Standalone reports `capabilities.standalone=true` and pool-level `links`, `billi
 
 The signed-in person's `permissions` apply to every assigned pool. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
 
-- Modern Add and Set clients supply the current roster version and a `profile` of `daily`, `advanced` or `lead`. List distinct selected IDs from the 18 switches in `permissions`. Omit the list for preset defaults or send an empty list for basic actions only. Omitting both fields on Add selects Daily admin.
+- Modern Add and Set clients supply the current roster version and a `profile` of `daily`, `advanced` or `lead`. List distinct selected IDs from the 19 switches in `permissions`. Omit the list for preset defaults or send an empty list for basic actions only. Omitting both fields on Add selects Daily admin.
 - Keep an existing `legacy` profile to retain earlier restrictions. A read-only assignment can stay read-only. Explicitly select a profile on reassignment. Omit both fields for owner edits and revocation.
-- Batch with `profile=adjust` changes only the actions in `add` and `remove`. Supply empty arrays for both to replace the entire preset. If the version or targets changed, preview the whole batch again.
+- For `Batch` with `profile=adjust`, supply at least one action in `add` or `remove`. An action cannot appear in both arrays. To replace the full preset, set `profile` to `daily`, `advanced` or `lead` and supply two empty arrays. If the version or targets changed, preview the whole batch again.
 
 ### Repeat reads and model rankings
 
@@ -95,7 +98,7 @@ Managed clients use `compact=2&modelRows=summary` for per-model rankings. Each r
 
 ## Verification boundaries
 
-0.11.1 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
+0.12.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 
 The 0.3.0 suite covers Chinese and English, role changes, synthetic writes, mobile layouts, preferences, filters and public ranks. It uses the same deployment format and dependencies as 0.2.0.
 

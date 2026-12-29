@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.11.1.tar.gz
-cd cpa-deck-0.11.1
+tar -xzf cpa-deck-0.12.0.tar.gz
+cd cpa-deck-0.12.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.11.1-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.11.1-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.11.1
+  --wheel ../cpa_deck-0.12.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.12.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.12.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.11.1`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.12.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -119,7 +119,8 @@ Disallow: /
 1. Schedule a separate gateway change after checking the upgrade. Pause pool edits and back up the registry, gateway files and permissions. Run `render-gateway` as above into a new directory. The API and portal files must match. Expect only two identical `location = /robots.txt` additions on the public site. Stop on any other difference.
 2. Check that the registry and file digests still match the preview. With site approval, replace only `gateway_public`, preserving ownership and permissions. Run `deck_managed verify-gateway` and `sudo nginx -t` before a graceful reload. If a check fails, restore the matching pre-change file, protecting any subsequent edits. Verify it again before reloading.
 3. Check the origin and visitor-facing responses on both hostnames. Verify the body, HEAD, HTTPS `X-Robots-Tag` and `Cache-Control`. Check existing pages, status requests and certificate challenges. Edge services may [add directives or comments](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/). Inspect the rules visitors receive.
-4. Before reverting to 0.10.2 or earlier, render the matching older template against the **latest registry**. Verify the diff removes only these two rules. Restore and verify it as above. Wait for the old gateway check to pass before switching programs. Avoid overwriting newer pool edits with an old backup.
+4. If the site installer pins gateway digests, confirm that only the approved public file changed. Update its entry using the site procedure and verify the entire manifest. Keep both digests and use the one matching the active gateway during rollback.
+5. Before reverting to 0.10.2 or earlier, render the matching older template against the **latest registry**. Verify the diff removes only these two rules. Restore and verify it as above. Wait for the old gateway check to pass before switching programs. Avoid overwriting newer pool edits with an old backup.
 
 ## 4. Start and verify
 
@@ -167,7 +168,8 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins choose an assigned pool at `/ops/pools/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
 
-- In **Pool overview**, copy the base URL beside the pool name. Open **Upstream accounts** for **Auto-pause & resume**. Turning it off requires **Manage credit protection**. Wait for quota recovery or, with **Enable or disable accounts** as well, request immediate recovery. Manually disabled accounts stay disabled.
+- In **Pool overview**, copy the base URL beside the pool name. Open **Upstream settings** for **Auto-pause & resume**. Turning it off requires **Manage credit protection**. Wait for quota recovery or, with **Enable or disable accounts** as well, request immediate recovery. Manually disabled accounts stay disabled.
+- [Allow Fast](MAINTENANCE_EN.md#allow-fast) is in **Upstream settings**. The gateway option `disable_fast` sets the starting policy for newly provisioned pools only. Changing a pool in Deck leaves that default and Billing untouched.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
 
 ### Upstream sign-in
@@ -202,7 +204,7 @@ All new presets allow fetching models and testing an entered key or a saved cred
 
 - [Provider permissions](ACCESS_EN.md#4-assign-and-check-a-pool) cover adding, replacing, revealing, deleting and editing the routing models separately. Set initial models on creation or directly enter a replacement key. Changing existing models needs its own permission.
 - Deck uses fixed HTTPS destinations. Custom endpoints, proxies, special headers and shared routing may require the native console. The owner can open the pool's CPA provider page from the notice when connected. Otherwise check the pool's CPA configuration. Provider checks ignore environment proxies and never follow redirects or retry automatically.
-- In **Upstream accounts**, view an account's models, run a test or manage its note, priority, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected.
+- In **Upstream settings**, view an account's models, run a test or manage its note, priority, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected.
 - Reload after a configuration conflict. Check the current state before repeating any unconfirmed save or test. These forms target CPA v8 and compatible plugins. Verification uses simulated upstreams and cannot establish live availability.
 
 ### Edit a pool
@@ -245,7 +247,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.11.1",
+  "venv": "/opt/cpa-deck/managed-releases/0.12.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

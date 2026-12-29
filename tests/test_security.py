@@ -354,6 +354,29 @@ class PublicRefreshTests(unittest.TestCase):
         self.assertEqual(service.public("one"), {"pool": "One"})
         self.assertEqual(service.public("two"), {"pool": "Two"})
 
+    def test_idle_members_change_only_the_private_retention_signal(self):
+        service = self.service
+        before = service.snapshot(self.a)
+        mid = "member-" + rid()
+        with service.state.db() as db:
+            service.state._member_tables(db)
+            db.execute(
+                "INSERT INTO profiles VALUES(?,?,?,?,1)",
+                (self.a.id, mid, "archived", "Past Member"),
+            )
+            db.execute("INSERT INTO member_idle VALUES(?,?,?)", (self.a.id, mid, int(time.time())))
+        service.invalidate(self.a, refresh=False)
+        after = service.snapshot(self.a)
+        self.assertEqual(before["memberRevision"], after["memberRevision"])
+        self.assertNotIn("retainedRevision", before)
+        self.assertRegex(after["retainedRevision"], "^[0-9a-f]{64}$")
+        self.assertNotIn("retainedRevision", service.snapshot(self.b))
+        self.assertNotIn(mid, json.dumps(after))
+        public = service.public("one")
+        self.assertNotIn("retainedRevision", public)
+        self.assertNotIn("writePending", public)
+        self.assertNotIn("archived", json.dumps(public))
+
     def test_rename_keeps_anonymous_snapshot_and_replay_keeps_fresh_admin_data(self):
         service = self.service
         before = service.snapshot(self.a)

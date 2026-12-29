@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.11.1.tar.gz &&
-cd cpa-deck-0.11.1 &&
+tar -xzf cpa-deck-0.12.0.tar.gz &&
+cd cpa-deck-0.12.0 &&
 python3 -I -B tools/first_run.py
 ```
 

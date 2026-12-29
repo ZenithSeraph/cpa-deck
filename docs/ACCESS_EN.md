@@ -97,21 +97,24 @@ One set of permissions applies to all pools assigned to a person, including futu
 
 **Basic actions for all three presets** include viewing pool status, members, masked keys and recorded usage and costs by person and key. A masked key helps identify an entry but cannot authenticate requests. Admins can edit local names and aliases, list models and test a supplied key or saved credential. Listing models generates no content. A confirmed test sends one potentially billable request. Only the owner can edit a profile shared across pools.
 
-**18 adjustable permissions** are cumulative across the columns. Each action can be changed individually.
+**19 adjustable permissions** are cumulative across the columns. Each action can be changed individually.
 
-| Area | Daily admin · 4 | Advanced admin · 6 more | Pool lead · 8 more |
+| Area | Daily admin · 4 | Advanced admin · 6 more | Pool lead · 9 more |
 | --- | --- | --- | --- |
 | [Provider keys](MANAGED_EN.md#provider-keys) | Add | Replace | Reveal, delete, change model routing |
 | [Upstream accounts](MANAGED_EN.md#upstream-sign-in) | Add via OAuth | Edit priority and note | Enable or disable, delete |
+| [Fast forwarding](MAINTENANCE_EN.md#allow-fast) | — | — | Manage Fast |
 | Quotas | Refresh | Redeem a reset, manage credit protection | — |
 | Members and keys | Issue client keys | Revoke client keys | Reveal existing client keys, remove members with no active keys |
 | Budgets and concurrency | — | View and edit individual limits | Edit pool defaults |
+
+**Manage Fast** controls forwarding for everyone in a pool. Existing grants remain explicit. To let a current lead manage Fast, select this action under **Customize**. Reapplying a preset replaces other exceptions.
 
 <details>
 <summary>Which actions need more than one permission?</summary>
 
 - Adding a new provider includes choosing initial models. Appending or replacing a key leaves existing model routing unchanged. Replacement alone keeps the old value hidden. For custom configurations the owner can open the provider list in CPA.
-- **Auto-pause & resume** under **Upstream accounts** requires credit protection rights. Immediate recovery of an automatically paused account also requires account status rights. Protected accounts cannot be deleted directly. A manual reset can use a credit and leaves the account disabled until separately cleared for use.
+- **Auto-pause & resume** under **Upstream settings** requires credit protection rights. Immediate recovery of an automatically paused account also requires account status rights. Protected accounts cannot be deleted directly. A manual reset can use a credit and leaves the account disabled until separately cleared for use.
 - Rotation needs both issuance and revocation. It verifies the new key before revoking the old one. Existing connections may continue. The new key starts with its own allowance and the historical ledger remains intact.
 - The last 24 or 72 hours of spending follow ledger timestamps. Viewing a budget, current-period spending, remaining allowance and concurrency requires the individual limit permission. Key defaults only affect future keys.
 
@@ -142,6 +145,8 @@ For acceptance, a test admin assigned only Spruce should see neither Ocean nor s
 2. Click **New CPA key**. If viewing all pools, choose the destination. Select an existing member when possible. A new name and public alias must each be unique across the site. Add a distinguishing suffix for namesakes. The owner can assign the same person to different pools. Each pool reports its own usage.
 3. Apply the pool defaults, or use the individual limit permission to change them for this issuance, including unlimited. Wait for verification, then deliver the key and endpoint privately. Revealing the key again requires separate permission. For an uncertain result, check the existing operation ID before taking further action.
 4. After the last personal key is revoked, the member is collapsed for 30 days. Search or expand to reissue. Deck removes the local assignment at the next verified check after 30 days without an active key. Manual removal has the same scope. History follows the original time windows and publication settings.
+
+If the pool has an unresolved write, ask the owner to check the original operation ID against the actual configuration. Once resolved, refresh that pool in **Members & keys**. Refreshing reads the current state without resubmitting the operation or lifting the hold.
 
 **Remove access.** Revoke the Deck assignment, remove the corresponding Access policy grant and end the Access session if appropriate. Check the next request from the old browser. Revoke a client key separately if it should also stop working. Never use a shared management secret as a client key.
 

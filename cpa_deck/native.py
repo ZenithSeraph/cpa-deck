@@ -32,6 +32,7 @@ from .state import Problem, expect, version
 
 PERIODS = (86400, 604800, 2592000)
 HEX = re.compile("[0-9a-f]{64}")
+MAX_RESPONSE = 2 * 1024 * 1024
 
 
 def key_id(key):
@@ -58,8 +59,8 @@ def exchange(port, path, headers, method="GET", body=None):
                 raise Problem("upstream-auth", 503)
             if response.status not in (200, 201, 204):
                 raise Problem("upstream", 503)
-            raw = read_reply(response, 2097152)
-            check(len(raw) <= 2097152)
+            raw = read_reply(response, MAX_RESPONSE)
+            check(len(raw) <= MAX_RESPONSE)
             return json.loads(raw or b"{}", object_pairs_hook=unique), response.headers
     finally:
         connection.close()

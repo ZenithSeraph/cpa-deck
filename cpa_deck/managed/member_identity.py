@@ -184,18 +184,33 @@ def retired(meta, pool_id, kid, history_id, now):
 
 def disconnect(meta, pool_id, mid, now):
     """Remove a pool link, retaining the historical public label for its window."""
-    if mid not in idle_ids(meta, pool_id) or any(
-        link_id(row) == mid for row in meta.get(str(pool_id), {}).values()
+    _disconnect_many(meta, pool_id, {mid}, now)
+
+
+def _disconnect_many(meta, pool_id, mids, now):
+    """Validate the batch before changing links. Scan other pools only once."""
+    pid = str(pool_id)
+    idle = idle_ids(meta, pid)
+    notes = meta.get(pid, {}).values()
+    if any(mid not in idle for mid in mids) or any(
+        isinstance(mid, str) and mid in mids for mid in map(link_id, notes)
     ):
         raise ValueError("Member is still active or has changed")
-    seen(meta, pool_id, mid)
-    for note in meta.get(str(pool_id), {}).values():
-        if note.get("memberId") == mid:
-            note["removedAt"] = now
     # A paused or temporarily deregistered pool still owns its profile.
     pools = {k for k in meta if not k.startswith("_") and isinstance(meta[k], dict)}
     pools.update(meta.get("_idleMembers", {}))
-    if not any(mid in linked_ids(meta, pid) for pid in pools):
+    unlinked = mids.copy()
+    for other in pools - {pid}:
+        unlinked.difference_update(linked_ids(meta, other))
+        if not unlinked:
+            break
+    for note in notes:
+        mid = note.get("memberId")
+        if isinstance(mid, str) and mid in mids:
+            note["removedAt"] = now
+    for mid in mids:
+        idle.pop(mid)
+    for mid in unlinked:
         meta["_members"].pop(mid, None)
 
 
@@ -230,6 +245,7 @@ def reconcile(meta, pool_id, live, now):
     for mid in active.intersection(idle):
         seen(meta, pid, mid)
         changed = True
+    expired = set()
     for mid in candidates.keys() - active:
         stamp = idle.get(mid)
         if type(stamp) is not int or not 0 < stamp <= now:
@@ -238,8 +254,10 @@ def reconcile(meta, pool_id, live, now):
             meta.setdefault("_idleMembers", {}).setdefault(pid, {})[mid] = now
             changed = True
         elif now - max(stamp, candidates[mid]) >= RETENTION:
-            disconnect(meta, pid, mid, now)
-            changed = True
+            expired.add(mid)
+    if expired:
+        _disconnect_many(meta, pid, expired, now)
+        changed = True
     return changed
 
 

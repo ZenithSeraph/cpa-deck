@@ -424,6 +424,49 @@ class ClientTests(TestCase):
             )
             self.assertTrue(s.directory()["members"][0]["generatedName"])
 
+    def test_expiration_uses_pool_links_and_preserves_rejoined_and_recent_members(self):
+        from cpa_deck.state import RETENTION
+
+        with site() as s:
+            pool = s.a.id
+            now = RETENTION + 100
+            mids = [f"member-{i:032x}" for i in range(64)]
+            active_key = key_id(s.cpa.keys[0])
+            with s.state.db() as db:
+                s.state._member_tables(db)
+                for pid in (pool, s.b.id):
+                    db.executemany(
+                        "INSERT INTO profiles VALUES(?,?,?,?,1)",
+                        [(pid, mid, f"name{i}", f"Person {i}") for i, mid in enumerate(mids)],
+                    )
+                    db.executemany(
+                        "INSERT INTO members VALUES(?,?,?)",
+                        [(pid, f"{i:018x}", mid) for i, mid in enumerate(mids)],
+                    )
+                    db.executemany(
+                        "INSERT INTO member_idle VALUES(?,?,?)",
+                        [(pid, mid, 101 if i == 1 else 100) for i, mid in enumerate(mids)],
+                    )
+                db.execute("INSERT INTO members VALUES(?,?,?)", (pool, active_key, mids[0]))
+                db.execute("INSERT INTO members VALUES(?,?,?)", (pool, "extra", mids[2]))
+            retained = {}
+            with patch("cpa_deck.state.time.time", return_value=now):
+                directory, pending = s.state.directory_snapshot(
+                    pool, s.cpa.keys, retained=retained, observe=True
+                )
+            self.assertFalse(pending)
+            self.assertEqual(directory[active_key]["memberId"], mids[0])
+            self.assertEqual(set(retained), {mids[1]})
+            with s.state.db() as db:
+                for table, field, expected in (
+                    ("members", "label", [mids[0], mids[0], mids[1]]),
+                    ("profiles", "mid", mids[:2]),
+                    ("member_idle", "mid", [mids[1]]),
+                ):
+                    query = f"SELECT {field} FROM {table} WHERE pool=?"
+                    self.assertCountEqual([r[0] for r in db.execute(query, (pool,))], expected)
+                    self.assertCountEqual([r[0] for r in db.execute(query, (s.b.id,))], mids)
+
     def test_retained_identity_reissue_and_explicit_detach_are_pool_local(self):
         from cpa_deck.ledger import history_id
 

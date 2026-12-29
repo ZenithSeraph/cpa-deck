@@ -307,6 +307,45 @@ class TemplateTests(TestCase):
                 self.assertEqual(event["title"], "轮换 Key")
                 self.assertEqual(event.get("receipt"), expected)
 
+    def test_rotation_without_limits_uses_only_the_current_template_version(self):
+        with site() as s:
+            edit(s, permissions=["issue", "revoke"])
+            initial = s.directory()["templateVersion"]
+            issued = s.data(
+                PREFIX + "keys/create", MEMBER, dict(s.create(), templateVersion=initial)
+            )
+            before = s.directory()
+            revision = change(s, LIMITS)
+            path = PREFIX + "keys?pool=" + s.a.number + "&view=members"
+            current = s.data(path, MEMBER)
+            self.assertNotIn("template", current)
+            self.assertNotIn("concurrencyLimit", current["keys"][-1])
+            self.assertEqual(current["configVersion"], before["configVersion"])
+            self.assertEqual(current["templateVersion"], revision)
+            self.assertEqual(
+                s.request(PREFIX + "keys/template?pool=" + s.a.number, MEMBER).status_code, 403
+            )
+            command = dict(
+                pool=s.a.number,
+                requestId=rid(),
+                keyId=issued["keyId"],
+                configVersion=current["configVersion"],
+                templateVersion=initial,
+            )
+            url = PREFIX + "keys/rotate"
+            self.assertEqual(s.request(url, MEMBER, command).status_code, 409)
+            self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
+            self.assertIn(issued["apiKey"], s.cpa.keys)
+            command.update(templateVersion=revision, requestId=rid())
+            denied = dict(command, override=issuance.UNLIMITED, requestId=rid())
+            self.assertEqual(s.request(url, MEMBER, denied).status_code, 403)
+            self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
+            result = s.data(url, MEMBER, command)
+            self.assertNotIn("template", result)
+            self.assertNotIn(issued["apiKey"], s.cpa.keys)
+            self.assertEqual(s.cpa.active[scope(result["apiKey"])]["concurrency_limit"], 3)
+            self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 3)
+
     def test_template_only_cannot_read_or_change_an_existing_limit(self):
         with site() as s:
             edit(s, permissions=["template"])

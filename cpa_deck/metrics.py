@@ -11,7 +11,7 @@ from .config import check
 from .ledger import read_usage, _aggregate_money
 from .native import exchange, key_id, scope
 from .managed.projection import people, publishable_label
-from .state import Problem, member_revision
+from .state import Problem, member_revision, version
 
 from .plans import (
     PLANS,
@@ -367,12 +367,14 @@ def collect(state, native, keeper):
     pool = native.pool
     now = datetime.now(timezone.utc)
     history = {}
+    retained = {}
     try:
         keys, tag = native.keys()
         directory, pending = state.directory_snapshot(
             pool.id,
             keys,
             check_pending=pool.keys_write or pool.billing_write,
+            retained=retained,
             history=history,
             observe=bool(tag),
         )
@@ -415,6 +417,11 @@ def collect(state, native, keeper):
         quotaSummary=quota,
         checks=checks,
     )
+    if ok and retained:
+        # Expiration does not change the active keys or their write precondition.
+        stack["retainedRevision"] = version(
+            [pool.id, {mid: [m["inactiveSince"], m["version"]] for mid, m in retained.items()}]
+        )
     return stack, publication(
         pool, data, quota, int(time.time()), known
     ) if pool.public_slug else None

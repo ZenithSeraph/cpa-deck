@@ -79,7 +79,7 @@ const reasons = {
   unavailable: deckT("暂时无法读取，请核对权限和服务状态。"),
 };
 
-export function show({root, active, slug, pool, tool, key}) {
+export function show({root, active, slug, pool, tool, key, fastSlot}) {
   const feedback = el('p', {role:'status', class:'tool-feedback'});
   const body = el('div', {class:'tool-content'});
   root.replaceChildren(body, feedback);
@@ -96,7 +96,7 @@ export function show({root, active, slug, pool, tool, key}) {
     sequence++;
     feedback.textContent = '';
     body.replaceChildren(node);
-    if (target && node.contains(target)) return focusRecord(target);
+    if (target && (node.contains(target) || (fastSlot && fastSlot.contains(target)))) return focusRecord(target);
     els.modalBody.scrollTop = 0;
     const field = node.querySelector(':is(input,textarea,select,button):not(:disabled,[readonly],[hidden] *)');
     (field || els.modalClose).focus({preventScroll:true});
@@ -114,34 +114,42 @@ export function show({root, active, slug, pool, tool, key}) {
       }), control('confirm',action,()=>{ if (!busy && row.isConnected) accept(); },danger?'tool-danger':'btn-primary')));
     render(row);
   }
+  function request(action, data) {
+    const reveal = action === 'reveal';
+    const path = '/ops-pool-api/' + slug + (reveal ? '/keys/reveal' : '/upstream');
+    const payload = reveal ? {pool,...data} : {pool,action,...data};
+    return fetchWithTimeout(path,{
+      method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(payload),
+    }, 20000);
+  }
   async function send(action, data, complete, write=false, draft=null) {
     if (busy || !active()) return;
     const turn = sequence;
     const trigger = document.activeElement;
     busy = true;
     body.inert = true;
+    if (fastSlot) fastSlot.inert = true;
     feedback.textContent = deckT("正在处理…");
     if (write) modalMutationPending = els.modalClose.disabled = true;
     let answer, error, correctable;
     try {
-      const reveal = action === 'reveal';
-      const path = '/ops-pool-api/' + slug + (reveal ? '/keys/reveal' : '/upstream');
-      const payload = reveal ? {pool,...data} : {pool,action,...data};
-      const response = await fetchWithTimeout(path,{
-        method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(payload),
-      }, 20000);
+      const response = await request(action,data);
       const result = response.data?.result;
       if (!response.ok || !response.data?.ok || !result) {
         correctable = ['invalid','key','name'].includes(result?.reason) ||
           (action === 'test' && ['refused','throttled'].includes(result?.reason));
         error = reasons[result?.reason] || (response.status === 403 ? reasons.denied :
           write ? reasons.unconfirmed : reasons.unavailable);
+        // Access may change after CPA saved the setting but before readback.
+        if (action === 'fastSet' && response.status === 403)
+          error = deckT("无法核实保存结果。请让有权限的管理员查看本池 Fast 设置，不要重复提交。");
       } else answer = result;
     } catch {
       error = write ? reasons.unconfirmed : reasons.unavailable;
     } finally {
       busy = false;
       body.inert = false;
+      if (fastSlot) fastSlot.inert = false;
       if (write && root.isConnected) modalMutationPending = els.modalClose.disabled = false;
     }
     if (!active() || sequence !== turn) return;
@@ -221,6 +229,57 @@ export function show({root, active, slug, pool, tool, key}) {
   }
   const canList = () => tool === 'accounts' ||
     ['models','testSaved',...providerActions].some(deckAllows);
+  // Read the policy only for an authorized open directory. No periodic reads
+  // and no shared cache between operators or pools.
+  let fastRead = 0;
+  async function showFast() {
+    const turn = ++fastRead;
+    const current = () => turn === fastRead && active() && fastSlot.isConnected && canSetFast(pool);
+    if (!current()) return;
+    fastSlot.textContent = deckT("正在读取 Fast 设置…");
+    let state;
+    try {
+      const reply = await request('fast',{});
+      if (reply.ok && reply.data?.ok === true) state = reply.data.result;
+    } catch {}
+    if (!current()) return;
+    if (state?.capacity === true) {
+      fastSlot.textContent = deckT("Fast · 配置接近容量上限，无法安全切换");
+      return;
+    }
+    if (state?.custom === true) {
+      fastSlot.textContent = isPortalOwner ? deckT("Fast · 自定义规则，请在 CPA 核对")
+        : deckT("Fast · 自定义规则，请联系总管理员");
+      return;
+    }
+    if (typeof state?.enabled !== 'boolean' || typeof state.version !== 'string' || !/^[a-f0-9]{64}$/.test(state.version)) {
+      fastSlot.textContent = deckT("Fast · 状态未确认");
+      return;
+    }
+    const enabled = !state.enabled;
+    const button = el('button',{type:'button',class:'fast-switch',role:'switch',
+      'aria-checked':String(state.enabled),click:()=>{
+        if (!current() || busy || document.hidden || !button.isConnected ||
+            !body.firstElementChild?.classList.contains('tool-directory')) return;
+        const detail = enabled
+          ? deckT("本池所有用户都可以请求 Fast。是否加速由模型和上游决定。")
+          : deckT("CPA 将移除本池所有请求的 service_tier，包括 Fast 和其他档位。");
+        const rate = state.billing === true
+          ? deckT("本池已配置 Fast 加价。按 Billing 1.5.6 规则，Codex OAuth 以 priority 档发出时按 2.5 倍记账，过滤后按普通费率。")
+          : state.billing === false ? deckT("Billing 未启用 Fast 加价，按普通费率记账。")
+          : deckT("未能确认本池的 Fast 计费方式，请先核对 Billing。");
+        review(enabled ? deckT("允许 Fast") : deckT("关闭 Fast"),
+          el('div',{class:'tool-form'},detail,hint(rate),hint(deckT("仅调整 CPA 转发，不修改 Billing 设置或历史账单。"))),
+          enabled ? deckT("确认开启") : deckT("确认关闭"),()=>{
+            if (!current() || document.hidden || modalMutationPending) return;
+            void send('fastSet',{version:state.version,enabled},result=>{
+              outcome(result.changed === true && result.enabled === enabled
+                ? deckT("已保存并核对本池的 Fast 设置。") : reasons.unconfirmed);
+            },true);
+          });
+      }},deckT("允许 Fast"),el('i',{'aria-hidden':'true'}));
+    fastSlot.replaceChildren(button);
+  }
   function detail(title, subtitle, controls) {
     return el('div',{class:'tool-record'},el('div',{}, el('strong',{},title),hint(subtitle)),
       controls.length ? line(...controls) : null);
@@ -495,6 +554,14 @@ export function show({root, active, slug, pool, tool, key}) {
   let filterText = '', expanded = pageSize, origin = null;
   function inventory() {
     const providers = tool === 'providers';
+    if (fastSlot && !busy) {
+      void showFast();
+      if (!canListAccounts(pool)) {
+        render(el('div',{class:'tool-directory'}));
+        return;
+      }
+      if (!body.firstElementChild) body.append(el('div',{class:'tool-directory'}));
+    }
     if (!canList()) return providerEditor({});
     void send(tool,{},result=>{
       const rows = result[tool];

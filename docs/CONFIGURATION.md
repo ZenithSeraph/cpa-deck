@@ -31,7 +31,7 @@
 | `api_url` | 选填，提供给新 Key 持有人的 HTTPS Base URL。路径必须以 `/v1` 结尾，不带用户信息、查询参数或片段 |
 | `keys_write` | 默认 false。按个人授权开启发放、撤销、轮换和查看已有下游 Key 明文。成员资料编辑不依赖此项 |
 | `codex_login` | 默认 false。允许获授权者通过 CPA OAuth 添加 Codex 账号。同时启用 `upstream` 后，还可选择[其他登录服务](MANAGED.md#登录上游账号)。含授权码的回调地址仅供本次登录，不要转发或记录 |
-| `upstream` | 默认 false。开启本池上游账号、供应商 Key、模型列表和短测等固定操作。短测可能收费。启用前先核对 CPA、Billing 版本和池管理员权限 |
+| `upstream` | 默认 false。开启本池上游账号、[Fast 放行](MAINTENANCE.md#允许-fast)、供应商 Key、模型列表和短测等固定操作。短测可能收费。启用前先核对 CPA、Billing 版本和池管理员权限 |
 | `banked_reset` | 默认 false。管理员可按账号查询和确认消耗一次 Codex 重置。直接使用 CPA v8，无需 Billing、Keeper 或 `keys_write`。详见[账号重置](MAINTENANCE.md) |
 | `billing` | 默认 false。开启后读取本池 Billing 插件中的预算和并发配置 |
 | `billing_write` | 默认 false，依赖 `billing`。单 Key 预算为 0.01 至 1,000,000 美元，最多两位小数。并发为 0 至 10000 的整数。Key 变动时同步当前非空集合并复核保留项的原有策略 |
@@ -40,7 +40,7 @@
 | `history_start`、`retention_days` | 一起指定，需要 `ledger`。前者为带时区的 RFC 3339 起始时间，后者为 1–3650 天。仅描述可用覆盖范围，不会删除数据。未配置时窗口覆盖标为未确认 |
 | `keeper_port`、`keeper_file`、`keeper_db` | 三项一起配置。本机 Usage Keeper 端口、已有登录密码文件和只读 SQLite 数据库。默认只读缓存 |
 | `keeper_refresh` | 默认 false，依赖以上三项。允许有刷新权限的人手动提交 Codex 额度查询。受理后等 Keeper 更新缓存，不会开启定时刷新 |
-| `quota_guard` | 默认 false。要求 `upstream` 和 `keeper_refresh` 都为 true。在「号池概览 → 上游账号」开启[账号自动启停](MAINTENANCE.md#账号自动启停)后，Deck 才会定时核对 Codex 额度 |
+| `quota_guard` | 默认 false。要求 `upstream` 和 `keeper_refresh` 都为 true。在「号池概览 → 上游设置」开启[账号自动启停](MAINTENANCE.md#账号自动启停)后，Deck 才会定时核对 Codex 额度 |
 | `keeper_base_path` | 仅当 Keeper 设置了 `APP_BASE_PATH` 时填写，如 `"/usage"`。默认根路径。只填写路径，不含主机、`/api/v1` 后缀或查询参数。没有可查询的 Codex 账号时只核对数据库，不会登录 Keeper |
 
 **停用池** 只影响 Deck 的访问与展示，现有 CPA 客户端、面板服务和插件继续运行。暂停期间保留授权，恢复后原授权再次生效。若需永久下线，先撤销该池的授权，核对未决操作，再移除配置。不要把旧 ID 分配给其他池。

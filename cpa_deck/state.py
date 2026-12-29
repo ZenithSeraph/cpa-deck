@@ -175,10 +175,15 @@ class State:
 
     @staticmethod
     def _restricted(db, actor=None):
-        for table in ("delegations", "pool_policies"):
-            if not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-            ).fetchone():
+        tables = ("delegations", "pool_policies", "pool_policies_v2")
+        present = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?,?)", tables
+            )
+        }
+        for table in tables:
+            if table not in present:
                 continue
             query = (
                 "SELECT email,pools,permissions, "
@@ -196,8 +201,12 @@ class State:
                 check(type(pools) is list and pools and all(type(p) is str for p in pools))
                 check(len(set(pools)) == len(pools))
                 value = json.loads(raw)
-                if table == "pool_policies":
-                    check(permissions.valid_policy(value), "invalid administrator policy")
+                if table != "delegations":
+                    check(
+                        permissions.valid_policy(value)
+                        and ("fast" in value["actions"]) == (table == "pool_policies_v2"),
+                        "invalid administrator policy",
+                    )
                     yield address, pools, value["actions"], value["profile"]
                 else:
                     yield address, pools, permissions.normalize(value, permissions.STANDALONE), None
@@ -268,17 +277,23 @@ class State:
             # Older Deck versions cannot turn an unknown level into full access.
             # Their own revoke/regrant retires it with the corresponding name.
             check(permissions.valid_policy(policy))
+            # 0.11.1 validates every known policy at startup. Only store grants
+            # containing the new action separately. No eager database migration.
+            if "fast" in policy["actions"]:
+                table, trigger = "pool_policies_v2", "retire_pool_policy_v2"
+            else:
+                table, trigger = "pool_policies", "retire_pool_policy"
             db.execute(
-                "CREATE TABLE IF NOT EXISTS pool_policies("
+                f"CREATE TABLE IF NOT EXISTS {table}("
                 "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
             )
             db.execute(
-                "CREATE TRIGGER IF NOT EXISTS retire_pool_policy "
+                f"CREATE TRIGGER IF NOT EXISTS {trigger} "
                 "AFTER DELETE ON admin_names BEGIN "
-                "DELETE FROM pool_policies WHERE email=OLD.email; END"
+                f"DELETE FROM {table} WHERE email=OLD.email; END"
             )
             db.execute(
-                "INSERT INTO pool_policies VALUES(?,?,?)",
+                f"INSERT INTO {table} VALUES(?,?,?)",
                 (address, json.dumps(sorted(pools)), json.dumps(policy)),
             )
         elif pools and rights != list(permissions.STANDALONE):
@@ -416,10 +431,17 @@ class State:
         )
 
     @staticmethod
-    def _detach(db, pool, mid):
-        db.execute("DELETE FROM members WHERE pool=? AND label=?", (pool, mid))
-        db.execute("DELETE FROM profiles WHERE pool=? AND mid=?", (pool, mid))
-        db.execute("DELETE FROM member_idle WHERE pool=? AND mid=?", (pool, mid))
+    def _detach(db, pool, links, mids):
+        # A deletion by label would rescan the entire pool for each member.
+        # Both callers have already read these links in this transaction.
+        db.executemany(
+            "DELETE FROM members WHERE pool=? AND kid=?",
+            ((pool, kid) for kid, mid in links.items() if mid in mids),
+        )
+        db.executemany("DELETE FROM profiles WHERE pool=? AND mid=?", ((pool, mid) for mid in mids))
+        db.executemany(
+            "DELETE FROM member_idle WHERE pool=? AND mid=?", ((pool, mid) for mid in mids)
+        )
 
     def directory_snapshot(
         self,
@@ -478,33 +500,37 @@ class State:
                             maskedKey="•••• " + r["kid"][:6],
                         )
             if observe and not pending and (profiles or idle or extras):
-                stale = profiles.keys() - active
-                if stale or idle or extras:
-                    for mid in active.intersection(idle):
-                        db.execute("DELETE FROM member_idle WHERE pool=? AND mid=?", (pool, mid))
-                        idle.pop(mid)
-                    for mid in stale:
-                        since = idle.get(mid)
-                        if type(since) is not int or not 0 < since <= now:
+                for mid in active.intersection(idle):
+                    db.execute("DELETE FROM member_idle WHERE pool=? AND mid=?", (pool, mid))
+                    idle.pop(mid)
+                expired = set()
+                for mid in profiles.keys() - active:
+                    since = idle.get(mid)
+                    if type(since) is not int or not 0 < since <= now:
+                        if not extras:
                             self._member_tables(db)
-                            db.execute(
-                                "INSERT OR REPLACE INTO member_idle VALUES(?,?,?)", (pool, mid, now)
-                            )
-                            idle[mid] = now
-                        elif now - since >= RETENTION:
-                            self._detach(db, pool, mid)
-                            profiles.pop(mid)
-                            idle.pop(mid)
-                    if (
-                        extras
-                        and db.execute(
-                            "SELECT 1 FROM former_keys WHERE pool=? AND at<? LIMIT 1",
-                            (pool, now - 3 * 86400),
-                        ).fetchone()
-                    ):
+                            extras = True
                         db.execute(
-                            "DELETE FROM former_keys WHERE pool=? AND at<?", (pool, now - 3 * 86400)
+                            "INSERT OR REPLACE INTO member_idle VALUES(?,?,?)", (pool, mid, now)
                         )
+                        idle[mid] = now
+                    elif now - since >= RETENTION:
+                        expired.add(mid)
+                if expired:
+                    self._detach(db, pool, links, expired)
+                    for mid in expired:
+                        profiles.pop(mid)
+                        idle.pop(mid)
+                if (
+                    extras
+                    and db.execute(
+                        "SELECT 1 FROM former_keys WHERE pool=? AND at<? LIMIT 1",
+                        (pool, now - 3 * 86400),
+                    ).fetchone()
+                ):
+                    db.execute(
+                        "DELETE FROM former_keys WHERE pool=? AND at<?", (pool, now - 3 * 86400)
+                    )
             if retained is not None:
                 retained.update(
                     {
@@ -729,7 +755,7 @@ class State:
             ).fetchone()
             if not row or tuple(row) != (cmd["expectedVersion"], cmd["inactiveSince"]):
                 raise Problem("changed")
-            self._detach(db, pool, mid)
+            self._detach(db, pool, links, {mid})
             self.event(db, cmd["request"], actor, pool, "remove-member", mid, "ok")
 
     def backup(self, target):

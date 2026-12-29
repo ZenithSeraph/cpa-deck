@@ -356,9 +356,21 @@ def compact_status_rankings(payload, *, summary=False):
                 window = group.get(field + period)
                 if not isinstance(window, list) or len(window) != len(rows):
                     continue
-                if window is not rows and common is None:
+                if window is rows or window == rows:
+                    del group[field + period]
+                    continue
+                # Public periods normally carry disjoint projected fields,
+                # even when the same number of people appear in both.
+                if (
+                    public
+                    and rows
+                    and "usage24h" in rows[0]
+                    and not any("usage24h" in row for row in window)
+                ):
+                    continue
+                if common is None:
                     common = ordered(rows)
-                if window is rows or ordered(window) == common:
+                if ordered(window) == common:
                     del group[field + period]
             if summary and not public and group is not usage:
                 # Replace lists only after tie handling. Never edit a cached

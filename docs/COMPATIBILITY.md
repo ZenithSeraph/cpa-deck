@@ -6,7 +6,7 @@
 
 [English](COMPATIBILITY_EN.md) · [中文首页](../README.zh-CN.md)
 
-## 0.11.1 的范围
+## 支持范围
 
 | 组件 | 接入方式和已验证范围 |
 | --- | --- |
@@ -54,7 +54,9 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本 `0.11.1` 与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+
+**Fast 兼容性**　0.12.0 新增 `fast`，共 19 项可调权限，在 CPA 8.1.38 上核对过 `PUT /v8/management/config/requests/payload/filter` 的强版本条件、冲突保护和写后读回。前端根据后端返回的能力和本池授权显示操作。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -68,6 +70,7 @@ python3 tools/export_ui.py --output ./exported \
 | `POST members/update`、`members/delete`、`keys/create`、`keys/delete`、`keys/rotate`、`keys/limits` | 按操作核对当前对象和版本。写入使用请求编号。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
 | `GET/POST keys/template`、`POST operations` | 核对发放模板版本。发放或轮换响应丢失时按原编号查回执，不再写入，不返回密钥明文 |
 | `POST upstream`、`POST keys/reveal` | 本池固定上游操作和按需查看一把下游 Key。每次核权，测试先预览再确认。独立模式分别要求 `upstream` 和 `keys_write` |
+| `POST upstream` 的 `fast`、`fastSet` | 需要 `fast` 权限。`GET /ops-access` 返回 `capabilities.fastControl` 后，先用 `fast` 查询本池。`fastSet` 只接收 `pool`、`action`、查询返回的 `version` 和布尔值 `enabled`。自定义策略不返回可编辑版本。未收到回执时重新读取，不重提修改。 |
 | `GET/POST admins`、`GET/POST pools` | 仅全局前缀。`admins` 的 `Batch` 以同一版本对现有人员批量授予或收回操作。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
 | `POST quota/reset` | 仅按池前缀。两个模式都支持，需启用 `banked_reset` |
 | `POST quota/refresh` | 主动向 Keeper 请求本池 Codex 额度。独立模式要求 `keeper_refresh`。受理不能证明已完成 |
@@ -81,9 +84,9 @@ python3 tools/export_ui.py --output ./exported \
 
 登录者的 `permissions` 适用于本人获分配的所有池。`GET /ops-api/admins` 仅向所有者提供 `profiles`、`basicPermissions`、`permissionOptions` 和当前名单。见[授权说明](ACCESS.md#4-分配和验收池权限)。
 
-- 新客户端用当前名单版本提交 Add 或 Set。`profile` 取 `daily`、`advanced` 或 `lead`。`permissions` 只填 18 项可选操作中实际选择的标识，不能重复。省略时沿用所选预设，空数组仍有基础操作。新建省略两项时默认日常管理员。
+- 新客户端用当前名单版本提交 Add 或 Set。`profile` 取 `daily`、`advanced` 或 `lead`。`permissions` 只填 19 项可选操作中实际选择的标识，不能重复。省略时沿用所选预设，空数组仍有基础操作。新建省略两项时默认日常管理员。
 - 保留旧授权时使用本人原有的 `legacy` 档。旧格式可保留只读，不会自动获得基础操作。重新授权时要明确选择。编辑所有者或撤权时不传这两个字段。
-- Batch 配 `profile=adjust` 时只修改 `add` 和 `remove` 指定的操作。替换整个预设时两者均传空数组。当前版本或目标不一致时整批重新预览。
+- `Batch` 用 `profile=adjust` 逐项调整，`add` 和 `remove` 至少一项非空，两者不能包含同一操作。要替换整个预设，指定 `profile` 为 `daily`、`advanced` 或 `lead`，并将两个数组都留空。版本或目标改变后须重新预览。
 
 ### 重复读取与模型排行
 
@@ -95,7 +98,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 验证边界
 
-0.11.1 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
+0.12.0 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 
 0.3.0 使用合成数据验证两种语言的页面、权限与写入流程，检查窄屏、语言记忆、筛选、公开排行和访问拒绝。依赖与部署格式沿用 0.2.0。下列系统级安装与冷启动记录来自此前版本，未对本版重复整机冷启动。
 

@@ -313,7 +313,8 @@ def inspect_directory_order(page):
         if (params.get('view') === 'members') return {ok:true,data:{ok:true,pool,members:[profile(version)]}};
         // Old managed servers returned a site-wide profile list for every pool.
         const data = {ok:true, pool, members:removed ? [] : [profile(value)], keys:pool===a.id&&!removed?[key(value)]:[],
-          memberRevision:'v'+value, writePending:held, configVersion:'d'.repeat(64)};
+          memberRevision:'v'+value, writePending:pool===a.id && held, configVersion:'d'.repeat(64),
+          templateVersion:'a'.repeat(64)};
         if (slow === pool) {
           slow = null;
           await new Promise(resolve => {unblock=resolve;});
@@ -375,6 +376,48 @@ def inspect_directory_order(page):
           'owner cannot pick an existing member from another pool');
         closeModal();
         await directoryPromise;
+        choose(a.publicSlug);
+        a.writePending=b.writePending=false;
+        await loadKeyDirectory(true);
+        requests.length=0;
+        check(!Array.from(memberInventory(b.publicSlug).values()).some(m=>m.sourcePool===a.publicSlug),
+          'pool filter built unrelated profiles');
+        const cached = memberKeyDirectory.get(a.publicSlug);
+        const policy = {amount:'12.34',period:'weekly',concurrency:3};
+        const reply = {ok:true,pool:a.id,templateVersion:cached.templateVersion,template:policy};
+        check(validTemplateReply(a.id,reply), 'valid template reply rejected');
+        for (const bad of [{pool:b.id},{templateVersion:[cached.templateVersion]},
+                           {success:false},{error:'failed'},{ok:1}]) {
+          check(!validTemplateReply(a.id,{...reply,...bad}), 'ambiguous template receipt accepted');
+        }
+        rememberIssueTemplate(a.id,cached.templateVersion,'b'.repeat(64));
+        check(cached.templateVersion==='b'.repeat(64) &&
+          memberKeyDirectory.get(b.publicSlug).templateVersion==='a'.repeat(64) && !requests.length,
+          'template save should advance only its own directory');
+        for (const token of ['c'.repeat(64),undefined]) {
+          a.retainedRevision=token;
+          statusRevision++;
+          await loadKeyDirectory(false,true);
+          statusRevision++;
+          await loadKeyDirectory(false,true);
+          check(requests.join()===a.id, 'idle membership change should refresh one pool once');
+          requests.length=0;
+        }
+        a.writePending=held=true;
+        statusRevision++;
+        await loadKeyDirectory(false,true);
+        check(create.disabled && availableKeyPools().length===1 &&
+          availableKeyPools()[0]===b && limitDirectoryIssue(a.id), 'managed write hold leaked across pools');
+        for (let tick=0;tick<3;tick++) {
+          statusRevision++;
+          await loadKeyDirectory(false,true);
+        }
+        check(requests.join()===a.id,'managed hold caused polling');
+        a.writePending=held=false;
+        statusRevision++;
+        await loadKeyDirectory(false,true);
+        check(!create.disabled && requests.join()===[a.id,a.id].join(),'managed hold did not clear');
+        choose('');
         removed=true;
         Object.assign(a,{keyDirectory:[],apiKeyCount:0});
         statusRevision++;
@@ -4290,9 +4333,9 @@ def inspect_personal_permissions(browser, save=False):
             row.locator("button").first.click()
             expect(lead).to_have_attribute("aria-pressed", "true")
             expect(custom).to_have_attribute("aria-expanded", "false")
-            expect(editor.locator("#permission-list")).to_contain_text("18")
+            expect(editor.locator("#permission-list")).to_contain_text(str(len(ACTIONS)))
             expect(query).to_have_count(0)
-            expect(tally).to_contain_text("18")
+            expect(tally).to_contain_text(str(len(ACTIONS)))
             custom.press("Enter")
             expect(custom).to_have_attribute("aria-expanded", "true")
             assert grants() == set(ACTIONS)
@@ -4313,10 +4356,10 @@ def inspect_personal_permissions(browser, save=False):
             expect(editor.locator("#permission-description")).to_contain_text(
                 "initial models" if english else "初始模型"
             )
-            expect(tally).to_contain_text("18")
+            expect(tally).to_contain_text(str(len(ACTIONS)))
             daily.click()
             expect(editor.locator("#permission-delta summary")).to_contain_text(
-                "14 revoked" if english else "收回 14 项"
+                "15 revoked" if english else "收回 15 项"
             )
             custom.click()
             assert grants() == expected
@@ -6377,7 +6420,7 @@ def exercise(browser, english=False, save=False):
         )
         expect(page.locator("#admin-form [name=email]")).to_be_focused()
         assert server.state.role(MEMBER) == (False, {"spruce"})
-        from cpa_deck.permissions import BASIC, DAILY
+        from cpa_deck.permissions import ACTIONS, BASIC, DAILY
 
         assert set(server.state.access(MEMBER)[2]) == {*DAILY, *BASIC}
         check_form(page)
@@ -6387,7 +6430,7 @@ def exercise(browser, english=False, save=False):
         expect(page.locator("[data-plan=daily]")).to_have_attribute("aria-pressed", "true")
         expect(page.locator("[data-plan=read]")).to_have_count(0)
         page.locator("[data-plan=custom]").click()
-        expect(page.locator("[data-grant]")).to_have_count(18)
+        expect(page.locator("[data-grant]")).to_have_count(len(ACTIONS))
         for grant in ("providerAdd", "refresh"):
             page.locator(f".permission-choice:has([data-grant={grant}]) input").uncheck()
         page.click("#save-admin")
@@ -6684,6 +6727,27 @@ def inspect_pool_profiles(browser):
                     expect(switch).to_have_attribute("aria-checked", str(not before).lower())
             expect(action("account-models")).to_have_count(2)
             expect(action("account-test")).to_have_count(2)
+            expect(page.locator("#modalTitle")).to_have_text("上游设置")
+            fast = page.locator(".fast-switch")
+            if level in ("lead", "owner"):
+                before_fast = level == "owner"
+                expect(fast).to_have_attribute("aria-checked", str(before_fast).lower())
+                expect(fast).to_have_accessible_name("允许 Fast")
+                fits(page)
+                fast.click()
+                expect(modal).to_contain_text("2.5 倍")
+                expect(switch).to_be_hidden()
+                fits(page)
+                action("cancel").click()
+                expect(fast).to_have_attribute("aria-checked", str(before_fast).lower())
+                fast.click()
+                action("confirm").click()
+                expect(modal).to_contain_text("已保存并核对本池的 Fast 设置")
+                action("back").click()
+                expect(fast).to_have_attribute("aria-checked", str(not before_fast).lower())
+                assert api.billing_settings["codex_fast_mode_billing"] is True
+            else:
+                expect(page.locator("[data-fast-slot]")).to_have_count(0)
             expect(action("account-edit")).to_have_count(0 if level == "daily" else 2)
             for key in ("account-status", "account-delete"):
                 expect(action(key)).to_have_count(2 if level in ("lead", "owner") else 0)
@@ -6713,8 +6777,8 @@ def inspect_issuance(browser):
     with site() as server:
         server.grant(permissions=[])
 
-        def open_profile(name, width=390, english=False):
-            edit(server, name, "Set")
+        def open_profile(name, width=390, english=False, **options):
+            edit(server, name, "Set", **options)
             page = authenticated(browser, server, MEMBER, width, errors)
             page.goto(ORIGIN + "/ops/pools/spruce/" + ("?lang=en" if english else "") + "#members")
             expect(page.locator("#createCpaKey")).to_be_visible()
@@ -6752,6 +6816,18 @@ def inspect_issuance(browser):
         form.locator("[name=issueSlots]").fill("3")
         form.locator("[type=submit]").click()
         expect(page.locator("#modalBody")).to_contain_text("模板已保存")
+        page.click("#modalClose")
+        page.wait_for_function(
+            "version => memberKeyDirectory.get('spruce')?.templateVersion === version",
+            arg=server.directory()["templateVersion"],
+        )
+        page.locator(".member-person summary").first.click()
+        page.locator("[data-member-key-rotate]").first.click()
+        rotation = page.locator("#rotateKeyForm")
+        expect(rotation.locator("[name=issueAmount]")).to_have_value("12.34")
+        expect(rotation.locator("[name=issuePeriod]")).to_have_value("weekly")
+        expect(rotation.locator("[name=issueSlots]")).to_have_value("3")
+        page.click("#modalClose")
         assert len(server.cpa.keys) == 1 and not server.cpa.plans
         page.close()
 
@@ -6779,6 +6855,29 @@ def inspect_issuance(browser):
         ).to_have_count(0)
         assert initial not in page.content()
         page.close()
+
+        # A custom grant can rotate without reading the actual policy.
+        page = open_profile("daily", permissions=["issue", "revoke"])
+        row = named(page)
+        requests = []
+        page.on("request", lambda req: requests.append(urlsplit(req.url)))
+        change(server, dict(amount="9.87", period="monthly", concurrency=5))
+        row.locator("[data-member-key-rotate]").click()
+        form = page.locator("#rotateKeyForm")
+        expect(form).to_be_visible()
+        expect(
+            form.locator("[name=issueAmount],[name=issuePeriod],[name=issueSlots]")
+        ).to_have_count(0)
+        expect(form).not_to_contain_text("9.87")
+        assert any(
+            u.path.endswith("/keys") and parse_qs(u.query).get("view") == ["members"]
+            for u in requests
+        )
+        assert not any(u.path.endswith(("/keys/template", "/keys/limits")) for u in requests)
+        page.click("#modalClose")
+        page.close()
+        assert server.cpa.keys[-1] == initial
+        change(server, dict(amount="12.34", period="weekly", concurrency=3))
 
         page = open_profile("advanced", 375, True)
         expect(page.locator("#issueTemplate")).to_be_hidden()

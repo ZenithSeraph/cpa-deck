@@ -1424,11 +1424,24 @@ def _forward(method, target, body, content_type, upstream_secret, headers, *, up
     return send()
 
 
-def _exchange(method, target, body, content_type, upstream_secret, headers, *, upstream_port):
+def _exchange(
+    method,
+    target,
+    body,
+    content_type,
+    upstream_secret,
+    headers,
+    *,
+    upstream_port,
+    short=False,
+    before_send=None,
+):
     from .upstream import gate, PausedConnection
 
     try:
-        with gate.attempt("cpa", upstream_port) as complete:
+        with gate.attempt("cpa", upstream_port, timeout=1 if short else -1) as complete:
+            if before_send is not None:
+                before_send()
             return _send_local_request(
                 method,
                 target,
@@ -1438,13 +1451,23 @@ def _exchange(method, target, body, content_type, upstream_secret, headers, *, u
                 headers,
                 upstream_port=upstream_port,
                 report=complete,
+                **({"timeout": 4} if short else {}),
             )
     except PausedConnection:
         raise NativeError(503, "请核对本池管理认证或等待限流解除") from None
 
 
 def _send_local_request(
-    method, target, body, content_type, upstream_secret, headers, *, upstream_port, report
+    method,
+    target,
+    body,
+    content_type,
+    upstream_secret,
+    headers,
+    *,
+    upstream_port,
+    report,
+    timeout=45,
 ):
     # The network destination is constant; redirects and env HTTP proxies are
     # intentionally unsupported. The selected pool supplies the management secret.
@@ -1452,7 +1475,7 @@ def _send_local_request(
 
     if not any(upstream_port == pool["port"] for pool in peer_policy.POOLS.values()):
         _deny("Invalid pool backend")
-    connection = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=45)
+    connection = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=timeout)
     try:
         outgoing = {
             "Authorization": "Bearer " + upstream_secret,

@@ -62,6 +62,8 @@ DELEGATED = (
 LEGACY_DAILY = tuple(key for key in DELEGATED if key not in {"deleteAccounts", "guard"})
 
 BASIC = ("models", "test", "testSaved", "members")
+# A cached preset must never grant an action that wasn't on the reviewed form.
+POLICY_REVISION = "deck-policy-v3"
 PROVIDER = ("providerAdd", "providerReplace", "providerReveal", "providerDelete", "providerModels")
 ACCOUNT = ("accountEdit", "accountStatus")
 ACTIONS = (
@@ -69,6 +71,7 @@ ACTIONS = (
     "oauth",
     *ACCOUNT,
     "deleteAccounts",
+    "fast",
     "refresh",
     "reset",
     "guard",

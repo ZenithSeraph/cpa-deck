@@ -17,6 +17,7 @@ _SECRET = secrets.token_bytes(32)
 _PENDING = {}
 _TICKET_LOCK = threading.Lock()
 _TESTS = threading.BoundedSemaphore(4)
+CONFIG = "/v8/management/config"
 
 # Each action has a closed schema. An edit can require two grants. List operations
 # return only the fields needed by the caller's available actions.
@@ -37,6 +38,8 @@ _ACTIONS = {
     "accountDelete": ("deleteAccounts", ("ref",)),
     "accountModels": ("models", ("ref",)),
     "accountTest": ("testSaved", ("ref",)),
+    "fast": ("fast", ()),
+    "fastSet": ("fast", ("version", "enabled")),
 }
 WRITES = frozenset(
     (
@@ -47,6 +50,7 @@ WRITES = frozenset(
         "accountEdit",
         "accountStatus",
         "accountDelete",
+        "fastSet",
     )
 )
 TESTS = frozenset(("test", "savedTest", "accountTest"))
@@ -70,6 +74,10 @@ def text(value, size):
 
 def model_id(item):
     return isinstance(item, str) and provider_checks._MODELS.fullmatch(item) is not None
+
+
+def wire_body(data):
+    return b"" if data is None else json.dumps(data, allow_nan=False).encode()
 
 
 def _seal(*values):
@@ -122,11 +130,22 @@ class Access:
     def verify(self):
         check(self.authorize(), 403, "denied")
 
-    def local(self, path, method="GET", data=None, headers=None):
-        body = b"" if data is None else json.dumps(data, allow_nan=False).encode()
+    def _before_write(self):
+        self.verify()
+        self.dispatched = True
+
+    def local(self, path, method="GET", data=None, headers=None, *, short=False):
+        body = wire_body(data)
         check(len(body) <= native.MAX_BODY)
         self.verify()
-        if method != "GET":
+        options = {}
+        if short and self.client is None:
+            # A pool may be busy or paused. Revalidate after admission, and
+            # only then distinguish a lost write from an unsent request.
+            options = dict(
+                short=True, before_send=self.verify if method == "GET" else self._before_write
+            )
+        elif method != "GET":
             self.dispatched = True
         if self.client is not None:
             from ..state import Problem
@@ -149,6 +168,7 @@ class Access:
                 self.secret,
                 headers or {},
                 upstream_port=self.cfg["port"],
+                **options,
             )
             self.verify()
             if status == 412:
@@ -184,6 +204,17 @@ class Access:
         finally:
             _TESTS.release()
         return {"tested": True, "model": model}
+
+
+def config_snapshot(access, *, short=False):
+    doc, headers = access.local(CONFIG, short=short)
+    tag = cpa_api.response_etag(headers)
+    check(
+        re.fullmatch(r'"[0-9a-f]{64}"', tag),
+        502,
+        "unconfirmed" if access.dispatched else "unavailable",
+    )
+    return doc, tag
 
 
 def _accounts(access):
@@ -419,6 +450,8 @@ def validate(data, cfg, grants):
     if action in TESTS and "ticket" in data:
         expected.add("ticket")
     check(expected == data.keys())
+    if action == "fastSet":
+        check(type(data["enabled"]) is bool)
     if action == "providerEdit":
         check(data["key"] == "" or "providerReplace" in grants, 403, "denied")
         check(data["models"] is None or "providerModels" in grants, 403, "denied")
@@ -429,6 +462,23 @@ def validate(data, cfg, grants):
     return action
 
 
+def command_lock(action, mutation, client=None):
+    if action == "fastSet":
+        return _try_write(mutation, client)
+    return mutation if action in WRITES else contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def _try_write(mutation, client):
+    # Avoid queuing a switch behind another write or a slow native login.
+    # Standalone Native.call re-enters the same per-pool RLock.
+    with contextlib.ExitStack() as held:
+        for lock in (mutation, client.lock) if client is not None else (mutation,):
+            check(lock.acquire(blocking=False), 429, "busy")
+            held.callback(lock.release)
+        yield
+
+
 def perform(access, data):
     from . import deck_providers
 
@@ -436,7 +486,11 @@ def perform(access, data):
     action = validate(data, access.cfg, access.allowed)
     access.verify()
     try:
-        if action.startswith("account"):
+        if action in ("fast", "fastSet"):
+            from . import fast_mode
+
+            result = fast_mode.perform(access, data)
+        elif action.startswith("account"):
             result = account_action(access, data)
         else:
             result = deck_providers.perform(access, data)

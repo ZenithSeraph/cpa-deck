@@ -202,13 +202,14 @@ function renderGuide() {
     const accounts = mayOpenPoolTool(pool.id, 'accounts') && canListAccounts(pool.id);
     if (providers || accounts) {
       if (providers && deckAllows('providerAdd')) upstream.push(deckT("在「号池概览」打开「供应商 Key」，可以添加供应商或在同组添加一把 Key。"));
-      if (accounts && deckAllows('accountEdit')) upstream.push(deckT("在「上游账号」编辑账号备注和优先级。"));
-      if (accounts && deckAllows('accountStatus')) upstream.push(deckT("在「上游账号」启用或停用指定账号。"));
-      if (accounts && deckAllows('deleteAccounts')) upstream.push(deckT("在「上游账号」删除账号会移除该池的登录凭据。"));
-      if (providers && accounts && deckAllows('models')) upstream.push(deckT("从「供应商 Key」获取模型，或在「上游账号」查看 CPA 登记的模型。"));
+      if (accounts && deckAllows('accountEdit')) upstream.push(deckT("在「上游设置」编辑账号备注和优先级。"));
+      if (accounts && deckAllows('accountStatus')) upstream.push(deckT("在「上游设置」启用或停用指定账号。"));
+      if (accounts && deckAllows('deleteAccounts')) upstream.push(deckT("在「上游设置」删除账号会移除该池的登录凭据。"));
+      if (providers && accounts && deckAllows('models')) upstream.push(deckT("从「供应商 Key」获取模型，或在「上游设置」查看 CPA 登记的模型。"));
       if (deckAllows('test') || deckAllows('testSaved')) upstream.push(deckT("短测会实际调用选定的模型，可能收费。"));
     }
-    if (showQuotaGuard(pool)) upstream.push(deckT("在「上游账号」设置本池账号自动启停。"));
+    if (showQuotaGuard(pool)) upstream.push(deckT("在「上游设置」设置本池账号自动启停。"));
+    if (canSetFast(pool.id)) upstream.push(deckT("在「上游设置」切换「允许 Fast」。确认前查看当前计费说明。"));
     if (upstream.length) step(deckT("接入上游账号"), upstream, jump('pools'));
     if (!scopedAdmin) {
       const assign = deckFeature('administrators');

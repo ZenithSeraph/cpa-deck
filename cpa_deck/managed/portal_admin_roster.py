@@ -217,24 +217,31 @@ def _generation(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
-def roster_version(data, registry):
+def access_stamp():
     """Invalidate forms after a replacement even if the old contents are restored."""
+    from . import pool_registry
+
+    return _generation(ROSTER), _generation(pool_registry.REGISTRY_PATH)
+
+
+def roster_version(data, registry):
     from . import peer_policy, pool_registry
 
-    def stamp():
-        return _generation(ROSTER), _generation(pool_registry.REGISTRY_PATH)
-
-    generation = stamp()
+    generation = access_stamp()
     if (
         pool_registry.runtime_registry() != registry
-        or generation != stamp()
+        or generation != access_stamp()
         or peer_policy.active_directory(registry) != peer_policy.POOLS
     ):
         raise RosterConflict("号池列表正在更新，请稍后刷新。")
     scope = pool_registry.registry_version(registry)
-    # A preview of native-panel grants cannot confirm a Deck-only assignment.
+    # Invalidate previews whenever the meaning of a preset changes.
     return hashlib.sha256(
-        b"deck-policy-v2\0" + data + b"\0" + json.dumps([scope, generation]).encode()
+        permissions.POLICY_REVISION.encode()
+        + b"\0"
+        + data
+        + b"\0"
+        + json.dumps([scope, generation]).encode()
     ).hexdigest()
 
 

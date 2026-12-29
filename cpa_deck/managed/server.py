@@ -1,6 +1,7 @@
 import contextlib
 import copy
 import hashlib
+import heapq
 import hmac
 import http.client
 import http.cookiejar
@@ -27,11 +28,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 from .. import __version__, updates, timing, permissions, issuance
 from ..state import Problem as PolicyConflict
+from ..state import version as state_version
 from ..cpa_api import (
     read_reply,
     response_etag,
@@ -672,15 +675,69 @@ class KeyOperationError(RuntimeError):
         return data
 
 
+def _key_journal(meta):
+    keys = meta.get("_operations", {})
+    limits = meta.get("_limitOperations", {})
+    if not isinstance(keys, dict) or not isinstance(limits, dict):
+        raise ValueError("Invalid operation history")
+    # Never obscure an unfinished write if two legacy entries share an ID.
+    return chain(keys.values(), limits.values())
+
+
+def _journal_pool_id(value):
+    # The registry accepts only unique letter-led slugs and numeric IDs.
+    # Never match a display name or treat an unknown slug as a different pool.
+    token = str(value or "").strip().casefold()
+    cfg = peer_policy.POOLS.get(token)
+    return cfg["id"] if cfg else token
+
+
+def _pending_key_pools(meta):
+    for op in _key_journal(meta):
+        if isinstance(op, dict) and op.get("status") in ("running", "reconcile_required"):
+            # A changed pool generation cannot release an outstanding write.
+            yield _journal_pool_id(op.get("pool"))
+
+
 def pending_key_write(meta, pool):
     """An interrupted Key or limit mutation freezes both write paths in its pool."""
-    return any(
-        isinstance(item, dict)
-        and item.get("status") in ("running", "reconcile_required")
-        and str(item.get("pool")) == str(pool)
-        for name in ("_operations", "_limitOperations")
-        for item in meta.get(name, {}).values()
-    )
+    try:
+        return _journal_pool_id(pool) in _pending_key_pools(meta)
+    except ValueError:
+        return True
+
+
+def _read_key_status():
+    """Share one strict read. A missing first-use file is a valid empty journal."""
+    meta = {}
+    try:
+        meta = load_key_meta(strict=True)
+        held = set(_pending_key_pools(meta))
+        idle = meta.get("_idleMembers", {})
+        if not isinstance(idle, dict):
+            raise ValueError("Invalid idle member directory")
+        held.update(pid for pid, rows in idle.items() if not isinstance(rows, dict))
+        return meta, held, None
+    except Exception as exc:
+        return meta, {cfg["id"] for cfg in CLIPROXY_STACKS}, exc
+
+
+def directory_status(meta, pool, pending=None):
+    """Signal pool-local holds and idle roster changes without exposing profiles."""
+    flags = {"writePending": pending_key_write(meta, pool) if pending is None else pending}
+    registry = meta.get("_idleMembers", {})
+    idle = registry.get(str(pool), {}) if isinstance(registry, dict) else None
+    if not isinstance(idle, dict):
+        return {"writePending": True}
+    if idle:
+        retained = {
+            mid: [stamp, member["version"]]
+            for mid, stamp in idle.items()
+            if (member := member_identity.active_member(meta, mid))
+        }
+        if retained:
+            flags["retainedRevision"] = state_version([pool, retained])
+    return flags
 
 
 def normalize_request_id(value):
@@ -688,6 +745,40 @@ def normalize_request_id(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", value):
         raise ValueError("requestId must contain 8-100 letters, digits, hyphens or underscores")
     return value
+
+
+def _key_timeline(meta, cfg):
+    """Return all holds and at most twenty other receipts for this view."""
+    unresolved = []
+
+    def finished():
+        # Pool aliases can change between requests. Resolve each spelling
+        # once in this snapshot, including across the two journals.
+        in_scope = {}
+        reference = key_issuance.reference(cfg) if cfg else None
+        for op in _key_journal(meta):
+            if not isinstance(op, dict):
+                continue
+            if cfg:
+                raw = str(op.get("pool") or "")
+                if raw not in in_scope:
+                    in_scope[raw] = peer_policy.canonical_pool(raw) == cfg["slug"]
+                # Only the owner can review records from an older incarnation
+                # of the pool. Never give their details to a new delegate.
+                if not in_scope[raw] or op.get("poolRef", reference) != reference:
+                    continue
+            if op.get("status") in ("running", "reconcile_required"):
+                unresolved.append(op)
+            else:
+                yield op
+
+    def started(op):
+        return op.get("startedAt") or 0
+
+    # Exhaust the journal before sorting holds, without copying all receipts.
+    recent = heapq.nlargest(20, finished(), key=started)
+    unresolved.sort(key=started, reverse=True)
+    return unresolved, recent
 
 
 def operations_snapshot(meta=None, meta_error=None, pool=None):
@@ -714,18 +805,7 @@ def operations_snapshot(meta=None, meta_error=None, pool=None):
         if meta_error is not None:
             raise meta_error
         meta = meta if meta is not None else load_key_meta(strict=True)
-        operations = {**meta.get("_operations", {}), **meta.get("_limitOperations", {})}
-        items = sorted(
-            (op for op in operations.values() if isinstance(op, dict)),
-            key=lambda op: op.get("startedAt") or 0,
-            reverse=True,
-        )
-        if cfg:
-            items = [
-                op for op in items if peer_policy.canonical_pool(op.get("pool")) == cfg["slug"]
-            ]
-        unresolved = [op for op in items if op.get("status") in ("running", "reconcile_required")]
-        selected = unresolved + [op for op in items if op not in unresolved][:20]
+        unresolved, recent = _key_timeline(meta, cfg)
         actor = request_actor.get()
         snapshot["keyOperations"] = [
             {
@@ -742,7 +822,7 @@ def operations_snapshot(meta=None, meta_error=None, pool=None):
                 )
                 if key != "requestId" or not cfg or (actor and op.get("actor") == actor)
             }
-            for op in selected
+            for op in chain(unresolved, recent)
         ]
         snapshot["keyOperationsAvailable"] = True
         snapshot["keyOperationsUnresolved"] = len(unresolved)
@@ -1820,7 +1900,7 @@ def key_limit_row(cfg, api_key, meta, snapshot=None):
 
 
 def key_limits_payload(cfg, native_keys, snapshot=None):
-    meta = load_key_meta()
+    meta, held, error = _read_key_status()
     if snapshot is not None:
         snapshot = dict(snapshot, _bindings=plan_members(snapshot["records"]))
     rows = [key_limit_row(cfg, api_key, meta, snapshot) for api_key in native_keys]
@@ -1832,6 +1912,7 @@ def key_limits_payload(cfg, native_keys, snapshot=None):
         "available": available,
         "currency": "USD",
         "pluginHealth": {"available": snapshot is not None},
+        "writePending": error is not None or cfg["id"] in held,
         "keys": rows,
     }
     if not available:
@@ -4263,8 +4344,18 @@ def read_pool_usage(cfg, api_keys, key_meta, cutoffs):
 
 
 def build_cliproxy_stack(
-    cfg, listener_snapshot=None, key_meta=None, unit_snapshot=None, cutoffs=None, context=None
+    cfg,
+    listener_snapshot=None,
+    key_meta=None,
+    unit_snapshot=None,
+    cutoffs=None,
+    context=None,
+    *,
+    key_pending=None,
 ):
+    if key_meta is None:
+        key_meta, held, error = _read_key_status()
+        key_pending = error is not None or cfg["id"] in held
     if not F.host:
         snapshot = read_config_snapshot(cfg["configPath"])
         keys = read_api_key_state(cfg["configPath"], snapshot=snapshot)
@@ -4296,6 +4387,7 @@ def build_cliproxy_stack(
             "statusText": "配置已读取" if keys["ok"] else "配置不可用",
             "apiKeyCount": len(items),
             "apiKeysAvailable": keys["ok"],
+            **directory_status(key_meta, cfg["id"], key_pending),
             "keyDirectory": key_directory_for_stack(
                 cfg, api_keys=items, usage=usage["keyUsage"], meta=key_meta
             ),
@@ -4312,7 +4404,6 @@ def build_cliproxy_stack(
     tcp = port_listening(cfg["port"], snapshot=listener_snapshot)
     config_snapshot = read_config_snapshot(cfg["configPath"])
     key_state = read_api_key_state(cfg["configPath"], snapshot=config_snapshot)
-    key_meta = key_meta if key_meta is not None else load_key_meta()
     api_keys = key_state["items"] or []
     probe_key = api_keys[0] if api_keys else None
     # Avoid unauthenticated active probes here. CPA logs those expected 401s as
@@ -4482,6 +4573,7 @@ def build_cliproxy_stack(
         "usage": usage,
         "apiKeyCount": len(api_keys) if key_state["ok"] else None,
         "apiKeysAvailable": key_state["ok"],
+        **directory_status(key_meta, cfg["id"], key_pending),
         "keyDirectory": key_directory_for_stack(
             cfg, api_keys=api_keys, usage=key_usage, meta=key_meta
         ),
@@ -4878,6 +4970,15 @@ def read_billing_refresh():
     return result
 
 
+def _pool_status_id(context, cfg, pending):
+    return context["snapshotId"] + "-" + cfg["slug"] + ("-held" if pending else "")
+
+
+def _require_key_generation(expected, current):
+    if expected is not None and expected != current:
+        raise RuntimeError("Key directory changed during status collection")
+
+
 def get_pool_status(
     cfg,
     context=None,
@@ -4885,6 +4986,8 @@ def get_pool_status(
     key_meta=None,
     unit_snapshot=None,
     *,
+    key_pending=None,
+    key_generation=None,
     force=False,
     since=None,
     _for_cache=False,
@@ -4895,12 +4998,17 @@ def get_pool_status(
 
     def cached(stack, selected):
         # A matching poll only needs the header and a fresh operations timeline.
-        if not force and since and since == selected["snapshotId"] + "-" + cfg["slug"]:
+        if not force and since and since == _pool_status_id(selected, cfg, key_pending):
             return None, selected, True
+        # History is read more often than service probes. Overlay a changed
+        # hold only on this response, never on the cached stack itself.
+        if key_pending is not None and stack.get("writePending", False) != key_pending:
+            stack = dict(stack, writePending=key_pending)
         return (stack if _for_cache else copy.deepcopy(stack)), selected, True
 
     initial = context if context is not None else get_status_collection(pool=pool)
     with STATUS_LOCK:
+        _require_key_generation(key_generation, initial["generation"])
         stored = initial["stacks"].get(pool)
         lock = POOL_BUILD_LOCKS.setdefault(pool, threading.Lock())
     if not force and stored is not None:
@@ -4913,6 +5021,7 @@ def get_pool_status(
             # the shared cross-pool cutoffs and the last good result intact.
             if force and (selected is initial or pool not in selected["stacks"]):
                 selected = new_status_collection()
+            _require_key_generation(key_generation, selected["generation"])
             stored = selected["stacks"].get(pool)
             if stored is None:
                 selected["building"] += 1
@@ -4923,6 +5032,7 @@ def get_pool_status(
                 cfg,
                 listener_snapshot=listener_snapshot,
                 key_meta=key_meta,
+                key_pending=key_pending,
                 unit_snapshot=unit_snapshot,
                 context=selected,
             )
@@ -5052,10 +5162,19 @@ def build_status_payload(force=False, *, since=None, _for_http=False):
 def collect_status_payload(context=None, *, _for_cache=False):
     context = get_status_collection() if context is None else context
     now = context["generatedAt"]
+    # All pools and the timeline share a single read. No journal or profile
+    # data is retained in the status context or shared with a later write.
+    key_meta, held, meta_error = _read_key_status()
     if not F.host:
         # Without host access do not run infrastructure, service or network probes.
         stacks = [
-            get_pool_status(cfg, context=context, _for_cache=_for_cache)[0]
+            get_pool_status(
+                cfg,
+                context=context,
+                key_meta=key_meta,
+                key_pending=cfg["id"] in held,
+                _for_cache=_for_cache,
+            )[0]
             for cfg in CLIPROXY_STACKS
         ]
         return dict(
@@ -5070,7 +5189,7 @@ def collect_status_payload(context=None, *, _for_cache=False):
             alerts=build_alerts(stacks, []),
             cliproxyStacks=stacks,
             archivedStacks=[],
-            operations=operations_snapshot(),
+            operations=operations_snapshot(meta=key_meta, meta_error=meta_error),
             summary={
                 "stackCount": len(stacks),
                 "serviceCount": len(stacks),
@@ -5097,11 +5216,6 @@ def collect_status_payload(context=None, *, _for_cache=False):
         + ([S.tunnel_unit] if S.tunnel_unit else [])
     )
     listener_snapshot = run_cmd(["ss", "-ltn"])
-    meta_error = None
-    try:
-        key_meta = load_key_meta(strict=True)
-    except Exception as exc:
-        key_meta, meta_error = {}, exc
     # Share host snapshots, then collect independent pools alongside the remaining host probes.
     with ThreadPoolExecutor(max_workers=3) as workers:
         pools = [
@@ -5114,6 +5228,7 @@ def collect_status_payload(context=None, *, _for_cache=False):
                     _for_cache=_for_cache,
                     listener_snapshot=listener_snapshot,
                     key_meta=key_meta,
+                    key_pending=cfg["id"] in held,
                     unit_snapshot=unit_snapshot,
                 ),
             )
@@ -5866,6 +5981,11 @@ def pool_business_stack(value, cfg, *, summary=False):
             "oauthEnabled",
         ),
     )
+    if type(value.get("writePending")) is bool:
+        result["writePending"] = value["writePending"]
+    revision = value.get("retainedRevision")
+    if isinstance(revision, str) and re.fullmatch("[0-9a-f]{64}", revision):
+        result["retainedRevision"] = revision
     result["keyDirectory"] = [pool_key_row(item) for item in pool_rows(value.get("keyDirectory"))]
     result["keyUsage"] = pool_key_usage(value.get("keyUsage"), summary=summary)
     result["quotaSummary"] = pool_quota_summary(value.get("quotaSummary"), cfg)
@@ -6190,6 +6310,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "pool": cfg["id"],
                     "poolName": cfg["name"],
+                    "writePending": pending_key_write(meta, cfg["id"]),
                     **key_issuance.versions(cfg, meta),
                     "members": member_directory(
                         cfg["id"] if directory else None, meta=meta, allow_shared_edits=True
@@ -6616,6 +6737,8 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
         result["managementUrl"] = cfg["managementUrl"]
     if "pool" in payload:
         result.update(pool=cfg["id"], poolName=cfg["name"])
+    if payload.get("pool") == cfg["id"] and type(payload.get("writePending")) is bool:
+        result["writePending"] = payload["writePending"]
     if code == 200 and payload.get("pool") == cfg["id"] and "latency" in payload:
         result["latency"] = timing.project(payload["latency"])
     if "cliproxyStacks" in payload:
@@ -6711,33 +6834,54 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
 
 
 def build_pool_status_payload(cfg, *, force=False, since=None, _for_http=False):
-    selected, context, cached = get_pool_status(cfg, force=force, since=since, _for_cache=_for_http)
+    # Do not cache a pre-write journal in a generation created while reading it.
+    with STATUS_LOCK:
+        generation = STATUS_CACHE["generation"]
+    meta, held, error = _read_key_status()
+    pending = error is not None or cfg["id"] in held
+    selected, context, cached = get_pool_status(
+        cfg,
+        key_meta=meta,
+        key_pending=pending,
+        key_generation=generation,
+        force=force,
+        since=since,
+        _for_cache=_for_http,
+    )
     result = {
         "ok": True,
         "uiRevision": UI_REVISION,
         "generatedAt": context["generatedAt"],
         "cached": cached,
-        "snapshotId": context["snapshotId"] + "-" + cfg["slug"],
-        "operations": operations_snapshot(pool=cfg["id"]),
+        "snapshotId": _pool_status_id(context, cfg, pending),
+        "operations": operations_snapshot(meta=meta, meta_error=error, pool=cfg["id"]),
     }
-    if selected is None:
-        return result
-    if _for_http:
-        selected = _http_stack(selected)
-    alerts = build_alerts([selected], [])
-    return {
-        **result,
-        "cliproxyStacks": [selected],
-        "alerts": alerts,
-        "summary": {
-            "entityCount": 1,
-            "serviceCount": 1,
-            "stackCount": 1,
-            "okCount": int(bool(selected.get("ok"))),
-            "badCount": sum(row.get("severity") == "bad" for row in alerts),
-            "warnCount": sum(row.get("severity") == "warn" for row in alerts),
-        },
-    }
+    if selected is not None:
+        if _for_http:
+            selected = _http_stack(selected)
+        alerts = build_alerts([selected], [])
+        result.update(
+            cliproxyStacks=[selected],
+            alerts=alerts,
+            summary={
+                "entityCount": 1,
+                "serviceCount": 1,
+                "stackCount": 1,
+                "okCount": int(bool(selected.get("ok"))),
+                "badCount": sum(row.get("severity") == "bad" for row in alerts),
+                "warnCount": sum(row.get("severity") == "warn" for row in alerts),
+            },
+        )
+    # A slow probe or even a compact timeline can overlap a write. Only
+    # re-read on invalidation: unrelated quota refreshes also move this counter.
+    with STATUS_LOCK:
+        current = STATUS_CACHE["generation"]
+    if current != generation:
+        if error is None and stack_by_id(cfg["id"]) == cfg and load_key_meta(strict=True) == meta:
+            generation = current
+        with STATUS_LOCK:
+            _require_key_generation(generation, STATUS_CACHE["generation"])
+    return result
 
 
 BILLING_MEMBERSHIP_STATE = {}
@@ -7265,6 +7409,8 @@ class Handler(RequestBoundary, LegacyHandler):
                     }
                     if F.native and F.native_write and permissions.permits(peer, "oauth"):
                         payload["capabilities"]["loginProviders"] = codex_login.PROVIDERS
+                    if F.native and F.native_write and permissions.permits(peer, "fast"):
+                        payload["capabilities"]["fastControl"] = True
                     if (
                         F.native
                         and F.native_write
@@ -8037,6 +8183,7 @@ class Handler(RequestBoundary, LegacyHandler):
         if data is None:
             return
         peer = self._principal()
+        stamp = None
 
         def authorize():
             current_peer = self._principal()
@@ -8045,6 +8192,7 @@ class Handler(RequestBoundary, LegacyHandler):
                 and current_peer.get("accessMode") == "https"
                 and peer_policy.can_admin(current_peer, cfg["slug"])
                 and stack_by_id(cfg["id"]) == cfg
+                and (stamp is None or stamp == portal_admin_roster.access_stamp())
             )
 
         if not peer or not authorize() or data.get("pool") != cfg["id"]:
@@ -8077,12 +8225,17 @@ class Handler(RequestBoundary, LegacyHandler):
             else:
                 actions.check(F.native and F.native_write, 403, "denied")
                 grants = set(
-                    permissions.DELEGATED if peer["globalAdmin"] else peer.get("permissions", ())
+                    permissions.ALL if peer["globalAdmin"] else peer.get("permissions", ())
                 )
                 if not F.quota_guard and not peer["globalAdmin"]:
                     grants.discard("guard")
                 action = actions.validate(data, cfg, grants)
-                with MUTATION_LOCK if action in actions.WRITES else contextlib.nullcontext():
+                with actions.command_lock(action, MUTATION_LOCK):
+                    actor = peer["memberId"]
+                    if action in ("fast", "fastSet"):
+                        # An identical grant reissued later is a new approval.
+                        stamp = portal_admin_roster.access_stamp()
+                        actor = (actor, stamp)
                     actions.check(authorize(), 403, "denied")
                     actions.check(
                         not pending_key_write(load_key_meta(strict=True), cfg["id"]), 409, "pending"
@@ -8094,7 +8247,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     actions.check(secret, 503, "unavailable")
                     access = actions.Access(
                         cfg,
-                        peer["memberId"],
+                        actor,
                         grants,
                         secret,
                         authorize,
@@ -8500,6 +8653,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         "ok": True,
                         "pool": cfg["id"],
                         "_includeMembers": True,
+                        "writePending": pending_key_write(meta, cfg["id"]),
                         **key_issuance.versions(cfg, meta),
                     }
                     if parse_qs(parsed.query).get("view") != ["members"]:

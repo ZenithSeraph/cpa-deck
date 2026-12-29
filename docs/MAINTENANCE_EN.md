@@ -25,16 +25,27 @@ Before submitting, Deck records a unique digest, operator identifier and outcome
 
 ## Auto-pause & resume
 
-Find **Auto-pause & resume** under **Pool overview → Upstream accounts**.
+Find **Auto-pause & resume** under **Pool overview → Upstream settings**.
 
 - **Standalone**. Connect Keeper, enable `upstream`, `keeper_refresh` and `quota_guard` in the [pool configuration](CONFIGURATION_EN.md), then restart Deck. The switch starts off. After you turn it on, the existing scheduler checks Codex quota through Keeper about every 15 minutes. When you turn it off, checks continue while a recovery is pending. Before removing the options, switch off the policy and resolve all pending pauses.
 - **Managed**. Enable `quota_refresh` and `quota_guard`. Pools without a saved choice start with protection on. Saved choices persist.
 
 The owner and pool admins with **Manage credit protection** can change the switch. Deck pauses a Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning this off, wait for recovery or use **Enable or disable accounts** to confirm immediate restoration. Continued requests can consume credits. Refresh and confirm again if the policy or paused set has changed.
 
-Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts. Automatic recovery requires a confirmed disable, a credential version recorded on readback and a matching version at recovery. After an interrupted write, check **Upstream accounts**. A nearby timestamp alone cannot establish that Deck disabled the account.
+Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts. Automatic recovery requires a confirmed disable, a credential version recorded on readback and a matching version at recovery. After an interrupted write, check **Upstream settings**. A nearby timestamp alone cannot establish that Deck disabled the account.
 
-Manual CPA status changes take precedence. In Deck’s **Upstream accounts**, pool admins need **Enable or disable accounts**, plus **Manage credit protection** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
+Manual CPA status changes take precedence. In Deck’s **Upstream settings**, pool admins need **Enable or disable accounts**, plus **Manage credit protection** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
+
+## Allow Fast
+
+Open **Pool overview → Upstream settings → Allow Fast**. Check the pool name and billing note, then confirm. The owner and anyone with **Manage Fast** can use it. Enable `upstream` on standalone or `native` and `native_write` on managed. This control is independent of automatic account pausing.
+
+- **On** lets clients request a service tier. It does not force Fast or guarantee faster responses.
+- **Off** uses CPA's all-model filter to strip `service_tier`, including tiers other than Fast. Targeted tier rules or conflicting overrides appear as **Custom rules**. Ask the owner to review them in CPA.
+- **Configuration near the size limit** means Deck cannot safely verify a change in both directions. The filter list must fit within 4,096 rules and an 8 MiB write. Deck also estimates the size of the full CPA configuration after adding a rule. The read limit is 2 MiB on standalone and 16 MiB on managed. Deck leaves the configuration alone if there is not enough room.
+- The switch leaves Billing and past charges unchanged. With Fast billing enabled, [Billing 1.5.6](https://github.com/haowang02/cpa-plugin-key-billing/blob/v1.5.6/internal/billing/account.go#L88-L94) applies a 2.5× multiplier to priced Codex OAuth usage when the **outbound** tier is `priority`. Filtering it out avoids that multiplier. With the setting off, normal rates apply. This describes the local ledger only.
+
+A success confirms CPA's saved configuration. Deck does not send a test request. Review the change again if the configuration, permissions or pool directory changed after preview. If confirmation is missing, reopen the same pool and check its current state before making any further change.
 
 ## Global administrator maintenance
 

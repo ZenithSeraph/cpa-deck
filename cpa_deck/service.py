@@ -285,7 +285,7 @@ class Service:
             else:
                 actions.check(pool.upstream, 403, "denied")
                 action = actions.validate(body, cfg, rights)
-                with self.mutation if action in actions.WRITES else nullcontext():
+                with actions.command_lock(action, self.mutation, client):
                     actions.check(allowed(), 403, "denied")
                     actions.check(not self.state.pending(slug), 409, "pending")
                     access = actions.Access(
@@ -466,6 +466,8 @@ class Service:
         if any(p.upstream for p in allowed):
             from .managed import deck_providers
 
+            if "fast" in grants:
+                options["fastControl"] = True
             if "oauth" in grants and any(p.upstream and p.codex_login for p in allowed):
                 options["loginProviders"] = codex_login.PROVIDERS
             if set(grants).intersection((*permissions.PROVIDER, "models", "test", "testSaved")):
@@ -787,7 +789,9 @@ class Service:
         # The form selects a pool by port, while the database stores its slug.
         # A configuration change can reassign a port without changing SQLite.
         pools = [self.pool_view(p, roster) for p in self.config.pools.values()]
-        return roster, dict(pools=pools, version=version([generation, roster, pools]))
+        return roster, dict(
+            pools=pools, version=version([permissions.POLICY_REVISION, generation, roster, pools])
+        )
 
     def administration(self, actor, route):
         roster, result = self._owner_directory(actor)

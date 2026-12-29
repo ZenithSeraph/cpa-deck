@@ -497,7 +497,8 @@ if (publicSlug) {
   els.footer.hidden = false;
   let pollTimer;
   const pollIfDue = () => {
-    if (!document.hidden && Date.now() - lastReadFinishedAt >= POLL_MS / 2) loadStatus(false);
+    const elapsed = Date.now() - lastReadFinishedAt;
+    if (!document.hidden && (elapsed < 0 || elapsed >= POLL_MS / 2)) loadStatus(false);
   };
   function updatePolling() {
     clearInterval(pollTimer);

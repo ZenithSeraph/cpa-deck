@@ -754,6 +754,164 @@ class RankingTests(unittest.TestCase):
             self.assertEqual(compact["usage72h"]["recordedUsd"], 0.375)
             detailed.assert_not_called()
 
+    def test_hostless_overview_reads_one_journal_and_keeps_holds_pool_local(self):
+        meta = {
+            "_operations": {"same": dict(pool="8317", status="running", startedAt=1)},
+            "_limitOperations": {"same": dict(pool="8402", status="succeeded", startedAt=2)},
+        }
+        self.addCleanup(server.invalidate_status_cache)
+        with (
+            patch.object(server, "F", settings.Features()),
+            patch.object(server, "load_key_meta", return_value=meta) as load,
+            patch.object(server, "_pending_key_pools", wraps=server._pending_key_pools) as holds,
+            patch.object(server.ops_runtime, "snapshot", side_effect=dict),
+            patch.object(server, "get_pool_usage", return_value={"keyUsage": {}}),
+            patch.object(server, "usage_identity_summary", return_value={}),
+            patch.object(server, "read_config_snapshot", return_value={}),
+            patch.object(server, "read_config_counts", return_value={}),
+            patch.object(server, "read_api_key_state", return_value=dict(ok=True, items=[])),
+        ):
+            server.invalidate_status_cache()
+            payload = server.collect_status_payload()
+            load.assert_called_once_with(strict=True)
+            holds.assert_called_once_with(meta)
+            flags = {s["id"]: s["writePending"] for s in payload["cliproxyStacks"]}
+            self.assertEqual(flags, {"8317": True, "8402": False})
+            ops = payload["operations"]
+            self.assertEqual(ops["keyOperationsUnresolved"], 1)
+            self.assertEqual([row["pool"] for row in ops["keyOperations"]], ["8317", "8402"])
+            for broken in ({"_operations": []}, OSError("unavailable")):
+                server.invalidate_status_cache()
+                load.side_effect = [broken]
+                payload = server.collect_status_payload()
+                self.assertTrue(all(s["writePending"] for s in payload["cliproxyStacks"]))
+                self.assertFalse(payload["operations"]["keyOperationsAvailable"])
+
+    def test_pool_and_limits_hold_on_unreadable_metadata_and_recover_on_a_warm_cache(self):
+        cfg = server.stack_by_id("8317")
+        server.invalidate_status_cache()
+        self.addCleanup(server.invalidate_status_cache)
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(server, "KEY_META_PATH", Path(tmp) / "members.json") as path,
+            patch.object(server, "F", settings.Features()),
+            patch.object(server.ops_runtime, "snapshot", side_effect=lambda *args: {}),
+            patch.object(server, "get_pool_usage", return_value={"keyUsage": {}}),
+            patch.object(server, "usage_identity_summary", return_value={}),
+            patch.object(server, "read_config_snapshot", return_value={}) as read,
+            patch.object(server, "read_config_counts", return_value={}),
+            patch.object(server, "read_api_key_state", return_value=dict(ok=True, items=[])),
+            patch.object(server, "load_key_meta", wraps=server.load_key_meta) as load,
+        ):
+            # An uninitialized site has no file yet. Neither valid first use nor
+            # recovering the journal should require new service probes.
+            first = server.build_pool_status_payload(cfg)
+            load.assert_called_once_with(strict=True)
+            self.assertFalse(first["cliproxyStacks"][0]["writePending"])
+            self.assertTrue(first["operations"]["keyOperationsAvailable"])
+            self.assertFalse(server.key_limits_payload(cfg, [])["writePending"])
+            path.write_text("{", encoding="utf-8")
+            blocked = server.build_pool_status_payload(cfg, since=first["snapshotId"])
+            self.assertTrue(blocked["cliproxyStacks"][0]["writePending"])
+            self.assertNotEqual(first["snapshotId"], blocked["snapshotId"])
+            self.assertFalse(blocked["operations"]["keyOperationsAvailable"])
+            self.assertTrue(server.key_limits_payload(cfg, [], {"records": {}})["writePending"])
+            self.assertEqual(read.call_count, 1)
+            self.assertFalse(first["cliproxyStacks"][0]["writePending"])
+            cached = server.get_status_collection()["stacks"][cfg["id"]]
+            self.assertFalse(cached["writePending"])
+            overview = server.collect_status_payload(_for_cache=True)
+            self.assertFalse(overview["operations"]["keyOperationsAvailable"])
+            self.assertTrue(all(s["writePending"] for s in overview["cliproxyStacks"]))
+            self.assertFalse(cached["writePending"])
+            server.invalidate_status_cache()
+            cold = server.build_pool_status_payload(cfg)
+            self.assertTrue(cold["cliproxyStacks"][0]["writePending"])
+            self.assertFalse(cold["operations"]["keyOperationsAvailable"])
+            reads = read.call_count
+            path.write_text("{}", encoding="utf-8")
+            restored = server.build_pool_status_payload(cfg, since=cold["snapshotId"])
+            self.assertFalse(restored["cliproxyStacks"][0]["writePending"])
+            self.assertTrue(restored["operations"]["keyOperationsAvailable"])
+            self.assertFalse(server.key_limits_payload(cfg, [])["writePending"])
+            self.assertEqual(read.call_count, reads)
+            self.assertNotIn(
+                "cliproxyStacks",
+                server.build_pool_status_payload(cfg, since=restored["snapshotId"]),
+            )
+
+    def test_pool_status_does_not_cache_a_journal_from_before_a_concurrent_write(self):
+        cfg = server.stack_by_id("8317")
+        self.addCleanup(server.invalidate_status_cache)
+
+        def before_write(*, strict):
+            self.assertTrue(strict)
+            server.invalidate_status_cache()
+            return {}
+
+        with (
+            patch.object(server, "load_key_meta", side_effect=before_write),
+            patch.object(server, "build_cliproxy_stack") as build,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "directory changed"):
+                server.build_pool_status_payload(cfg)
+            build.assert_not_called()
+            self.assertFalse(server.get_status_collection()["stacks"])
+
+    def test_pool_status_rechecks_slow_and_compact_replies_without_repeating_probes(self):
+        cfg = server.stack_by_id("8317")
+        self.addCleanup(server.invalidate_status_cache)
+        for phase in ("probe", "compact", "alerts", "unrelated", "second_change"):
+            with self.subTest(phase=phase):
+                server.invalidate_status_cache()
+                meta = {}
+                since = None
+                if phase == "compact":
+                    context = server.get_status_collection()
+                    context["stacks"][cfg["id"]] = dict(id=cfg["id"], writePending=False)
+                    since = context["snapshotId"] + "-" + cfg["slug"]
+
+                def invalidate():
+                    if phase not in ("unrelated", "second_change"):
+                        meta["_operations"] = {"example": dict(pool="8317", status="running")}
+                    server.invalidate_status_cache()
+
+                def read(*, strict):
+                    self.assertTrue(strict)
+                    if phase == "second_change" and load.call_count == 2:
+                        server.invalidate_status_cache()
+                    return deepcopy(meta)
+
+                def probe(*args, **kwargs):
+                    if phase == "probe":
+                        invalidate()
+                    return dict(id=cfg["id"], ok=True, writePending=False)
+
+                def history(**kwargs):
+                    if phase == "compact":
+                        invalidate()
+                    return {}
+
+                def alerts(*args):
+                    if phase in ("alerts", "unrelated", "second_change"):
+                        invalidate()
+                    return []
+
+                with (
+                    patch.object(server, "load_key_meta", side_effect=read) as load,
+                    patch.object(server, "build_cliproxy_stack", side_effect=probe) as build,
+                    patch.object(server, "operations_snapshot", side_effect=history),
+                    patch.object(server, "build_alerts", side_effect=alerts),
+                ):
+                    if phase == "unrelated":
+                        self.assertTrue(server.build_pool_status_payload(cfg)["ok"])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "directory changed"):
+                            server.build_pool_status_payload(cfg, since=since, _for_http=True)
+                    self.assertEqual(load.call_count, 2)
+                    self.assertEqual(build.call_count, 0 if phase == "compact" else 1)
+                    self.assertFalse(server.get_status_collection()["stacks"])
+
     def test_cached_pool_is_shared_internally_but_isolated_on_every_response(self):
         cfg = server.CLIPROXY_STACKS[0]
         server.invalidate_status_cache()
@@ -2231,6 +2389,106 @@ class AccessTests(unittest.TestCase):
         assigned = [p for p, role in permissions.managed_roles(row).items() if role == "admin"]
         self.accounts[email] = with_policy(row, assigned, policy)
 
+    def test_fast_is_a_scoped_grant_not_inherited_from_older_accounts(self):
+        from cpa_deck import permissions
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            read = {"action": "fast"}
+            self.restrict("single", *permissions.DELEGATED)
+            self.assertEqual(self.deck_command(read)[0], 403)
+            old = [key for key in permissions.ACTIONS if key != "fast"]
+            for profile, keys in (("daily", ()), ("advanced", ()), ("lead", old)):
+                self.preset("single", profile, *keys)
+                self.assertEqual(self.deck_command(read)[0], 403)
+                access = self.request("/ops-access", self.headers("single"))[1]
+                self.assertNotIn("fastControl", access["capabilities"])
+            self.assertFalse(tools.native)
+            self.preset("single", "lead")
+            self.assertTrue(
+                self.request("/ops-access", self.headers("single"))[1]["capabilities"][
+                    "fastControl"
+                ]
+            )
+            self.assertEqual(self.deck_command(read, slug="ocean")[0], 403)
+            self.assertEqual(self.deck_command(read, user="viewer")[0], 403)
+            self.assertFalse(tools.native)
+            preview = self.deck_command(read)[1]["result"]
+            self.assertEqual(set(preview), {"enabled", "version", "billing"})
+            self.assertIs(preview["enabled"], False)
+            self.assertIs(preview["billing"], True)
+            save = dict(action="fastSet", enabled=True, version=preview["version"])
+            self.assertEqual(self.deck_command(save, user="owner")[0], 409)
+            with server.MUTATION_LOCK:
+                self.assertEqual(self.deck_command(save)[0], 429)
+                self.assertEqual(tools.generation, 0)
+            self.assertEqual(self.deck_command(save)[0], 200)
+            self.assertEqual(tools.payload, {"filter": []})
+            self.assertEqual(self.deck_command(save)[0], 409)
+            owner = self.deck_command(read, user="owner")[1]["result"]
+            self.assertIs(owner["enabled"], True)
+            self.assertEqual(
+                self.deck_command(
+                    dict(save, enabled=False, version=owner["version"]), user="owner"
+                )[0],
+                200,
+            )
+            self.preset("single", "daily", "fast")
+            latest = self.deck_command(read)[1]["result"]
+            tools.after_read = lambda: self.preset("single", "daily")
+            self.assertEqual(self.deck_command(dict(save, version=latest["version"]))[0], 403)
+            self.assertEqual(tools.generation, 2)
+            self.assertIs(tools.billing_settings["codex_fast_mode_billing"], True)
+            self.assertFalse(tools.probes)
+
+    def test_fast_regrant_and_restored_pool_directory_retire_old_previews(self):
+        from tests.pool_tools import PoolTools
+
+        def replace(path, raw):
+            other = path.with_suffix(".new")
+            other.write_bytes(raw)
+            other.replace(path)
+
+        with PoolTools().running(server) as tools:
+            roster = Path(cfg.paths.roster)
+            registry = Path(cfg.paths.registry)
+            read = {"action": "fast"}
+            self.preset("single", "lead")
+            original = json.dumps(self.document).encode()
+            replace(roster, original)
+            for target in (roster, registry):
+                preview = self.deck_command(read)[1]["result"]
+                save = dict(action="fastSet", enabled=True, version=preview["version"])
+                if target == roster:
+                    self.preset("single", "daily")
+                    replace(roster, json.dumps(self.document).encode())
+                    self.assertEqual(self.deck_command(save)[0], 403)
+                    self.preset("single", "lead")
+                    self.assertEqual(json.dumps(self.document).encode(), original)
+                replace(target, original if target == roster else registry.read_bytes())
+                self.assertEqual(self.deck_command(save)[0], 409)
+                self.assertEqual(tools.generation, 0)
+            latest = self.deck_command(read)[1]["result"]
+            tools.after_read = lambda: replace(roster, original)
+            self.assertEqual(self.deck_command(dict(save, version=latest["version"]))[0], 403)
+            self.assertFalse(any(m != "GET" for m, _ in tools.native))
+
+            # Even a byte-identical roster replacement after the PUT invalidates
+            # the request. Never report success or send a second write.
+            tools.after_read = None
+            latest = self.deck_command(read)[1]["result"]
+            tools.native.clear()
+            tools.after_read = lambda: replace(roster, original) if tools.generation else None
+            status, body = self.deck_command(dict(save, version=latest["version"]))
+            self.assertEqual(status, 403)
+            self.assertEqual([method for method, _ in tools.native], ["GET", "PUT"])
+            self.assertEqual(tools.generation, 1)
+            self.assertNotIn("version", body.get("result", {}))
+            self.assertNotIn("enabled", body.get("result", {}))
+            tools.after_read = None
+            self.assertIs(self.deck_command(read)[1]["result"]["enabled"], True)
+            self.assertEqual(tools.generation, 1)
+
     def test_provider_routes_are_tied_to_family_and_preserve_native_options(self):
         from tests.pool_tools import PoolTools
 
@@ -3613,6 +3871,59 @@ class AccessTests(unittest.TestCase):
             self.assertEqual((status, result["operationStatus"]), (200, expected))
             self.assertNotIn("apiKey", result)
 
+    def test_rotation_can_read_the_version_without_learning_or_overriding_limits(self):
+        mock = self._issuance_site()
+        self._profile("daily", ["issue", "revoke"])
+        root, admin = self.headers("owner"), self.headers()
+        prefix = "/ops-pool-api/spruce/"
+        path = prefix + "keys?pool=8317&view=members"
+
+        def read():
+            status, data = self.request(path, admin)
+            self.assertEqual(status, 200)
+            self.assertEqual(data["pool"], "8317")
+            self.assertNotIn("keys", data)
+            self.assertNotIn("template", data)
+            return {k: data[k] for k in ("templateVersion", "configVersion")}
+
+        create = dict(
+            pool="8317",
+            requestId="issue-custom",
+            memberMode="new",
+            fullname="Example Name",
+            alias="elm",
+            **read(),
+        )
+        status, issued = self.request(prefix + "keys/create", admin, "POST", create)
+        self.assertEqual(status, 200)
+        original = mock.keys[:]
+        old = read()
+        update = dict(
+            pool="8317",
+            requestId="update-template",
+            templateVersion=old["templateVersion"],
+            template=dict(amount="18.00", period="daily", concurrency=7),
+        )
+        self.assertEqual(self.request("/ops-api/keys/template", root, "POST", update)[0], 200)
+        self.assertEqual(self.request(prefix + "keys/template?pool=8317", admin)[0], 403)
+        current = read()
+        self.assertNotEqual(old["templateVersion"], current["templateVersion"])
+        self.assertEqual(old["configVersion"], current["configVersion"])
+        url = prefix + "keys/rotate"
+        cmd = dict(pool="8317", requestId="old-policy", keyId=issued["keyId"], **old)
+        self.assertEqual(self.request(url, admin, "POST", cmd)[0], 409)
+        cmd.update(current, requestId="new-policy")
+        denied = dict(cmd, requestId="try-override", override=update["template"])
+        self.assertEqual(self.request(url, admin, "POST", denied)[0], 403)
+        self.assertEqual(mock.keys, original)
+        status, result = self.request(url, admin, "POST", cmd)
+        self.assertEqual(status, 200)
+        self.assertNotIn("template", result)
+        self.assertEqual(mock.keys, original[:-1] + [result["apiKey"]])
+        self.assertEqual(
+            mock.active[server.billing_scope(result["apiKey"])]["concurrency_limit"], 7
+        )
+
     def test_departed_scope_is_not_active_and_bad_membership_never_triggers_sync(self):
         mock = self._issuance_site()
         cfg = server.stack_by_id("8317")
@@ -3766,9 +4077,16 @@ class AccessTests(unittest.TestCase):
                 patch.object(server.billing_usage, "read_usage", side_effect=edit),
             ):
                 for name, revision in (("alpha", 1), ("beta", 2)):
+                    meta["_operations"] = {
+                        "private-operation": dict(
+                            pool="8317" if revision == 2 else "8402", status="running"
+                        )
+                    }
                     read.reset_mock()
                     code, reply = self.request(path, self.headers(actor))
                     self.assertEqual(code, 200)
+                    self.assertIs(reply["writePending"], revision == 2)
+                    self.assertNotIn("private-operation", str(reply))
                     read.assert_called_once_with(strict=True)
                     item = reply["keys"][0]
                     members = {m["memberId"]: m for m in reply["members"]}
@@ -4081,11 +4399,15 @@ class AccessTests(unittest.TestCase):
         )
         url = "/ops-pool-api/spruce/status?compact=2&since=" + context["snapshotId"] + "-spruce"
         headers = self.headers()
-        with patch.object(server, "operations_snapshot", return_value={}) as history:
+        with (
+            patch.object(server, "load_key_meta", return_value={}) as load,
+            patch.object(server, "operations_snapshot", return_value={}) as history,
+        ):
             code, body = self.request(url, headers)
             self.assertEqual(code, 200)
             self.assertIs(body.get("unchanged"), True)
-            history.assert_called_once_with(pool="8317")
+            load.assert_called_once_with(strict=True)
+            history.assert_called_once_with(meta=load.return_value, meta_error=None, pool="8317")
         code, body = self.request("/ops-api/status?compact=2&since=global", self.headers("owner"))
         self.assertEqual(code, 200)
         self.assertIs(body.get("unchanged"), True)
@@ -4097,6 +4419,95 @@ class AccessTests(unittest.TestCase):
 
         with patch.object(server, "operations_snapshot", side_effect=revoke):
             self.assertEqual(self.request(url, headers)[0], 403)
+
+    def test_pool_timeline_keeps_every_hold_and_only_its_own_latest_twenty_receipts(self):
+        meta = {"_operations": {}, "_limitOperations": {}}
+        for index in range(180):
+            journal = "_limitOperations" if index % 2 else "_operations"
+            meta[journal][str(index)] = dict(
+                requestId=str(index),
+                actor="demo",
+                startedAt=(index * 7) % 17,
+                pool="8402" if index % 3 == 0 else "8317",
+                status=("running" if index % 2 else "reconcile_required")
+                if index < 50
+                else "succeeded",
+            )
+        before = deepcopy(meta)
+        with (
+            patch.object(server.ops_runtime, "snapshot", return_value={}),
+            patch.object(server, "request_actor") as actor,
+        ):
+            actor.get.return_value = "demo"
+            for pool in (None, "8317", "8402"):
+                with self.subTest(pool=pool):
+                    expected = sorted(
+                        (
+                            op
+                            for rows in meta.values()
+                            for op in rows.values()
+                            if not pool or op["pool"] == pool
+                        ),
+                        key=lambda op: -op["startedAt"],
+                    )
+                    pending = [op for op in expected if op["status"] != "succeeded"]
+                    recent = [op for op in expected if op["status"] == "succeeded"][:20]
+                    snapshot = server.operations_snapshot(meta=meta, pool=pool)
+                    self.assertEqual(snapshot["keyOperationsUnresolved"], len(pending))
+                    self.assertEqual(
+                        [op["requestId"] for op in snapshot["keyOperations"]],
+                        [op["requestId"] for op in pending + recent],
+                    )
+        self.assertEqual(before, meta)
+
+    def test_pool_timeline_resolves_aliases_once_per_snapshot_only(self):
+        cfg = server.stack_by_id("8317")
+        alias = f" {cfg['slug'].upper()} "
+        names = ("8317", alias, "8402", "unknown-pool")
+        meta = {
+            journal: {
+                str(i): dict(pool=names[i % 4], status=status, startedAt=i) for i in range(80)
+            }
+            for journal, status in (
+                ("_operations", "succeeded"),
+                ("_limitOperations", "running"),
+            )
+        }
+        policy = server.peer_policy
+        with patch.object(policy, "canonical_pool", wraps=policy.canonical_pool) as resolve:
+            holds, recent = server._key_timeline(meta, cfg)
+            self.assertCountEqual([call.args[0] for call in resolve.call_args_list], names)
+            self.assertEqual((len(holds), len(recent)), (40, 20))
+            self.assertEqual({op["pool"] for op in holds + recent}, {"8317", alias})
+        with patch.object(policy, "canonical_pool", return_value=None):
+            self.assertEqual(server._key_timeline(meta, cfg), ([], []))
+
+    def test_pending_aliases_hold_only_their_pool_and_do_not_publish_other_generations(self):
+        cfg = server.stack_by_id("8317")
+        other = server.stack_by_id("8402")
+        for table in ("_operations", "_limitOperations"):
+            for spelling in (8317, " 8317 ", " SpRuCe "):
+                with self.subTest(table=table, spelling=spelling):
+                    op = dict(pool=spelling, status="reconcile_required", requestId="example")
+                    meta = {table: {"example": op}}
+                    self.assertTrue(server.pending_key_write(meta, cfg["id"]))
+                    self.assertTrue(server.pending_key_write(meta, cfg["slug"]))
+                    self.assertFalse(server.pending_key_write(meta, other["id"]))
+                    self.assertEqual(server._key_timeline(meta, cfg), ([op], []))
+                    self.assertEqual(server._key_timeline(meta, other), ([], []))
+                    op["poolRef"] = server.key_issuance.reference(cfg)
+                    self.assertEqual(server._key_timeline(meta, cfg), ([op], []))
+                    op["poolRef"] = server.key_issuance.reference(
+                        dict(cfg, billingIntroducedAt="2000-01-01T00:00:00Z")
+                    )
+                    self.assertEqual(server._key_timeline(meta, cfg), ([], []))
+                    self.assertEqual(server._key_timeline(meta, None), ([op], []))
+                    self.assertTrue(server.pending_key_write(meta, cfg["id"]))
+                    op["pool"] = "unknown-pool"
+                    op.pop("poolRef")
+                    self.assertFalse(server.pending_key_write(meta, cfg["id"]))
+                    self.assertFalse(server.pending_key_write(meta, other["id"]))
+                    self.assertEqual(server._key_timeline(meta, cfg), ([], []))
 
     def test_pool_history_shows_only_the_operators_own_key_request_ids(self):
         def operation(actor, kind):
@@ -6022,6 +6433,19 @@ class MixedSubscriptions(unittest.TestCase):
             self.assertEqual(group["usage72h"]["requests"], len(keys))
         self.assertEqual(meta, snapshot)
 
+    def test_public_equal_size_windows_do_not_need_a_second_sort(self):
+        day = [dict(label=f"#{i}", usage24h={"requests": i}) for i in range(1, 65)]
+        longer = [dict(label=f"#{i}", usage72h={"requests": i}) for i in range(1, 65)]
+        stack = dict(keyUsage=day, keyUsage24h=deepcopy(day), keyUsage72h=longer)
+        with patch("cpa_deck.managed.rankings.sorted", create=True) as resort:
+            server.compact_status_rankings(dict(public=True, stacks=[stack]))
+            resort.assert_not_called()
+        self.assertEqual(stack, dict(keyUsage=day, keyUsage72h=longer))
+        stack["keyUsage24h"] = list(reversed(day))
+        server.compact_status_rankings(dict(public=True, stacks=[stack]))
+        self.assertNotIn("keyUsage24h", stack)
+        self.assertIs(stack["keyUsage72h"], longer)
+
     def test_public_rankings_do_not_carry_hidden_periods_or_aliases(self):
         value = dict(
             items=[
@@ -6090,6 +6514,29 @@ class MemberConsistencyTests(unittest.TestCase):
             server.prepare_member_edit(self.mid, "Gamma", "Example Member 2")
         self.save.assert_not_called()
 
+    def test_hold_and_retained_revision_are_private_and_local_to_the_pool(self):
+        pid = self.a["id"]
+        identity = server.member_identity
+        self.meta["_limitOperations"] = {"private": dict(pool=pid, status="reconcile_required")}
+        before = server.directory_status(self.meta, pid)
+        self.assertEqual(before, {"writePending": True})
+        identity.retired(self.meta, pid, self.kid, server.billing_usage.history_id(self.scope), 100)
+        held = server.directory_status(self.meta, pid)
+        self.assertRegex(held["retainedRevision"], "^[0-9a-f]{64}$")
+        self.assertEqual(server.directory_status(self.meta, self.b["id"]), {"writePending": False})
+        stack = dict(id=pid, **held)
+        private = server.pool_business_stack(stack, self.a)
+        for field, value in held.items():
+            self.assertEqual(private[field], value)
+            self.assertNotIn(field, server.public_stack_status(stack))
+        limits = server.key_limits_payload(self.a, [], None)
+        self.assertTrue(server.pool_response_payload(limits, 200, self.a)["writePending"])
+        self.assertNotIn("writePending", server.pool_response_payload(limits, 200, self.b))
+        self.member["version"] += 1
+        self.assertNotEqual(server.directory_status(self.meta, pid), held)
+        identity.seen(self.meta, pid, self.mid)
+        self.assertEqual(server.directory_status(self.meta, pid), before)
+
     def test_idle_members_rejoin_expire_and_leave_without_cross_pool_deletion(self):
         identity = server.member_identity
         pid = self.a["id"]
@@ -6114,6 +6561,40 @@ class MemberConsistencyTests(unittest.TestCase):
         self.assertTrue(server.member_directory(self.b["id"])[0]["canEditMember"])
         self.assertIn(self.mid, self.meta["_members"])
         self.assertEqual(self.meta[pid][self.kid]["alias"], "alpha")
+
+    def test_retention_expires_a_cohort_without_rescanning_other_pools_per_member(self):
+        identity = server.member_identity
+        mids = [f"member-{i:032x}" for i in range(80)]
+        now = 100 + identity.RETENTION
+        meta = {
+            "_members": {
+                mid: dict(memberId=mid, alias=f"a{i}", fullname=f"Person {i}", version=1)
+                for i, mid in enumerate(mids)
+            },
+            "_idleMembers": {
+                "a": dict.fromkeys(mids, 100),
+                "idle": {mids[1]: 101},
+            },
+            "a": {str(i): dict(memberId=mid, deletedAt=100) for i, mid in enumerate(mids)},
+            "paused": {"other": {"memberId": mids[0]}},
+        }
+        meta["a"]["new"] = {"memberId": mids[2]}
+        meta["a"]["recent"] = dict(memberId=mids[3], deletedAt=101)
+        meta["a"]["older"] = dict(memberId=mids[4], deletedAt=99, alias="history")
+        with patch.object(identity, "linked_ids", wraps=identity.linked_ids) as scan:
+            self.assertTrue(identity.reconcile(meta, "a", {"new"}, now))
+            self.assertCountEqual(
+                [call.args[1] for call in scan.call_args_list], ["paused", "idle"]
+            )
+        self.assertEqual(set(meta["_members"]), set(mids[:4]))
+        self.assertEqual(meta["_idleMembers"], {"a": {mids[3]: 100}, "idle": {mids[1]: 101}})
+        self.assertEqual(meta["a"]["older"]["alias"], "history")
+        for note in meta["a"].values():
+            expected = None if note["memberId"] in mids[2:4] else now
+            self.assertEqual(note.get("removedAt"), expected)
+        self.assertFalse(identity.reconcile(meta, "a", {"new"}, now))
+        self.assertTrue(identity.reconcile(meta, "a", {"new"}, now + 1))
+        self.assertEqual(set(meta["_members"]), set(mids[:3]))
 
     def test_member_removal_requires_current_grant_and_verified_absence(self):
         pid = self.a["id"]

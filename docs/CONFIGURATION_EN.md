@@ -29,7 +29,7 @@ Add one `[[pools]]` table per pool. Configure 1–32 pools with at least one ena
 | `api_url` | Optional HTTPS API base shown with a newly issued key. The path must end in `/v1`. Omit user information, query and fragment. |
 | `keys_write` | Default false. Allow issuing, revoking, rotating and revealing client keys by permission. Editing a member profile is independent. |
 | `codex_login` | Default false. Allow authorized admins to add Codex accounts via CPA OAuth. Enable `upstream` as well for [other sign-in services](MANAGED_EN.md#upstream-sign-in). Never share or log a callback URL containing a one-time code. |
-| `upstream` | Default false. Enable built-in account, provider key, model list and test operations. Review CPA and Billing versions and delegated access first. A test may incur charges. |
+| `upstream` | Default false. Enable built-in account, [Fast forwarding](MAINTENANCE_EN.md#allow-fast), provider key, model list and test operations. Review CPA and Billing versions and delegated access first. A test may incur charges. |
 | `banked_reset` | Default false. Allow authorized admins to check and redeem a Codex reset for one account via CPA v8. Independent of Billing, Keeper and `keys_write`. See [account resets](MAINTENANCE_EN.md). |
 | `billing` | Default false. Read plans and concurrency from the pool's CPA Key Billing plugin. |
 | `billing_write` | Default false, requires `billing`. Set a per-key budget of USD 0.01–1,000,000 with up to two decimals or an integer concurrency limit from 0 to 10,000. Key changes synchronize the confirmed nonempty key set and check retained policies. |
@@ -38,7 +38,7 @@ Add one `[[pools]]` table per pool. Configure 1–32 pools with at least one ena
 | `history_start`, `retention_days` | Set together with `ledger`. Use an RFC 3339 timestamp with offset and 1–3650 days. These describe coverage without deleting data. Omit both when coverage is unknown. |
 | `keeper_port`, `keeper_file`, `keeper_db` | Set all three to read the Usage Keeper cache using the local port, existing password file and read-only SQLite database. |
 | `keeper_refresh` | Default false. Requires all three Keeper options. Allow authorized admins to request a manual Codex quota refresh. Keeper updates its cache separately. This leaves scheduling unchanged. |
-| `quota_guard` | Default false. Requires `upstream` and `keeper_refresh`. Open **Pool overview → Upstream accounts** and enable [Auto-pause & resume](MAINTENANCE_EN.md#auto-pause--resume) to start scheduled Codex quota checks. |
+| `quota_guard` | Default false. Requires `upstream` and `keeper_refresh`. Open **Pool overview → Upstream settings** and enable [Auto-pause & resume](MAINTENANCE_EN.md#auto-pause--resume) to start scheduled Codex quota checks. |
 | `keeper_base_path` | Optional Keeper `APP_BASE_PATH`, e.g. `"/usage"`. Defaults to the root. Omit the host, `/api/v1` suffix and query string. Without an eligible Codex account, Deck reads the database without attempting a Keeper login. |
 
 **Disabling a pool** hides it and blocks access through Deck. Existing CPA clients, panels and plugins continue running. Grants resume when you enable it again. To retire a pool permanently, revoke its grants, reconcile pending changes and then remove its configuration. Do not reuse the ID.

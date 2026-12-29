@@ -226,6 +226,7 @@ const pendingQuotaRefresh = new Set();
 const usagePeriods = new Map();
 const usageModels = new Map();
 const usagePositions = new Map();
+const pendingUsageRows = new WeakMap();
 
 // Match display preferences against the next verified snapshot. No identifiers, form
 // values or model names travel in the URL or browser storage. This is not an auth check.
@@ -794,7 +795,10 @@ function applyUsagePeriods(root = document) {
       if (waiting) return;
       const usage = model || stack.keyUsage;
       const day = selected === 'usage24h';
-      const items = usageRows(usage, model && stack.keyUsage)[day ? 0 : 1];
+      const prepared = pendingUsageRows.get(stack);
+      pendingUsageRows.delete(stack);
+      const windows = prepared && prepared.usage === usage ? prepared.windows : usageRows(usage, model && stack.keyUsage);
+      const items = windows[day ? 0 : 1];
       usageRanking.mount(panel, items, selected, usageName,
         usageRowRenderer(selected, usageMoney(usage[selected]), day ? '' : 'is-72h'));
     });
@@ -1284,9 +1288,17 @@ function mayIssueKey(pool) {
   return deckAllows('issue') && keyIssuingEnabled(pool);
 }
 
-function canListAccounts(pool) {
+function upstreamEnabled(pool) {
   return deckFeature('native') && deckFeature('native_write') &&
-    (!deckOptions.standalone || deckPool(pool)?.upstream === true) &&
+    (!deckOptions.standalone || deckPool(pool)?.upstream === true);
+}
+
+function canSetFast(pool) {
+  return deckOptions.fastControl === true && deckAllows('fast') && upstreamEnabled(pool);
+}
+
+function canListAccounts(pool) {
+  return upstreamEnabled(pool) &&
     (['accountEdit','accountStatus','models','deleteAccounts'].some(deckAllows) ||
       (deckFeature('billing') && deckAllows('testSaved') && (!deckOptions.standalone || deckPool(pool)?.billing)));
 }
@@ -1297,9 +1309,8 @@ function mayOpenPoolTool(pool, tool) {
       !slug || (scopedAdmin && slug !== scopedPoolSlug)) return false;
   if (tool === 'key') return deckFeature('keys') && deckAllows('keyView') &&
     (!deckOptions.standalone || deckPool(pool)?.writable);
-  if (tool === 'accounts') return canListAccounts(pool) || showQuotaGuard(poolById(pool));
-  return tool === 'providers' && deckFeature('native') && deckFeature('native_write') &&
-    (!deckOptions.standalone || deckPool(pool)?.upstream === true) &&
+  if (tool === 'accounts') return canListAccounts(pool) || canSetFast(pool) || showQuotaGuard(poolById(pool));
+  return tool === 'providers' && upstreamEnabled(pool) &&
     deckOptions.providerForms?.length > 0 &&
     [...providerActions,'models','test','testSaved'].some(deckAllows);
 }
@@ -1307,7 +1318,7 @@ function mayOpenPoolTool(pool, tool) {
 function poolTools(stack) {
   const button = (name, icon, label) => mayOpenPoolTool(stack.id, name)
     ? `<button type="button" class="btn btn-ghost btn-sm" data-pool-tool="${name}" data-tool-pool="${escapeHtml(stack.id)}">${controlContent(icon,label)}</button>` : '';
-  const links = (loginChoices(stack).length > 1 ? codexButton(stack) : '') + button('providers','key-round',deckT("供应商 Key")) + button('accounts','list-checks',deckT("上游账号"));
+  const links = (loginChoices(stack).length > 1 ? codexButton(stack) : '') + button('providers','key-round',deckT("供应商 Key")) + button('accounts','list-checks',deckT("上游设置"));
   return links ? `<div class="pool-tools">${links}</div>` : '';
 }
 
@@ -1323,13 +1334,15 @@ async function openPoolTool(pool, tool, key) {
     poolSlugById[pool] === slug && mayOpenPoolTool(pool, tool);
   if (!current() || (tool === 'key' ? source !== 'members' : source !== 'pools')) return;
   const stack = poolById(pool);
-  const protection = tool === 'accounts' && showQuotaGuard(stack)
-    ? `<div class="account-protection">${renderQuotaGuard(stack)}${guardNotice(stack)}</div>` : '';
-  if (protection && !canListAccounts(pool)) {
-    openModal(deckT("上游账号"), stack.name, protection, pool);
+  const guard = tool === 'accounts' && showQuotaGuard(stack);
+  const fast = tool === 'accounts' && canSetFast(pool);
+  const protection = guard || fast ? `<div class="account-protection">${guard ? renderQuotaGuard(stack) : ''}${fast
+    ? `<span data-fast-slot aria-live="polite" class="guard-state">${deckT("正在读取…")}</span>` : ''}${guard ? guardNotice(stack) : ''}</div>` : '';
+  const title = tool === 'key' ? deckT("查看完整 Key") : tool === 'accounts' ? deckT("上游设置") : deckT("供应商 Key");
+  if (guard && !fast && !canListAccounts(pool)) {
+    openModal(title, stack.name, protection, pool);
     return;
   }
-  const title = tool === 'key' ? deckT("查看完整 Key") : tool === 'accounts' ? deckT("上游账号") : deckT("供应商 Key");
   openModal(title, poolDefinitions[slug].name, `${protection}<div class="pool-tool"><p role="status">${deckT("正在读取…")}</p></div>`, pool);
   const root = els.modalBody.querySelector('.pool-tool');
   const active = () => root.isConnected && current();
@@ -1351,9 +1364,13 @@ async function openPoolTool(pool, tool, key) {
         .catch(error => { poolToolBundle = null; styles.remove(); throw error; });
     }
     const module = await poolToolBundle;
-    if (active()) module.show({root, active, slug, pool, tool, key});
+    if (active()) module.show({root, active, slug, pool, tool, key,
+      fastSlot:fast && els.modalBody.querySelector('[data-fast-slot]')});
   } catch {
-    if (active()) root.textContent = deckT("暂时无法载入操作，请刷新页面。");
+    if (active()) {
+      if (fast) els.modalBody.querySelector('[data-fast-slot]')?.remove();
+      root.textContent = deckT("暂时无法载入操作，请刷新页面。");
+    }
   }
 }
 
@@ -2218,15 +2235,15 @@ function memberUsageRows(rows, field, directory) {
   }
   for (const group of groups.values()) {
     if (group.active && group.past) group.history = 'some';
-    const values = group.keys.map(item => item[field]);
-    if (values.length === 1) {
-      group[field] = values[0];
+    if (group.keys.length === 1) {
+      group[field] = group.keys[0][field];
       continue;
     }
     let requests = 0, successes = 0, micros = 0, excluded = 0;
     let rates = true, complete = true, known = false, mixed = false;
-    const recorded = usageMoney(values[0]).recorded;
-    for (const value of values) {
+    const recorded = usageMoney(group.keys[0][field]).recorded;
+    for (const item of group.keys) {
+      const value = item[field];
       const m = usageMoney(value);
       if (m.recorded !== recorded) mixed = true;
       if (m.amount !== null) {
@@ -2255,7 +2272,8 @@ function usageRows(usage, directory) {
   const day = usage.items24h || items;
   const threeDays = usage.items72h || items;
   if (usage.byMember) {
-    const source = directory ? new Map((directory.items || []).map(item => [item.keyId,item])) : null;
+    const source = directory ? new Map() : null;
+    if (source) for (const item of directory.items || []) source.set(item.keyId,item);
     return [memberUsageRows(day, 'usage24h', source), memberUsageRows(threeDays, 'usage72h', source)];
   }
   if (!directory?.modelIdle || items.length === usage.totalItems) return [day, threeDays];
@@ -2317,7 +2335,14 @@ function renderKeyUsage(stack) {
   if (usage.available === false || usage.ok === false || (usage.available !== true && usage.ok !== true)) {
     return `<div class="key-usage empty-usage" id="key-usage-${encodeURIComponent(stack.id)}" data-usage-scope="${escapeHtml(stack.id)}">${head}<p class="usage-empty-message data-unavailable">${deckT("{0} · 暂不显示合计", escapeHtml(usage.error || deckT("用量尚未确认，请等待下次同步。")))}</p></div>`;
   }
-  const [items24h, items72h] = usageRows(usage, modelUsage && stack.keyUsage);
+  const windows = usageRows(usage, modelUsage && stack.keyUsage);
+  const [items24h, items72h] = windows;
+  // The visible page mounts just after rendering. Hand it the same grouped
+  // rows once, without retaining previous snapshots or other model filters.
+  if (usage.byMember && (items24h.length > directoryPageSize || items72h.length > directoryPageSize)) {
+    pendingUsageRows.set(stack, {usage, windows});
+    queueMicrotask(() => pendingUsageRows.delete(stack));
+  }
   const coverage = recorded ? billingCoverageText(usage.billingCoverage || stack.keyUsage?.billingCoverage) : '';
   return `<div class="key-usage" id="key-usage-${encodeURIComponent(stack.id)}" data-usage-scope="${escapeHtml(stack.id)}">
     ${head}
@@ -2583,13 +2608,23 @@ function issuanceSummary(policy) {
   return `${remaining} · ${policy.concurrency ? deckT("并发 {0}", policy.concurrency) : deckT("并发不限")}`;
 }
 
+function validKeyVersion(version) {
+  return typeof version === 'string' && /^[a-f0-9]{64}$/.test(version);
+}
+
+function validTemplateReply(pool, data) {
+  return data?.ok === true && data.pool === String(pool) && !data.error &&
+    (data.success === undefined || data.success === true) && validKeyVersion(data.templateVersion) && !!data.template;
+}
+
 async function readIssueTemplate(pool, expected) {
   const {ok, data} = await fetchWithTimeout(`${apiBase}/keys/template?pool=${encodeURIComponent(pool)}`, {cache:'no-store'},8000);
   const rule = data?.template;
-  if (!ok || !data?.ok || String(data.pool) !== String(pool) || !/^[a-f0-9]{64}$/.test(data.templateVersion) ||
+  if (!ok || !validTemplateReply(pool,data) ||
       (expected && expected !== data.templateVersion) || !validConcurrency(rule?.concurrency) ||
       !(rule.amount === null && rule.period === null || (typeof rule.amount === 'string' && /^\d{1,7}\.\d{2}$/.test(rule.amount)
-        && Number(rule.amount) > 0 && Number(rule.amount) <= 1000000 && Object.hasOwn(budgetPeriodLabels,rule.period)))) {
+        && Number(rule.amount) > 0 && Number(rule.amount) <= 1000000 &&
+        typeof rule.period === 'string' && Object.hasOwn(budgetPeriodLabels,rule.period)))) {
     throw new Error(deckT("发放模板已变化或暂不可读，请重新打开。"));
   }
   return data;
@@ -2649,7 +2684,8 @@ function sameIssuePolicy(left, right) {
 }
 
 async function editIssueTemplate(pool) {
-  if (modalMutationPending || managementAccessBlocked || !canSetTemplate(pool)) return;
+  if (modalMutationPending || managementAccessBlocked || !canSetTemplate(pool) ||
+      memberKeyDirectory.get(poolSlugById[pool])?.writePending) return;
   const title = deckT("发放模板"), target = poolById(pool);
   if (!target || (scopedAdmin && scopedPoolId !== String(pool))) return;
   const read = ++keyRequestId, epoch = managementAccessEpoch;
@@ -2675,18 +2711,21 @@ async function editIssueTemplate(pool) {
       if (!window.confirm(deckT("更新 {0} 的发放模板？\n{1} → {2}",target.name,issuanceSummary(data.template),issuanceSummary(template)))) return;
       modalMutationPending = els.modalClose.disabled = true;
       for (const field of form.elements) field.disabled = true;
-      let confirmed = false, rejected = false;
+      let savedVersion = '', rejected = false;
       try {
         const res = await fetchWithTimeout(`${apiBase}/keys/template`,{method:'POST', headers:{'Content-Type':'application/json'},
           body:JSON.stringify({pool:String(pool),requestId:newRequestId(),templateVersion:data.templateVersion,template})},12000);
-        confirmed = res.ok && res.data?.ok === true && String(res.data.pool) === String(pool) &&
-          res.data.template && sameIssuePolicy(template,res.data.template) && res.data.templateVersion !== data.templateVersion;
+        const saved = res.data;
+        if (res.ok && validTemplateReply(pool,saved) && saved.templateVersion !== data.templateVersion &&
+            sameIssuePolicy(template,saved.template)) savedVersion = saved.templateVersion;
         rejected = [400,403,409].includes(res.status);
       } catch { /* Read the current policy before a new edit. */ }
       finally { modalMutationPending = els.modalClose.disabled = false; }
       if (!current()) return;
-      if (confirmed) openModal(title,target.name,`<p>${deckT("模板已保存，现有 Key 未更改。")}</p>`);
-      else {
+      if (savedVersion) {
+        window.rememberIssueTemplate?.(pool,data.templateVersion,savedVersion);
+        openModal(title,target.name,`<p>${deckT("模板已保存，现有 Key 未更改。")}</p>`);
+      } else {
         openModal(title,target.name,`<p>${rejected ? deckT("模板未保存，请重新读取。") : deckT("保存结果待核实，请先查看当前模板，勿重复提交。")}</p>
           <button class="btn btn-ghost" data-read-template>${deckT("重新读取")}</button>`);
         els.modalBody.querySelector('[data-read-template]').onclick = () => void editIssueTemplate(pool);
@@ -2767,16 +2806,16 @@ function limitsExpired(pool) {
 }
 
 function keyWritesReady(data) {
-  return data?.writePending !== true && /^[a-f0-9]{64}$/.test(data?.configVersion || '');
+  return data?.writePending !== true && validKeyVersion(data?.configVersion);
 }
 
 function limitDirectoryIssue(pool) {
-  if (!deckOptions.standalone || !deckPool(pool)?.limits) return '';
   const directory = memberKeyDirectory.get(poolSlugById[pool]);
   const limits = keyLimitsByPool.get(String(pool))?.data;
   if (directory?.writePending || limits?.writePending) {
     return deckT("写入结果待核实，已暂停本池变更，请联系总管理员。");
   }
+  if (!deckOptions.standalone || !deckPool(pool)?.limits) return '';
   if (!keyWritesReady(directory)) return deckT("无法核对 Key 列表版本，请刷新后再操作。");
   if (limits && 'configVersion' in limits && limits.configVersion !== directory.configVersion) {
     return deckT("成员或 Key 列表已变化，请重新读取并核对。");
@@ -2785,8 +2824,8 @@ function limitDirectoryIssue(pool) {
 }
 
 function canWriteLimits(pool) {
-  return deckAllows('limits') && deckFeature('billing') && (!deckOptions.standalone ||
-    (deckPool(pool)?.limits === true && !limitDirectoryIssue(pool)));
+  return deckAllows('limits') && deckFeature('billing') &&
+    (!deckOptions.standalone || deckPool(pool)?.limits === true) && !limitDirectoryIssue(pool);
 }
 
 function validConcurrency(value) {
@@ -3196,6 +3235,21 @@ function renderSetupResult(result) {
   );
 }
 
+async function readIssueDirectory(poolId, current) {
+  const url = `${apiBase}/keys?pool=${encodeURIComponent(poolId)}&view=members`;
+  const {ok, data} = await fetchWithTimeout(url,{cache:'no-store'},8000);
+  if (!current()) return null;
+  if (!ok || data?.ok !== true || !Array.isArray(data.members) ||
+      (!deckOptions.managed && !Array.isArray(data.keys)) ||
+      (data.pool !== undefined && String(data.pool) !== String(poolId))) throw new Error(deckT("成员数据暂不可读取"));
+  if (data.writePending) {
+    window.holdKeyDirectory?.(poolId);
+    throw new Error(deckT("写入结果待核实，已暂停本池变更，请联系总管理员。"));
+  }
+  if (deckOptions.standalone && !keyWritesReady(data)) throw new Error(deckT("无法核对 Key 列表版本，请刷新后再操作。"));
+  return data;
+}
+
 async function openKeyManager(poolId, selection = {}) {
   if (!deckAllows('issue')) return;
   const stack = poolById(poolId);
@@ -3204,31 +3258,20 @@ async function openKeyManager(poolId, selection = {}) {
   currentKeyPool = String(stack.id);
   const requestId = ++keyRequestId;
   const epoch = managementAccessEpoch;
+  const current = () => requestId === keyRequestId && epoch === managementAccessEpoch && !managementAccessBlocked &&
+    currentKeyPool === String(stack.id) && els.modalBackdrop.classList.contains('open') && mayIssueKey(poolId);
   openModal(deckT("新建 CPA Key"),stack.name,`<div class="loading-state">${deckT("正在读取成员…")}</div>`);
   try {
-    const url = `${apiBase}/keys?pool=${encodeURIComponent(stack.id)}&view=members`;
-    const response = await fetchWithTimeout(url,{cache:'no-store'},8000);
-    const data = response.data;
-    if (requestId !== keyRequestId || epoch !== managementAccessEpoch || managementAccessBlocked ||
-        currentKeyPool !== String(stack.id) || !els.modalBackdrop.classList.contains('open')) return;
-    if (!response.ok || data?.ok !== true || !Array.isArray(data.members) ||
-        (!deckOptions.managed && !Array.isArray(data.keys)) ||
-        (data.pool !== undefined && String(data.pool) !== String(stack.id))) throw new Error(deckT("成员数据暂不可读取"));
-    if (deckOptions.standalone && data.writePending) {
-      window.holdKeyDirectory?.(poolId);
-      throw new Error(deckT("写入结果待核实，已暂停本池变更，请联系总管理员。"));
-    }
-    if (deckOptions.standalone && !keyWritesReady(data)) throw new Error(deckT("无法核对 Key 列表版本，请刷新后再操作。"));
+    const data = await readIssueDirectory(stack.id,current);
+    if (!data || !current()) return;
     if (selection.memberId && !data.members.some(member => member.memberId === selection.memberId)) {
       throw new Error(deckT("成员授权已变化，请刷新后重试"));
     }
     const rule = mayOverrideIssue(poolId) ? (await readIssueTemplate(poolId,data.templateVersion)).template : null;
-    if (requestId !== keyRequestId || epoch !== managementAccessEpoch || managementAccessBlocked ||
-        currentKeyPool !== String(stack.id) || !els.modalBackdrop.classList.contains('open')) return;
+    if (!current()) return;
     renderKeyManager(stack,data.members,selection,data,rule);
   } catch (error) {
-    if (requestId !== keyRequestId || epoch !== managementAccessEpoch || managementAccessBlocked ||
-        currentKeyPool !== String(stack.id) || !els.modalBackdrop.classList.contains('open')) return;
+    if (!current()) return;
     openModal(deckT("新建 CPA Key"),stack.name,
       `<p class="form-feedback warn">${escapeHtml(error.message || deckT("成员读取失败"))}</p>`);
   }
@@ -3276,15 +3319,25 @@ async function createKey(form) {
 async function rotateKey(key, directory) {
   const pool = directory.pool, stack = poolById(pool);
   if (!stack || !mayIssueKey(pool) || !deckAllows('revoke') || modalMutationPending ||
-      !key.memberId || !keyWritesReady(directory) || !directory.templateVersion) return;
+      !key.memberId || !keyWritesReady(directory) || !validKeyVersion(directory.templateVersion)) return;
   const read = ++keyRequestId, epoch = managementAccessEpoch;
   const title = deckT("轮换 Key");
   const current = () => !managementAccessBlocked && epoch === managementAccessEpoch &&
     read === keyRequestId && els.modalBackdrop.classList.contains('open') && mayIssueKey(pool) && deckAllows('revoke');
   openModal(title,stack.name,`<p>${deckT("加载中…")}</p>`);
   try {
-    const rule = mayOverrideIssue(pool) ? (await readIssueTemplate(pool,directory.templateVersion)).template : null;
+    const override = mayOverrideIssue(pool);
+    // Custom roles without limit access can read the current version but
+    // must never request or render the underlying budget policy.
+    const policy = override ? await readIssueTemplate(pool) : await readIssueDirectory(pool,current);
     if (!current()) return;
+    if (!policy || !validKeyVersion(policy.templateVersion) ||
+        (!override && (policy.pool !== String(pool) || policy.configVersion !== directory.configVersion))) {
+      throw new Error(deckT("成员或 Key 列表已变化，请重新读取并核对。"));
+    }
+    // Bind the submission to exactly the policy shown or confirmed here.
+    const templateVersion = policy.templateVersion;
+    const rule = override ? policy.template : null;
     openModal(title,stack.name,`<form id="rotateKeyForm" class="key-form issue-template">
       <strong>${escapeHtml(memberDisplayName(key))} · ${escapeHtml(key.maskedKey)}</strong>
       <p>${deckT("新 Key 验证后立即撤销旧 Key，已有长连接可能继续。新周期不结转已用金额，历史记录保留。")}</p>
@@ -3296,7 +3349,7 @@ async function rotateKey(key, directory) {
     form.onsubmit = event => {
       event.preventDefault();
       if (!current() || modalMutationPending) return;
-      const payload = {pool,keyId:key.id,templateVersion:directory.templateVersion};
+      const payload = {pool,keyId:key.id,templateVersion};
       if (rule) {
         const selected = readIssueFields(form);
         if (!selected || !mayOverrideIssue(pool)) return;
@@ -3310,7 +3363,7 @@ async function rotateKey(key, directory) {
 }
 
 async function deleteKey(key, directory) {
-  if (!deckAllows('revoke') || !keyIssuingEnabled(directory.pool)) return;
+  if (directory.writePending || !deckAllows('revoke') || !keyIssuingEnabled(directory.pool)) return;
   const stack = poolById(directory.pool);
   if (!stack || modalMutationPending || directory.keys.length <= 1) return;
   const alias = memberDisplayName(key) || deckT("未命名");

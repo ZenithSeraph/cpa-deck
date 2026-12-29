@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.11.1 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.12.0 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.11.1.tar.gz
-cd cpa-deck-0.11.1
+tar -xzf cpa-deck-0.12.0.tar.gz
+cd cpa-deck-0.12.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.11.1-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.11.1-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.11.1
+  --wheel ../cpa_deck-0.12.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.12.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.12.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.11.1`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.12.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -121,7 +121,8 @@ Disallow: /
 1. 升级验收后另约网关变更。暂停改池，备份当前网关、目录和权限，用上面的 `render-gateway` 命令输出到一个全新目录。确认 API 和管理配置不变，公开站仅新增两处相同的 `location = /robots.txt`。如有其他差异，先停止并核对。
 2. 核实刚才的目录和网关摘要仍相同。经站点授权，只替换 `gateway_public`，保持属主和权限。再执行 `deck_managed verify-gateway` 和 `sudo nginx -t`，均通过才平滑重载。失败时恢复此次变更前的匹配配置，重新验证后再重载，避免覆盖后续改动。
 3. 分别检查源站与访客入口、主域与 `www`。核对正文、HEAD 和 HTTPS 上的 `X-Robots-Tag` 与 `Cache-Control`，再核对原有公开页、状态查询和证书验证路径。边缘服务可能[附加规则或注释](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/)，需检查访客实际收到的规则。
-4. 退回 0.10.2 等旧版前，先用**最新目录**和相应旧版模板生成候选，核实只移除本次两处规则。按相同流程恢复并验证，待旧版的网关检查通过再切程序。若已改过号池，不要照搬旧备份。
+4. 如果站点安装器固定了网关文件摘要，核实只有已批准的公开站文件发生变化，按站点流程更新这一项并复验整份清单。保留变更前后的摘要，回退时使用与实际网关匹配的一份。
+5. 退回 0.10.2 等旧版前，先用**最新目录**和相应旧版模板生成候选，核实只移除本次两处规则。按相同流程恢复并验证，待旧版的网关检查通过再切程序。若已改过号池，不要照搬旧备份。
 
 ## 4. 启动与验收
 
@@ -169,7 +170,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 每个新池由服务器分别生成随机的 CPA 管理密钥和 Keeper 登录密码。只有总管理员可从 Deck 进入 CPA、Billing、Keeper 原面板和对应代理。池管理员从 `/ops/pools/` 选择自己的池，在 Deck 内操作。不要公开原生管理端口。独立模式的外部链接仍需目标站点自行鉴权。
 
-- 在**号池概览**的池名旁复制 Base URL。进入**上游账号**，有「设置 Credit 保护」权限的人可切换本池的「账号自动启停」。关闭时默认等待额度恢复，如需立即恢复还要有「启停上游账号」权限。手动停用的账号保持停用。
+- 在**号池概览**的池名旁复制 Base URL。进入**上游设置**，有「设置 Credit 保护」权限的人可切换本池的「账号自动启停」。关闭时默认等待额度恢复，如需立即恢复还要有「启停上游账号」权限。手动停用的账号保持停用。
+- [允许 Fast](MAINTENANCE.md#允许-fast) 也在**上游设置**里。`[gateway]` 的 `disable_fast` 只决定新建池的初始规则。修改现有池不会改变建池默认值和 Billing。
 - 中继是 Keeper 容器访问本机 CPA 的桥梁。重启它可能暂时中断同步。正常模型请求直接访问对应池的 CPA。
 
 ### 登录上游账号
@@ -204,7 +206,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 - [供应商权限](ACCESS.md#4-分配和验收池权限)分为新增、更换、查看明文、删除及修改已有转发模型。新增时可以设置初始模型，更换时直接输入新密钥。修改已有模型要另外授权。
 - Deck 只接受预设供应商和固定 HTTPS 地址。自定义地址、代理、特殊请求头或共享路由可能需要原面板。总管理员可从提示进入本池的 CPA 供应商页。未接入原面板时请检查本池 CPA 配置。供应商检查不会跟随重定向、使用环境代理或自动重试。
-- 在**上游账号**可以查看所选账号的模型，按权限测试、改备注或优先级、启停或删除。只处理能唯一匹配的 OAuth 文件账号。自动暂停的账号需另获保护权限才能手动启停，不能直接删除或测试。
+- 在**上游设置**可以查看所选账号的模型，按权限测试、改备注或优先级、启停或删除。只处理能唯一匹配的 OAuth 文件账号。自动暂停的账号需另获保护权限才能手动启停，不能直接删除或测试。
 - 若提示配置已变化，重新加载后核对。保存或测试结果未确认时，先查现状，不要直接重发。以上范围按 CPA v8 和兼容插件设计，使用模拟上游验证，不承诺具体供应商或模型可用。
 
 ### 编辑号池
@@ -247,7 +249,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.11.1",
+  "venv": "/opt/cpa-deck/managed-releases/0.12.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```
