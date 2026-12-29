@@ -47,6 +47,12 @@ _ROUTES = {**TYPES, **_STORED}
 _DEFAULTS = {"codex", "claude", "gemini", "xai", "interactions", "vertex", "meta"}
 
 
+def _requires_models(kind):
+    # An empty Codex config inherits CPA's Codex catalog. That catalog does
+    # not describe a DeepSeek key, even though the wire protocol is the same.
+    return _ROUTES[kind][0] == _GROUP or kind == "deepseekCodex"
+
+
 def catalogue():
     return [
         {
@@ -54,6 +60,7 @@ def catalogue():
             "name": name,
             "base": base,
             "group": family == _GROUP,
+            **({"requiresModels": True} if family != _GROUP and _requires_models(code) else {}),
             **({"existingOnly": True} if code in _STORED else {}),
         }
         for code, (family, base, name) in _ROUTES.items()
@@ -258,6 +265,10 @@ def _inventory(access, records, omitted, tag):
             if count == 1:
                 if "models" not in row:
                     row["models"] = _model_list(group)
+                elif kind == "deepseekCodex" and "providerAdd" in access.allowed:
+                    # A second key inherits the group, not the first key's
+                    # override. Only this distinction is needed for review.
+                    row["groupHasModels"] = bool(group.get("models"))
             else:
                 # A large group can have hundreds of keys pointing at the same
                 # catalog. This response-local index is never a write target.
@@ -320,7 +331,7 @@ def _models(values, key, required=False):
 def _new(kind, data, rows):
     family, base, _ = TYPES[kind]
     key = data["key"]
-    models = _models(data["models"], key, family == _GROUP)
+    models = _models(data["models"], key, _requires_models(kind))
     if family == _GROUP:
         name = data["name"]
         check(
@@ -404,7 +415,7 @@ def _change(access, data, doc, tag, current):
         else:
             check(not _locked_models(family, group, entry), 403, "shared")
             model_values = _models(
-                data["models"], data["key"] or entry["api-key"], family == _GROUP
+                data["models"], data["key"] or entry["api-key"], _requires_models(kind)
             )
             if data["key"]:
                 check(all(_separate_label(entry["api-key"], name) for name in data["models"]))
@@ -515,6 +526,9 @@ def _probe(access, doc, tag, data, current):
         # billable request was refused. Never offer an automatic replay.
         if status >= 500 or status == 408:
             raise Refused(502, "unconfirmed" if testing else "unavailable")
+        if not testing:
+            check(status not in (404, 405), 502, "noCatalog")
+            check(status not in (401, 403), 502, "catalogDenied")
         check(status != 429, 502, "throttled")
         check(status < 300, 502, "refused")
         return result["body"]

@@ -15,7 +15,9 @@ def destination(items, action):
     field = "candidate" if action == "upgrade" else "pointVersion"
     choices = None
     for row in items:
-        allowed = {row["current"]}
+        # The executor can skip a pool only when it is already healthy at the
+        # destination. An unhealthy pool may still offer its own recovery action.
+        allowed = {row["current"]} if row["healthy"] else set()
         if action in row["actions"]:
             allowed.add(row[field])
         choices = allowed if choices is None else choices & allowed
@@ -108,7 +110,7 @@ def receipt(wave):
 
 
 def explain(row):
-    # An old restore point may predate a schema change on a healthy installation.
+    # Legacy adapters combine identity, scope and compatibility in one code.
     # Preserve the adapter's actions and revision; describe the limit next to rollback.
     if (
         row["healthy"]
@@ -117,7 +119,8 @@ def explain(row):
         and "check" in row["actions"]
         and "backup" in row["actions"]
     ):
-        return dict(row, reason="", rollbackReason="incompatible")
+        legacy = "" if row.get("rollbackDetail") else "incompatible"
+        return dict(row, reason="", rollbackReason=legacy)
     return row
 
 
@@ -167,7 +170,9 @@ def component(name, rows, pools):
                 healthy=r["healthy"],
                 reason=r["reason"],
                 rollbackReason=r.get("rollbackReason", ""),
+                rollbackDetail=r.get("rollbackDetail", ""),
                 rollbackVersion=r["pointVersion"] if "rollback" in r["actions"] else "",
+                rollbackCheckedAt=r.get("rollbackCheckedAt", 0),
                 backupVersion=r.get("latest", {}).get("version") or r.get("pointVersion", ""),
                 backupAt=stamp,
                 verifiedAt=r.get("latest", {}).get("verifiedAt", 0),

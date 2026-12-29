@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0
+
+- Bookmark the admin root. Owners enter **Site admin**. Pool admins go to their only workspace or choose from their assigned pools. Public usage links and model endpoints stay the same.
+- Migrate a managed site's admin gateway independently of its API and public gateway. Preview one file at a time and [verify the migration](docs/MANAGED_EN.md#migrate-the-admin-entry) before switching. Reopen old tabs from the admin root.
+- Retire old admin page URLs without redirects on standalone deployments and migrated gateways. Start at `/`. Separate the admin and public UI revisions and reuse the current pool directory when the selection has not changed.
+- Expand a provider row to see just the actions you can use. Fetch models with a provider key, choose what to offer to clients and review the changes before saving. Testing a model is a separate, optional action. DeepSeek over Responses now needs an explicit model list when creating a group or changing its models.
+- Keep imported placeholder names distinct from real names through inactivity and reissue. Only offer rotation for named members. Avoid repeated member lookups and cross-pool edit checks during status refreshes. Reject stale edits after a member leaves and rejoins a pool.
+- Show where changes to a shared member apply. Use the same enabled profiles when choosing a member and issuing a key. Reject ambiguous member records before submission. Recheck retained profiles before saving so an older edit cannot recreate an expired membership.
+- Distinguish routine backups, rollback targets and compatibility checks. Show per-pool diagnostics when the adapter provides them. Recheck the current snapshot against the original rollback point and any Billing probe before switching programs.
+
 ## 0.12.0
 
 - Choose whether a pool forwards client service tiers in **Upstream settings**. [Allow Fast](docs/MAINTENANCE_EN.md#allow-fast) shows the configured Billing policy before confirmation. Disabling forwarding removes all service tiers, including Fast. Billing settings stay unchanged.

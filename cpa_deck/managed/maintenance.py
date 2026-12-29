@@ -17,6 +17,23 @@ import time
 from .settings import require, trusted
 
 ACTIONS = ("check", "backup", "upgrade", "rollback")
+# Optional adapter diagnostics. Never turn an explanation into an action.
+ROLLBACK_REASONS = (
+    "no_target",
+    "identity",
+    "version",
+    "scope",
+    "materials",
+    "image",
+    "configuration",
+    "credentials",
+    "schema",
+    "read_write",
+    "unverified",
+    "expired",
+    "unknown",
+    "incompatible",
+)
 REASONS = (
     "",
     "busy",
@@ -53,6 +70,14 @@ class Rejected(Exception):
 def ensure(ok, reason="unavailable"):
     if not ok:
         raise Rejected(reason)
+
+
+def numeric_version(version):
+    """Order numeric release names only, treating missing trailing parts as zero."""
+    if not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){1,3}", version):
+        return None
+    parts = tuple(map(int, version.lstrip("v").split(".")))
+    return parts + (0,) * (4 - len(parts))
 
 
 def encode(value):
@@ -178,6 +203,18 @@ def targets(cfg, pools):
                 "reason",
             )
         }
+        if "rollbackReason" in item:
+            detail = item["rollbackReason"]
+            ensure(type(detail) is str and detail in ROLLBACK_REASONS)
+            ensure("rollback" not in allowed)
+            # Older pages translate every non-empty rollbackReason as a failed
+            # compatibility check. Keep the specific explanation additive.
+            public["rollbackDetail"] = detail
+        if "rollbackCheckedAt" in item:
+            stamp = item["rollbackCheckedAt"]
+            ensure(type(stamp) is int and 0 < stamp <= 253402300799)
+            ensure("rollback" in allowed or "rollbackDetail" in public)
+            public["rollbackCheckedAt"] = stamp
         if "timeGuard" in item:
             ensure(type(item["timeGuard"]) is bool)
             public["timeGuard"] = item["timeGuard"]

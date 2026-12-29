@@ -10,6 +10,14 @@ PACKAGE = Path(__file__).resolve().parent
 WEB = PACKAGE / "web"
 LOCALES = PACKAGE / "locales"
 PUBLIC_ROBOTS = "User-agent: *\nDisallow: /\n"
+PUBLIC_UI = "2.0.0-portal"
+MANAGEMENT_UI = "2.1.0-portal"
+
+
+@lru_cache(maxsize=1)
+def entry_hint():
+    """A self-contained denial page, also embedded in the managed gateway."""
+    return (WEB / "internal" / "entry.html").read_text(encoding="utf-8")
 
 
 # One local vector for the portal, setup, picker, public page and browser tab.
@@ -42,6 +50,8 @@ def language_script(area, name):
     runtime = (LOCALES / "language.js").read_text(encoding="utf-8")
     encoded = json.dumps(phrases, ensure_ascii=False, separators=(",", ":"))
     script = runtime.replace("/* ENGLISH */ {}", encoded).encode("utf-8") + b"\n"
+    if area == "internal":
+        script += (WEB / "internal" / "navigation.js").read_bytes() + b"\n"
     if name == "app.js":
         script += (WEB / "shared" / "ranking.js").read_bytes() + b"\n"
     return script
@@ -50,6 +60,14 @@ def language_script(area, name):
 def asset_bytes(area, name):
     """Callers must supply the route's fixed, allowlisted asset name."""
     source = (WEB / area / name).read_bytes()
+    if area == "internal" and name in ("index.html", "app.js", "workspace.js"):
+        # The markup and either deferred script may be the only new file
+        # during a switch. The first copy installs a single capture handler.
+        guard = (WEB / area / "shell-check.js").read_bytes()
+        if name == "index.html":
+            source = source.replace(b"/* deck-shell */", guard)
+        else:
+            source = guard + b"\n" + source
     if name.endswith(".html"):
         return source.replace(b"<!--deck-mark-->", MARK.encode()).replace(
             b'href="data:,"', f'href="{FAVICON}"'.encode()

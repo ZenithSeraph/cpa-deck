@@ -29,8 +29,7 @@ function memberScope() {
   return {pools, context: `${managementAccessEpoch}:${apiBase}:${lastPayload.role}:${pools.map(stack => stack.id).sort().join(',')}`};
 }
 
-function availableKeyPools() {
-  const scope = memberScope();
+function availableKeyPools(scope = memberScope()) {
   if (!scope || directoryScope !== scope.context) return [];
   return scope.pools.filter(stack => {
     const data = memberKeyDirectory.get(stack.publicSlug);
@@ -43,7 +42,7 @@ function selectedMemberPool() {
   return scopedAdmin ? scopedPoolSlug : document.getElementById('peerPoolFilter').value;
 }
 
-function updateCreateKeyControl() {
+function updateCreateKeyControl(scope) {
   const slug = selectedMemberPool();
   const button = document.getElementById('createCpaKey');
   const canCreate = !deckOptions.standalone || (slug ? poolDefinitions[slug]?.writable :
@@ -55,7 +54,7 @@ function updateCreateKeyControl() {
   templateButton.disabled = templateButton.hidden ||
     memberKeyDirectory.get(poolSlugById[templates[0].id])?.writePending === true;
   button.hidden = !deckAllows('issue') || !deckFeature('keys') || !!deckOptions.demo || !canCreate;
-  button.disabled = button.hidden || !availableKeyPools().some(stack => !slug || stack.publicSlug === slug);
+  button.disabled = button.hidden || !availableKeyPools(scope).some(stack => !slug || stack.publicSlug === slug);
 }
 
 function clearKeyDirectory() {
@@ -77,18 +76,36 @@ function clearKeyDirectory() {
   updateCreateKeyControl();
 }
 
+const validMemberId = id => typeof id === 'string' && /^member-[a-f0-9]{32}$/.test(id);
 function safeMember(value) {
-  if (!/^member-[a-f0-9]{32}$/.test(value?.memberId || '') ||
-      typeof value.alias !== 'string' || typeof value.fullname !== 'string') return null;
+  if (!validMemberId(value?.memberId) || typeof value.alias !== 'string' || typeof value.fullname !== 'string' ||
+      !Number.isSafeInteger(value.version) || value.version < 1 ||
+      (value.linkRequired !== undefined && typeof value.linkRequired !== 'boolean') ||
+      (value.generatedName !== undefined && typeof value.generatedName !== 'boolean')) return null;
   return {memberId:value.memberId, alias:value.alias, fullname:value.fullname, generatedName:value.generatedName === true,
+    linkRequired:value.linkRequired === true,
     inactiveSince:Number.isSafeInteger(value.inactiveSince) && value.inactiveSince > 0 ? value.inactiveSince : null,
-    version:Number.isInteger(value.version) ? value.version : null, canEditMember:value.canEditMember === true};
+    version:value.version, canEditMember:value.canEditMember === true};
+}
+
+function currentMembers(values) {
+  // Never take a name from one row and an edit grant from another.
+  const members = new Map();
+  for (const value of values) {
+    const member = safeMember(value);
+    if (!member || members.has(member.memberId)) throw new Error(deckT("成员资料或权限已变化，请刷新后再试。"));
+    members.set(member.memberId,member);
+  }
+  return members;
 }
 
 function safeMemberKey(value) {
-  if (!/^[a-f0-9]{18}$/.test(value?.id || '')) return null;
-  return {id:value.id, memberId:/^member-[a-f0-9]{32}$/.test(value.memberId || '') ? value.memberId : '',
+  if (typeof value?.id !== 'string' || !/^[a-f0-9]{18}$/.test(value.id) ||
+      (value.memberId != null && value.memberId !== '' && !validMemberId(value.memberId)) ||
+      (value.generatedName !== undefined && typeof value.generatedName !== 'boolean')) return null;
+  return {id:value.id, memberId:value.memberId || '',
     memberVersion:Number.isInteger(value.memberVersion) ? value.memberVersion : null,
+    generatedName:value.generatedName === true,
     alias:typeof value.alias === 'string' ? value.alias : '',
     fullname:typeof value.fullname === 'string' ? value.fullname : '',
     label:typeof value.label === 'string' ? value.label : '',
@@ -134,9 +151,14 @@ async function readDirectoryEntry(stack, observed) {
       const linked = new Set(keys.map(key => key.memberId));
       members = members.filter(member => linked.has(member?.memberId));
     }
+    const profiles = currentMembers(members);
+    for (const key of keys) {
+      const profile = profiles.get(key.memberId);
+      if (profile && profile.generatedName !== key.generatedName) throw new Error(deckT("成员读取失败"));
+    }
     return {slug,pool,revision,observed,...signals,membersVersion:memberRevision(data,data.keys),
       configVersion:data.configVersion,templateVersion:data.templateVersion,writePending:data.writePending === true,
-      observedCount:stack.apiKeyCount,keys,members:members.map(safeMember).filter(Boolean),error:''};
+      observedCount:stack.apiKeyCount,keys,members:[...profiles.values()],error:''};
   } catch {
     return {slug,pool,revision,observed,...signals,keys:[],members:[],error:deckT("Key 数据暂不可读取")};
   }
@@ -149,7 +171,7 @@ function directoryBlocked(stack, data) {
   return (pool?.writable || pool?.limits) && !keyWritesReady(data);
 }
 
-async function loadKeyDirectory(force = false, passive = false, onlyPool = '', retry = false) {
+async function loadKeyDirectory(force = false, passive = false, onlyPool = '', retry = false, editedMember = '') {
   const scope = memberScope();
   if (!scope) { clearKeyDirectory(); return; }
   if (directoryScope !== scope.context) {
@@ -158,10 +180,15 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
   }
   // Use the existing status tick to notice native-panel changes. Never poll
   // each pool's key endpoint, including when its last read failed.
-  const rechecks = new Set();
+  const rechecks = new Set(), observations = new Map();
   const targets = scope.pools.filter(stack => {
-    if (onlyPool && String(stack.id) !== onlyPool) return false;
     const data = memberKeyDirectory.get(stack.publicSlug);
+    if (onlyPool && String(stack.id) !== onlyPool) {
+      // Another pool can already show this profile or have an older read in
+      // flight. Equal names alone never link two profiles.
+      if (!editedMember || (!directoryReads.has(stack.publicSlug) &&
+          !data?.members.some(member => member.memberId === editedMember))) return false;
+    }
     if (retry && (!data || directoryReads.has(stack.publicSlug) ||
         !(data.error || data.stale || directoryBlocked(stack,data)))) return false;
     if (force) return true;
@@ -174,6 +201,7 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
     if (directoryReads.has(stack.publicSlug)) return false;
     if (!data) return true;
     const observed = memberRevision(stack,stack.keyDirectory);
+    observations.set(stack,observed);
     if (data.stale && observed) return true;
     if (data.revision !== statusRevision) {
       if (data.retained !== stack.retainedRevision) return true;
@@ -208,7 +236,8 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
   });
   if (!targets.length) return onlyPool ? directoryReads.get(poolSlugById[onlyPool]) : directoryPromise;
   for (const stack of targets) {
-    const request = readDirectoryEntry(stack, memberRevision(stack,stack.keyDirectory)).then(value => {
+    const observed = observations.get(stack) ?? memberRevision(stack,stack.keyDirectory);
+    const request = readDirectoryEntry(stack, observed).then(value => {
       if (directoryReads.get(value.slug) !== request) return;
       directoryReads.delete(value.slug);
       if (scope.context !== memberScope()?.context) return;
@@ -238,14 +267,14 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
     }
   });
   directoryPromise = promise;
-  updateDirectoryControls();
-  return onlyPool ? directoryReads.get(targets[0].publicSlug) : promise;
+  updateDirectoryControls(scope);
+  return onlyPool && !editedMember ? directoryReads.get(poolSlugById[onlyPool]) : promise;
 }
 
-function updateDirectoryControls() {
+function updateDirectoryControls(scope) {
   const slug = selectedMemberPool();
   setRefreshBusy('members', slug ? directoryReads.has(slug) : directoryReads.size > 0);
-  updateCreateKeyControl();
+  updateCreateKeyControl(scope);
 }
 
 function refreshSelectedDirectory(retry = false) {
@@ -254,9 +283,15 @@ function refreshSelectedDirectory(retry = false) {
   return loadKeyDirectory(true, false, selected ? poolDefinitions[selected].id : '', retry);
 }
 
-window.activateMembers = function () {
+window.activateMembers = function (entering = false) {
   if (!memberScope()) return;
-  void loadKeyDirectory();
+  // A link in another pool can change a delegate's edit grant while the
+  // local names and key versions stay the same. Recheck on entry only.
+  // Supersede any read from a previous visit. Repeated activations on the
+  // same page still share a pending request.
+  const recheck = deckOptions.standalone && scopedAdmin && !isPortalOwner &&
+    deckAllows('members') && (entering || (memberKeyDirectory.has(scopedPoolSlug) && !directoryReads.has(scopedPoolSlug)));
+  void loadKeyDirectory(Boolean(recheck));
   renderPendingKeyOperations();
   renderMembers(false);
   resumeMemberLimits();
@@ -279,10 +314,10 @@ window.refreshMemberUsage = function () {
   if (!modalMutationPending && !els.modalBackdrop.classList.contains('open')) void loadKeyDirectory(false, true);
   renderMembers(false);
 };
+window.refreshMemberUsage.pages = true;
 
-window.invalidateKeyDirectory = function (pool) {
-  // Managed pools can share a member. Standalone edits only affect one pool.
-  if (memberScope()) void loadKeyDirectory(true, false, deckOptions.standalone ? pool : '');
+window.invalidateKeyDirectory = function (pool, editedMember = '') {
+  if (memberScope()) void loadKeyDirectory(true, false, deckOptions.standalone ? pool : '', false, editedMember);
 };
 
 window.refreshLimitDirectory = function (pool) {
@@ -325,17 +360,17 @@ function memberGroupId(slug, id) {
   return `${slug}:${id}`;
 }
 
-function memberInventory(pool = '') {
+function memberInventory(pool = '', scope = memberScope()) {
   const groups = new Map();
   const selected = selectedMemberPool();
   const obtain = (identifier, fields, slug) => {
     if (!groups.has(identifier)) groups.set(identifier, {memberId:fields.memberId || '', alias:fields.alias || fields.identity || '',
       sourcePool:slug, keyId:fields.id,
-      fullname:fields.fullname || '', editPools:[], selectable:false, keys:[]});
+      fullname:fields.fullname || '', canEditMember:false, selectable:false, keys:[]});
     return groups.get(identifier);
   };
   // Respect pool order even when responses arrive in a different order.
-  for (const stack of memberScope()?.pools || []) {
+  for (const stack of scope?.pools || []) {
     const slug = stack.publicSlug;
     if (pool && slug !== pool) continue;
     const data = memberKeyDirectory.get(slug);
@@ -346,39 +381,34 @@ function memberInventory(pool = '') {
     const usage = stack.keyUsage;
     const usable = !fresh && (!selected || selected === slug) && !stack.unavailable && stack.apiKeysAvailable !== false &&
       usage?.keysAvailable !== false && usage?.available !== false && usage?.ok !== false;
-    const currentUsage = new Map((usable && Array.isArray(usage?.items) ? usage.items : []).map(row =>
-      [row.keyId || row.id,row]));
+    let currentUsage;
+    if (usable && Array.isArray(usage?.items)) {
+      currentUsage = new Map();
+      for (const row of usage.items) currentUsage.set(row.keyId || row.id,row);
+    }
     const idle = usable && stack.memberRevision && stack.memberRevision === data.membersVersion
       ? usage?.idleKey : null;
+    const editable = (!selected || selected === slug) && !data.error && !data.stale && !directoryReads.has(slug);
     for (const member of data.members) {
       const group = obtain(memberGroupId(slug,member.memberId), member, slug);
-      // Managed owner reads include the whole directory. A slower or
-      // unchanged pool must not restore an older profile over a new one.
-      if (!group.selectable || member.version > group.version) {
-        Object.assign(group, member, {selectable:true});
-      }
-      if ((!selected || selected === slug) && member.canEditMember && !data.error &&
-          !data.stale && !directoryReads.has(slug)) group.editPools.push(slug);
+      const canEditMember = editable && member.canEditMember;
+      Object.assign(group, member, {selectable:true,canEditMember,editPool:canEditMember ? slug : undefined});
     }
     for (const key of data.keys) {
       const identifier = key.memberId ? memberGroupId(slug,key.memberId) : `legacy-key-${slug}-${key.id}`;
-      const current = fresh ? key : currentUsage.get(key.id) || idle;
+      const current = fresh ? key : currentUsage?.get(key.id) || idle;
       obtain(identifier, key, slug).keys.push({id:key.id, maskedKey:key.maskedKey, slug, pool:data.pool,
         usage24h:current?.usage24h, usage72h:current?.usage72h});
     }
-  }
-  for (const member of groups.values()) {
-    member.editPool = member.editPools.find(slug => !member.keys.length || member.keys.some(key => key.slug === slug));
-    member.canEditMember = Boolean(member.editPool);
   }
   return groups;
 }
 
 // Only the directory folds equal names. Each action still addresses the original
 // pool profile, even when two independent profiles have the same name or ID.
-function memberRows(pool) {
+function memberRows(pool, scope = memberScope()) {
   const rows = new Map(), byName = new Map();
-  for (const [identifier, member] of memberInventory(pool)) {
+  for (const [identifier, member] of memberInventory(pool,scope)) {
     if (!member.keys.length && !(member.inactiveSince && member.selectable)) continue;
     const name = !pool && member.selectable && !member.generatedName &&
       member.fullname.normalize('NFKC').trim().replace(/\s+/gu,' ').toLowerCase();
@@ -415,8 +445,7 @@ function memberHeading(parts) {
   return {commonAlias,shared};
 }
 
-function memberDetails(parts) {
-  const {commonAlias,shared} = memberHeading(parts);
+function memberDetails(parts, {commonAlias,shared} = memberHeading(parts)) {
   return parts.map(part => {
     const {identifier,member} = part;
     const alias = commonAlias ? '' : `<span class="member-pool-alias">${escapeHtml(memberDisplayName(member))}</span>`;
@@ -429,10 +458,11 @@ function inactiveActions(identifier, member, alias, edit) {
   const slug = member.sourcePool, pool = poolDefinitions[slug];
   if (!pool || !member.inactiveSince) return '';
   const data = memberKeyDirectory.get(slug);
-  const ready = !directoryReads.has(slug) && !data?.stale && !data?.writePending;
+  const ready = data && !directoryReads.has(slug) && !data.error && !data.stale && !data.writePending &&
+    (!deckOptions.standalone || keyWritesReady(data));
   return `<div class="inactive-member">
     <span>${escapeHtml(pool.name)} · ${deckT("自 {0} 起无有效 Key，满 30 天后自动移除。", fmtShortTs(member.inactiveSince))}</span>${alias}${edit}
-    ${ready && mayIssueKey(pool.id) ? `<button class="btn btn-sm" data-member-key-create="${escapeHtml(member.memberId)}" data-member-pool="${pool.id}">${deckT("重新发放")}</button>` : ''}
+    ${ready && !member.linkRequired && mayIssueKey(pool.id) ? `<button class="btn btn-sm" data-member-key-create="${escapeHtml(member.memberId)}" data-member-pool="${pool.id}">${deckT("重新发放")}</button>` : ''}
     ${ready && deckFeature('members') && deckAllows('deleteMember') ? `<button class="btn btn-sm" data-member-remove="${escapeHtml(identifier)}">${deckT("移除成员")}</button>` : ''}
     </div>`;
 }
@@ -479,13 +509,14 @@ function memberKeyRows(member, alias, edit) {
   const lastKey = directory?.keys.length === 1;
   const deleteLabel = lastKey ? deckT("不能删除该池最后一个 API key；请先创建替代 Key。") : deckT("删除 CPA Key");
   const remove = writable && deckAllows('revoke');
-  const rotate = remove && mayIssueKey(pool.id) && member.selectable && directory?.templateVersion;
-  const editLimits = limits && deckAllows('limits') && (deckOptions.standalone ? pool.limits : deckFeature('billing'));
+  const rotate = remove && mayIssueKey(pool.id) && member.selectable && !member.generatedName &&
+    keyWritesReady(directory) && validKeyVersion(directory.templateVersion);
+  const editLimits = limits && (!deckOptions.standalone || pool.limits);
   const actions = editLimits || remove;
   const reveal = !stale && !directory?.writePending && mayOpenPoolTool(pool.id, 'key');
   const columns = ['API Key', ...(usage ? [deckT("近 24h 用量"), deckT("近 72h 用量")] : []),
     ...(limits ? [deckT("使用限制")] : []), ...(actions ? [deckT("操作")] : [])];
-  const create = writable && deckAllows('issue') && member.selectable ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
+  const create = writable && deckAllows('issue') && member.selectable && !member.linkRequired ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
     data-member-pool="${pool.id}" title="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}" aria-label="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}">${controlIcon('plus')}</button>` : '';
   return `<div class="member-key-pool" data-member-key-pool="${slug}">
     <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong>${alias}<span>${deckT("{0} 把 Key", values.length)}</span>${edit}${create}</div>
@@ -533,9 +564,10 @@ function loadVisibleBudgets(root, reason = 'render', waiting = null) {
 }
 
 function renderMembers(updateWorkspace = true) {
-  updateDirectoryControls();
+  const scope = memberScope();
+  updateDirectoryControls(scope);
   const target = document.getElementById('peerMembers');
-  if (!target || !memberScope()) return;
+  if (!target || !scope) return;
   target.querySelectorAll('details.member-person').forEach(member => {
     if (member.open) expandedMembers.add(member.dataset.memberRow);
     else expandedMembers.delete(member.dataset.memberRow);
@@ -547,7 +579,7 @@ function renderMembers(updateWorkspace = true) {
     memberRange.dataset.pool = pool;
     memberRange.selectedIndex = 0;
   }
-  const visiblePools = memberScope().pools.filter(stack => !pool || stack.publicSlug === pool);
+  const visiblePools = pool ? scope.pools.filter(stack => stack.publicSlug === pool) : scope.pools;
   const failed = visiblePools.filter(stack => {
     const data = memberKeyDirectory.get(stack.publicSlug);
     return data?.error || data?.stale;
@@ -561,7 +593,7 @@ function renderMembers(updateWorkspace = true) {
     held.length ? deckT("{0} 有待核实操作，Key 和限制暂时只读。请联系总管理员。", names(held)) : '',
     unversioned.length ? deckT("{0} 未提供 Key 列表版本，暂时只读。", names(unversioned)) : '',
   ].filter(Boolean).join(' ');
-  const rows = memberRows(pool);
+  const rows = memberRows(pool,scope);
   const hints = memberHints(Array.from(rows.values(),parts=>parts[0].member));
   const shown = [];
   let inactive = 0, keyCount = 0;
@@ -602,7 +634,7 @@ function renderMembers(updateWorkspace = true) {
       </summary>
       <div class="member-inventory">
         <section class="member-cpa-section member-access-panel" aria-label="CPA Key"${lazy ? ' data-load-keys' : ''}>
-          ${lazy ? '' : memberDetails(parts)}
+          ${lazy ? '' : memberDetails(parts,{commonAlias,shared})}
         </section>
       </div>
     </details>`;
@@ -652,18 +684,28 @@ async function openHttpsMember(member) {
     if (!currentView()) return;
     if (!response.ok || response.data?.ok !== true || !Array.isArray(response.data.members) ||
         (response.data.pool !== undefined && String(response.data.pool) !== poolId)) throw new Error(deckT("成员读取失败"));
-    const current = safeMember(response.data.members.find(item => item.memberId === member.memberId));
+    const current = currentMembers(response.data.members).get(member.memberId);
     if (!current?.canEditMember || !Number.isInteger(current.version) || current.version < member.version ||
         memberKeyDirectory.get(pool.publicSlug)?.stale) throw new Error(deckT("成员授权已变化"));
-    openModal(deckT("修改成员资料"), current.alias.toLocaleUpperCase(),
+    const alias = isPortalOwner && deckOptions.standalone ? deckT("简称（按各池设置公开）") : aliasLabel(poolId);
+    const notice = current.linkRequired ? deckT("请填写原姓名和简称。简称不区分大小写，保留原写法。核对后只恢复本池关联。")
+      : deckT("修改会同步到此成员关联的所有号池，含停用池。");
+    const scopeNote = isPortalOwner ? `<small class="issue-default">${notice}</small>` : '';
+    openModal(deckT("修改成员资料"), pool.name + ' · ' + current.alias.toLocaleUpperCase(),
       `<form id="httpsMemberForm" class="member-edit-form" data-pool="${escapeHtml(poolId)}"
         data-member="${escapeHtml(current.memberId)}" data-version="${current.version}">
-        <label><span>${aliasLabel(poolId)}</span><input name="alias" class="fullname-alias-input" value="${escapeHtml(current.alias)}" maxlength="48" required autocomplete="off"></label>
-        <label><span>${deckT("姓名（仅管理端）")}</span><input name="fullname" value="${escapeHtml(current.generatedName ? '' : current.fullname)}" placeholder="${deckT("未命名")}" maxlength="${deckOptions.standalone ? 48 : 160}"${current.generatedName ? '' : ' required'} autocomplete="off"></label>
+        ${scopeNote}
+        <label><span>${alias}</span><input name="alias" class="fullname-alias-input" value="${escapeHtml(current.linkRequired ? '' : current.alias)}" maxlength="48" required autocomplete="off"></label>
+        <label><span>${deckT("姓名（仅管理端）")}</span><input name="fullname" value="${escapeHtml(current.generatedName ? '' : current.fullname)}" placeholder="${deckT("未命名")}" maxlength="${deckOptions.standalone ? 48 : 160}"${current.generatedName && !current.linkRequired ? '' : ' required'} autocomplete="off"></label>
         <button class="btn btn-primary" type="submit">${controlContent('save', deckT("保存成员资料"))}</button>
         <p class="form-feedback" data-https-member-feedback role="status"></p>
       </form>`);
-    if (current.generatedName) document.getElementById('httpsMemberForm').defaultFullname = current.fullname;
+    const form = document.getElementById('httpsMemberForm');
+    if (current.generatedName && !current.linkRequired) form.defaultFullname = current.fullname;
+    if (deckOptions.standalone) {
+      const {alias,fullname,inactiveSince,generatedName,linkRequired} = current;
+      form.expectedProfile = {alias,fullname,inactiveSince,generatedName,linkRequired};
+    }
   } catch {
     if (!currentView()) return;
     openModal(deckT("成员资料暂不可编辑"), '', `<p class="form-feedback warn">${deckT("成员资料或权限已变化，请刷新后再试。")}</p>`);
@@ -682,6 +724,13 @@ async function updateHttpsMember(form) {
     fullname:form.elements.fullname.value.trim() || form.defaultFullname,
     expectedVersion:Number(form.dataset.version),
   };
+  if (deckOptions.standalone) {
+    if (!form.expectedProfile) {
+      feedback.textContent = deckT("成员资料已有更新，请重新打开后再编辑。");
+      return;
+    }
+    payload.expectedProfile = form.expectedProfile;
+  }
   if (!validMemberFields(form) || !payload.alias || !payload.fullname || !Number.isInteger(payload.expectedVersion)) return;
   const body = JSON.stringify(payload);
   const retry = Boolean(form.dataset.submitted);
@@ -708,13 +757,13 @@ async function updateHttpsMember(form) {
         delete form.dataset.requestId;
       }
       if (response.status === 409 && response.data?.code !== 'alias-in-use') {
-        window.invalidateKeyDirectory(payload.pool);
+        window.invalidateKeyDirectory(payload.pool, payload.memberId);
         throw new Error(deckT("成员资料已有更新，请重新打开后再编辑。"));
       }
       throw new Error(response.data?.error || deckT("保存未完成，请重新核对成员资料。"));
     }
     openModal(deckT("成员资料已保存"), '', `<p class="form-feedback ok">${deckT("已更新成员资料。")}</p>`);
-    window.invalidateKeyDirectory(payload.pool);
+    window.invalidateKeyDirectory(payload.pool, payload.expectedProfile?.linkRequired ? '' : payload.memberId);
   } catch (error) {
     feedback.textContent = error.message || deckT("保存结果待确认，可以继续核对同一次请求。");
   } finally {

@@ -151,9 +151,23 @@ class LanguageTests(TestCase):
                 served, _ = asset(area, entry)
                 self.assertEqual(served, (Path(target) / area / entry).read_bytes())
                 self.assertEqual(served.count(b"const deckLocale ="), 1)
+                self.assertEqual(served.count(b"const deckPages ="), int(area == "internal"))
+                if area == "public":
+                    self.assertNotIn(b"deckShellCheck", served)
+                    self.assertNotIn(b"/ops-api/account-security", served)
+                    self.assertNotIn(b"/ops-pool-api/", served)
+                    self.assertNotIn(b"/admin/", served)
                 self.assertNotIn(b"/* ENGLISH */", served)
                 self.assertNotIn(b"Example Group", served)
                 if area == "public" or entry == "pool-select.js":
                     self.assertNotIn("已删除 CPA Key", phrases(area, entry))
                     self.assertNotIn("预算周期未确认", phrases(area, entry))
             self.assertEqual(len(list(Path(target).glob("*/*"))), 17)
+            for name in ("index.html", "app.js", "workspace.js"):
+                bundle = (Path(target) / "internal" / name).read_bytes()
+                self.assertEqual(bundle.count(b"window.deckShellCheck = true;"), 1)
+                self.assertNotIn(b"/* deck-shell */", bundle)
+            chooser = (Path(target) / "internal/pool-select.html").read_bytes()
+            self.assertIn(
+                b'hidden class="portal-login-help" href="/ops-api/account-security"', chooser
+            )

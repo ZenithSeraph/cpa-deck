@@ -69,6 +69,33 @@ Use `all` for `cpa` and one pool slug for `keeper` or `billing`. Cover all actio
 
 The portal accepts only `scope: "all"` for component decisions. Adapters retain their original single-target protocol. One confirmation binds the active pools, destination and each original revision. If provided, `candidateDigest` must be a 64-character lowercase hexadecimal identifier of the verified release, consistent across all pending upgrades. Legacy adapters can match versions only. Identical tags do not establish identical content. Adapters must verify their own sources and digests immediately before use.
 
+### Check whether rollback is available
+
+Check the backup, the registered rollback target and the older program’s ability to use current data separately. Each successful upgrade sets the built-in recovery pointer to the release it just replaced. A successful rollback consumes it. A routine backup, a consumed pointer or an expired check alone cannot authorize rollback.
+
+In `status`, a custom adapter can supply one `rollbackReason` for a target without the `rollback` action. Report the first confirmed reason and omit the underlying values. Keep the existing `reason` and `actions` for older clients. Omit the field when rollback is available.
+
+| Code | What to check |
+| --- | --- |
+| `no_target` | No target is registered. Check the pre-upgrade pointer. A routine backup cannot replace it. |
+| `identity`, `version`, `scope` | Check the expected successor, version order and active pool mapping. |
+| `materials`, `image` | Supply the verified files or image and check their digests. |
+| `configuration`, `credentials` | Keep the current settings or credentials and recheck the older release. |
+| `schema`, `read_write` | The schema signature changed or the read/write check failed. Check migrations, data semantics and recovery. |
+| `unverified`, `expired`, `unknown`, `incompatible` | The check is missing, expired, inconclusive or reported only a compatibility failure. Resolve it before rollback. |
+
+An adapter with a corresponding record can return `rollbackCheckedAt` with the action or reason. Use the actual Unix time in seconds of that check. Omit it if unknown. Never substitute the page request, backup creation or backup verification time. Reflect changes to scope, program, data and verification result in `revision`. Deck rejects unknown codes, invalid timestamps and reasons that contradict an available action. Only actions in `actions` are eligible for confirmation.
+
+The admin API uses `rollbackDetail` for these codes. It reserves `rollbackReason` for the legacy `incompatible` message so older pages do not mistake a missing target or stale check for a failed test. The built-in adapter fingerprints SQLite schema definitions and `user_version`. A version marker alone can change the signature.
+
+**Verify that the older release can read and write**
+
+1. Use verified copies of both programs and a disposable, consistent snapshot in an isolated, unprivileged environment without network access. Use the SQLite online backup API to include committed WAL records. Never mount production files writable or put real credentials in shared test material.
+2. For CPA check the current configuration, account formats and plugins across all active pools. For Keeper check the image and environment per pool. For Billing check the host, plugin and ledger per pool. Start the older program, read and write on the copy, then reopen it with the current program. Compare schema, balances, history, grants and new records. Stop on unexpected migrations, losses or inconclusive results. Discard the copy.
+3. Bind the result to program identities, pool, recovery point and relevant state. Under the maintenance lock verify the mapping, compatibility and current recovery point again. Preserve new records and recheck any change that affects the result. Switch only the program or image and retain current data, grants, settings and credentials. If activation fails, verify the previous program can safely take over before restoring it. Check the original job before acting on an uncertain outcome.
+
+The adapter owns this verification. Opening the maintenance page does not launch an older program or copy a database. Built-in component checks remain conservative. Identical schema signatures alone cannot establish read/write compatibility.
+
 ### Local symlink adapter
 
 Use the bundled adapter for pre-staged, trusted single-file releases. The `maintenance_adapter` wrapper uses the release environment. Root must own the catalog (0600), private per-target state directory (0700) and program files. The active link must point to an absolute path in the catalog.

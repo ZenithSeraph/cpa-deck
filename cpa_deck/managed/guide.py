@@ -535,7 +535,7 @@ class Guide(setup.Setup):
                         "进入「号池概览」点击「添加 Codex 账号」，按提示完成授权。其余功能仍为只读。",
                         "Choose Add Codex account in Pool overview to authorize an account. Everything else remains read-only.",
                     )
-                path = "/ops/?lang=" + ("en" if english else "zh") + "#guide"
+                path = "/?lang=" + ("en" if english else "zh") + "#guide"
                 body = f"""<div class="destination">
                 <p>{t("将管理域的 Tunnel 源站切换到", "Point the admin Tunnel at")}</p><strong>{dest}</strong>
                 <small>{t("保留整个管理域的 Access 保护与原 Host。隐私窗口应先要求登录。", "Keep Access on the entire admin hostname and preserve the Host header. A private window should require sign-in.")}</small>

@@ -8,6 +8,8 @@ Share one pool with friends or give each research team its own CPA instance. The
 
 ![Pool overview with account quotas in the read-only demo](docs/images/console-en.png)
 
+*Earlier read-only demo. In the current navigation, use **Site admin** for site-wide tasks and **Public usage** for a shareable report.*
+
 ## Try it on Linux
 
 Run from the [source archive](https://github.com/ZenithSeraph/cpa-deck/releases/latest) with Python 3.11–3.14. The read-only demo uses fictional data and skips authentication. Keep it on loopback.
@@ -18,7 +20,9 @@ python3 -m venv .venv
 .venv/bin/python -m cpa_deck demo
 ```
 
-[Owner console](http://127.0.0.1:8741/ops/?lang=en) · [Pool admin](http://127.0.0.1:8741/ops/pools/demo/?lang=en#members) · [Public usage](http://127.0.0.1:8741/demo/?lang=en)
+[Site admin](http://127.0.0.1:8741/?lang=en) · [Pool workspace](http://127.0.0.1:8741/pools/demo/?lang=en#members) · [Public usage](http://127.0.0.1:8741/demo/?lang=en)
+
+On a deployed site, give every admin the **root of the admin hostname**. Deck opens the owner’s console, a single assigned pool or a pool selector. Share only links from **Public usage** with visitors. Keep the model client’s Base URL unchanged.
 
 ## Deploy
 

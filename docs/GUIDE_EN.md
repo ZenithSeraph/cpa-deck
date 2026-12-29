@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.12.0.tar.gz &&
-cd cpa-deck-0.12.0 &&
+tar -xzf cpa-deck-0.13.0.tar.gz &&
+cd cpa-deck-0.13.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -81,12 +81,14 @@ Choose **Start on a new host**, enter a pool ID and a separate API hostname, the
 
 Optional policies default to off. Setup uses no reset credits or paid model calls. The existing gateway stays in place.
 
-Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep backend port `18741` private. See [managed deployment](MANAGED_EN.md) for gateway routing and additional pools.
+Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep backend port `18741` private. See [managed deployment](MANAGED_EN.md) for gateway routing and additional pools. When upgrading a wizard installation, check the [private portal](MANAGED_EN.md#private-portal-installed-by-the-wizard).
 
 ## 3. Verify and use Deck
 
-1. Verify the sole owner and the intended pool in `/ops/?lang=en#guide`. Anonymous requests must reach Access first. Open **Sign-in security** to check your team portal and sign-in methods, then select CPA Deck in the portal to return.
-2. If the pool is empty and sign-in is enabled, open **Pool overview**. Managed sites can [add upstream accounts](MANAGED_EN.md#upstream-sign-in) or [provider keys](MANAGED_EN.md#provider-keys). The standalone wizard offers Codex sign-in. For other providers or provider keys, enable `upstream` in the [pool settings](CONFIGURATION_EN.md#pool-settings). If a browser callback page fails to load, paste its full local URL into the original dialog. For device sign-in, enter the code only on the provider’s site.
+1. Sign in as the owner at the root of the admin hostname, for example `https://deck.example.com/?lang=en`. Check **Site admin**, your current pool and **Quick start**. Signed-out visitors must reach Access first. Open **Sign-in security**, check your own sign-in methods, then select CPA Deck in the team portal to return.
+2. Open **Pool overview**. To sign in to an upstream account, choose [Add upstream account](MANAGED_EN.md#upstream-sign-in). For [provider keys](MANAGED_EN.md#provider-keys), select an endpoint, enter the key and click **Fetch models**. Choose **Models for clients**, review and save. In standalone mode, enable the corresponding [pool settings](CONFIGURATION_EN.md#pool-settings).
+
+   If the callback page fails to load during sign-in, paste the full local callback URL into the original dialog. Enter a device code only on the provider’s site.
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
 4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 

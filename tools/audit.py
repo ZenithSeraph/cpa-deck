@@ -158,7 +158,12 @@ def audit(files):
     exported.update(
         f"cpa_deck/web/public/{name}" for name in ("index.html", "app.js", "styles.css")
     )
-    private = {"cpa_deck/web/internal/upstream.js", "cpa_deck/web/internal/upstream.css"}
+    # Navigation is embedded in the two private entry bundles. The denial
+    # document is returned by the web server, never a new static export.
+    private = {
+        "cpa_deck/web/internal/" + name
+        for name in ("upstream.js", "upstream.css", "navigation.js", "entry.html", "shell-check.js")
+    }
     web = {name for name in files if name.startswith("cpa_deck/web/")}
     shared = {"cpa_deck/web/shared/ranking.js", "cpa_deck/web/shared/ranking.css"}
     require(len(exported) == 17 and web == exported | private | shared, "unexpected UI assets")

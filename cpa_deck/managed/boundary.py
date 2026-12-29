@@ -8,6 +8,28 @@ from . import workspace
 from .settings import current
 
 request_actor = ContextVar("deck_actor", default=None)
+PORTAL_ENTRY = "/portal-home"
+PORTAL_NAVIGATION = (PORTAL_ENTRY, "/portal-entry", "/portal-authorize")
+
+
+def landing_page(path, query, owner, slugs):
+    """The installed gateway selects the root handler. A bookmark never selects a pool."""
+    if not slugs:
+        return None
+    suffix = "?" + query if query in ("lang=en", "lang=zh") else ""
+    if path == "/portal-entry":
+        # A gateway installed before the pages migration has no new routes.
+        if owner:
+            return "/ops/" + suffix
+        return "/ops/pools/" + suffix + ("#enter" if len(slugs) == 1 else "")
+    if path == PORTAL_ENTRY:
+        if owner:
+            return "/admin/" + suffix
+        if len(slugs) == 1:
+            return f"/pools/{slugs[0]}/" + suffix
+        return "/pools/" + suffix
+    return None
+
 
 # A write must be explicitly named here and enabled in the operator's configuration.
 WRITES = {
@@ -184,7 +206,7 @@ class RequestBoundary:
             ):
                 return self._deny_request(404)
             return True
-        if path in ("/portal-entry", "/portal-authorize"):
+        if path in PORTAL_NAVIGATION:
             # These endpoints authenticate the internal Nginx subrequest, including the initial
             # cross-site navigation from Access. They cannot dispatch application operations.
             return True if self.command == "GET" else self._deny_request()

@@ -13,7 +13,7 @@ import tempfile
 import time
 import tomllib
 
-from .maintenance import ENV, VERSION, Rejected, encode, ensure, unique
+from .maintenance import ENV, VERSION, Rejected, encode, ensure, numeric_version, unique
 from .settings import trusted
 from .recovery import Store, fingerprint
 
@@ -118,6 +118,32 @@ class Component:
         )
         return result.returncode == 0
 
+    def rollback_issue(self, old):
+        if not old or (self.store and self.meta.get("rollback") != self.point["id"]):
+            return "no_target"
+        if not self.store and old == self.current:
+            return "no_target"
+        if old not in self.versions:
+            return "materials"
+        if self.point["pools"] != self.pools:
+            return "scope"
+        versions = self.config["versions"]
+        if self.store and self.meta.get("successor") != versions[self.current]["sha256"]:
+            return "identity"
+        if self.point["identity" if self.store else "sha256"] != versions[old]["sha256"]:
+            return "identity"
+        if old == self.current:
+            return "version"
+        # Custom hooks may know the order of their own labelled builds.
+        # Do not let aliases or a newer numeric version stand in for an older one.
+        before, after = numeric_version(old), numeric_version(self.current)
+        if before and after and before >= after:
+            return "version"
+        root = self.store.root if self.store else self.state
+        if not self.hook_ok("compatible", old, root / self.point["id"]):
+            return "unverified"
+        return ""
+
     def status(self):
         healthy = self.hook_ok("health", self.current)
         actions = ["check"]
@@ -130,35 +156,25 @@ class Component:
                     actions.append("upgrade")
                 else:
                     reason = "candidate_incompatible"
-        if old and old != self.current:
-            eligible = old in self.versions and self.point["pools"] == self.pools
-            if self.store:
-                eligible = (
-                    eligible
-                    and self.meta.get("rollback") == self.point["id"]
-                    and (
-                        self.meta.get("successor")
-                        == self.config["versions"][self.current]["sha256"]
-                        and self.point["identity"] == self.config["versions"][old]["sha256"]
-                    )
-                )
-            root = self.store.root if self.store else self.state
-            if eligible and self.hook_ok("compatible", old, root / self.point["id"]):
-                actions.append("rollback")
-            else:
-                reason = "incompatible"
+        issue = self.rollback_issue(old)
+        if not issue:
+            actions.append("rollback")
         elif not old and not reason:
             reason = "no_backup"
+        elif issue != "no_target" and not reason:
+            reason = "incompatible"
         extras = {}
         if self.store:
             if self.meta.get("pending"):
-                actions, reason = [], "review"
+                actions, reason, issue = [], "review", ""
             if self.meta:
                 extras["latest"] = self.store.summary(self.key)
             extras["snapshots"] = True
             extras["automatic"] = self.component in ("keeper", "cpa")
+        if issue:
+            extras["rollbackReason"] = issue
         revision = sha256(
-            encode([self.config, self.pools, self.current, self.point, self.meta, actions])
+            encode([self.config, self.pools, self.current, self.point, self.meta, actions, issue])
         ).hexdigest()
         return dict(
             **extras,

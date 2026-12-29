@@ -1137,6 +1137,76 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(row["pointVersion"], "0.9")
         self.assertEqual(row["members"][1]["rollbackVersion"], "")
 
+    def test_rollback_cannot_skip_an_unhealthy_pool_in_either_order(self):
+        change, same = self.rows[self.keeper], self.rows[self.second]
+        change.update(
+            point="a" * 32,
+            pointVersion="0.9",
+            backupAt=42,
+            actions=["check", "backup", "rollback"],
+        )
+        same.update(current="0.9", actions=[], healthy=False, reason="unhealthy")
+
+        def preview(item):
+            return self.api(
+                dict(
+                    component="keeper",
+                    scope="all",
+                    action="rollback",
+                    phase="preview",
+                    expected=item["expected"],
+                )
+            )
+
+        with patch.object(d, "suspend") as suspend:
+            for _ in range(2):
+                summary = self.api()["items"][1]
+                self.assertNotIn("rollback", summary["actions"])
+                self.assertEqual(summary["pointVersion"], "")
+                with self.assertRaises(m.Rejected):
+                    preview(summary)
+                self.pools.reverse()
+            suspend.assert_not_called()
+        self.assertFalse(self.actions)
+        same.update(healthy=True, reason="")
+        change.update(healthy=False, reason="unhealthy", actions=["rollback"])
+        rescue = self.api()["items"][1]
+        self.assertEqual(preview(rescue)["item"]["pointVersion"], "0.9")
+        self.assertFalse(self.actions)
+
+    def test_rollback_evidence_stays_per_pool_and_cannot_create_a_common_target(self):
+        self.rows[self.keeper].update(
+            reason="incompatible", rollbackReason="configuration", rollbackCheckedAt=80
+        )
+        self.rows[self.second].update(rollbackReason="no_target")
+        row = self.api()["items"][1]
+        first, second = row["members"]
+        self.assertEqual(
+            (first["rollbackDetail"], first["rollbackCheckedAt"]), ("configuration", 80)
+        )
+        self.assertEqual(second["rollbackDetail"], "no_target")
+        self.assertEqual(first["rollbackReason"], "")
+        self.assertEqual(second["rollbackReason"], "")
+        self.assertFalse(second.get("rollbackCheckedAt"))
+        self.assertEqual(row["reason"], "")
+        self.assertEqual(row["actions"], ["check", "backup"])
+        self.assertEqual(self.actions, [])
+        self.rows[self.keeper].pop("rollbackReason")
+        self.rows[self.keeper].update(
+            reason="",
+            point="a" * 32,
+            pointVersion="0.9",
+            backupAt=42,
+            actions=["check", "backup", "rollback"],
+        )
+        self.assertNotIn("rollback", self.api()["items"][1]["actions"])
+        # The second pool already runs the target. It needs no rollback permission.
+        self.rows[self.second].update(current="0.9")
+        ready = self.api()["items"][1]
+        self.assertEqual(ready["pointVersion"], "0.9")
+        self.assertIn("rollback", ready["actions"])
+        self.assertEqual(self.actions, [])
+
     def test_old_point_schema_only_blocks_rollback_on_a_healthy_pool(self):
         self.rows[self.keeper].update(
             reason="incompatible", point="a" * 32, pointVersion="0.9", backupAt=42

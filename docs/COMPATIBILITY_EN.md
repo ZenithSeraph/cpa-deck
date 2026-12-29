@@ -54,20 +54,23 @@ Deploy both complete directories together. Retain the previous pair. Protect adm
 
 ## API contract
 
-The application version and `2.0.0-portal` UI revision are independent. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/metrics.py) and [synthetic fixtures](../cpa_deck/demo.py).
+The application version, admin UI revision `2.1.0-portal` and public UI revision `2.0.0-portal` change independently. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/metrics.py) and [synthetic fixtures](../cpa_deck/demo.py).
 
 **Fast compatibility** Version 0.12.0 adds the `fast` grant, bringing the total to 19 adjustable permissions. Tests with CPA 8.1.38 covered strong version checks, conflicts and readback for `PUT /v8/management/config/requests/payload/filter`. The UI checks the capabilities returned by the server and the pool assignment.
 
 | Route | Contract |
 | --- | --- |
-| `/ops/`, `/ops/pools/`, `/ops/pools/<slug>/` | Owner console, pool selector and original pool page. On managed sites the original pool page is owner-only. |
-| `GET /ops-pool-api/<slug>/workspace/` | Managed pool admins enter here from the pool selector when `capabilities.deckWorkspace` is available. |
+| `/`, `/admin/`, `/pools/`, `/pools/<slug>/` | Admin root, Site admin, pool selector and workspace with current pool grants. Managed sites must [migrate the admin gateway](MANAGED_EN.md#migrate-the-admin-entry). The workspace uses the internal slug. Public links use the public code. |
+| `/account/` | Same-origin **Sign-in security** link to the verified team root with no query parameters. The old `/ops-api/account-security` alias still checks access and origin. |
+| `/ops/`, `/ops/pools/`, `/ops/pools/<slug>/` | Old admin pages return 404 without redirecting after the standalone upgrade or the managed gateway switch. Bookmark only the admin root `/`. |
+| `GET /ops-pool-api/<slug>/workspace/` | The previous managed gateway uses this document until migration. The new gateway returns 404 without a redirect and serves only the on-demand `upstream.js` and `upstream.css` under this prefix. |
 | `GET /ops-access` | `role`, `sessionActor`, `accessMode`, `pools[]`, `canManagePools`, personal `permissions` and `accessRevision`. Each pool has a string ID, slug, name and role. |
 | `/ops-api/` and `/ops-pool-api/<slug>/` | Global and scoped API prefixes. The server verifies the active grant and target on every request. |
 | `GET status?compact=2` and `GET operations` | Authorized `cliproxyStacks`, sampling time and events. Scoped responses also identify `scope.pool`. |
 | `GET latency?pool=…&hours=24` | On demand, for one authorized pool and 24 or 72 hours. `latency` contains availability and aggregate counts with first-token and completion percentiles. No individual events. |
 | `GET keys?pool=…` and `GET keys/limits?pool=…` | Pool members, masked keys and versions. Reading budgets and concurrency requires individual limit permission. |
 | `POST members/update`, `members/delete`, `keys/create`, `keys/delete`, `keys/rotate`, `keys/limits` | Supply the operation ID and applicable versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
+| Standalone `POST members/update` | From 0.13.0, send `expectedVersion` and the local `expectedProfile` captured when editing began. Include the original `alias`, `fullname`, `inactiveSince` (`null` while active), `generatedName` and `linkRequired` (default both flags to `false`). Reopen the form if the profile or recovery state changed. The original confirmed request still returns its receipt. Omit `expectedProfile` in managed mode. |
 | `GET/POST keys/template` and `POST operations` | Check the key defaults version. Query a lost issuance or rotation result by its original ID. Readback never repeats the write or reveals a raw key. |
 | `POST upstream` and `POST keys/reveal` | Scoped operations and on-demand reveal of one client key. Tests require preview and confirmation. Standalone requires `upstream` and `keys_write` respectively. |
 | `POST upstream` with `fast` or `fastSet` | Requires the `fast` grant. When `GET /ops-access` returns `capabilities.fastControl`, read the pool with `fast`. The `fastSet` action accepts only `pool`, `action`, the returned `version` and a Boolean `enabled`. A custom policy has no editable version. On a lost reply read again without resending the change. |
@@ -76,9 +79,9 @@ The application version and `2.0.0-portal` UI revision are independent. See [rou
 | `POST quota/refresh` | Request a Codex quota refresh through Keeper. Standalone requires `keeper_refresh`. Acceptance does not confirm completion. |
 | `POST quota/guard` | Standalone requires `quota_guard` and the pool prefix. Auto-pause and resume requires credit protection permission. Immediate recovery also requires permission to enable and disable accounts. |
 | `GET/POST /ops-api/maintenance` | Owner only. Both profiles can update Deck with a bound local updater. Managed installations can also enable maintenance for CPA, Keeper and Billing. |
-| `/<slug>/` and `/ops-public-api/<slug>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack. Optional `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
+| `/<code>/` and `/ops-public-api/<code>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack. Optional `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
 
-Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits`, `writable`, `bankedReset`, `codexLogin`, `upstream`, `keeperRefresh` and `quotaGuard`. Combine these flags with the current operator’s permissions. Compatible older backends may omit capabilities. Managed features can add host metrics, events, pricing, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
+Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits`, `writable`, `bankedReset`, `codexLogin`, `upstream`, `keeperRefresh` and `quotaGuard`. Combine these flags with the current operator’s permissions. A pool admin needs confirmed standalone mode or the `deckWorkspace` capability. If neither is available, return to the admin root to recheck access. Managed features can add host metrics, events, pricing, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
 
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
@@ -97,6 +100,8 @@ Both modes use `keyUsage.byMember` for member rankings. Within one pool snapshot
 Managed clients use `compact=2&modelRows=summary` for per-model rankings. Each row keeps the key ID, label, history flag and both periods. A period with complete recorded USD costs can use `recordedUsd` alongside requests and success statistics. For other periods and older servers, read the full `money` object.
 
 ## Verification boundaries
+
+For 0.13.0, isolated Nginx checks with signed test identities cover the previous, current and wizard-specific admin gateways. Model selection and member interfaces were checked with simulated data. Verify browser redirects, Access sign-in and permissions on the target deployment before rollout.
 
 0.12.0 uses synthetic identities and ledgers to test permissions, resets, manual overrides and failure recovery. Release downloads were checked against official hashes. Setup tests use simulated services. End-to-end installation on a clean live host, real credit redemption, a production rollback and a full reboot remain untested. [Offline verification](OFFLINE_EN.md) complements host-specific health and recovery checks.
 

@@ -82,7 +82,7 @@ public_ranking = false
 - `public_aliases = true` requires rankings. It permits published aliases, including historical ones. Leave it off for temporary numbers.
 - The public response omits full names, account identities, raw keys, key identifiers, management links and private diagnostics. Check the aliases for private information. Even anonymized totals can reveal individual behavior in a small group.
 
-Open `https://usage.example.com/demo/?lang=en` using your hostname. Visitors read periodic snapshots without starting upstream queries. Expect 503 until the first snapshot or when it is older than 120 seconds. Check that both `/ops/` and `/ops-access` return 404 on the public host.
+Open `https://usage.example.com/demo/?lang=en` using your hostname. Visitors read periodic snapshots without starting upstream queries. Expect 503 until the first snapshot or when it is older than 120 seconds. Check that both `/ops-access` and `/admin/app.js` return 404 on the public host. On that host, `/<team>/` may show only an enabled usage page.
 
 ## Read-only databases
 

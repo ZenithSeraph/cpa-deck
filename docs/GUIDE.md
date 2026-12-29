@@ -24,8 +24,8 @@
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.12.0.tar.gz &&
-cd cpa-deck-0.12.0 &&
+tar -xzf cpa-deck-0.13.0.tar.gz &&
+cd cpa-deck-0.13.0 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -81,12 +81,14 @@ python3 -I -B tools/first_run.py --source
 
 可选策略默认关闭。安装不消耗重置次数或发起付费模型请求，原网关保持不变。
 
-将 Tunnel 切至 `http://127.0.0.1:18743`，保留 Access 和 Host，后端端口 `18741` 保持私有。网关路由与扩池见[托管指南](MANAGED.md)。
+将 Tunnel 切至 `http://127.0.0.1:18743`，保留 Access 和 Host，后端端口 `18741` 保持私有。网关路由与扩池见[托管指南](MANAGED.md)。已有向导安装升级时，按[专用入口迁移](MANAGED.md#向导安装的专用入口)核对网关。
 
 ## 3. 检查与使用
 
-1. 在 `/ops/?lang=zh#guide` 核对唯一总管理员与当前池。匿名访问应先进入 Access。点「登录安全」核对团队门户和本人验证方式，再从门户选择 CPA Deck 返回。
-2. 空池启用账号接入后，托管版在**号池概览**里[添加上游账号](MANAGED.md#登录上游账号)或[供应商 Key](MANAGED.md#上游密钥)。独立版向导可选 Codex 登录。需要其他服务或供应商 Key 时，按[号池配置](CONFIGURATION.md#号池)开启 `upstream`。浏览器回调页打不开时，将完整的本机回调地址粘回原对话框。设备码登录只在服务商页面操作。
+1. 用总管理员身份打开管理域根地址，例如 `https://deck.example.com/?lang=zh`。确认进入「全站管理」，核对当前池和「使用指南」。匿名访问应先进入 Access。点「登录安全」核对本人验证方式，再从团队门户点 CPA Deck 返回。
+2. 在**号池概览**接入上游。使用账号登录请选[添加上游账号](MANAGED.md#登录上游账号)。使用[供应商 Key](MANAGED.md#上游密钥)时，选通道、填入 Key，点**获取模型**，选好**下游可用模型**后核对并保存。独立版按[号池配置](CONFIGURATION.md#号池)开启相应功能。
+
+   账号登录时，浏览器回调页打不开可将完整的本机回调地址粘回原对话框。设备码只在服务商页面输入。
 3. 开启所需写入权限后，[按池授权并发放 Key](ACCESS.md#4-分配和验收池权限)。交付前核对预算、并发和[客户端配置](ACCESS.md#5-测试客户端)。
 4. 若已启用[日常维护](DAILY.md)或[公开用量](ACCESS.md#6-按需开放用量外页)，分别核对生效范围。
 

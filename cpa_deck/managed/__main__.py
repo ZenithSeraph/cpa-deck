@@ -127,11 +127,17 @@ def run(args=None):
             print(pool["slug"], pool["port"])
         return 0
     if ns.action == "render-gateway":
-        require(len(ns.args) == 1, "provide an output directory")
-        return preflight.validate_gateway(pool_registry.load_registry(), ns.args[0])
-    require(not ns.args, "unexpected arguments")
+        require(
+            len(ns.args) in (1, 2),
+            "provide a new directory and optionally portal, public or private",
+        )
+        return preflight.validate_gateway(pool_registry.load_registry(), *ns.args)
     if ns.action == "verify-gateway":
-        return preflight.validate_gateway(pool_registry.load_registry())
+        require(not ns.args or ns.args == ["private"], "expected no arguments or private")
+        return preflight.validate_gateway(
+            pool_registry.load_registry(), only="private" if ns.args else None
+        )
+    require(not ns.args, "unexpected arguments")
     if ns.action == "price-daily":
         from .price_jobs import scheduled
 

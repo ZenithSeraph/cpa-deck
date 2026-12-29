@@ -377,6 +377,9 @@ def collect(state, native, keeper):
             retained=retained,
             history=history,
             observe=bool(tag),
+            # Status and usage never grant profile editing. Avoid a scan of
+            # all other pools on each refresh. The directory reads it afresh.
+            include_edits=False,
         )
         ok = True
     except Exception:

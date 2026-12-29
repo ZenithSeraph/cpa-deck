@@ -368,6 +368,117 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(gateway.files(on), before)
         self.assertEqual(on["pools"][0]["retiredCodes"], ["brook", "bay"])
 
+    def test_old_management_templates_match_the_012_release(self):
+        from dataclasses import replace
+        from cpa_deck.managed import gateway, pool_registry as reg
+
+        # Captured using the 0.12.0 renderer and the same two synthetic pools.
+        old = reg.load_registry()
+        new, _ = reg.plan_change(old, "edit", "spruce", "Example", display="North", code="brook")
+        new, _ = reg.plan_change(new, "disable", "ocean")
+        for data, enabled, disabled in (
+            (
+                old,
+                "2776e9533b5b020e820b8d78d9cce58037e90fdc8fed87631fcdd06785c2e2f1",
+                "85e6a06cccb8673cf8dc58ebf42c07fbde3f52d388399d3993c7f8cad3d23570",
+            ),
+            (
+                new,
+                "37b97a115612be36b5fdbf758fe12b900be96ab0294497b997fcf6e0601eab92",
+                "0139e8bfd8bfe60eefeb04d07605a5cd80634841ce152f6b46a669b6a9e56549",
+            ),
+        ):
+            for native, expected in ((True, enabled), (False, disabled)):
+                modes = replace(cfg.features, native=native)
+                with patch.object(gateway, "CONFIG", replace(cfg, features=modes)):
+                    raw = gateway._portal(gateway._active(data), legacy=True)
+                    self.assertEqual(sha256(raw).hexdigest(), expected)
+
+    def test_management_page_locations_do_not_grant_native_or_export_extra_files(self):
+        from dataclasses import replace
+        from cpa_deck.managed import gateway, pool_registry as reg
+
+        data, _ = reg.plan_change(
+            reg.load_registry(), "edit", "spruce", "Example", display="North", code="brook"
+        )
+        data, _ = reg.plan_change(data, "disable", "ocean")
+        for native in (True, False):
+            modes = replace(cfg.features, native=native)
+            with patch.object(gateway, "CONFIG", replace(cfg, features=modes)):
+                view = gateway.files(data)
+                portal = view[Path(cfg.paths.gateway_portal)].decode()
+                previous = gateway._portal(gateway._active(data), legacy=True).decode()
+            self.assertNotIn("/portal-home", previous)
+            self.assertIn("/portal-entry;", previous)
+            self.assertNotIn("workspace:spruce", previous)
+            self.assertNotIn("workspace(?:", previous)
+            self.assertNotIn("/portal-entry;", portal)
+            self.assertIn("/portal-home;", portal)
+            self.assertNotIn("/pools/brook/", portal)
+            self.assertNotIn("/pools/ocean/", portal)
+            self.assertNotIn("workspace:ocean", portal)
+            self.assertIn('X-Ops-Portal-Scope "workspace:spruce"', portal)
+            self.assertIn(
+                "auth_request_set $cpa_deck_policy $upstream_http_x_deck_page_policy;", portal
+            )
+            self.assertNotIn("$cpa_deck_policy", previous)
+            self.assertIn('X-Ops-Portal-Scope "pool:spruce"', portal)
+            self.assertNotIn("/pools/spruce/admins.", portal)
+            self.assertNotIn("/pools/spruce/upstream.", portal)
+            self.assertNotIn("/ops/pools/spruce/app.js", portal)
+            self.assertNotIn("/ops/app.js", portal)
+            self.assertNotIn("location = /ops/", portal)
+            self.assertNotIn("location = /ops ", portal)
+            self.assertNotIn('location ~ "^/ops', portal)
+            self.assertNotRegex(portal, r"/portal-workspace(?:[/?;\s]|$)")
+            self.assertIn("location = /pools/portal-workspace.css {", portal)
+            self.assertIn("location / { return 404; }", portal)
+            self.assertIn("return 403 ", portal)
+            self.assertNotIn("location = /pools/", view[Path(cfg.paths.gateway_public)].decode())
+            self.assertNotIn("/pools/spruce/", view[Path(cfg.paths.gateway_api)].decode())
+
+            def location(path):
+                start = f"    location = {path} {{\n"
+                self.assertEqual(portal.count(start), 1, path)
+                return portal.split(start)[1].split("\n    }")[0]
+
+            for prefix, scope in (
+                ("/admin/", "global"),
+                ("/pools/", "any"),
+                ("/pools/spruce/", "workspace:spruce"),
+            ):
+                for name in ("", "styles.css", "pool-select.js" if scope == "any" else "app.js"):
+                    block = location(prefix + name)
+                    self.assertIn("^(GET|HEAD)$", block)
+                    self.assertIn("auth_request " + gateway.auth_uri(scope) + ";", block)
+                    self.assertIn(gateway.OPS_GZIP.rstrip("\n"), block.splitlines())
+                    self.assertEqual("@deck_entry" in block, not name)
+                    self.assertEqual("auth_request_set $cpa_deck_policy" in block, not name)
+            for path in ("/", "/account/"):
+                block = location(path)
+                self.assertIn("proxy_pass_request_body off;", block)
+                self.assertIn('proxy_set_header Authorization "";', block)
+                self.assertIn('proxy_set_header Cookie "";', block)
+                self.assertIn("^(GET|HEAD)$", block)
+                self.assertIn("@deck_entry", block)
+            self.assertNotIn("location = /ops-pool-api/spruce/workspace/", portal)
+            self.assertIn(
+                'if ($uri ~ "^/ops-pool-api/spruce/workspace(?:$|/(?!upstream[.](js|css)$))") '
+                "{ return 404; }",
+                portal,
+            )
+            self.assertNotIn("workspace/", location("/ops-pool-api/spruce/status"))
+            self.assertIn("$cpa_deck_language;", location("/pools/spruce"))
+            self.assertIn("/ops-api/account-security;", location("/account/"))
+            self.assertNotIn("@deck_entry", location("/ops-pool-api/spruce/status"))
+            native_path = "/pool-native/spruce/management.html"
+            if native:
+                original = location(native_path)
+                self.assertIn("auth_request " + gateway.auth_uri("pool:spruce"), original)
+                self.assertNotIn("@deck_entry", original)
+            else:
+                self.assertNotIn(native_path, portal)
+
     @unittest.skipUnless(__import__("os").name == "posix", "Linux lifecycle")
     def test_public_gateway_preserves_the_installed_generation(self):
         from dataclasses import replace
@@ -448,6 +559,197 @@ class SettingsTests(unittest.TestCase):
         with redirect_stdout(StringIO()):
             preflight.validate_gateway(new, root / "preview")
         self.assertEqual((root / "preview" / public.name).read_bytes(), gateway.files(new)[public])
+
+    def gateway_cli(self, config):
+        from cpa_deck.managed import __main__ as cli
+        from cpa_deck.managed import gateway, preflight
+
+        self.enterContext(patch.object(gateway, "P", config.paths))
+        self.enterContext(patch.object(gateway, "CONFIG", config))
+        self.enterContext(patch.object(preflight, "trusted"))
+        self.enterContext(patch.object(cli, "load", return_value=config))
+        self.enterContext(patch.object(cli, "activate"))
+        self.enterContext(patch.object(cli, "sys", platform="linux"))
+        self.enterContext(patch.object(cli.os, "umask"))
+        self.enterContext(patch.dict(os.environ))
+        output = self.enterContext(patch("builtins.print"))
+
+        def run(*args):
+            output.reset_mock()
+            cli.run(["--config", "test.toml", *map(str, args)])
+            return output
+
+        return run
+
+    def test_wizard_gateway_is_verified_and_previewed_without_api_or_public_vhosts(self):
+        from dataclasses import replace
+        from cpa_deck.managed import gateway, pool_registry as reg
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        portal = root / "portal.conf"
+        private = replace(
+            cfg,
+            paths=replace(cfg.paths, gateway_portal=str(portal), gateway_api=str(root / "api")),
+            site=replace(cfg.site, portal_port=18743, public_host=""),
+            features=replace(cfg.features, lifecycle=False),
+        )
+        run = self.gateway_cli(private)
+        data = reg.load_registry()
+        legacy = gateway._portal(gateway._active(data), legacy=True).replace(
+            b"access_log /var/log/nginx/cpa-portal-access.log cpa_local_portal;", b"access_log off;"
+        )
+        portal.write_bytes(legacy)
+        run("verify-gateway", "private").assert_called_once_with(
+            "Gateway", portal.name, sha256(legacy).hexdigest()
+        )
+        preview = root / "preview"
+        run("render-gateway", preview, "private")
+        self.assertEqual(portal.read_bytes(), legacy)
+        self.assertEqual(list(preview.iterdir()), [preview / portal.name])
+        current = (preview / portal.name).read_bytes()
+        self.assertIn(b"/portal-home;", current)
+        self.assertIn(b"listen 127.0.0.1:18743;", current)
+        self.assertNotIn(b"/var/log/", current)
+        self.assertEqual(current, gateway.private_portal(data))
+        portal.write_bytes(current)
+        run("verify-gateway", "private").assert_called_once_with(
+            "Gateway", portal.name, sha256(current).hexdigest()
+        )
+        for other in (
+            replace(private, features=replace(private.features, lifecycle=True)),
+            replace(private, site=replace(private.site, public_host="usage.example.com")),
+            replace(private, site=replace(private.site, portal_port=18742)),
+        ):
+            with (
+                patch.object(gateway, "CONFIG", other),
+                self.assertRaises(settings.ValidationError),
+            ):
+                run("verify-gateway", "private")
+        portal.write_bytes(legacy + b" ")
+        with self.assertRaisesRegex(settings.ValidationError, "gateway mismatch"):
+            run("render-gateway", root / "rejected", "private")
+        self.assertFalse((root / "rejected").exists())
+        self.assertFalse((root / "api").exists())
+
+    def test_scoped_gateway_preview_checks_all_active_files_and_writes_only_one(self):
+        from dataclasses import replace
+        from cpa_deck.managed import gateway, pool_registry as reg
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        api, portal, public = (root / name for name in ("api", "portal", "public"))
+        paths = replace(
+            cfg.paths, gateway_api=str(api), gateway_portal=str(portal), gateway_public=str(public)
+        )
+        run = self.gateway_cli(replace(cfg, paths=paths))
+        data = reg.load_registry()
+        fresh = gateway.files(data)
+        installed = {
+            api: fresh[api],
+            portal: gateway._portal(gateway._active(data), legacy=True),
+            public: fresh[public].replace(gateway._ROBOTS_LOCATION.encode(), b""),
+        }
+        for path, value in installed.items():
+            path.write_bytes(value)
+
+        def preview(folder, scope):
+            return run("render-gateway", folder, scope)
+
+        for key in (portal, public):
+            destination = root / ("new-" + key.name)
+            output = preview(destination, key.name)
+            self.assertEqual(list(destination.iterdir()), [destination / key.name])
+            self.assertEqual((destination / key.name).read_bytes(), fresh[key])
+            output.assert_called_once_with("Gateway", key.name, sha256(fresh[key]).hexdigest())
+            with self.assertRaises(settings.ValidationError):
+                preview(destination, key.name)
+        self.assertEqual({p: p.read_bytes() for p in installed}, installed)
+        rejected = root / "rejected"
+        for scope in ("api", "unknown", "../portal"):
+            with self.assertRaises(settings.ValidationError):
+                preview(rejected, scope)
+        with (
+            patch.object(gateway, "CONFIG", replace(cfg, site=replace(cfg.site, public_host=None))),
+            self.assertRaises(settings.ValidationError),
+        ):
+            preview(rejected, "public")
+        public.write_bytes(installed[public] + b" ")
+        with self.assertRaisesRegex(settings.ValidationError, "gateway mismatch"):
+            preview(rejected, "portal")
+        self.assertFalse(rejected.exists())
+
+    @unittest.skipUnless(__import__("os").name == "posix", "Linux lifecycle")
+    def test_portal_and_public_layouts_migrate_independently(self):
+        from contextlib import redirect_stdout
+        from dataclasses import replace
+        from io import StringIO
+        from cpa_deck.managed import gateway, lifecycle as life, pool_registry as reg, preflight
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        portal, public, marker = (root / name for name in ("portal", "public", "registry"))
+        paths = replace(
+            cfg.paths,
+            gateway_api=str(root / "api"),
+            gateway_portal=str(portal),
+            gateway_public=str(public),
+        )
+        self.enterContext(patch.object(gateway, "P", paths))
+        old = reg.load_registry()
+        new, _ = reg.plan_change(old, "create", "garden")
+        self.enterContext(patch.object(reg, "REGISTRY_PATH", marker))
+        self.enterContext(
+            patch.object(reg, "load_registry", side_effect=lambda: json.loads(marker.read_bytes()))
+        )
+        self.enterContext(patch.object(preflight, "trusted"))
+        self.enterContext(patch.object(life, "idle"))
+        self.enterContext(patch.object(life, "reload_ops"))
+        run = self.enterContext(patch.object(life, "command"))
+        for legacy in (True, False):
+            for robots in (None, False, True):
+                site = cfg.site if robots is not None else replace(cfg.site, public_host=None)
+                with (
+                    self.subTest(legacy=legacy, robots=robots),
+                    patch.object(gateway, "CONFIG", replace(cfg, site=site)),
+                ):
+                    marker.write_bytes(life.encode(old))
+                    original = gateway._portal(gateway._active(old), legacy=legacy)
+                    mapping = gateway.files(old)
+                    mapping[portal] = original
+                    self.assertEqual(public in mapping, robots is not None)
+                    if robots is False:
+                        directive = gateway._ROBOTS_LOCATION.encode()
+                        mapping[public] = mapping[public].replace(directive, b"")
+                    for path, value in mapping.items():
+                        path.write_bytes(value)
+                    out = StringIO()
+                    with redirect_stdout(out):
+                        preflight.validate_gateway(old)
+                    self.assertIn(sha256(original).hexdigest(), out.getvalue())
+                    partial = (
+                        original.replace(b"/portal-entry;", b"/portal-home;")
+                        if legacy
+                        else original.replace(b"workspace:spruce", b"pool:spruce")
+                    )
+                    for damaged in (partial, original + b" "):
+                        portal.write_bytes(damaged)
+                        with (
+                            redirect_stdout(StringIO()),
+                            self.assertRaises(settings.ValidationError),
+                        ):
+                            preflight.validate_gateway(old)
+                        with self.assertRaises(life.Conflict):
+                            life.current(old)
+                    portal.write_bytes(original)
+                    run.side_effect = [None, OSError("reload"), None, None]
+                    with self.assertRaises(OSError):
+                        life.publish(old, new)
+                    self.assertEqual(life.current(old), mapping)
+                    run.side_effect = None
+                    life.publish(old, new)
+                    after = life.current(new)
+                    expected = gateway._portal(gateway._active(new), legacy=legacy)
+                    self.assertEqual(after[portal], expected)
+                    self.assertEqual(b"workspace:garden" in expected, not legacy)
+                    self.assertEqual(b"/robots.txt" in after.get(public, b""), bool(robots))
 
     @unittest.skipUnless(__import__("os").name == "posix", "Linux lifecycle")
     def test_pool_edit_validates_owner_and_rolls_back_gateway_without_service_action(self):
@@ -1303,6 +1605,127 @@ class AccessTests(unittest.TestCase):
             self.assertNotIn("Location", response)
             self.assertEqual(self.request(path, headers)[0], 403)
             get.assert_called_once_with()
+
+    def test_current_management_entry_checks_role_and_only_forwards_language(self):
+        targets = {"owner": "/admin/", "multi": "/pools/", "single": "/pools/spruce/"}
+        for user, target in targets.items():
+            headers = self.headers(user)
+            del headers["Origin"]
+            headers["Sec-Fetch-Site"] = "cross-site"
+            for query in ("", "?lang=en", "?lang=zh", "?lang=fr", "?lang=en&next=/admin/"):
+                status, response = self.request("/portal-home" + query, headers)
+                self.assertEqual(status, 302)
+                suffix = query if query in ("?lang=en", "?lang=zh") else ""
+                self.assertEqual(response["Location"], target + suffix)
+                self.assertEqual(response["Cache-Control"], "no-store")
+            self.assertEqual(self.request("/ops-access", headers)[0], 403)
+            self.assertEqual(self.request("/portal-home", headers, "POST", {})[0], 403)
+            self.assertEqual(self.request("/portal-home", headers, body={})[0], 400)
+            for proof in self.proofs:
+                bad = {k: v for k, v in headers.items() if k != proof}
+                self.assertEqual(self.request("/portal-home", bad)[0], 401)
+        self.assertEqual(self.request("/portal-home", self.headers("viewer"))[0], 401)
+
+    def test_workspace_authorization_is_not_authorization_for_original_panels(self):
+        def allowed(headers, scope):
+            url = "/portal-authorize"
+            status, reply = self.request(url, {**headers, "X-Ops-Portal-Scope": scope})
+            if status == 204 and (scope.startswith("workspace:") or scope in ("any", "global")):
+                self.assertIn(server.workspace._preload(), reply["X-Deck-Page-Policy"])
+            else:
+                self.assertNotIn("X-Deck-Page-Policy", reply)
+            return status
+
+        with patch.object(server.peer_policy, "admin_pools", side_effect=AssertionError):
+            for user, scopes in (
+                ("owner", {"workspace:spruce", "workspace:ocean", "pool:spruce", "global", "any"}),
+                ("multi", {"workspace:spruce", "workspace:ocean", "any"}),
+                ("single", {"workspace:spruce", "any"}),
+            ):
+                headers = self.headers(user)
+                for scope in (
+                    "workspace:spruce",
+                    "workspace:ocean",
+                    "workspace:8317",
+                    "workspace:SPRUCE",
+                    "workspace:",
+                    "workspace",
+                    "workspace:spruce:extra",
+                    "workspace:absent",
+                    "global",
+                    "pool:spruce",
+                    "any",
+                ):
+                    expected = 204 if scope in scopes else 403
+                    self.assertEqual(allowed(headers, scope), expected, scope)
+                self.assertEqual(self.request("/portal-home", headers)[0], 302)
+                self.assertEqual(self.request("/ops-api/account-security", headers)[0], 302)
+                code, data = self.request("/ops-access", headers)
+                self.assertEqual(code, 200)
+                for pool in data["pools"]:
+                    self.assertLessEqual(set(pool), {"id", "slug", "name", "role", "code"})
+        headers = self.headers()
+        ocean = server.peer_policy.POOLS["ocean"]
+        with patch.object(server.peer_policy, "POOLS", {"ocean": ocean}):
+            self.assertNotEqual(allowed(headers, "workspace:spruce"), 204)
+        self.accounts["single@example.com"]["poolRoles"] = {"ocean": "admin"}
+        self.assertEqual(allowed(headers, "workspace:spruce"), 403)
+        self.assertEqual(allowed(headers, "workspace:ocean"), 204)
+        self.assertEqual(self.request("/portal-home", headers)[1]["Location"], "/pools/ocean/")
+        self.accounts["single@example.com"]["enabled"] = False
+        self.assertNotEqual(allowed(headers, "workspace:ocean"), 204)
+
+    def test_only_the_root_handler_can_choose_a_page(self):
+        from cpa_deck.managed.boundary import landing_page
+
+        for path in (
+            "/ops",
+            "/ops/",
+            "/ops/index.html",
+            "/ops/admins.html",
+            "/ops/pools/",
+            "/ops/pools/spruce/",
+            "/ops/pools/spruce/index.html",
+            "/ops-pool-api/spruce/workspace/",
+            "/portal-workspace",
+        ):
+            self.assertIsNone(landing_page(path, "lang=en", True, ["spruce"]))
+            for actor in ("owner", "single"):
+                headers = self.headers(actor)
+                del headers["Origin"]
+                headers["Sec-Fetch-Site"] = "cross-site"
+                status, reply = self.request(path + "?return=other", headers)
+                self.assertIn(status, (403, 404), path)
+                self.assertNotIn("Location", reply)
+
+    def test_gateway_probe_requires_unauthorized_at_the_management_root(self):
+        with (
+            patch.object(server, "PORTAL_HOST", "admin.example.com"),
+            patch.object(server, "run_cmd") as run,
+        ):
+            for code in (401, 200, 302, 403, 404):
+                run.return_value = True, str(code), "", 0
+                self.assertEqual(server.nginx_ops_probe(), {"ok": code == 401, "code": code})
+                args = run.call_args.args[0]
+                self.assertEqual(args[-1], f"http://127.0.0.1:{server.PORTAL_ORIGIN_PORT}/")
+                self.assertIn("Host: admin.example.com", args)
+
+    def test_security_link_is_same_origin_even_after_a_cross_site_sign_in(self):
+        headers = self.headers()
+        origin = headers.pop("Origin")
+        path = "/ops-api/account-security"
+        for extra, code in (
+            ({}, 302),
+            ({"Sec-Fetch-Site": "none"}, 302),
+            ({"Sec-Fetch-Site": "same-origin", "Origin": origin}, 302),
+            ({"Sec-Fetch-Site": "same-site"}, 403),
+            ({"Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Origin": "https://other.example.com"}, 403),
+        ):
+            status, response = self.request(path, {**headers, **extra})
+            self.assertEqual(status, code)
+            expected = cfg.site.issuer + "/" if code == 302 else None
+            self.assertEqual(response.get("Location"), expected)
 
     def test_language_stays_within_the_authorized_redirect(self):
         for user, prefix in [
@@ -2566,6 +2989,118 @@ class AccessTests(unittest.TestCase):
                 del want[family][0]
                 self.assertEqual(tools.groups, want)
             self.assertEqual(tools.groups[tools.family], [custom])
+
+    def test_deepseek_responses_requires_a_catalog_but_preserves_existing_keys(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.preset("single", "lead")
+            tools.groups = {}
+
+            def listing():
+                return self.deck_command(dict(action="providers"))[1]["result"]
+
+            command = dict(
+                action="providerAdd",
+                version=listing()["version"],
+                type="deepseekCodex",
+                key="sample-responses",
+                name="",
+                models=[],
+            )
+            self.assertEqual(self.deck_command(command)[0], 400)
+            self.assertEqual(tools.generation, 0)
+            self.assertEqual(self.deck_command(dict(command, models=["demo"]))[0], 200)
+            ref = listing()["providers"][0]["ref"]
+            for key in ("", "another-response"):
+                change = dict(action="providerEdit", ref=ref, key=key, models=[])
+                self.assertEqual(self.deck_command(change)[0], 400)
+            self.assertEqual(tools.generation, 1)
+            group = tools.groups["codex"][0]
+            self.assertEqual(group["models"], [{"name": "demo"}])
+            # A legacy empty catalog can still rotate or append a key.
+            del group["models"]
+            tools.generation += 1
+            for action, fields in (
+                ("providerEdit", dict(key="legacy-new", models=None)),
+                ("providerAppend", dict(key="legacy-second")),
+            ):
+                ref = listing()["providers"][0]["ref"]
+                self.assertEqual(self.deck_command(dict(action=action, ref=ref, **fields))[0], 200)
+                self.assertNotIn("models", tools.groups["codex"][0])
+            native = dict(command, type="codex", version=listing()["version"], key="native-demo")
+            self.assertEqual(self.deck_command(native)[0], 200)
+            self.assertNotIn("models", tools.groups["codex"][-1])
+            self.assertFalse(tools.probes)
+
+    def test_deepseek_append_uses_the_group_default_not_the_visible_key_override(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            for has_default in (False, True):
+                default = [{"name": "group-route"}] if has_default else []
+                own = [] if has_default else [{"name": "key-route"}]
+                tools.groups = {
+                    "codex": [
+                        {
+                            "base-url": "https://api.deepseek.com",
+                            "models": default,
+                            "keys": [{"api-key": "fixture-existing", "models": own}],
+                        }
+                    ]
+                }
+                tools.generation += 1
+                for right in ("oauth", "providerReplace", "providerAdd"):
+                    self.preset("single", "daily", right)
+                    code, data = self.deck_command(dict(action="providers"))
+                    self.assertEqual(code, 200)
+                    result = data["result"]
+                    row = result["providers"][0]
+                    self.assertNotIn("modelGroups", result)
+                    self.assertNotIn("group-route", str(data))
+                    if right != "providerAdd":
+                        self.assertNotIn("groupHasModels", row)
+                    else:
+                        self.assertIs(row["groupHasModels"], has_default)
+                        self.assertIs(row["ownModels"], True)
+                cmd = dict(action="providerAppend", ref=row["ref"], key="fixture-extra")
+                self.assertEqual(self.deck_command(cmd)[0], 200)
+                group = tools.groups["codex"][0]
+                self.assertEqual(group["models"], default)
+                self.assertEqual(group["keys"][0]["models"], own)
+                self.assertEqual(group["keys"][1], {"api-key": "fixture-extra"})
+            self.assertFalse(tools.probes)
+
+    def test_catalog_errors_and_empty_results_are_distinct_and_do_not_generate(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.restrict("single", "models")
+            stored = self.deck_command(dict(action="providers"))[1]["result"]["providers"][0]
+            self.assertNotIn("models", stored)
+            for cmd in (
+                dict(action="models", type="deepseek", key="sample-unlisted"),
+                dict(action="savedModels", ref=stored["ref"]),
+            ):
+                for tools.rejection, reason in (
+                    (401, "catalogDenied"),
+                    (403, "catalogDenied"),
+                    (404, "noCatalog"),
+                    (405, "noCatalog"),
+                    (429, "throttled"),
+                    (503, "unavailable"),
+                ):
+                    code, answer = self.deck_command(cmd)
+                    self.assertEqual(code, 502)
+                    self.assertEqual(answer["result"], {"reason": reason})
+                    self.assertNotIn(tools.private, str(answer))
+                tools.rejection = None
+                tools.model_ids = []
+                code, answer = self.deck_command(cmd)
+                self.assertEqual(code, 200)
+                self.assertEqual(answer["result"], {"models": []})
+            self.assertEqual([m for m, _ in tools.probes], ["GET"] * 14)
+            self.assertEqual(tools.generation, 0)
 
     def test_provider_native_only_types_and_invalid_extensions_cannot_send_or_override(self):
         from tests.pool_tools import PoolTools

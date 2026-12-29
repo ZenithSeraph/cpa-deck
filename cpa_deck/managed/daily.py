@@ -460,13 +460,9 @@ def control(cfg, pools, actor, data, authorize):
 
 
 def newer(current, candidate):
-    def numbers(version):
-        ensure(re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){1,3}", version), "incompatible")
-        return tuple(map(int, version.lstrip("v").split(".")))
-
-    old, new = numbers(current), numbers(candidate)
-    ensure(old[0] == new[0], "incompatible")
-    return new + (0,) * (4 - len(new)) > old + (0,) * (4 - len(old))
+    old, new = m.numeric_version(current), m.numeric_version(candidate)
+    ensure(old and new and old[0] == new[0], "incompatible")
+    return new > old
 
 
 def failure(exc):

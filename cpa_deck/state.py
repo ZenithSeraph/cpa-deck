@@ -41,7 +41,7 @@ def member_revision(pool, tag, directory):
             pool,
             tag,
             {
-                kid: {k: v for k, v in row.items() if k != "canEditMember"}
+                kid: {k: v for k, v in row.items() if k not in ("canEditMember", "linkRequired")}
                 for kid, row in directory.items()
             },
         ]
@@ -416,7 +416,8 @@ class State:
                 raise Problem("invalid", 400)
 
     def directory(self, pool, keys):
-        return self.directory_snapshot(pool, keys, check_pending=False)[0]
+        # Native key operations bind identities and versions, never edit grants.
+        return self.directory_snapshot(pool, keys, check_pending=False, include_edits=False)[0]
 
     @staticmethod
     def _member_tables(db):
@@ -453,6 +454,7 @@ class State:
         history=None,
         observe=False,
         owner=False,
+        include_edits=True,
     ):
         from .native import key_id
 
@@ -466,7 +468,7 @@ class State:
                     alias=r["alias"],
                     fullname=r["fullname"],
                     version=r["revision"],
-                    canEditMember=True,
+                    canEditMember=include_edits,
                 )
                 for r in db.execute("SELECT * FROM profiles WHERE pool=?", (pool,))
             }
@@ -479,12 +481,41 @@ class State:
                 if extras
                 else {}
             )
-            live = {key_id(k) for k in keys}
-            active = {links.get(kid) or imported_member_id(pool, kid) for kid in live}
-            if profiles and not owner:
-                for row in db.execute("SELECT DISTINCT mid FROM profiles WHERE pool<>?", (pool,)):
-                    if row[0] in profiles:
-                        profiles[row[0]]["canEditMember"] = False
+            # Keep the native order. Resolve each key and imported identity once.
+            # A native key may return after its pool membership expired. Its
+            # deterministic ID can still be in use elsewhere. Do not import
+            # any other pool's names into this view.
+            live, unlinked = {}, set()
+            for kid in map(key_id, keys):
+                mid = links.get(kid)
+                if not mid:
+                    mid = imported_member_id(pool, kid)
+                    profile = profiles.get(mid)
+                    if profile and profile["fullname"] == "未命名":
+                        profile["generatedName"] = True
+                        unlinked.add(mid)
+                if include_edits and mid not in profiles:
+                    unlinked.add(mid)
+                live[kid] = mid
+            active = set(live.values())
+            # Older releases could materialize a placeholder on alias edit
+            # or issue. Only the import's own key proves its origin.
+            for kid, mid in links.items():
+                profile = profiles.get(mid)
+                if (
+                    profile
+                    and profile["fullname"] == "未命名"
+                    and mid == imported_member_id(pool, kid)
+                ):
+                    profile["generatedName"] = True
+                    unlinked.add(mid)
+            returning = set()
+            if include_edits and (unlinked or (profiles and not owner)):
+                for (mid,) in db.execute("SELECT mid FROM profiles WHERE pool<>?", (pool,)):
+                    if mid in unlinked:
+                        returning.add(mid)
+                    elif not owner and mid in profiles:
+                        profiles[mid]["canEditMember"] = False
             now = int(time.time())
             if history is not None and extras:
                 # Removed links supply only historical public labels. No
@@ -531,38 +562,28 @@ class State:
                     db.execute(
                         "DELETE FROM former_keys WHERE pool=? AND at<?", (pool, now - 3 * 86400)
                     )
-            if retained is not None:
-                retained.update(
-                    {
-                        mid: dict(profiles[mid], inactiveSince=stamp)
-                        for mid, stamp in idle.items()
-                        if mid in profiles and mid not in active
-                    }
-                )
-        # An imported key has a deterministic member ID. An extra key or
-        # alias edit can materialize its profile without assigning a real name.
-        # A user-created member with the same literal text keeps that text.
-        for kid, mid in links.items():
-            profile = profiles.get(mid)
-            if profile and profile["fullname"] == "未命名" and mid == imported_member_id(pool, kid):
-                profile["generatedName"] = True
+        for mid in returning.intersection(profiles):
+            profiles[mid].update(linkRequired=True, canEditMember=owner)
+        if retained is not None:
+            # Copy after recognizing placeholders, including revoked imports.
+            for mid, stamp in idle.items():
+                if mid in profiles and mid not in active:
+                    retained[mid] = dict(profiles[mid], inactiveSince=stamp)
         members = {}
-        for key in keys:
-            kid = key_id(key)
-            mid = links.get(kid) or imported_member_id(pool, kid)
-            if kid not in links and mid in profiles and profiles[mid]["fullname"] == "未命名":
-                profiles[mid]["generatedName"] = True
-            members[kid] = profiles.get(
-                mid,
-                dict(
+        for kid, mid in live.items():
+            profile = profiles.get(mid)
+            if profile is None:
+                profile = dict(
                     memberId=mid,
                     alias="key-" + kid[:6],
                     fullname="未命名",
                     generatedName=True,
                     version=1,
-                    canEditMember=True,
-                ),
-            )
+                    canEditMember=include_edits,
+                )
+                if mid in returning:
+                    profile.update(linkRequired=True, canEditMember=owner)
+            members[kid] = profile
         return members, pending
 
     @staticmethod
@@ -588,72 +609,99 @@ class State:
         }
 
     @classmethod
-    def _unique(cls, db, mid, alias, fullname):
+    def _unique(cls, db, mid, alias, fullname, *, placeholder=False):
         a, f = normalized(alias), normalized(fullname)
-        generated = cls._placeholders(db) if f == "未命名" else set()
+        generated = cls._placeholders(db) if f == "未命名" and not placeholder else set()
         for pool, other, short, full in db.execute("SELECT pool,mid,alias,fullname FROM profiles"):
             if other != mid and (
-                normalized(short) == a or ((pool, other) not in generated and normalized(full) == f)
+                normalized(short) == a
+                or (not placeholder and (pool, other) not in generated and normalized(full) == f)
             ):
                 raise Problem("alias-in-use")
 
+    def _shareable_profiles(self, db, member=None):
+        """Use the same eligible sources for the owner picker and a new pool link."""
+        active = self._pool_states(db)
+        generated = None
+        choices = {}
+        query = "SELECT pool,mid,alias,fullname,revision FROM profiles"
+        if member is not None:
+            query += " WHERE mid=?"
+        for row in db.execute(query + " ORDER BY pool,mid", () if member is None else (member,)):
+            if not active.get(row["pool"]):
+                continue
+            mid = row["mid"]
+            if row["fullname"] == "未命名":
+                if generated is None:
+                    generated = {identity for _, identity in self._placeholders(db)}
+                if mid in generated:
+                    continue
+            if mid not in choices:
+                choices[mid] = dict(
+                    memberId=mid,
+                    alias=row["alias"],
+                    fullname=row["fullname"],
+                    version=row["revision"],
+                )
+            elif prior := choices[mid]:
+                # Do not choose a different name based on directory ordering.
+                if prior["alias"] != row["alias"] or prior["fullname"] != row["fullname"]:
+                    choices[mid] = None
+        return choices
+
     def proposal(self, choices, cmd, *, owner=False):
         alias, fullname = label(cmd["alias"]), label(cmd["fullname"])
-        with self.db() as db:
-            if cmd["member"] is not None:
-                row = db.execute(
-                    "SELECT pool,alias,fullname FROM profiles WHERE mid=? AND (pool=? OR ?) ORDER BY pool=? DESC LIMIT 1",
-                    (cmd["member"], cmd["pool"], int(owner), cmd["pool"]),
-                ).fetchone()
-                if (
-                    row
-                    and row["pool"] in self.cfg.pools
-                    and (
-                        row["pool"] == cmd["pool"]
-                        or (
-                            self._pool_states(db).get(row["pool"])
-                            and (
-                                row["fullname"] != "未命名"
-                                or (row["pool"], cmd["member"]) not in self._placeholders(db)
-                            )
-                        )
-                    )
-                ):
-                    choices = {
-                        **choices,
-                        "retained": dict(
-                            memberId=cmd["member"], alias=row["alias"], fullname=row["fullname"]
-                        ),
-                    }
-            self._unique(db, cmd["member"], alias, fullname)
         mid = cmd["member"]
         original = None
-        if mid is not None:
-            if not any(
-                m["memberId"] == mid
-                and m["alias"].casefold() == alias.casefold()
-                and m["fullname"] == fullname
-                for m in choices.values()
-            ):
-                raise Problem("changed")
-            if fullname == "未命名":
-                original = next(
-                    (
-                        kid
-                        for kid, member in choices.items()
-                        if member["memberId"] == mid
-                        and member.get("generatedName")
-                        and imported_member_id(cmd["pool"], kid) == mid
-                    ),
-                    None,
-                )
-        else:
-            if any(normalized(m["alias"]) == normalized(alias) for m in choices.values()):
+        with self.db() as db:
+            db.execute("BEGIN")
+            placeholder = False
+            if mid is not None:
+                # An active or retained profile in the target pool always wins.
+                current = None
+                for kid, profile in choices.items():
+                    if profile["memberId"] != mid:
+                        continue
+                    current = profile
+                    placeholder = current.get("generatedName") is True
+                    if not placeholder:
+                        break
+                    if imported_member_id(cmd["pool"], kid) == mid:
+                        original = kid
+                        break
+                if current is None:
+                    current = db.execute(
+                        "SELECT alias,fullname FROM profiles WHERE pool=? AND mid=?",
+                        (cmd["pool"], mid),
+                    ).fetchone()
+                    if current and current["fullname"] == "未命名":
+                        placeholder = (cmd["pool"], mid) in self._placeholders(db)
+                    if not current and owner:
+                        current = self._shareable_profiles(db, mid).get(mid)
+                if (
+                    not current
+                    or current["alias"].casefold() != alias.casefold()
+                    or current["fullname"] != fullname
+                ):
+                    raise Problem("changed")
+                if (
+                    placeholder
+                    and db.execute(
+                        "SELECT 1 FROM profiles WHERE mid=? AND pool<>? LIMIT 1",
+                        (mid, cmd["pool"]),
+                    ).fetchone()
+                ):
+                    raise Problem("changed")
+            self._unique(db, mid, alias, fullname, placeholder=placeholder)
+        if mid is None:
+            desired = normalized(alias)
+            if any(normalized(m["alias"]) == desired for m in choices.values()):
                 raise Problem("alias-in-use")
             mid = "member-" + secrets.token_hex(16)
         return mid, alias, fullname, original
 
-    def update_member(self, actor, pool, keys, cmd):
+    def update_member(self, actor, pool, read_keys, cmd):
+        """Return only the pools whose displayed profile may have changed."""
         digest = version([actor, pool, cmd])
         with self.db() as db:
             prior = db.execute(
@@ -661,79 +709,110 @@ class State:
             ).fetchone()
             if prior:
                 expect(prior[0], digest)
-                return False
+                return ()
+        if "expectedProfile" not in cmd:
+            raise Problem("changed")
+        # A confirmed request can be recovered without a live CPA connection.
+        keys = read_keys()
         mid = cmd["memberId"]
         retained = {}
-        choices, _ = self.directory_snapshot(pool, keys, retained=retained)
-        choices.update(retained)
+        live, _ = self.directory_snapshot(pool, keys, retained=retained, include_edits=False)
+        choices = (*live.values(), *retained.values())
         alias, fullname = label(cmd["alias"]), label(cmd["fullname"])
-        if any(
-            row["memberId"] != mid and normalized(row["alias"]) == normalized(alias)
-            for row in choices.values()
-        ):
+        desired = normalized(alias)
+        if any(m["memberId"] != mid and normalized(m["alias"]) == desired for m in choices):
             raise Problem("alias-in-use")
-        if not any(
-            m["memberId"] == mid and m["version"] == cmd["expectedVersion"]
-            for m in choices.values()
-        ):
+        current = next((m for m in choices if m["memberId"] == mid), None)
+        if not current or current["version"] != cmd["expectedVersion"]:
             raise Problem("changed")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._unique(db, mid, alias, fullname)
-            related = [
-                row[0]
-                for row in db.execute(
-                    "SELECT pool FROM profiles WHERE mid=? AND pool<>?", (mid, pool)
-                )
-            ]
+            # Recheck after acquiring the lock. A deleted and later recreated
+            # link can have revision 1 again, even with a different name.
+            profile = (current["version"], current["alias"], current["fullname"])
+            if mid in retained:
+                saved = db.execute(
+                    "SELECT revision,alias,fullname,since FROM profiles "
+                    "JOIN member_idle USING(pool,mid) WHERE pool=? AND mid=?",
+                    (pool, mid),
+                ).fetchone()
+                if not saved or tuple(saved) != (*profile, current["inactiveSince"]):
+                    raise Problem("changed")
+            else:
+                saved = db.execute(
+                    "SELECT revision,alias,fullname FROM profiles WHERE pool=? AND mid=?",
+                    (pool, mid),
+                ).fetchone()
+                if saved:
+                    expect(tuple(saved), profile)
+                elif not current.get("generatedName") or not any(
+                    who["memberId"] == mid and imported_member_id(pool, kid) == mid
+                    for kid, who in live.items()
+                ):
+                    raise Problem("changed")
+            related = db.execute(
+                "SELECT pool,alias,fullname FROM profiles WHERE mid=? AND pool<>?", (mid, pool)
+            ).fetchall()
             if related and owner_address(db) != actor:
                 raise Problem("forbidden", 403)
-            current = db.execute(
-                "SELECT revision FROM profiles WHERE pool=? AND mid=?", (pool, mid)
-            ).fetchone()
-            if (current and current[0] != cmd["expectedVersion"]) or (
-                not current and cmd["expectedVersion"] != 1
-            ):
-                raise Problem("changed")
+            generated = current.get("generatedName") is True
+            relink = bool(related) and generated
+            # Bind the intent and the local fields shown when the form opened.
+            # A recovery must never silently become a rename, or vice versa.
+            expect(
+                cmd.get("expectedProfile"),
+                dict(
+                    alias=current["alias"],
+                    fullname=current["fullname"],
+                    inactiveSince=current.get("inactiveSince"),
+                    generatedName=generated,
+                    linkRequired=relink,
+                ),
+            )
+            placeholder = fullname == "未命名" and generated
+            if fullname == "未命名" and current["fullname"] != fullname:
+                # The original link may be gone after rotation. Do not infer
+                # provenance from a short-lived history of retired keys.
+                raise Problem("placeholder-name", 400)
+            if relink:
+                # Display aliases use uppercase. Match like the issue picker,
+                # then keep the original spelling, without rewriting siblings.
+                names = {(r["alias"], r["fullname"]) for r in related}
+                if (
+                    placeholder
+                    or len(names) != 1
+                    or related[0]["alias"].casefold() != alias.casefold()
+                    or related[0]["fullname"] != fullname
+                ):
+                    raise Problem("confirm-link", 400)
+                alias = related[0]["alias"]
+            self._unique(db, mid, alias, fullname, placeholder=placeholder)
             db.execute(
                 "INSERT OR REPLACE INTO profiles VALUES(?,?,?,?,?)",
                 (pool, mid, alias, fullname, cmd["expectedVersion"] + 1),
             )
-            db.execute(
-                "UPDATE profiles SET alias=?,fullname=?,revision=revision+1 WHERE mid=? AND pool<>?",
-                (alias, fullname, mid, pool),
-            )
-            for kid, who in choices.items():
+            if related and not relink:
+                db.execute(
+                    "UPDATE profiles SET alias=?,fullname=?,revision=revision+1 WHERE mid=? AND pool<>?",
+                    (alias, fullname, mid, pool),
+                )
+            for kid, who in live.items():
                 if who["memberId"] == mid and who.get("generatedName"):
                     db.execute("INSERT OR IGNORE INTO members VALUES(?,?,?)", (pool, kid, mid))
             self.event(db, cmd["request"], actor, pool, "rename", mid, "ok")
             db.execute("INSERT INTO confirmations VALUES(?,?)", (cmd["request"], digest))
-        return True
+        return (pool,) if relink else (pool, *(r["pool"] for r in related))
 
     def owner_choices(self, actor, local):
         with self.db() as db:
             db.execute("BEGIN")
             if owner_address(db) != actor:
                 raise Problem("forbidden", 403)
-            active = self._pool_states(db)
             choices = {m["memberId"]: m for m in local}
-            generated = self._placeholders(db)
-            for row in db.execute("SELECT * FROM profiles ORDER BY pool,mid"):
-                if active.get(row["pool"]) and (row["pool"], row["mid"]) not in generated:
-                    choices.setdefault(
-                        row["mid"],
-                        dict(
-                            memberId=row["mid"],
-                            alias=row["alias"],
-                            fullname=row["fullname"],
-                            version=row["revision"],
-                        ),
-                    )
+            for mid, profile in self._shareable_profiles(db).items():
+                if profile:
+                    choices.setdefault(mid, profile)
             return list(choices.values())
-
-    def linked_pools(self, mid):
-        with self.db() as db:
-            return [row[0] for row in db.execute("SELECT pool FROM profiles WHERE mid=?", (mid,))]
 
     def remove_member(self, actor, pool, keys, cmd):
         from .native import key_id

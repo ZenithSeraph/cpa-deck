@@ -43,24 +43,24 @@ See [application token fields](https://developers.cloudflare.com/cloudflare-one/
 
 Download the two named artifacts and `SHA256SUMS` from the **same GitHub Release** into an empty directory. Choose the project archives listed below. The automatically generated source archives have different hashes. Check the publisher, repository and version separately. A checksum from the same source verifies consistency.
 
-- `cpa-deck-0.12.0.tar.gz` contains the guide, source, tools and configuration templates.
-- `cpa_deck-0.12.0-py3-none-any.whl` contains the server, dashboards and translations.
+- `cpa-deck-0.13.0.tar.gz` contains the guide, source, tools and configuration templates.
+- `cpa_deck-0.13.0-py3-none-any.whl` contains the server, dashboards and translations.
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.12.0.tar.gz
-cd cpa-deck-0.12.0
+tar -xzf cpa-deck-0.13.0.tar.gz
+cd cpa-deck-0.13.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-linux.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.12.0-py3-none-any.whl &&
-sudo bash deploy/stage.sh ../cpa_deck-0.12.0-py3-none-any.whl wheelhouse
+  --wheel ../cpa_deck-0.13.0-py3-none-any.whl &&
+sudo bash deploy/stage.sh ../cpa_deck-0.13.0-py3-none-any.whl wheelhouse
 ```
 
 Both files must report `OK`. Stop if either fails. For an offline host, prepare the wheelhouse on a compatible machine with the same architecture and Python version. Transfer the complete wheelhouse and verified release files. Start with an empty wheelhouse for each release.
 
-The staging script installs from local files, creates the dedicated service account and release directory, and places a template for a first install. Check for name conflicts before running it. Expect `Staged 0.12.0`. The service remains stopped at this point.
+The staging script installs from local files, creates the dedicated service account and release directory, and places a template for a first install. Check for name conflicts before running it. Expect `Staged 0.13.0`. The service remains stopped at this point.
 
 ## 4. Connect a pool
 
@@ -80,7 +80,7 @@ Leave `keys_write`, `billing` and `billing_write` off. Omit `public_host` and th
 Replace `owner@example.com` with the email allowed in step 2. Check the spelling. Initialization runs once against an empty state database. Run Deck as its service account.
 
 ```bash
-DECK=/opt/cpa-deck/releases/0.12.0/bin/cpa-deck
+DECK=/opt/cpa-deck/releases/0.13.0/bin/cpa-deck
 sudo -u cpa-deck "$DECK" init --owner owner@example.com
 sudo -u cpa-deck "$DECK" check
 sudo -u cpa-deck "$DECK" probe
@@ -91,12 +91,12 @@ sudo -u cpa-deck "$DECK" probe
 ## 6. Start and verify the login boundary
 
 ```bash
-sudo bash deploy/activate.sh 0.12.0
+sudo bash deploy/activate.sh 0.13.0
 sudo systemctl is-active cpa-deck
 sudo -u cpa-deck /opt/cpa-deck/current/bin/cpa-deck verify
 ```
 
-Expect `active` and `OK verify 0.12.0`. The local check requires a **401** from the current version for an unauthenticated admin request. Keep port 8740 bound to IPv4 loopback.
+Expect `active` and `OK verify 0.13.0`. The local check requires a **401** from the current version for an unauthenticated admin request. Keep port 8740 bound to IPv4 loopback.
 
 ## 7. Connect the hostname
 
@@ -104,7 +104,7 @@ Merge the admin rule in the [tunnel example](../deploy/tunnel.example.yml) befor
 
 Route the admin hostname to `http://127.0.0.1:8740`. Pin the origin Host header to the configured hostname. Pass the Cloudflare-issued `Cf-Access-Jwt-Assertion`. Never construct it from visitor-supplied identity headers. Disable caching for pages and APIs. Public usage, if enabled later, needs a separate hostname and a matching fixed Host.
 
-Open `https://deck.example.com/ops/?lang=en` in a private window using your own hostname. Confirm the Access sign-in, the expected pool and **Members & keys**. Verify that an unassigned identity cannot enter Deck. Assign pool administrators in **Administrators** and allow their identities in Access. Check the URL and title before sharing a link.
+Open `https://deck.example.com/?lang=en` in a private window using your own hostname. Sign in as the owner and check **Site admin** and **Members & keys**. Assign a pool in **Administrators**. Have the new admin [verify access](ACCESS_EN.md#4-assign-and-check-a-pool) from the same root URL. An identity that passes Access without a Deck assignment must be denied.
 
 Once access and data look correct, enable startup at boot.
 

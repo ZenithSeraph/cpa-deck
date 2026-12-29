@@ -328,9 +328,74 @@ class SyntheticStack(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("CREATE TABLE changed (x INTEGER)")
         self.assert_incompatible()
+        self.assertEqual(self.target()["rollbackReason"], "schema")
         self.act("check")
         self.act("backup")
         self.assertEqual(self.target()["current"], "1.1")
+
+    def test_two_upgrades_pin_the_immediate_predecessor_not_the_latest_backup(self):
+        catalog = self.catalog["cpa"]
+        self.assertEqual(self.target()["rollbackReason"], "no_target")
+        catalog["candidate"] = "1.1"
+        first = self.act("upgrade")
+        self.assertEqual(first["pointVersion"], "1.0")
+        program = self.root / "program-1.2"
+        program.write_bytes(b"1.2")
+        program.chmod(0o700)
+        catalog["versions"]["1.2"] = dict(file=str(program), sha256=r.digest(program))
+        catalog["candidate"] = "1.2"
+        second = self.act("upgrade")
+        self.assertEqual(second["pointVersion"], "1.1")
+        self.assertNotEqual(second["point"], first["point"])
+        self.assertNotIn("rollbackReason", second)
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.send(first, "rollback")
+        with closing(sqlite3.connect(self.p.ledger)) as db, db:
+            db.execute("INSERT INTO usage VALUES(42)")
+        backup = self.act("backup")
+        self.assertEqual(backup["latest"]["version"], "1.2")
+        self.assertEqual(backup["point"], second["point"])
+        reverted = self.act("rollback")
+        self.assertEqual(reverted["current"], "1.1")
+        self.assertEqual(reverted["rollbackReason"], "no_target")
+        self.assertNotIn("rollback", reverted["actions"])
+        with closing(sqlite3.connect(self.p.ledger)) as db:
+            self.assertEqual(db.execute("SELECT sum(amount) FROM usage").fetchone(), (43,))
+
+    def test_rollback_issue_does_not_conflate_target_and_data(self):
+        catalog = self.catalog["cpa"]
+        catalog["candidate"] = "1.1"
+        self.act("upgrade")
+        store = r.Store(self.backups, keep=2, free_bytes=0)
+        target = a.Target("cpa", [self.p], catalog, store, self.service)
+        for change, code in (
+            (dict(meta={}), "identity"),
+            (dict(mapping={}), "scope"),
+            (dict(ids={}), "materials"),
+            (dict(version="v1.0.0"), "version"),
+            (dict(version="0.9"), "version"),
+            (dict(component="keeper", ids={"1.0": "0" * 64}), "image"),
+            (dict(switchable=False), "unverified"),
+        ):
+            with self.subTest(code=code), patch.multiple(target, **change):
+                self.assertEqual(target.rollback_issue(), code)
+        self.assertEqual(target.rollback_issue(), "")
+
+    def test_cpa_rechecks_the_original_after_configuration_changes_before_capture(self):
+        self.catalog["cpa"]["candidate"] = "1.1"
+        first = self.act("upgrade")
+        capture = r.Store.capture
+        config = self.p.config / "config.yaml"
+
+        def changed(store, *args, **kwargs):
+            config.write_bytes(b"new settings")
+            return capture(store, *args, **kwargs)
+
+        with patch.object(r.Store, "capture", changed), self.assertRaisesRegex(Rejected, "changed"):
+            self.send(first, "rollback")
+        self.assertEqual(config.read_bytes(), b"new settings")
+        self.assertEqual(self.target()["current"], "1.1")
+        self.assertEqual(self.target()["point"], first["point"])
 
     def test_cpa_checked_backup_reuse_and_identity_drift(self):
         self.catalog["cpa"]["candidate"] = "1.1"
@@ -431,6 +496,23 @@ class SyntheticStack(unittest.TestCase):
             self.assertEqual(db.execute("SELECT sum(amount) FROM usage").fetchone(), (4,))
         self.assertEqual(self.probe.call_args.args[2], "1.0.0")
 
+    def test_write_after_plugin_probe_requires_fresh_preflight(self):
+        self.enable_plugin()
+        current = self.act("upgrade")
+        capture = r.Store.capture
+
+        def changed(store, *args, **kwargs):
+            with closing(sqlite3.connect(self.p.ledger)) as db, db:
+                db.execute("INSERT INTO usage VALUES(7)")
+            return capture(store, *args, **kwargs)
+
+        with patch.object(r.Store, "capture", changed), self.assertRaisesRegex(Rejected, "changed"):
+            self.send(current, "rollback")
+        self.assertEqual(self.p.binary.read_bytes(), b"approved")
+        self.assertEqual(self.act("rollback")["current"], "1.0.0")
+        with closing(sqlite3.connect(self.p.ledger)) as db:
+            self.assertEqual(db.execute("SELECT sum(amount) FROM usage").fetchone(), (8,))
+
     def test_billing_artifact_and_probe_fail_closed(self):
         path = self.enable_plugin()
         old = path.read_bytes()
@@ -453,6 +535,26 @@ class SyntheticStack(unittest.TestCase):
         self.assertEqual(self.p.binary.read_bytes(), b"fixture")
         self.assertEqual(self.target()["current"], "1.0.0")
         self.assertEqual(self.target()["reason"], "")
+
+    def test_billing_recovery_probe_rechecks_live_settings_before_reversal(self):
+        self.enable_plugin()
+        config = self.p.config / "config.yaml"
+        self.service.verify_pool.side_effect = [None, RuntimeError("activation")]
+
+        def change_during_recovery(pool, file, version):
+            if version == "1.0.0":
+                config.write_bytes(b"new live settings")
+
+        self.probe.side_effect = change_during_recovery
+        with self.assertRaisesRegex(Rejected, "changed"):
+            self.act("upgrade")
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.p.binary.read_bytes(), b"approved")
+        self.assertEqual(config.read_bytes(), b"new live settings")
+        row = self.target()
+        self.assertEqual(row["reason"], "review")
+        self.assertFalse(row["actions"])
+        self.assertNotIn("rollbackReason", row)
 
     def test_billing_schema_or_config_drift_blocks_rollback(self):
         self.enable_plugin()

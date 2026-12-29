@@ -423,7 +423,10 @@ def demo(port):
         if (
             path.startswith("/ops-public-api/")
             or path in ("/styles.css", "/app.js")
-            or (not path.startswith("/ops") and path != "/")
+            or (
+                not path.startswith(("/ops", "/admin/", "/pools/"))
+                and path not in ("/", "/admin", "/pools")
+            )
         ):
             return public_page(path, examples)
         if path == "/ops-api/maintenance":

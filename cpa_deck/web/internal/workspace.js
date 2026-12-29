@@ -22,10 +22,10 @@ function prepareAdmins() {
       const style = document.createElement('link');
       style.id = 'adminStyle';
       style.rel = 'stylesheet';
-      style.href = '/ops/admins.css?v=0.3.0';
+      style.href = deckPages.admin + 'admins.css?v=0.3.0';
       document.head.append(style);
     }
-    adminBundle = import('/ops/admins.js?v=0.3.0').catch(() => {
+    adminBundle = import(deckPages.admin + 'admins.js?v=0.3.0').catch(() => {
       adminBundle = null;
     });
   }
@@ -42,7 +42,6 @@ if (scopedAdmin) {
     link.addEventListener('focus', prepareAdmins);
   }
   hostView.append(els.hostDetails.closest('.panel'), alertPanel);
-  document.querySelector('[data-workspace-view="host"]').hidden = false;
 }
 document.querySelector('.side-column').remove();
 let pendingSection = null;
@@ -144,12 +143,12 @@ function clientAddress(pool, stack) {
 }
 
 function demoGuideLinks(slug, report, manual) {
-  const path = scopedAdmin ? `/ops/#pool-${slug}` : `/ops/pools/${slug}/#members`;
+  const path = scopedAdmin ? deckPages.admin + '#pool-' + slug : deckPages.chooser + slug + '/#members';
   const label = scopedAdmin ? deckT("预览总管理员视图") : deckT("预览池管理员视图");
   return `<aside class="guide-handoff guide-preview"><h2>${deckT("对照演示视图")}</h2>
     <p>${deckT("演示使用虚构数据，只能查看。正式站点的视图由登录身份和授权决定。")}</p>
     <a href="${escapeHtml(deckLocale.link(path))}">${label} →</a>
-    ${report ? `<a href="${escapeHtml(report)}">${deckT("公开用量页")} →</a>` : ''}
+    ${report ? `<a href="${escapeHtml(report)}">${deckT("用量查询")} →</a>` : ''}
     <p class="guide-privacy">${manual}</p></aside>`;
 }
 
@@ -186,10 +185,13 @@ function renderGuide() {
       : deckT("查看当前池的成员与限制。总管理员还能切换号池、分配管理权限和安排全站维护。")
     ], jump('members'));
   } else if (scopedAdmin) {
-    step(deckT("核对当前池"), [deckT("从门户点 CPA Deck。只有一个可用池时自动进入，多个池时选择目标池。找不到时，请总管理员核对登录邮箱、分池和启用状态。")], jump('pools'));
+    step(deckT("核对当前池"), [isPortalOwner
+      ? deckT("这里是单池工作区。选择「返回全站管理」，或从门户重新进入 CPA Deck。")
+      : deckT("从门户点 CPA Deck。只有一个可用池时自动进入，多个池时选择目标池。找不到时，请总管理员核对登录邮箱、分池和启用状态。")
+    ], jump('pools'));
   } else {
     step(deckT("设置管理入口"), [
-      deckT("安装时指定的邮箱是唯一总管理员，入口为 /ops/。Access 验证身份，Deck 决定权限。"),
+      deckT("只收藏管理域首页 /。总管理员进入全站管理，池管理员按授权进入号池工作区或选择号池。"),
       deckT("在隐私窗口确认管理域要求登录。为模型 API 单独配置网关和证书，公开用量页使用第三个域名。")
     ], manual);
   }
@@ -201,7 +203,9 @@ function renderGuide() {
     const providers = mayOpenPoolTool(pool.id, 'providers');
     const accounts = mayOpenPoolTool(pool.id, 'accounts') && canListAccounts(pool.id);
     if (providers || accounts) {
-      if (providers && deckAllows('providerAdd')) upstream.push(deckT("在「号池概览」打开「供应商 Key」，可以添加供应商或在同组添加一把 Key。"));
+      if (providers && deckAllows('providerAdd')) upstream.push(deckAllows('models')
+        ? deckT("在「供应商 Key」添加供应商。填写 Key，获取模型并选择下游可用模型，核对后保存。也可同组加 Key。")
+        : deckT("在「供应商 Key」添加供应商并手动填写模型，或在已有组加 Key。"));
       if (accounts && deckAllows('accountEdit')) upstream.push(deckT("在「上游设置」编辑账号备注和优先级。"));
       if (accounts && deckAllows('accountStatus')) upstream.push(deckT("在「上游设置」启用或停用指定账号。"));
       if (accounts && deckAllows('deleteAccounts')) upstream.push(deckT("在「上游设置」删除账号会移除该池的登录凭据。"));
@@ -228,7 +232,7 @@ function renderGuide() {
   step(deckT("核对用量与公开范围"), [
     ledger ? deckT("首笔请求后，在内页按成员、Key 或模型核对用量和费用。仅查看模型列表不会产生推理用量。")
       : deckT("本池未连接 Billing 账本，无法在 Deck 查看请求量和费用。"),
-    external ? deckT("从侧栏打开公开用量页。请用隐私窗口核对展示范围，留意单人用量与公开简称。")
+    external ? deckT("从侧栏打开「用量查询」。知道地址的人都能查看，分享前请用隐私窗口核对单人用量、历史记录和公开简称。")
       : deckT("当前池没有公开页入口。需要时由总管理员单独配置，使用者无需登录 Deck。")
   ], ledger ? jump('usage') : '');
   if (!scopedAdmin && !demo && canMaintain) {
@@ -242,7 +246,7 @@ function renderGuide() {
     step(deckT("登录安全"), [
       deckT("从菜单打开「登录安全」，在团队门户右上角选择 Account → Account。MFA Devices 管理验证器，Passkeys 管理通行密钥。"),
       deckT("首次使用验证器时，先用邮箱验证码进入门户，添加验证器应用，扫码后输入六位动态码。以后可用通行密钥，或按站点要求用邮箱验证码和动态码登录。"),
-      deckT("选择门户中的 CPA Deck 返回管理页。登录凭据只在 Cloudflare 或设备的验证界面输入。")
+      deckT("选择门户中的 CPA Deck 返回管理页。请只收藏管理域首页 /。若登录安全页提示无权访问，从首页重新登录。")
     ], scopedAdmin ? manual : '');
   }
 
@@ -325,7 +329,7 @@ function workspaceApplyView() {
     if (link.dataset.workspaceView === workspaceView) link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
   }
-  const tabTitle = `CPA Deck · ${workspaceNames[workspaceView]}${scopedAdmin ? ' · ' + scopedPoolName : ''}`;
+  const tabTitle = `CPA Deck · ${workspaceNames[workspaceView]} · ${scopedAdmin ? scopedPoolName : deckT("全站管理")}`;
   if (document.title !== tabTitle) document.title = tabTitle;
   const title = document.getElementById('overviewTitle');
   if (title.textContent !== workspaceNames[workspaceView]) title.textContent = workspaceNames[workspaceView];
@@ -379,7 +383,7 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
     renderOperations(operationsPayload);
   }
   if (updateHash) history.replaceState(null, '', '#' + view);
-  if (view === 'members' && lastPayload) window.activateMembers?.();
+  if (view === 'members' && lastPayload) window.activateMembers?.(previousView !== view);
   const fromMenu = rail.classList.contains('is-open') && rail.contains(document.activeElement);
   setMenu(false);
   if (fromMenu) document.getElementById('overviewTitle').focus({preventScroll:true});
@@ -393,35 +397,48 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
     }
   }
 };
+function openKeeperBookmark() {
+  if (location.hash !== '#keeper' || !lastPayload || managementAccessBlocked) return false;
+  const link = document.getElementById('nativeKeeper');
+  const slug = poolSlugById[workspacePool];
+  if (scopedAdmin && isPortalOwner && slug && slug === scopedPoolSlug &&
+      poolSelect.dataset.linkedPool === slug && !link.hidden && link.hasAttribute('href')) {
+    location.replace(link.href);
+    return true;
+  }
+  // Do not let an old fragment open a different pool after a later selection.
+  history.replaceState(null, '', '#pools');
+  return false;
+}
+let renderedDirectory = -1;
 window.workspaceRender = function () {
-  const entries = Object.entries(poolDefinitions);
-  const signature = JSON.stringify(entries);
-  if (signature !== poolSelect.dataset.signature) {
-    poolSelect.dataset.signature = signature;
+  if (renderedDirectory !== poolDirectoryRevision) {
+    const entries = Object.entries(poolDefinitions);
+    renderedDirectory = poolDirectoryRevision;
     delete poolSelect.dataset.linkedPool;
     poolSelect.replaceChildren(...entries.map(([slug,p]) => new Option(p.name,slug)));
     poolSelect.disabled = entries.length < 2;
   }
   workspaceApplyView();
-  if (location.hash === '#keeper' && poolSlugById[workspacePool]) {
-    if (document.getElementById('nativeKeeper').hasAttribute('href')) location.replace(document.getElementById('nativeKeeper').href);
-    return;
-  }
+  if (openKeeperBookmark()) return;
   if (workspaceView === 'members' && !memberKeyDirectory.size && !directoryPromise) window.activateMembers?.();
   else window.refreshMemberUsage?.();
 };
+window.workspaceRender.pages = true;
 poolSelect.addEventListener('change', () => {
   const slug = poolSelect.value;
   if (!Object.hasOwn(poolDefinitions,slug) || modalMutationPending) return refreshPoolLinks();
   if (scopedAdmin && slug !== scopedPoolSlug) {
-    location.assign(deckLocale.link(poolPage(slug) + '#' + workspaceView));
+    const page = poolPage(slug);
+    if (!page) return refreshPoolLinks();
+    location.assign(deckLocale.link(page + '#' + workspaceView));
     return;
   }
   window.workspaceNavigate(workspaceView === 'host' || window.isAdminView() ? 'pools' : workspaceView, slug);
 });
 function workspaceFromHash() {
+  if (openKeeperBookmark()) return;
   const hash = location.hash.slice(1);
-  if (hash === 'keeper' && lastPayload && poolSlugById[workspacePool]) { if (document.getElementById('nativeKeeper').hasAttribute('href')) location.replace(document.getElementById('nativeKeeper').href); return; }
   if (hash.startsWith('pool-')) window.workspaceNavigate('pools',hash.slice(5),false);
   else window.workspaceNavigate(hash,null,false);
 }
@@ -457,5 +474,7 @@ rail.addEventListener('keydown', event => {
 });
 matchMedia('(max-width: 860px)').addEventListener('change', () => setMenu(false));
 window.addEventListener('hashchange',workspaceFromHash);
-workspaceFromHash();
-if (lastPayload) window.workspaceRender();
+if (typeof deckPages !== 'undefined') {
+  workspaceFromHash();
+  if (lastPayload) window.workspaceRender();
+}

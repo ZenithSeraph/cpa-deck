@@ -18,7 +18,7 @@ const input = (name, extra={}) => el('input',{name, autocomplete:'off', spellche
 const control = (name, title, click, style='') =>
   el('button', {type:'button',class:'btn btn-sm ' + (style || 'btn-ghost'), 'data-tool-action':name, click}, title);
 
-function modelList(items, choose, preview=false) {
+function modelList(items, choose, preview=false, mark=null) {
   const output = el('div', {class:'tool-models'});
   const query = input('filterModels', {type:'search', placeholder:deckT("筛选模型"), 'aria-label':deckT("筛选模型")});
   const choices = el('div', {class:'tool-options'});
@@ -39,8 +39,12 @@ function modelList(items, choose, preview=false) {
     const more = control('more-models',deckT("显示更多"),()=>append(true));
     function append(focus=false) {
       more.remove();
-      const batch = found.slice(shown,shown+80).map(name =>
-        choose ? control('choose-model',name,()=>choose(name)) : el('code',{},name));
+      const batch = found.slice(shown,shown+80).map(name => {
+        if (!choose) return el('code',{},name);
+        const button = control('choose-model',name,()=>choose(name,button));
+        return button;
+      });
+      if (mark) mark(batch);
       choices.append(...batch);
       shown += batch.length;
       if (shown < found.length) choices.append(more);
@@ -73,6 +77,8 @@ const reasons = {
   protected: deckT("该账号正受自动暂停保护。"),
   shared: deckT("涉及共用模型或自定义配置，请由总管理员处理。"),
   refused: deckT("供应商未接受请求。请核对密钥和所选模型。"),
+  noCatalog: deckT("该接口未提供模型目录。"),
+  catalogDenied: deckT("供应商拒绝读取目录。请核对接口和 Key 权限。"),
   throttled: deckT("供应商限制了请求，请核对额度或速率限制。"),
   busy: deckT("本池正在处理其他请求，请稍后再试。"),
   unconfirmed: deckT("结果待核对。请先核实当前状态，不要重复提交。"),
@@ -82,6 +88,7 @@ const reasons = {
 export function show({root, active, slug, pool, tool, key, fastSlot}) {
   const feedback = el('p', {role:'status', class:'tool-feedback'});
   const body = el('div', {class:'tool-content'});
+  const originalTitle = els.modalTitle?.textContent;
   root.replaceChildren(body, feedback);
   let busy = false;
   let sequence = 0;
@@ -95,10 +102,12 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
     if (!active()) return;
     sequence++;
     feedback.textContent = '';
+    if (tool === 'providers' && els.modalTitle)
+      els.modalTitle.textContent = node.dataset?.providerTitle || originalTitle;
     body.replaceChildren(node);
     if (target && (node.contains(target) || (fastSlot && fastSlot.contains(target)))) return focusRecord(target);
     els.modalBody.scrollTop = 0;
-    const field = node.querySelector(':is(input,textarea,select,button):not(:disabled,[readonly],[hidden] *)');
+    const field = node.querySelector(':is(input,textarea,select,button,summary.provider-heading):not(:disabled,[readonly],[hidden] *)');
     (field || els.modalClose).focus({preventScroll:true});
   }
   // Destructive actions and tests always review the exact selection. The
@@ -122,7 +131,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(payload),
     }, 20000);
   }
-  async function send(action, data, complete, write=false, draft=null) {
+  async function send(action, data, complete, write=false, draft=null, current=null) {
     if (busy || !active()) return;
     const turn = sequence;
     const trigger = document.activeElement;
@@ -152,7 +161,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       if (fastSlot) fastSlot.inert = false;
       if (write && root.isConnected) modalMutationPending = els.modalClose.disabled = false;
     }
-    if (!active() || sequence !== turn) return;
+    if (!active() || sequence !== turn || (current && !current())) return;
     feedback.textContent = '';
     if (!write && body.contains(trigger) && document.activeElement === document.body)
       trigger.focus({preventScroll:true});
@@ -184,7 +193,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       },true,draft);
     },danger);
   }
-  function test(action, args, who) {
+  function test(action, args, who, current=null) {
     const draft = action === 'test' ? body.firstElementChild : null;
     void send(action,args,preview=>{
       if (!preview.model || !preview.ticket) return outcome(reasons.unavailable);
@@ -195,7 +204,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
             outcome(deckT("{0} 的测试请求已成功。",r.model),draft);
           },true,draft);
         });
-    });
+    },false,null,current);
   }
   function displaySecret(result, title='') {
     if (document.hidden || typeof result.secret !== 'string' || !result.secret) return outcome(reasons.unavailable);
@@ -335,22 +344,42 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
   }
   const mayEditModels = item => deckAllows('providerModels') && item.count === 1 &&
     !item.modelsLocked && item.models?.length <= 256;
+  function channel(type) {
+    if (type.id === 'deepseek') return 'DeepSeek · Chat Completions';
+    if (type.id === 'deepseekCodex') return 'DeepSeek · Codex (Responses)';
+    if (type.id === 'glm') return deckT("GLM · 智谱通用");
+    if (type.id === 'glmCoding') return deckT("GLM · 智谱 Coding");
+    if (type.id === 'moonshot') return deckT("Kimi · Moonshot 国际");
+    if (type.id === 'moonshotCN') return deckT("Kimi · Moonshot 国内");
+    if (type.id === 'kimiCodeGlobal') return deckT("Kimi Code 国际");
+    return type.name;
+  }
+  function catalogGap(configured, returned) {
+    const available = new Set(returned);
+    const absent = configured.filter(id=>!available.has(id));
+    return absent.length ? el('details',{class:'provider-retained'},
+      el('summary',{},deckT("本次目录未列出 {0} 个已配置模型",absent.length)),
+      hint(deckT("目录可能不完整。原配置保留。")),modelList(absent,null,true)) : null;
+  }
   function providerEditor(rows, item=null, append=false) {
     const creating = !item;
     const canEnterKey = creating || append || deckAllows('providerReplace');
     const edit = creating || append ? deckAllows('providerAdd') : canEnterKey || mayEditModels(item);
     const model = modelInput();
-    const models = el('textarea',{name:'models',rows:3,autocomplete:'off',spellcheck:'false',maxlength:41216,
-      placeholder:deckT("每行一个模型 ID，或用逗号分隔。")});
+    const models = el('textarea',{id:'providerForwardModels',name:'models',rows:3,autocomplete:'off',
+      spellcheck:'false',autocapitalize:'none',maxlength:41216});
     const types = deckOptions.providerForms.filter(t=>creating ? !t.existingOnly : t.id === item.type);
     if (!types.length) return render(hint(reasons.changed));
-    const select = el('select',{name:'type'},...types.map(t=>el('option',{value:t.id},t.name)));
+    const select = el('select',{name:'type'},...types.map(t=>el('option',{value:t.id},channel(t))));
     const key = input('apiKey',{type:'password',autocomplete:'new-password',maxlength:1024,autocapitalize:'none'});
     const title = input('name',{maxlength:80});
     const heading = label(deckT("组名"),title);
-    const info = hint('');
-    const modelHint = hint('');
-    const picker = el('div');
+    const info = el('small',{class:'provider-endpoint',dir:'ltr'});
+    const picker = el('div',{class:'provider-picker'});
+    const selectedCount = el('small',{'aria-live':'polite'});
+    const reminder = el('small',{class:'provider-reminder',role:'status'});
+    const manual = el('details',{class:'provider-manual'},el('summary',{},deckT("手动填写")),models);
+    models.setAttribute('aria-label',deckT("下游可用模型"));
     const choices = () => models.value.split(/[\s,，]+/u).filter(Boolean);
     const current = () => types.find(t=>t.id === select.value);
     if (item) {
@@ -359,13 +388,31 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       models.value = item.models.join('\n');
       models.readOnly = !mayEditModels(item);
     }
+    const forwarding = edit && !append && !models.readOnly;
+    const canProbe = canEnterKey && !current().existingOnly;
+    const canFetch = canProbe && deckAllows('models');
+    const canTest = canProbe && deckAllows('test');
+    const testOptions = canTest && edit ? el('details',{class:'provider-test'}) : null;
+    let testingOnly = !forwarding;
+    let revision = 0;
+    function countSelection(total = new Set(choices()).size) {
+      selectedCount.textContent = !total && !models.required ? deckT("CPA 默认") : deckT("已选 {0} 个",total);
+    }
     function updateType() {
       const type = current();
+      revision++;
+      testingOnly = !forwarding;
       info.textContent = type.base;
       heading.hidden = !creating || !edit || !type.group;
       if (creating) title.value = type.group ? type.name : '';
-      modelHint.textContent = models.readOnly ? deckT("只更换当前 Key，保留现有模型和配置。")
-        : type.group ? deckT("至少添加一个模型。") : deckT("留空使用供应商默认模型。");
+      title.required = !heading.hidden;
+      models.required = forwarding && (type.group || type.requiresModels || type.id === 'deepseekCodex');
+      models.placeholder = models.required ? deckT("至少填写一个模型 ID，换行或逗号分隔")
+        : deckT("留空沿用 CPA 默认列表");
+      manual.open = !canFetch || !creating;
+      reminder.textContent = '';
+      countSelection();
+      if (testOptions) testOptions.open = false;
       picker.replaceChildren();
     }
     updateType();
@@ -375,8 +422,20 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       updateType();
       key.focus();
     };
-    key.oninput = () => { picker.replaceChildren(); feedback.textContent = ''; };
-    model.oninput = () => { feedback.textContent = ''; };
+    key.oninput = () => {
+      revision++;
+      model.value = feedback.textContent = '';
+      picker.replaceChildren();
+      reminder.textContent = forwarding && choices().length ? deckT("已保留选择，请用新 Key 核对。") : '';
+    };
+    function syncSelection(selected, buttons) {
+      feedback.textContent = '';
+      if (!models.value.trim()) reminder.textContent = '';
+      countSelection(selected.size);
+      markChoices(buttons, selected);
+    }
+    models.oninput = () => syncSelection(new Set(choices()));
+    title.oninput = model.oninput = () => { feedback.textContent = ''; };
     const required = () => {
       if (key.value.trim()) return true;
       key.focus();
@@ -389,33 +448,93 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       feedback.textContent = deckT("请仅在 Key 输入框填写密钥。");
       return false;
     }
-    function selectModel(name) {
-      model.value = name;
-      if (edit && !append && !models.readOnly) {
-        const selected = new Set(choices());
-        selected.add(name);
-        models.value = [...selected].join('\n');
+    function markChoices(buttons = picker.querySelectorAll('[data-tool-action="choose-model"]'), selected) {
+      if (!testingOnly) selected ??= new Set(choices());
+      for (const button of buttons) {
+        if (testingOnly) {
+          if (button.hasAttribute('aria-pressed')) button.removeAttribute('aria-pressed');
+        } else {
+          const next = String(selected.has(button.textContent));
+          if (button.getAttribute('aria-pressed') !== next) button.setAttribute('aria-pressed',next);
+        }
       }
-      feedback.textContent = deckT("已选 {0}", name);
     }
-    const canSelect = deckAllows('test') || (edit && !append && !models.readOnly);
+    function selectModel(name, button) {
+      if (testingOnly) {
+        model.value = name;
+        if (testOptions) testOptions.open = true;
+        model.focus();
+        feedback.textContent = deckT("仅填入测试框，未更改下游模型。");
+        return;
+      }
+      const selected = new Set(choices());
+      if (!selected.delete(name)) {
+        if (selected.size >= 256) {
+          feedback.textContent = deckT("最多选择 256 个模型。");
+          return;
+        }
+        selected.add(name);
+      }
+      models.value = [...selected].join('\n');
+      // The catalog contains unique IDs. A click only changes one visible row.
+      syncSelection(selected,[button]);
+    }
+    // The same catalog can target two different fields. Never select a
+    // downstream model when the operator only meant to try it out.
+    function presentCatalog(items) {
+      picker.replaceChildren();
+      if (!items.length) {
+        picker.append(hint(deckT("供应商未返回模型。")));
+        return;
+      }
+      if (forwarding && canTest) {
+        const down = control('select-downstream',deckT("供下游使用"),()=>mode(false));
+        const probe = control('select-test',deckT("仅填入测试框"),()=>mode(true));
+        function mode(testing) {
+          testingOnly = testing;
+          down.setAttribute('aria-pressed',String(!testing));
+          probe.setAttribute('aria-pressed',String(testing));
+          feedback.textContent = '';
+          markChoices();
+        }
+        mode(testingOnly);
+        picker.append(el('div',{class:'provider-destination'},down,probe));
+      }
+      const choose = canTest || forwarding ? selectModel : null;
+      picker.append(modelList(items,choose,false,forwarding ? markChoices : null));
+      if (reminder.textContent) {
+        const returned = new Set(items);
+        if (choices().every(id=>returned.has(id))) reminder.textContent = '';
+      }
+      if (item?.models?.length && !append) {
+        const gap = catalogGap(item.models,items);
+        if (gap) picker.append(gap);
+      }
+    }
     model.placeholder = deckT("要测试的模型 ID");
-    const probe = current().existingOnly ? null : line(
-      deckAllows('models') ? control('fetch-models',deckT("获取模型"),()=>{
-        if (!required()) return;
-        void send('models',{type:select.value,key:key.value.trim()},result=>{
-          const catalog = modelList(result.models,canSelect ? selectModel : null);
-          if (result.models.length && edit && !append && !models.readOnly && deckAllows('test'))
-            catalog.prepend(hint(deckT("点选模型会填入测试框并加入转发列表，保存后生效。")));
-          picker.replaceChildren(catalog);
-        });
-      }) : null,
-      deckAllows('test') ? model : null,
-      deckAllows('test') ? control('try-model',deckT("测试手填 Key"),()=>{
-        if (required() && model.reportValidity() && labelsSafe([model.value.trim()]))
-          test('test',{type:select.value,key:key.value.trim(),model:model.value.trim()},current().name);
-      }) : null
-    );
+    model.setAttribute('aria-label',deckT("测试模型"));
+    const fetchModels = canFetch ? control('fetch-models',deckT("获取模型"),()=>{
+      if (!required()) return;
+      const turn = revision;
+      const type = select.value, token = key.value.trim();
+      picker.replaceChildren();
+      void send('models',{type,key:token},result=>{
+        if (!Array.isArray(result.models)) {
+          feedback.textContent = reasons.unavailable;
+          return;
+        }
+        presentCatalog(result.models);
+      },false,null,()=>revision === turn && type === select.value && token === key.value.trim());
+    }) : null;
+    const trial = canTest ? el('div',{class:'tool-line provider-trial'},model,control('try-model',deckT("测试"),()=>{
+      if (!required() || !model.reportValidity() || !labelsSafe([model.value.trim()])) return;
+      const turn = revision;
+      const args = {type:select.value,key:key.value.trim(),model:model.value.trim()};
+      test('test',args,channel(current()),()=>revision === turn && args.type === select.value &&
+        args.key === key.value.trim() && args.model === model.value.trim());
+    })) : null;
+    if (testOptions) testOptions.append(
+      el('summary',{},deckT("测试手填 Key"),el('small',{},deckT("按需测试，可能计费"))),trial);
     function save() {
       if ((creating || append) && !required()) return;
       const secret = canEnterKey ? key.value.trim() : '';
@@ -430,9 +549,11 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
         values.models = models.readOnly ? item.models : choices();
         if (!labelsSafe([values.name,...values.models])) return;
         const unchanged = !creating && JSON.stringify(values.models) === JSON.stringify(item.models);
-        if (!unchanged && ((current().group && !values.models.length) || new Set(values.models).size !== values.models.length ||
+        if (!unchanged && ((models.required && !values.models.length) || new Set(values.models).size !== values.models.length ||
             values.models.length > 256)) {
-          feedback.textContent = deckT("请核对必填项和重复项，最多填写 256 个模型。");
+          feedback.textContent = !values.models.length ? deckT("请选择或填写模型。")
+            : deckT("请核对必填项和重复项，最多填写 256 个模型。");
+          manual.open = true;
           models.focus();
           return;
         }
@@ -449,6 +570,13 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
         : creating ? deckT("新增一把供应商 Key。")
         : secret ? deckT("更换选中的供应商 Key。") : deckT("保留原 Key，更新模型。");
       const summary = el('div',{class:'tool-form'},hint(changeText));
+      if (current().id === 'deepseekCodex') {
+        const specified = append && item.ownModels
+          ? item.groupHasModels ?? rows.modelGroups?.[item.modelGroup]?.length
+          : (values.models ?? item?.models)?.length;
+        if (!specified) summary.append(hint(deckT("未指定模型，可能沿用 Codex 默认列表。请先核对。")));
+      }
+      if (reminder.textContent) summary.append(hint(reminder.textContent));
       if (!append) {
         if (values.models === null) summary.append(hint(deckT("保留现有模型。")));
         else {
@@ -458,7 +586,8 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
           const removed = (item?.models || []).filter(id=>!after.has(id));
           const list = (title,ids) => summary.append(el('div',{class:'tool-models'},
             el('strong',{},title), modelList(ids,null,true)));
-          if (!after.size) summary.append(hint(deckT("转发将使用供应商默认模型。")));
+          if (!after.size) summary.append(hint(deckT("此组将沿用 CPA 默认列表。")));
+          else summary.append(el('strong',{},deckT("此组将提供 {0} 个模型",after.size)));
           if (added.length) list(deckT("新增模型 {0} 个",added.length),added);
           if (removed.length) list(deckT("移除模型 {0} 个",removed.length),removed);
           if (after.size && !added.length && !removed.length)
@@ -466,23 +595,36 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
         }
       }
       summary.append(hint(deckT("保存会影响本池请求分配。")));
-      const subject = item ? rowTitle(item) : values.name || current().name;
-      change(action,values,[subject,current().base].filter(Boolean).join(' · '),summary);
+      const subject = item ? rowTitle(item) : values.name;
+      const route = channel(current());
+      change(action,values,[subject && subject !== route ? subject : '',route,current().base].filter(Boolean).join(' · '),summary);
     }
-    render(el('div',{class:'tool-form'},
-      item ? el('strong',{},rowTitle(item)) : null,
-      label(deckT("供应商"),select),info, heading,
-      canEnterKey ? label(creating || append ? deckT("供应商 Key") :
-        models.readOnly ? deckT("新 Key") : deckT("新 Key（留空保留原值）"),key) : null,
-      canEnterKey && probe?.childElementCount ? probe : null, picker,
-      edit && !append ? label(deckT("转发模型"),models) : null,
-      edit && !append ? modelHint : null,
-      line(canList() ? back() : null,edit ? control('provider-review',deckT("核对修改"),save,'btn-primary') : null)));
+    const editorTitle = creating ? edit ? deckT("添加供应商") : deckT("手填 Key")
+      : append ? deckT("同组加 Key") : !canEnterKey ? deckT("修改模型")
+      : models.readOnly ? deckT("更换 Key") : deckT("编辑供应商");
+    const caption = creating || append ? deckT("上游 Key")
+      : models.readOnly ? deckT("新 Key") : deckT("新 Key（留空保留原值）");
+    const keyField = canEnterKey ? label(el('span',{class:'provider-caption'},caption,info),key) : null;
+    const fields = creating ? el('div',{class:'provider-source'},label(deckT("供应商"),select),heading)
+      : el('div',{class:'provider-identity'},el('strong',{},rowTitle(item)),
+        channel(current()) !== item.name ? el('small',{},channel(current())) : null, canEnterKey ? null : info);
+    const routing = forwarding ? el('div',{class:'provider-models'},
+      el('div',{class:'provider-caption'},el('strong',{},deckT("下游可用模型")),selectedCount,fetchModels),
+      reminder, picker, manual) : null;
+    const retained = item && !append && models.readOnly && item.models.length ? el('details',{class:'provider-retained'},
+      el('summary',{},deckT("当前模型（只读）")),models) : null;
+    if (retained) models.setAttribute('aria-label',deckT("当前模型（只读）"));
+    render(el('div',{class:'tool-form provider-editor','data-provider-title':editorTitle},
+      fields, keyField, routing, retained,
+      !forwarding && fetchModels ? el('div',{class:'provider-picker'},fetchModels,picker) : null,
+      testOptions || trial,
+      el('div',{class:'tool-line provider-footer'},canList() ? back() : null,
+        edit ? control('provider-review',deckT("保存"),save,'btn-primary') : null)));
   }
 
-  const rowTitle = item => item.name + (item.groupNumber ? ' · ' + deckT("第 {0} 组",item.groupNumber) : '') +
-    (item.count > 1 ? ' · #' + item.position : '') +
-    (item.suffix ? ' · ••••' + item.suffix : '');
+  const providerName = item => item.name + (item.groupNumber ? ' · ' + deckT("第 {0} 组",item.groupNumber) : '') +
+    (item.count > 1 ? ' · #' + item.position : '');
+  const rowTitle = item => providerName(item) + (item.suffix ? ' · ••••' + item.suffix : '');
   function savedEditor(item, fetch) {
     const model = modelInput();
     const picker = el('div');
@@ -493,7 +635,13 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
     render(el('div',{class:'tool-form'},el('strong',{},rowTitle(item)),
       testButton ? label(deckT("测试模型"),model) : null,
       line(back(),testButton),picker));
-    if (fetch) void send('savedModels',{ref:item.ref},result=>picker.replaceChildren(modelList(result.models,select)));
+    if (fetch) void send('savedModels',{ref:item.ref},result=>{
+      picker.replaceChildren(result.models.length ? modelList(result.models,select) : hint(deckT("供应商未返回模型。")));
+      if (item.models?.length) {
+        const gap = catalogGap(item.models,result.models);
+        if (gap) picker.append(gap);
+      }
+    });
     else if (item.models?.length) picker.append(modelList(item.models,select));
   }
   function providerRow(item, rows, visibleGroups) {
@@ -504,8 +652,6 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       actions.push(control('provider-models',deckT("获取模型"),()=>savedEditor(item,true)));
     if (canProbe && deckAllows('testSaved'))
       actions.push(control('provider-test',deckT("测试"),()=>savedEditor(item,false)));
-    if (deckAllows('providerReveal'))
-      actions.push(control('provider-reveal',deckT("查看完整 Key"),()=>void send('providerReveal',{ref:item.ref},result=>displaySecret(result,rowTitle(item)))));
     const replace = deckAllows('providerReplace'), route = mayEditModels(item);
     if (replace || route) actions.push(control('provider-edit',replace && route ? deckT("编辑") :
       replace ? deckT("更换 Key") : deckT("修改模型"),()=>providerEditor(rows,item)));
@@ -515,13 +661,31 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       visibleGroups.add(group);
       actions.push(control('provider-append',deckT("同组加 Key"),()=>providerEditor(rows,item,true)));
     }
+    if (deckAllows('providerReveal'))
+      actions.push(control('provider-reveal',deckT("查看完整 Key"),()=>void send('providerReveal',{ref:item.ref},result=>displaySecret(result,rowTitle(item)))));
     if (deckAllows('providerDelete'))
       actions.push(control('provider-delete',deckT("删除"),()=>change('providerDelete',{ref:item.ref},rowTitle(item),
         item.count === 1 ? deckT("将删除本组最后一把 Key 及其供应商组。")
           : deckT("只删除选中的 Key。同组其他 Key 将保留。"),true)));
-    return detail(rowTitle(item),[info?.name !== item.name ? info?.name : null,item.disabled ? deckT("已停用") : null,
-      info?.existingOnly && (deckAllows('models') || deckAllows('testSaved')) ? deckT("此类型暂不支持直接取模型或测试") : null,
-      item.ownModels ? deckT("单独配置模型") : null, item.models?.length ? deckT("{0} 个模型",item.models.length) : null].filter(Boolean).join(' · '),actions);
+    const source = info ? channel(info) : '';
+    const [brand,...channelName] = source.split(' · ');
+    const routeLabel = brand.toLowerCase() === item.name.toLowerCase() ? channelName.join(' · ') : source;
+    const description = [routeLabel,item.disabled ? deckT("已停用") : null,
+      item.ownModels ? deckT("单独配置模型") : null].filter(Boolean).join(' · ');
+    const configured = item.models?.length ? deckT("已配置 {0} 个模型",item.models.length)
+      : item.type === 'deepseekCodex' && item.models ? deckT("未指定模型，请核对") : '';
+    const blocked = info?.existingOnly && (deckAllows('models') || deckAllows('testSaved'))
+      ? hint(deckT("此类型暂不支持直接取模型或测试")) : null;
+    const header = el(actions.length ? 'summary' : 'div',{class:'provider-heading'},
+      el('span',{class:'provider-name'},el('strong',{},providerName(item)),
+        item.suffix ? el('code',{dir:'ltr'},'•••• ' + item.suffix) : null),
+      description ? el('small',{class:'provider-route'},description) : null,
+      configured ? el('small',{class:'provider-count'},configured) : null);
+    if (!actions.length) return el('div',{class:'tool-record provider-record'},header,blocked);
+    // Native disclosure is keyboard accessible. Expanding a row never
+    // fetches a catalog, tests a credential or requests its plaintext.
+    return el('details',{class:'tool-record provider-record',name:'provider-keys'},
+      header,blocked,el('div',{class:'provider-actions'},...actions));
   }
 
   function nativeNotice(result, providers) {
@@ -579,8 +743,8 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       const items = el('div',{class:'tool-results'});
       const count = el('small',{role:'status'});
       const searchable = rows.length > 5 || !!filterText;
-      const names = new Map(deckOptions.providerForms?.map(t=>[t.id,t.name]));
-      const searchText = row => (providers ? [rowTitle(row),names.get(row.type),row.type] :
+      const names = providers && new Map(deckOptions.providerForms?.map(t=>[t.id,[t.name,channel(t),t.id].join(' ')]));
+      const searchText = row => (providers ? [rowTitle(row),names.get(row.type) || row.type] :
         [row.name,row.provider,row.note,accountState(row)]).join(' ').toLowerCase();
       // Keep text only for the current authorized response. Rows and controls
       // are never reused across reads, even when a display name is identical.
@@ -612,17 +776,20 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
               const action = event.target.closest('button')?.dataset.toolAction;
               if (action) origin = {ref:row.ref,action};
             },true);
-            if (anchor && row.ref === anchor.ref)
+            if (anchor && row.ref === anchor.ref) {
               target = node.querySelector(`[data-tool-action="${anchor.action}"]`);
+              if (providers && target) node.open = true;
+            }
             return node;
           });
           items.append(...next);
           shown += next.length;
-          count.textContent = deckT("已显示 {0} / {1} 项",shown,found.length);
+          count.textContent = providers && !searchable ? deckT("{0} 把 Key",shown)
+            : deckT("已显示 {0} / {1} 项",shown,found.length);
           if (shown < found.length) items.append(more);
           if (focus && next.length) {
             next[0].tabIndex = -1;
-            focusRecord(next[0].querySelector('button') || next[0]);
+            focusRecord(next[0].querySelector(providers ? 'summary' : 'button') || next[0]);
           }
         }
         appendRows();
@@ -635,7 +802,10 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
         draw();
       };
       const target = draw();
-      render(el('div',{class:'tool-form tool-directory'},line(searchable ? filter : null,add),searchable ? count : null,
+      const tools = providers ? el('div',{class:'provider-toolbar'},
+        searchable ? filter : (rows.length && add ? count : null),add) : line(searchable ? filter : null);
+      render(el('div',{class:'tool-form tool-directory' + (providers ? ' provider-directory' : '')},
+        tools,searchable ? count : null,
         result.skipped ? nativeNotice(result, providers) : null,items),target);
     });
   }

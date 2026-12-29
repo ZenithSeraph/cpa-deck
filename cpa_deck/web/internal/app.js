@@ -31,7 +31,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-const UI_REVISION = '2.0.0-portal';
+const UI_REVISION = '2.1.0-portal';
 function requireCurrentUi(data) {
   const serverRevision = data?.uiRevision;
   if (typeof serverRevision !== 'string') return;
@@ -97,6 +97,7 @@ function updateControl(button, name, label, busy = false) {
 }
 
 const poolDefinitions = Object.create(null);
+let poolDirectoryRevision = 0;
 const poolSlugById = Object.create(null);
 const poolNameTails = new Map();
 let canManagePools = false;
@@ -126,6 +127,7 @@ function deckAccess(data) {
   operationGrants = data.permissions ?? null;
   accessRevision = data.accessRevision || null;
   document.getElementById('workspaceScope').textContent = isPortalOwner ? deckT("总管理员") : deckT("池管理员");
+  document.querySelector('.nav-section').hidden = scopedAdmin || !isPortalOwner;
   canMaintain = !scopedAdmin && data.role === 'full-admin' && data.accessMode === 'https'
     && (!!deckOptions.version || deckOptions.deckUpdates === true || (deckOptions.managed === true && deckOptions.features?.maintenance === true));
   document.getElementById('maintenance-link').hidden = !canMaintain;
@@ -140,12 +142,11 @@ function deckAccess(data) {
     document.querySelector('.brand').classList.add('demo-brand');
   }
 }
-const scopedMatch = /^\/ops\/pools\/([a-z][a-z0-9-]{0,47})\/(?:index\.html)?$/.exec(location.pathname);
+const scopedMatch = /^\/(?:ops\/)?pools\/([a-z][a-z0-9-]{0,47})\/(?:index\.html)?$/.exec(location.pathname);
 const workspaceMatch = /^\/ops-pool-api\/([a-z][a-z0-9]{1,19})\/workspace\/$/.exec(location.pathname);
 const scopedPoolSlug = (scopedMatch || workspaceMatch)?.[1] || '';
 function poolPage(slug, capabilities = deckOptions, full = isPortalOwner) {
-  return !full && capabilities?.deckWorkspace === true
-    ? '/ops-pool-api/' + slug + '/workspace/' : '/ops/pools/' + slug + '/';
+  return deckPages.pool(slug, capabilities, full);
 }
 const scopedAdmin = Boolean(scopedPoolSlug);
 let scopedPoolId = '';
@@ -413,10 +414,14 @@ function freshAccessScope(data) {
   const slugs = Object.keys(entries);
   if (!slugs.length) return null;
   const full = data.role === 'full-admin';
+  const firstPage = poolPage(slugs[0], data.capabilities, full);
+  if (!firstPage) return null;
+  const target = full ? deckPages.admin : slugs.length === 1 ? firstPage : deckPages.chooser;
   return {
     current: scopedAdmin ? Boolean(entries[scopedPoolSlug]) &&
-      (full || !!workspaceMatch === (data.capabilities?.deckWorkspace === true)) : full,
-    route: full ? '/ops/' : slugs.length === 1 ? poolPage(slugs[0], data.capabilities, full) : '/ops/pools/',
+      (full || location.pathname === poolPage(scopedPoolSlug, data.capabilities, false)
+        || (data.capabilities?.standalone === true && !!scopedMatch)) : full,
+    route: deckLocale.link(target),
     entries,
     publicHttps,
   };
@@ -458,7 +463,16 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   canManagePools = httpsAccess && !scopedAdmin && allowRegistry === true;
   registryLink.hidden = !canManagePools;
   if (previousAccess && !canManagePools && workspaceView === 'registry') window.workspaceNavigate('pools');
-  document.getElementById('opsLoginHelp').hidden = !httpsAccess || !!deckOptions.demo || deckOptions.accountSecurity !== true;
+  const security = document.getElementById('opsLoginHelp');
+  security.hidden = !httpsAccess || !!deckOptions.demo || deckOptions.accountSecurity !== true;
+  if (security.hidden) security.removeAttribute('href');
+  else security.href = deckPages.account;
+  const back = document.getElementById('workspaceBack');
+  if (back) {
+    back.hidden = !scopedAdmin || !httpsAccess || !!deckOptions.demo || !isPortalOwner;
+    if (back.hidden) back.removeAttribute('href');
+    else back.href = deckLocale.link(deckPages.admin);
+  }
   if (alreadyVerified && JSON.stringify(poolDefinitions) === JSON.stringify(entries)) return;
   document.getElementById('opsAdministratorsLink').hidden = scopedAdmin || !httpsAccess;
   if (alreadyVerified) {
@@ -483,6 +497,7 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   for (const slug of Object.keys(poolDefinitions)) delete poolDefinitions[slug];
   for (const id of Object.keys(poolSlugById)) delete poolSlugById[id];
   Object.assign(poolDefinitions, entries);
+  poolDirectoryRevision += 1;
   for (const [slug, pool] of Object.entries(entries)) poolSlugById[pool.id] = slug;
   indexPoolNames(Object.values(entries));
   const filter = document.getElementById('peerPoolFilter');
@@ -566,7 +581,10 @@ function clearManagementView(message) {
     document.querySelectorAll('.meter > i').forEach(node => { node.style.width = '0'; });
     document.querySelectorAll('[data-workspace-section]').forEach(node => { node.hidden = true; });
     document.getElementById('workspaceNav').hidden = true;
-    document.getElementById('opsLoginHelp')?.setAttribute('hidden', '');
+    for (const node of document.querySelectorAll('#opsLoginHelp, #workspaceBack')) {
+      node.hidden = true;
+      node.removeAttribute('href');
+    }
     document.getElementById('peerStatus').textContent = '';
     document.getElementById('peerSearch').value = '';
     stopViewAnimation();
@@ -606,9 +624,13 @@ function clearManagementView(message) {
     retry.className = 'btn btn-ghost';
     retry.innerHTML = controlContent('refresh-cw', deckT("重新确认权限"));
     retry.addEventListener('click', () => void verifyManagementAccess());
+    const home = document.createElement('a');
+    home.href = deckLocale.link('/');
+    home.className = 'btn btn-ghost';
+    home.textContent = deckT("返回管理入口");
     const logout = document.querySelector('.portal-logout');
     logout.className = 'btn btn-ghost';
-    state.append(text, retry, logout);
+    state.append(text, retry, home, logout);
     document.querySelector('.topbar').after(state);
   }
   state.querySelector('p').textContent = message;
@@ -655,7 +677,7 @@ function renewAccessSession() {
   renewalNotice.firstElementChild.textContent = editor
     ? deckT("登录需要续签。请在新标签页完成后返回，当前表单会保留。")
     : deckT("登录需要续签。请完成登录后返回此页。");
-  renewalNotice.lastElementChild.href = window.location.href;
+  renewalNotice.lastElementChild.href = deckLocale.link('/');
   if (!renewalNotice.open) {
     document.body.append(renewalNotice);
     renewalNotice.showModal();
@@ -1349,7 +1371,7 @@ async function openPoolTool(pool, tool, key) {
   try {
     // The pool prefix is already authorized by the existing gateway. No additional export paths.
     if (!poolToolBundle) {
-      const base = deckOptions.standalone ? '/ops/upstream' : `/ops-pool-api/${slug}/workspace/upstream`;
+      const base = deckOptions.standalone ? './upstream' : `/ops-pool-api/${slug}/workspace/upstream`;
       const version = encodeURIComponent(deckOptions.version);
       const styles = document.createElement('link');
       styles.rel = 'stylesheet';
@@ -2444,6 +2466,32 @@ function rememberFocus(previous) {
   };
 }
 
+// Skip closed disclosure contents but keep each heading in the Tab order.
+// A model catalog can have hundreds of buttons. Only inspect as far as the edge.
+function modalTabStop(root, fromEnd = false) {
+  const nodes = root.querySelectorAll('button,input,select,textarea,a[href],details > summary,[tabindex="0"]');
+  for (let i = fromEnd ? nodes.length - 1 : 0; nodes[i]; i += fromEnd ? -1 : 1) {
+    const node = nodes[i];
+    if (node.matches(':disabled,[tabindex="-1"]') || node.closest('[hidden],[inert]')) continue;
+    const parent = node.matches('summary') ? node.parentElement.parentElement : node;
+    if (parent?.closest('details:not([open])')) continue;
+    if (node.getClientRects().length && getComputedStyle(node).visibility === 'visible') return node;
+  }
+}
+
+function containModalTab(event) {
+  const root = els.modalBackdrop;
+  const edge = modalTabStop(root, !event.shiftKey);
+  const active = document.activeElement;
+  // “Show more” can focus a read-only record *after* the last Tab stop.
+  if (edge && root.contains(active) && active !== edge) {
+    const beyond = event.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+    if (!(edge.compareDocumentPosition(active) & beyond)) return;
+  }
+  event.preventDefault();
+  (edge ? modalTabStop(root, event.shiftKey) : root.querySelector('[role="dialog"]')).focus();
+}
+
 function openModal(title, subtitle, html, pool) {
   if (managementAccessBlocked) return;
   endCodexLogin();
@@ -2465,8 +2513,7 @@ function openModal(title, subtitle, html, pool) {
   requestAnimationFrame(() => {
     // Do not move the cursor back after the user has chosen a field.
     if (!els.modalBackdrop.classList.contains('open') || els.modalBody.contains(document.activeElement)) return;
-    const field = [...els.modalBody.querySelectorAll('input,select,textarea,button,[tabindex="0"]')]
-      .find(node => !node.matches(':disabled') && node.getClientRects().length);
+    const field = modalTabStop(els.modalBody);
     (field || (els.modalClose.disabled ? els.modalBackdrop.querySelector('[role="dialog"]') : els.modalClose)).focus();
   });
 }
@@ -3247,6 +3294,8 @@ async function readIssueDirectory(poolId, current) {
     throw new Error(deckT("写入结果待核实，已暂停本池变更，请联系总管理员。"));
   }
   if (deckOptions.standalone && !keyWritesReady(data)) throw new Error(deckT("无法核对 Key 列表版本，请刷新后再操作。"));
+  // The selector and the write must resolve an ID to the same profile.
+  data.members = [...currentMembers(data.members).values()].filter(member => !member.linkRequired);
   return data;
 }
 
@@ -3319,7 +3368,7 @@ async function createKey(form) {
 async function rotateKey(key, directory) {
   const pool = directory.pool, stack = poolById(pool);
   if (!stack || !mayIssueKey(pool) || !deckAllows('revoke') || modalMutationPending ||
-      !key.memberId || !keyWritesReady(directory) || !validKeyVersion(directory.templateVersion)) return;
+      !key.memberId || key.generatedName || !keyWritesReady(directory) || !validKeyVersion(directory.templateVersion)) return;
   const read = ++keyRequestId, epoch = managementAccessEpoch;
   const title = deckT("轮换 Key");
   const current = () => !managementAccessBlocked && epoch === managementAccessEpoch &&
@@ -4518,14 +4567,7 @@ document.addEventListener('keydown', event => {
   if (renewalPending) return;
   if (els.modalBackdrop.classList.contains('open')) {
     if (event.key === 'Escape') closeModal();
-    if (event.key === 'Tab') {
-      const focusable = [...els.modalBackdrop.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]')].filter(el => el.getClientRects().length);
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (!first) { event.preventDefault(); els.modalBackdrop.querySelector('[role="dialog"]').focus(); return; }
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-    }
+    if (event.key === 'Tab') containModalTab(event);
     return;
   }
   if (event.target.isContentEditable || event.target.closest('input, textarea, select, [contenteditable="true"]')) return;

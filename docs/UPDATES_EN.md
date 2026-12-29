@@ -2,11 +2,13 @@
 
 [简体中文](UPDATES.md) · [First run](GUIDE_EN.md) · [Daily jobs and recovery points](DAILY_EN.md) · [Manual upgrades and rollback](UPGRADE_EN.md)
 
-Sign in as the owner and open **Global access → Updates & maintenance**. Pool administrators still manage accounts, quotas and keys within their grants. Public usage pages have no maintenance controls.
+Sign in as the owner and open **Site admin → Updates & maintenance**. Pool administrators still manage accounts, quotas and keys within their grants. Public usage pages have no maintenance controls.
 
 **How do I update Deck?** With the updater enabled, select **Check** in the **CPA Deck** row. When an update is available, choose **Upgrade** and confirm. Deck uses the project's GitHub Releases. A manual update needs no active timer. Standard installations include the switcher.
 
 ![Check versions and schedules, with the Keeper release and backups expanded for each pool](images/maintenance-en.png)
+
+*Read-only demo from v0.11.0. In the current version, open this page under **Site admin** and expand **Manage** for rollback details by pool.*
 
 ## Check before you install
 
@@ -26,6 +28,14 @@ Sign in as the owner and open **Global access → Updates & maintenance**. Pool 
 All active pools share one version decision. The actual restart sequence depends on the deployment. Component changes can interrupt long requests in the affected pool. Choose a quiet window. Model requests sent directly to CPA bypass the management service during a Deck upgrade.
 
 Standalone installations can update Deck. Managing CPA, Keeper or Billing requires a managed installation and a compatible adapter. Connecting to the native API alone grants no host control.
+
+## Why a backup may have no rollback action
+
+Expand **Manage** to see the target and per-pool reasons. A routine backup can be newer than the rollback point. CPA shares one program. Keeper and Billing each need a common destination across all pools. Only healthy pools already at the target version are skipped.
+
+- **No target registered.** Check the pointer left by the last successful upgrade. A successful rollback consumes it.
+- **Settings or credentials changed, or the database schema signature differs.** Keep the current values and [verify the older release on a disposable copy](MAINTENANCE_EN.md#check-whether-rollback-is-available). Never restore an old ledger or old credentials just to enable a button.
+- **Only a compatibility failure or no reason.** Older adapters may combine multiple causes. Check version order, program identity, recovery files and verification results. This message alone cannot establish a schema change.
 
 ## Change a schedule
 

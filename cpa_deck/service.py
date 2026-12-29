@@ -269,7 +269,9 @@ class Service:
                 with self.mutation:
                     actions.check(allowed(), 403, "denied")
                     keys, _ = client.keys()
-                    directory, pending = self.state.directory_snapshot(slug, keys)
+                    directory, pending = self.state.directory_snapshot(
+                        slug, keys, include_edits=False
+                    )
                     actions.check(not pending, 409, "pending")
                     matches = [key for key in keys if key_id(key) == body["keyId"]]
                     actions.check(len(matches) == 1, 409, "changed")
@@ -725,7 +727,12 @@ class Service:
             records, plans = client.policies()
         retained = {}
         by_key, pending = self.state.directory_snapshot(
-            p.id, keys, retained=retained, observe=bool(etag), owner=owner
+            p.id,
+            keys,
+            retained=None if limits else retained,
+            observe=bool(etag),
+            owner=owner,
+            include_edits=not limits,
         )
         revision = self.state.directory_version(p.id, etag, by_key)
         if limits:
@@ -996,14 +1003,18 @@ class Service:
                 self.invalidate(p)
                 return {}
             if route == "members/update":
-                strict(body, base | {"alias", "fullname", "expectedVersion", "memberId"})
-                check(type(body["expectedVersion"]) is int)
-                if self.state.update_member(actor, p.id, client.keys()[0], {**body, **cmd}):
-                    # Anonymous charts do not publish profile names.
-                    for pid in self.state.linked_pools(body["memberId"]):
-                        if pid in self.config.pools:
-                            changed = self.config.pools[pid]
-                            self.invalidate(changed, admin_only=not changed.public_aliases)
+                fields = base | {"alias", "fullname", "expectedVersion", "memberId"}
+                # A pre-upgrade request may still retrieve a confirmed receipt.
+                # State requires the original profile on every new edit.
+                strict(body, fields | {"expectedProfile"}, fields)
+                check(type(body["expectedVersion"]) is int and isinstance(body["memberId"], str))
+                affected = self.state.update_member(
+                    actor, p.id, lambda: client.keys()[0], {**body, **cmd}
+                )
+                for pid in affected:
+                    if pid in self.config.pools:
+                        changed = self.config.pools[pid]
+                        self.invalidate(changed, admin_only=not changed.public_aliases)
                 return {}
             else:
                 if route == "keys/create":

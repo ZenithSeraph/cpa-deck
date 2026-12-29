@@ -48,6 +48,8 @@ from ..cpa_api import (
     billing_scopes,
     plan_members,
 )
+from ..assets import MANAGEMENT_UI as UI_REVISION
+from ..assets import PUBLIC_UI
 from ..plans import PLANS as QUOTA_PLAN_LABELS
 from ..plans import (
     latest_samples,
@@ -77,9 +79,10 @@ from . import (
     pool_registry,
     portal_admin_roster,
     provider_checks,
+    workspace,
 )
 from . import codex_quota_guard as quota_guard
-from .boundary import RequestBoundary, request_actor
+from .boundary import PORTAL_NAVIGATION, RequestBoundary, landing_page, request_actor
 from .portal_auth import PortalAuth, RequestRoster
 from .. import banked
 from .settings import current
@@ -113,7 +116,6 @@ PORTAL_AUTH = PortalAuth(S.issuer, S.audience, P.roster)
 TIMEOUT = 3
 ACTION_TIMEOUT = 180
 STATUS_CACHE_TTL = 20
-UI_REVISION = "2.0.0-portal"
 QUOTA_REFRESH_ENABLED = F.quota_refresh
 QUOTA_REFRESH_INTERVAL_SEC = S.refresh_interval
 QUOTA_REFRESH_STALE_AFTER_SEC = S.stale_after
@@ -134,7 +136,7 @@ def stack_from_pool(pool):
     origin = f"https://{PORTAL_HOST}" if PORTAL_HOST else PUBLIC_BASE
     management = f"{origin}/pool-native/{slug}/management.html"
     keeper = f"cpa-usage-keeper-{port}"
-    usage_path = f"/ops/pools/{slug}/#keeper"
+    usage_path = f"/ops-pool-api/{slug}/keeper-native/"
     native_path = f"/cpa-usage-{port}/"
     pool = dict(pool)
     pool.pop("enabled", None)
@@ -390,7 +392,9 @@ def nginx_ops_probe():
         "--max-time",
         str(TIMEOUT),
     ]
-    arguments += ["-H", f"Host: {PORTAL_HOST}", f"http://127.0.0.1:{PORTAL_ORIGIN_PORT}/ops/"]
+    # Both gateway generations authenticate the root. Retired HTML returns 404.
+    path = "/" if PORTAL_HOST else "/ops/"
+    arguments += ["-H", f"Host: {PORTAL_HOST}", f"http://127.0.0.1:{PORTAL_ORIGIN_PORT}{path}"]
     ok, out, _, _ = run_cmd(arguments, timeout=TIMEOUT + 2)
     try:
         code = int(out.strip())
@@ -4614,7 +4618,7 @@ def build_infrastructure(listener_snapshot=None, unit_snapshot=None):
             "key": "nginx",
             "name": "Nginx HTTPS 网关",
             "summary": "模型 API、公开用量页和管理门户的路由。",
-            "url": f"https://{PORTAL_HOST}/ops/",
+            "url": f"https://{PORTAL_HOST}/",
             "actions": ["nginx_reload"],
             "checks": [
                 make_check("unit", "systemd", nginx_state["ok"], nginx_state["active"]),
@@ -5504,7 +5508,7 @@ def public_pool_directory():
     return {
         "ok": True,
         "public": True,
-        "uiRevision": UI_REVISION,
+        "uiRevision": PUBLIC_UI,
         "generatedAt": int(time.time()),
         "pools": [
             dict(
@@ -5542,7 +5546,7 @@ def build_public_status_payload(pool_slug=None):
     return {
         "ok": True,
         "public": True,
-        "uiRevision": UI_REVISION,
+        "uiRevision": PUBLIC_UI,
         "generatedAt": context["generatedAt"],
         "stacks": [stack],
     }
@@ -7233,7 +7237,7 @@ class Handler(RequestBoundary, LegacyHandler):
             return None
         if peer["globalAdmin"]:
             return "full-admin"
-        return "pool-admin" if peer_policy.admin_pools(peer) else "user"
+        return "pool-admin" if peer_policy.admin_slugs(peer) else "user"
 
     def _can_admin_pool(self, pool):
         return peer_policy.can_admin(self._principal(), pool)
@@ -7368,7 +7372,7 @@ class Handler(RequestBoundary, LegacyHandler):
                 payload = {**payload, "role": role}
         if response_scope == "access" and code < 400:
             peer = self._principal()
-            pools = peer_policy.admin_pools(peer)
+            pools = peer_policy.access_pools(peer)
             if not peer or not pools:
                 code, payload = 403, {"ok": False, "error": "administrator access required"}
             else:
@@ -7376,11 +7380,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     "ok": True,
                     "role": "full-admin" if peer["globalAdmin"] else "pool-admin",
                     "permissions": peer.get("permissions", permissions.MANAGED),
-                    "pools": [
-                        {key: item[key] for key in ("id", "slug", "name", "code") if key in item}
-                        | {"role": "admin"}
-                        for item in pools
-                    ],
+                    "pools": pools,
                 }
                 if peer.get("accessMode") == "https":
                     payload["accessMode"] = "https"
@@ -7539,38 +7539,38 @@ class Handler(RequestBoundary, LegacyHandler):
         self._response_scope = None
 
     def _portal_dispatch(self, path, query=""):
-        if path not in ("/portal-entry", "/portal-authorize"):
+        if path not in PORTAL_NAVIGATION:
             return False
         peer = self._principal()
         if not peer or peer.get("accessMode") != "https":
             self._send(401, {"ok": False, "error": "verified portal login required"})
             return True
-        pools = peer_policy.admin_pools(peer)
         if path == "/portal-authorize":
             scopes = self.headers.get_all("X-Ops-Portal-Scope", [])
-            allowed = len(scopes) == 1 and (
-                (scopes[0] == "any" and bool(pools))
-                or (scopes[0] == "global" and peer["globalAdmin"])
+            scope = scopes[0] if len(scopes) == 1 else ""
+            kind, _, slug = scope.partition(":")
+            # The pool: scope also protects the upstream consoles. Only the
+            # packaged Deck page and its fixed assets use workspace:.
+            allowed = (
+                (scope == "any" and bool(peer_policy.admin_slugs(peer)))
+                or (scope == "global" and peer["globalAdmin"])
                 or (
-                    peer["globalAdmin"]
-                    and scopes[0].startswith("pool:")
-                    and scopes[0][5:] in peer_policy.POOLS
-                    and peer_policy.can_admin(peer, scopes[0][5:])
+                    (kind == "workspace" or (kind == "pool" and peer["globalAdmin"]))
+                    and slug in peer_policy.POOLS
+                    and peer_policy.can_admin(peer, slug)
                 )
             )
             self.send_response(204 if allowed else 403)
+            if allowed and kind in ("workspace", "global", "any"):
+                self.send_header("X-Deck-Page-Policy", workspace.document_policy())
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", "0")
             self.end_headers()
-        elif not pools:
-            self._send(403, {"ok": False, "error": "administrator access required"})
         else:
-            location = "/ops/" if peer["globalAdmin"] else "/ops/pools/"
-            if query in ("lang=en", "lang=zh"):
-                location += "?" + query
-            if not peer["globalAdmin"] and len(pools) == 1:
-                # The chooser is safe for the initial cross-site Access redirect.
-                location += "#enter"
+            location = landing_page(path, query, peer["globalAdmin"], peer_policy.admin_slugs(peer))
+            if not location:
+                self._deny_request()
+                return True
             self.send_response(302)
             self.send_header("Location", location)
             self.send_header("Cache-Control", "no-store")
@@ -7583,11 +7583,11 @@ class Handler(RequestBoundary, LegacyHandler):
             self._send(404, {"ok": False, "error": "not found"})
             return
         peer = self._principal()
-        if not peer or not peer_policy.admin_pools(peer):
+        if not peer or not peer_policy.admin_slugs(peer):
             self._send(403, {"ok": False, "error": "需要已登录的管理员身份"})
             return
         location = PORTAL_AUTH.account_portal_url()
-        if not peer_policy.admin_pools(self._principal()):
+        if not peer_policy.admin_slugs(self._principal()):
             return self._deny_request()
         self.send_response(302)
         self.send_header("Location", location)
@@ -8598,8 +8598,6 @@ class Handler(RequestBoundary, LegacyHandler):
         if self._native_management():
             return
         parsed = urlparse(self.path)
-        from . import workspace
-
         asset = workspace.route(parsed.path)
         if asset:
             workspace.serve(self, *asset, parsed.query)
@@ -8620,7 +8618,7 @@ class Handler(RequestBoundary, LegacyHandler):
             return
         if parsed.path == "/ops-access":
             self._response_scope = "access"
-            if not peer_policy.admin_pools(self._principal()):
+            if not peer_policy.admin_slugs(self._principal()):
                 self._send(403, {"ok": False, "error": "administrator access required"})
             elif self._require_management_origin():
                 # _send rechecks the current grant and builds the response once.

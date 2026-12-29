@@ -24,7 +24,7 @@ function permissionGroups() {
       providerReplace: [deckT("更换供应商 Key"), deckT("输入新 Key 替换原值，原 Key 保持隐藏。")],
       providerReveal: [deckT("查看供应商 Key 明文"), deckT("可以复制上游密钥，可能在站外产生费用。")],
       providerDelete: [deckT("删除供应商 Key"), deckT("删除最后一把 Key 时同时移除该供应商组。")],
-      providerModels: [deckT("修改供应商模型"), deckT("修改已有供应商的转发模型。共享或特殊配置由总管理员在 CPA 中处理。")],
+      providerModels: [deckT("修改供应商模型"), deckT("修改此供应商的下游可用模型。共享或特殊配置由总管理员在 CPA 中处理。")],
     }],
     [deckT("上游设置"), {
       oauth: [deckT("添加上游账号"), deckT("通过 OAuth 添加账号。按服务选择浏览器回调或设备码，无需上传凭据文件。")],
@@ -1458,12 +1458,59 @@ const reasons = {
   capacity:deckT("没有足够的安全回收空间。"), protected:deckT("检测到受保护的文件，请核对恢复点。"),
   review:deckT("需人工核对本次结果。"), forbidden:deckT("授权已失效。"),
   busy:deckT("有任务正在运行，请稍后刷新。"), changed:deckT("状态已变化，请刷新后重新确认。"),
-  no_backup:deckT("没有已验证的回退点。"), incompatible:deckT("当前数据与目标版本不兼容。"),
+  no_backup:deckT("没有已验证的回退点。"), incompatible:deckT("未通过兼容性检查。"),
   candidate_incompatible:deckT("候选版本不兼容，已阻止升级。"),
   new_data:deckT("有新增数据，已阻止回退。"), unhealthy:deckT("健康检查未通过。"),
   unavailable:deckT("暂时无法读取维护状态。"), failed:deckT("操作未完成，请核对服务状态。")
 };
 const phases = {skipped:deckT("已跳过"),available:deckT("发现新版"), unchanged:deckT("无需更新"), updated:deckT("已升级"), backed_up:deckT("已备份"), queued:deckT("已排队"), running:deckT("执行中"), succeeded:deckT("已完成"), failed:deckT("失败"), interrupted:deckT("已中断")};
+const rollbackReasons = {
+  no_target:deckT("未登记回退目标"),
+  identity:deckT("回退所需的程序身份不匹配"),
+  version:deckT("无法确认目标是更早版本"),
+  scope:deckT("回退点的号池范围已变"),
+  materials:deckT("回退材料不完整"),
+  image:deckT("回退镜像不匹配"),
+  configuration:deckT("配置已变，回退前需复验"),
+  credentials:deckT("账号或凭据已变，回退前需复验"),
+  schema:deckT("数据库结构签名不一致，回退前需复验"),
+  read_write:deckT("旧版读写验证失败"),
+  unverified:deckT("尚未确认旧版兼容性"),
+  expired:deckT("回退验证已过期"),
+  unknown:deckT("无法确认回退条件"),
+  incompatible:deckT("回退未通过兼容性检查")
+};
+function rollbackHint(code) {
+  if (!code) return deckT("未提供可回退版本或具体原因。");
+  return Object.hasOwn(rollbackReasons,code) ? rollbackReasons[code] : rollbackReasons.unknown;
+}
+function describeRollback(item,zone) {
+  const available = item.actions.includes('rollback');
+  const cause = row=>row.rollbackDetail || row.rollbackReason;
+  const hasPoolDetails = item.members?.some(pool=>pool.rollbackVersion || cause(pool));
+  const target = value=>deckT("回退版本 · {0}",versionLabel(value));
+  const check = row=>row.rollbackCheckedAt && deckT("回退验证 {0}",fmtTs(row.rollbackCheckedAt,'—',zone));
+  const hint = row=>{
+    const code = cause(row);
+    if (code === 'no_target' && row.reason === 'no_backup') return '';
+    return code || (!row.reason && row.healthy) ? rollbackHint(code) : '';
+  };
+  const summary = [];
+  if (available) summary.push(target(item.pointVersion));
+  else if (item.healthy && item.reason !== 'incomplete' && item.members?.some(pool=>pool.rollbackVersion))
+    summary.push(deckT("各池没有共同的回退版本。"));
+  else if (!hasPoolDetails) summary.push(hint(item));
+  summary.push(check(item));
+  return {
+    summary:summary.filter(Boolean),
+    member(pool) {
+      if (available && pool.healthy && pool.current === item.pointVersion)
+        return [deckT("已是目标版本，本池跳过")];
+      const note = !available && hasPoolDetails && (pool.rollbackVersion ? target(pool.rollbackVersion) : hint(pool));
+      return [note,check(pool)].filter(Boolean);
+    }
+  };
+}
 const maintApi = '/ops-api/maintenance';
 const visibleMaintenance = () => canMaintain && workspaceView === 'maintenance' && !managementAccessBlocked;
 let maintenanceEpoch = 0, maintenanceBusy = false;
@@ -1808,7 +1855,7 @@ function maintenanceRow(item,opened,clock) {
   const details = label('', 'div','maintenance-info');
   const facts = [];
   if (pause) facts.push(pause);
-  const blockedRollback = deckT("旧版未通过兼容性检查，不能直接回退。");
+  const rollback = id === 'deck' ? null : describeRollback(item,zone);
   if (id === 'deck') {
     const blockers = daily?.blockers || (setupHint ? [item.reason] : []);
     facts.push(...blockers.filter(reason=>reason!=='window').map(reason=>reasons[reason]));
@@ -1824,12 +1871,7 @@ function maintenanceRow(item,opened,clock) {
       facts.push(deckT("最新备份 · {0} · {1}",versionLabel(backup.version),fmtTs(backup.created,'—',zone)));
       if (backup.verifiedAt) facts.push((backup.reused ? deckT("已复核并复用") : deckT("新建并验证"))+' '+fmtTs(backup.verifiedAt,'—',zone));
     } else if (!item.members?.length) facts.push(latest ? deckT("最近备份")+' '+fmtTs(latest,'—',zone) : deckT("暂无备份记录"));
-    if (item.actions.includes('rollback')) facts.push(deckT("回退版本 · {0}",versionLabel(item.pointVersion)));
-    else if (item.rollbackReason) facts.push(blockedRollback);
-    else if (!item.members?.some(pool=>pool.rollbackReason)) {
-      if (item.members?.some(pool=>pool.rollbackVersion)) facts.push(deckT("各池没有共同的回退版本。"));
-      else if (!item.reason && (latest || item.members?.some(pool=>pool.backupAt))) facts.push(deckT("已有备份，当前无法直接回退程序。"));
-    }
+    facts.push(...rollback.summary);
   }
   if (facts.length) details.append(label(facts.filter(Boolean).join(' · '),'p'));
   if (daily?.status) details.append(label([deckT("最近定时任务"), daily.runVersion && deckT("任务启动版本 {0}",versionLabel(daily.runVersion)), state, dailyReason, runTime(daily,zone)].filter(Boolean).join(' · '),'p'));
@@ -1851,8 +1893,7 @@ function maintenanceRow(item,opened,clock) {
         : [deckT("暂无备份记录")];
       const sameMinute = pool.verifiedAt && Math.floor(pool.backupAt/60) === Math.floor(pool.verifiedAt/60);
       if (sameMinute) backup.push(pool.reused ? deckT("已复核并复用") : deckT("已校验"));
-      if (pool.rollbackReason) backup.push(blockedRollback);
-      else if (pool.rollbackVersion && !item.actions.includes('rollback')) backup.push(deckT("回退版本 · {0}",versionLabel(pool.rollbackVersion)));
+      if (rollback) backup.push(...rollback.member(pool));
       member.append(label(poolName(pool.scope),'strong'),label(versionLabel(pool.current)),label(backup.join(' · ')));
       if (pool.verifiedAt && !sameMinute) member.append(label([pool.reused ? deckT("已复核并复用") : deckT("新建并验证"),fmtShortTs(pool.verifiedAt,zone)].join(' · '),'span','maintenance-outcome'));
       const steps = scheduledSteps(pool.outcome);

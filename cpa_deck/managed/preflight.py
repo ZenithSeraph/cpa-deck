@@ -12,21 +12,31 @@ from pathlib import Path
 from .settings import ValidationError, current, require, trusted
 
 
-def validate_gateway(data, target=None):
-    from .gateway import files, installed_layout
+def validate_gateway(data, target=None, only=None):
+    """Verify active bytes, render a fresh install, or preview one verified migration."""
+    from .gateway import P, files, installed_layout, private_portal
 
-    rendered = files(data)
+    private = only == "private"
+    rendered = {Path(P.gateway_portal): private_portal(data)} if private else files(data)
+    if target is None or only is not None:
+        for name, content in rendered.items():
+            trusted(name)
+            existing = name.read_bytes()
+            expected = installed_layout(name, content, existing, data, private=private)
+            require(existing == expected, "gateway mismatch")
+            if target is None:
+                rendered[name] = existing
+    if only is not None and not private:
+        require(target is not None and only in ("portal", "public"), "select portal or public")
+        selected = Path(P.gateway_portal if only == "portal" else P.gateway_public)
+        require(selected in rendered, "gateway is not configured")
+        rendered = {selected: rendered[selected]}
     if target is not None:
         target = Path(target)
         require(not target.exists(), "select a new output directory")
         target.mkdir(mode=0o700)
     for name, content in rendered.items():
-        if target is None:
-            trusted(name)
-            existing = name.read_bytes()
-            content = installed_layout(name, content, existing)
-            require(existing == content, "gateway mismatch")
-        else:
+        if target is not None:
             with (target / name.name).open("xb") as handle:
                 handle.write(content)
         print("Gateway", name.name, hashlib.sha256(content).hexdigest())

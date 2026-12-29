@@ -6,7 +6,7 @@
 
 [Schedules and maintenance windows](SCHEDULES_EN.md) covers switch deadlines, per-pool results, reference refresh and safe clock edits.
 
-In managed mode open **Global access → Updates & maintenance**. Only the owner can view and change backup and update policies. Each component decision covers all active pools. Grants and outcomes stay per target. Reconfirm after changing pool membership. New pools never inherit grants. Standalone installations can [update Deck](UPDATES_EN.md) without taking over CPA.
+In managed mode open **Site admin → Updates & maintenance**. Only the owner can view and change backup and update policies. Each component decision covers all active pools. Grants and outcomes stay per target. Reconfirm after changing pool membership. New pools never inherit grants. Standalone installations can [update Deck](UPDATES_EN.md) without taking over CPA.
 
 | Target | Daily backup | Automatic upgrade | Guided installation contents |
 | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ Suggested `retention` defaults follow. The 5 GiB budget is shared across compone
 - Normally retain three points per target. Under pressure, reclaim the oldest eligible points by recorded creation order. Protect each target's latest verified point, usable rollback source and in-flight points even if this exceeds the normal count. Only indexed points with matching target, contents, manifest and hashes are eligible. Unknown files count toward usage but are left alone. Links and corrupted files do not become reclaimable space.
 - Reuse requires identical target, pool mapping, purpose, version, exact program identity and all data fingerprints. A point must be under six hours old and pass full file and component verification. Verification does not extend the creation time. Changes during capture stop the action. Set `reuse_seconds` to zero to disable reuse. A new backup preserves the separate rollback source.
 - Stage, verify, flush and plan on the same filesystem. Persist in-flight references before switching. Expire eligible points only after successful activation and health checks. Budget separately for SQLite, WAL and image exports. `capacity` means insufficient safe space. A failed replacement must not cost an existing valid point. `protected` and `review` require investigation.
-- Keep `paths.backups/components` private at 0700. Preserve `deck-points.json` and its 32-character point directories including `.deck-manifest.json`. Records identify covered objects, creation time, versions and digests. `latest` and `rollback` are distinct. `pending` means the switch needs verification. Roll back only the program or image, keeping live data. Missing images and changed environments or schemas can prevent rollback.
+- Keep `paths.backups/components` private at 0700. Preserve `deck-points.json` and its 32-character point directories including `.deck-manifest.json`. Records identify covered objects, creation time, versions and digests. `latest` and `rollback` are distinct. `pending` means the switch needs verification. Roll back only the program or image, keeping live data. Missing images, a changed environment or a schema signature mismatch can prevent rollback. Check the [rollback requirements](MAINTENANCE_EN.md#check-whether-rollback-is-available).
 
 ## Takeover and withdrawal
 

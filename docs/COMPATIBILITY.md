@@ -54,20 +54,23 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本与界面协议 `2.0.0-portal` 相互独立。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本、管理界面协议 `2.1.0-portal` 与公开页协议 `2.0.0-portal` 分开变化。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 **Fast 兼容性**　0.12.0 新增 `fast`，共 19 项可调权限，在 CPA 8.1.38 上核对过 `PUT /v8/management/config/requests/payload/filter` 的强版本条件、冲突保护和写后读回。前端根据后端返回的能力和本池授权显示操作。
 
 | 路由 | 用途 |
 | --- | --- |
-| `/ops/`、`/ops/pools/`、`/ops/pools/<slug>/` | 全局管理、选池、原单池页面。托管模式下原单池页面只限总管理员 |
-| `GET /ops-pool-api/<slug>/workspace/` | 托管模式下，`capabilities.deckWorkspace` 启用时，选池页为池管理员打开此工作区 |
+| `/`、`/admin/`、`/pools/`、`/pools/<slug>/` | 管理域统一入口、全站管理、选择号池、按实时权限显示的工作区。托管网关须完成[管理入口迁移](MANAGED.md#迁移管理入口)。工作区用内部标识，公开页用公开代号 |
+| `/account/` | 由「登录安全」同源打开。只跳转到已核实的团队门户根地址，不带查询参数。旧入口 `/ops-api/account-security` 仍受核权和来源检查 |
+| `/ops/`、`/ops/pools/`、`/ops/pools/<slug>/` | 独立版升级后、托管站点切换管理网关后，旧管理页面返回 404，无跳转。只收藏管理域首页 `/` |
+| `GET /ops-pool-api/<slug>/workspace/` | 旧网关在迁移前仍使用该页面。新网关对此页面返回 404，无跳转。本前缀下仅保留按需加载的 `upstream.js` 和 `upstream.css` |
 | `GET /ops-access` | `role`、`sessionActor`、`accessMode`、`pools[]`、`canManagePools`、个人 `permissions` 和 `accessRevision`。池对象含字符串 `id`、`slug`、`name`、`role` |
 | `/ops-api/`、`/ops-pool-api/<slug>/` | 总管理员与按池授权的两个 API 前缀。每次访问都由后端检查当前权限和实际目标 |
 | `GET status?compact=2`、`GET operations` | 当前授权范围的 `cliproxyStacks`、采样时间和事件，单池响应同时返回 `scope.pool` |
 | `GET latency?pool=…&hours=24` | 仅按需查询一个已授权号池的 24 或 72 小时数据。`latency` 返回可用状态、计数与首字和完成耗时百分位，不含单条事件 |
 | `GET keys?pool=…`、`GET keys/limits?pool=…` | 本池成员、脱敏 Key 和版本。预算、并发另查，需要单把 Key 的限制权限 |
 | `POST members/update`、`members/delete`、`keys/create`、`keys/delete`、`keys/rotate`、`keys/limits` | 按操作核对当前对象和版本。写入使用请求编号。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
+| 独立版 `POST members/update` | 0.13.0 起，新编辑须携带 `expectedVersion` 和打开表单时本池的 `expectedProfile`，含原 `alias`、`fullname`、`inactiveSince`（在用时为 `null`）、`generatedName`、`linkRequired`（缺省均为 `false`）。资料或恢复意图变化会被拒绝。已确认的原请求仍可查回执。托管模式不发送 `expectedProfile`。 |
 | `GET/POST keys/template`、`POST operations` | 核对发放模板版本。发放或轮换响应丢失时按原编号查回执，不再写入，不返回密钥明文 |
 | `POST upstream`、`POST keys/reveal` | 本池固定上游操作和按需查看一把下游 Key。每次核权，测试先预览再确认。独立模式分别要求 `upstream` 和 `keys_write` |
 | `POST upstream` 的 `fast`、`fastSet` | 需要 `fast` 权限。`GET /ops-access` 返回 `capabilities.fastControl` 后，先用 `fast` 查询本池。`fastSet` 只接收 `pool`、`action`、查询返回的 `version` 和布尔值 `enabled`。自定义策略不返回可编辑版本。未收到回执时重新读取，不重提修改。 |
@@ -76,9 +79,9 @@ python3 tools/export_ui.py --output ./exported \
 | `POST quota/refresh` | 主动向 Keeper 请求本池 Codex 额度。独立模式要求 `keeper_refresh`。受理不能证明已完成 |
 | `POST quota/guard` | 独立模式要求 `quota_guard`，使用本池前缀。设置自动启停需要 Credit 保护权限，立即恢复还需账号启停权限 |
 | `GET/POST /ops-api/maintenance` | 仅总管理员。两种模式绑定本机更新服务后均可更新 Deck。托管模式另可启用 CPA、Keeper、Billing 维护 |
-| `/<slug>/`、`/ops-public-api/<slug>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`，可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
+| `/<code>/`、`/ops-public-api/<code>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`，可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
 
-独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable`、`bankedReset`、`codexLogin`、`upstream`、`keeperRefresh`、`quotaGuard` 和操作者的当前权限控制显示。省略 `capabilities` 时保留原有兼容后端的入口与交互。托管后端还可提供主机指标、网关与上游事件、价格检查、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
+独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable`、`bankedReset`、`codexLogin`、`upstream`、`keeperRefresh`、`quotaGuard` 和操作者的当前权限控制显示。池管理员进入工作区时必须确认独立模式或获知 `deckWorkspace` 能力。不能确认时返回首页重读权限。托管后端还可提供主机指标、网关与上游事件、价格检查、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
 
 `portal-native-scope.js` 仅供已有受保护代理集成，处理浏览器路径与存储前缀。脚本中的会话标记是公开常量，不能作为认证依据。代理必须自己验证 Access、实际身份、池权限和上游目标，并在服务端处理凭据。独立后端不提供该代理，不会用此标记登录。
 
@@ -97,6 +100,8 @@ python3 tools/export_ui.py --output ./exported \
 托管内页使用 `compact=2&modelRows=summary` 精简模型排行。每行保留 Key 标识、显示名、历史标记和两个窗口。完整的美元记账窗口可用 `recordedUsd` 表示金额，附请求数和成功统计。其余窗口及旧版服务仍使用 `money` 对象。
 
 ## 验证边界
+
+0.13.0 的管理入口已在隔离环境中用签名测试身份和 Nginx 核对，覆盖旧网关、新网关和向导专用网关。供应商选模和成员界面使用模拟数据核对。上线前还需在目标环境检查浏览器跳转、Access 登录和授权范围。
 
 0.12.0 以虚构凭据和账本测试授权、重置、人工开关及故障恢复。初始化页已检查官方发行文件摘要、服务模拟和回退。未在真实空白主机完成端到端安装、真实重置、生产程序回退或整机冷启动。[离线核验](OFFLINE.md)无法代替目标环境的健康检查。
 

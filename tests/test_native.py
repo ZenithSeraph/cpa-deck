@@ -8,7 +8,7 @@ from uuid import uuid4
 from cpa_deck.cpa_api import read_reply
 from cpa_deck.native import BILLING, KEYS, Native, exchange, scope, key_id
 from cpa_deck.state import Problem
-from tests.support import site, rid, MEMBER
+from tests.support import site, rid, edit_snapshot, MEMBER, OWNER
 
 
 class ReplyTests(TestCase):
@@ -201,6 +201,7 @@ class ClientTests(TestCase):
                     requestId=rid(),
                     memberId=key["memberId"],
                     expectedVersion=key["version"],
+                    expectedProfile=edit_snapshot(key),
                     alias="Cedar",
                     fullname="Updated Member",
                 ),
@@ -545,6 +546,472 @@ class ClientTests(TestCase):
             self.assertNotIn(mid, str(s.directory()))
             self.assertNotIn(key.encode(), s.state.path.read_bytes())
 
+    def test_inactive_import_keeps_its_placeholder_without_creating_a_key_link(self):
+        with site() as s:
+            original = s.directory()["keys"][0]
+            mid = original["memberId"]
+
+            def rename(alias, version):
+                current = next(row for row in s.directory()["members"] if row["memberId"] == mid)
+                return s.request(
+                    "/ops-api/members/update",
+                    body=dict(
+                        pool=s.a.number,
+                        requestId=rid(),
+                        memberId=mid,
+                        expectedVersion=version,
+                        expectedProfile=edit_snapshot(current),
+                        alias=alias,
+                        fullname="未命名",
+                    ),
+                )
+
+            self.assertEqual(rename("from-import", 1).status_code, 200)
+            # This is an operator-chosen name. It stays distinct from the
+            # imported placeholder even while the import has no live key.
+            s.data("/ops-api/keys/create", body=dict(s.create(), fullname="未命名"))
+            before = s.directory()
+            request = dict(
+                pool=s.a.number,
+                keyId=original["id"],
+                requestId=rid(),
+                configVersion=before["configVersion"],
+            )
+            response = s.request(
+                "/ops-api/keys/rotate",
+                body=dict(request, templateVersion=before["templateVersion"]),
+            )
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(len(s.cpa.keys), 2)
+            s.data("/ops-api/keys/delete", body=dict(request, requestId=rid()))
+            directory = s.directory()
+            members = {row["memberId"]: row for row in directory["members"]}
+            self.assertTrue(members[mid]["generatedName"])
+            self.assertGreater(members[mid]["inactiveSince"], 0)
+            self.assertFalse(directory["keys"][0].get("generatedName"))
+            self.assertEqual(rename("ＳＡＭＰＬＥ", 2).status_code, 409)
+            self.assertEqual(rename("idle-import", 2).status_code, 200)
+            with s.state.db() as db:
+                links = db.execute(
+                    "SELECT kid FROM members WHERE pool=? AND label=?", (s.a.id, mid)
+                ).fetchall()
+            self.assertEqual([row[0] for row in links], [original["id"]])
+            cmd = dict(
+                s.create("idle-import"), memberId=mid, memberMode="existing", fullname="未命名"
+            )
+            s.data("/ops-api/keys/create", body=cmd)
+            live = next(m for m in s.directory()["members"] if m["memberId"] == mid)
+            self.assertTrue(live["generatedName"])
+            self.assertNotIn("inactiveSince", live)
+            self.assertEqual(live["version"], 3)
+
+    def test_status_skips_edit_grants_but_preserves_identity_and_directory_version(self):
+        with site() as s:
+            s.data("/ops-api/keys/create", body=s.create())
+            named = s.directory()["keys"][-1]
+            state = s.state
+            with state.db() as db:
+                db.execute(
+                    "INSERT INTO profiles VALUES(?,?,?,?,1)",
+                    (s.b.id, named["memberId"], named["alias"], named["fullname"]),
+                )
+            keys = s.cpa.keys
+            scoped, _ = state.directory_snapshot(s.a.id, keys)
+            owner, _ = state.directory_snapshot(s.a.id, keys, owner=True)
+            with state.db() as db, patch.object(state, "db") as connection:
+                queries = []
+                db.set_trace_callback(queries.append)
+                connection.return_value.__enter__.return_value = db
+                sampled, _ = state.directory_snapshot(s.a.id, keys, include_edits=False)
+            self.assertFalse(any("pool<>" in sql for sql in queries))
+            self.assertEqual(list(sampled), list(map(key_id, keys)))
+            self.assertFalse(any(row["canEditMember"] for row in sampled.values()))
+            self.assertFalse(scoped[named["id"]]["canEditMember"])
+            self.assertTrue(owner[named["id"]]["canEditMember"])
+            for items in (scoped, owner):
+                self.assertEqual(
+                    state.directory_version(s.a.id, "test", sampled),
+                    state.directory_version(s.a.id, "test", items),
+                )
+
+    def test_existing_member_picker_and_issue_use_the_same_enabled_sources(self):
+        with site() as s:
+            mid = "member-" + "c" * 32
+            cmd = dict(pool="third", member=mid, alias="shared", fullname="Shared name")
+            expected = (mid, cmd["alias"], cmd["fullname"], None)
+            # Insertion order and pool sort order differ. Either pool can be paused.
+            for primary, other in ((s.a, s.b), (s.b, s.a)):
+                with s.state.db() as db:
+                    db.executemany(
+                        "INSERT OR REPLACE INTO profiles VALUES(?,?,?,?,1)",
+                        [
+                            (primary.id, mid, cmd["alias"], cmd["fullname"]),
+                            (other.id, mid, "different", "Different name"),
+                        ],
+                    )
+                    db.execute("INSERT OR REPLACE INTO pools VALUES(?,1)", (primary.id,))
+                    db.execute("INSERT OR REPLACE INTO pools VALUES(?,0)", (other.id,))
+                choices = s.state.owner_choices(OWNER, [])
+                self.assertEqual([row["alias"] for row in choices], [cmd["alias"]])
+                self.assertEqual(s.state.proposal({}, cmd, owner=True), expected)
+                with self.assertRaisesRegex(Problem, "changed"):
+                    s.state.proposal({}, cmd)
+                # Local retained membership has precedence over a different remote name.
+                local = dict(cmd, pool=primary.id)
+                for enabled in (0, 1):
+                    with s.state.db() as db:
+                        db.execute("UPDATE pools SET enabled=?", (enabled,))
+                    self.assertEqual(s.state.owner_choices(OWNER, []), [])
+                    with self.assertRaisesRegex(Problem, "changed"):
+                        s.state.proposal({}, cmd, owner=True)
+                self.assertEqual(s.state.proposal({}, local, owner=True), expected)
+            with s.state.db() as db:
+                db.execute("UPDATE profiles SET alias=?,fullname=?", expected[1:3])
+            self.assertEqual(len(s.state.owner_choices(OWNER, [])), 1)
+            self.assertEqual(s.state.proposal({}, cmd, owner=True), expected)
+
+    def test_shared_import_never_reverts_to_a_placeholder_in_just_one_pool(self):
+        with site() as s:
+            source = "/ops-api/keys?pool=" + s.b.number
+            mid = s.data(source)["members"][0]["memberId"]
+            update = "/ops-api/members/update"
+
+            def change(pool, revision, name):
+                rows = s.data("/ops-api/keys?pool=" + pool.number)["members"]
+                return dict(
+                    pool=pool.number,
+                    memberId=mid,
+                    expectedVersion=revision,
+                    expectedProfile=edit_snapshot(next(m for m in rows if m["memberId"] == mid)),
+                    requestId=rid(),
+                    alias="linked",
+                    fullname=name,
+                )
+
+            s.data(update, body=change(s.b, 1, "Original"))
+            issue = dict(
+                s.create("linked"), memberMode="existing", memberId=mid, fullname="Original"
+            )
+            s.data("/ops-api/keys/create", body=issue)
+            s.grant()
+            denied = s.request(
+                "/ops-pool-api/spruce/members/update", MEMBER, change(s.a, 1, "Other")
+            )
+            self.assertEqual(denied.status_code, 403)
+            before = (list(s.cpa.keys), list(s.other.keys))
+            for pool, revision in ((s.a, 1), (s.b, 2)):
+                result = s.request(update, body=change(pool, revision, "未命名"))
+                self.assertEqual(result.status_code, 400)
+                self.assertEqual(result.json()["code"], "placeholder-name")
+            with s.state.db() as db:
+                db.execute("INSERT OR REPLACE INTO pools VALUES(?,0)", (s.b.id,))
+            s.data(update, body=change(s.a, 1, "Renamed"))
+            for pool, keys, version in ((s.a, s.cpa.keys, 2), (s.b, s.other.keys, 3)):
+                profiles = s.state.directory(pool.id, keys)
+                current = profiles[key_id(keys[-1])]
+                self.assertEqual(current["memberId"], mid)
+                self.assertEqual(current["fullname"], "Renamed")
+                self.assertEqual(current["version"], version)
+                self.assertFalse(current.get("generatedName"))
+            self.assertEqual((s.cpa.keys, s.other.keys), before)
+
+    def test_retired_import_origin_is_not_required_to_protect_a_confirmed_name(self):
+        for action in ("delete", "rotate"):
+            with self.subTest(action=action), site() as s:
+                original = s.directory()["keys"][0]
+                mid = original["memberId"]
+                update = "/ops-api/members/update"
+                body = dict(memberId=mid, alias="first", fullname="First", expectedVersion=1)
+                body["expectedProfile"] = edit_snapshot(original)
+                s.data(update, body=dict(body, pool=s.a.number, requestId=rid()))
+                s.data("/ops-api/keys/create", body=s.create("second"))
+                with s.state.db() as db:
+                    db.execute(
+                        "INSERT INTO profiles VALUES(?,?,?,?,1)", (s.b.id, mid, "first", "First")
+                    )
+                    db.execute(
+                        "INSERT INTO members VALUES(?,?,?)", (s.b.id, key_id(s.other.keys[0]), mid)
+                    )
+                current = s.directory()
+                cmd = dict(
+                    pool=s.a.number,
+                    keyId=original["id"],
+                    requestId=rid(),
+                    configVersion=current["configVersion"],
+                )
+                if action == "rotate":
+                    cmd["templateVersion"] = current["templateVersion"]
+                s.data("/ops-api/keys/" + action, body=cmd)
+                # The named member outlives both the old link and its short history.
+                with s.state.db() as db:
+                    old = db.execute("SELECT 1 FROM members WHERE kid=?", (original["id"],))
+                    self.assertIsNone(old.fetchone())
+                    db.execute("UPDATE former_keys SET at=1")
+                s.directory()
+                for pool, revision in ((s.a, 2), (s.b, 1)):
+                    rows = s.data("/ops-api/keys?pool=" + pool.number)["members"]
+                    current = next(m for m in rows if m["memberId"] == mid)
+                    attempt = dict(
+                        body,
+                        pool=pool.number,
+                        requestId=rid(),
+                        fullname="未命名",
+                        expectedVersion=revision,
+                        expectedProfile=edit_snapshot(current),
+                    )
+                    reply = s.request(update, body=attempt)
+                    self.assertEqual(reply.json()["code"], "placeholder-name")
+                    self.assertEqual(reply.status_code, 400)
+                with s.state.db() as db:
+                    self.assertFalse(db.execute("SELECT 1 FROM former_keys").fetchone())
+                    names = db.execute("SELECT fullname FROM profiles WHERE mid=?", (mid,))
+                    self.assertEqual([row[0] for row in names], ["First", "First"])
+
+    def test_expired_membership_reimport_needs_owner_and_matching_profile(self):
+        with site() as s:
+            state = s.state
+            kid = key_id(s.cpa.keys[0])
+            mid = state.directory(s.a.id, s.cpa.keys)[kid]["memberId"]
+            with state.db() as db:
+                db.execute(
+                    "INSERT INTO profiles VALUES(?,?,?,?,4)", (s.b.id, mid, "second", "Other name")
+                )
+                db.execute(
+                    "INSERT INTO members VALUES(?,?,?)", (s.b.id, key_id(s.other.keys[0]), mid)
+                )
+            s.grant()
+            scoped = s.data("/ops-pool-api/spruce/keys?pool=" + s.a.number, MEMBER)
+            self.assertNotIn("Other name", str(scoped))
+            self.assertFalse(scoped["members"][0]["canEditMember"])
+            self.assertTrue(scoped["members"][0]["linkRequired"])
+            view = s.directory()
+            imported = view["members"][0]
+            self.assertTrue(imported["canEditMember"])
+            self.assertTrue(imported["linkRequired"])
+            self.assertEqual(view["configVersion"], scoped["configVersion"])
+            issue = dict(
+                s.create(imported["alias"]), memberMode="existing", memberId=mid, fullname="未命名"
+            )
+            self.assertEqual(s.request("/ops-api/keys/create", body=issue).status_code, 409)
+            self.assertEqual(len(s.cpa.keys), 1)
+            body = dict(pool=s.a.number, memberId=mid, alias="second", expectedVersion=1)
+            body["expectedProfile"] = edit_snapshot(imported)
+            for name in ("未命名", "Not the same"):
+                response = s.request(
+                    "/ops-api/members/update", body=dict(body, requestId=rid(), fullname=name)
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["code"], "confirm-link")
+            matched = dict(body, requestId=rid(), alias="SECOND", fullname="Other name")
+            s.data("/ops-api/members/update", body=matched)
+            linked = s.directory()["members"][0]
+            self.assertEqual(linked["fullname"], "Other name")
+            self.assertEqual(linked["alias"], "second")
+            self.assertNotIn("linkRequired", linked)
+            other = state.directory(s.b.id, s.other.keys)
+            self.assertEqual(other[key_id(s.other.keys[0])]["version"], 4)
+
+    def test_expiration_or_reentry_during_rename_does_not_restore_old_membership(self):
+        from cpa_deck.state import RETENTION
+
+        with site() as s:
+            pool, mid = s.a.id, "member-" + "b" * 32
+            snapshot = s.state.directory_snapshot
+            with s.state.db() as db:
+                s.state._member_tables(db)
+                for pid in (pool, s.b.id):
+                    db.execute("INSERT INTO profiles VALUES(?,?,?,?,1)", (pid, mid, "name", "Name"))
+                db.execute("INSERT INTO member_idle VALUES(?,?,100)", (pool, mid))
+            cmd = dict(memberId=mid, alias="updated", fullname="Changed", expectedVersion=1)
+            prior = dict(alias="name", fullname="Name", inactiveSince=100)
+            cmd["expectedProfile"] = edit_snapshot(prior)
+
+            # Interleave another connection after the original read, before BEGIN IMMEDIATE.
+            def interleave(*args, **kwargs):
+                result = snapshot(*args, **kwargs)
+                if expire:
+                    with patch("cpa_deck.state.time.time", return_value=RETENTION + 101):
+                        snapshot(pool, s.cpa.keys, observe=True)
+                else:
+                    with s.state.db() as other:
+                        other.execute("UPDATE member_idle SET since=101 WHERE pool=?", (pool,))
+                return result
+
+            for expire in (False, True):
+                with patch.object(s.state, "directory_snapshot", side_effect=interleave):
+                    with self.assertRaisesRegex(Problem, "changed"):
+                        s.state.update_member(
+                            OWNER, pool, lambda: s.cpa.keys, dict(cmd, request=rid())
+                        )
+                with s.state.db() as db:
+                    rows = dict(db.execute("SELECT pool,fullname FROM profiles"))
+                    expected = {s.b.id: "Name"} if expire else {pool: "Name", s.b.id: "Name"}
+                    self.assertEqual(rows, expected)
+
+    def test_legacy_member_receipt_rechecks_identity_without_reading_cpa(self):
+        from cpa_deck.state import version
+
+        with site() as s:
+            s.grant()
+            row = s.directory()["members"][0]
+            route = "/ops-api/members/update"
+            req = rid()
+            body = dict(
+                pool=s.a.number,
+                memberId=row["memberId"],
+                expectedVersion=1,
+                requestId=req,
+                alias="legacy",
+                fullname="Saved",
+            )
+            issued = dict(body, pool=s.a.id, request=req)
+            with s.state.db() as db:
+                db.execute(
+                    "INSERT INTO confirmations VALUES(?,?)", (req, version([OWNER, s.a.id, issued]))
+                )
+            with patch.object(Native, "keys", side_effect=AssertionError) as read:
+                s.data(route, body=body)
+                for change in (dict(alias="changed"), dict(pool=s.b.number), dict(requestId=rid())):
+                    self.assertEqual(s.request(route, body=dict(body, **change)).status_code, 409)
+                self.assertEqual(s.request(route, MEMBER, body).status_code, 403)
+                scoped = "/ops-pool-api/spruce/members/update"
+                self.assertEqual(s.request(scoped, MEMBER, body).status_code, 409)
+                read.assert_not_called()
+            self.assertEqual(s.directory()["members"][0], row)
+
+    def test_old_edit_cannot_rename_a_recreated_membership_at_the_same_revision(self):
+        with site() as s:
+            endpoint = "/ops-api/members/update"
+            source = "/ops-api/keys?pool=" + s.b.number
+            original = s.data(source)["members"][0]
+            mid = original["memberId"]
+
+            def edit(pool, who, name):
+                return dict(
+                    pool=pool.number,
+                    memberId=mid,
+                    expectedVersion=who["version"],
+                    expectedProfile=edit_snapshot(who),
+                    requestId=rid(),
+                    alias=name.lower(),
+                    fullname=name,
+                )
+
+            def issue(name):
+                cmd = dict(s.create(name.lower()), memberMode="existing", memberId=mid)
+                s.data("/ops-api/keys/create", body=dict(cmd, fullname=name))
+
+            def local():
+                return next(m for m in s.directory()["members"] if m["memberId"] == mid)
+
+            first = edit(s.b, original, "First")
+            s.data(endpoint, body=first)
+            issue("First")
+            before = s.directory()
+            key = next(k for k in before["keys"] if k["memberId"] == mid)
+            active_form = edit(s.a, local(), "Old")
+            s.data(
+                "/ops-api/keys/delete",
+                body=dict(
+                    pool=s.a.number,
+                    keyId=key["id"],
+                    requestId=rid(),
+                    configVersion=before["configVersion"],
+                ),
+            )
+            idle = local()
+            idle_form = edit(s.a, idle, "Late")
+            self.assertEqual(s.request(endpoint, body=active_form).status_code, 409)
+            s.data(
+                "/ops-api/members/delete",
+                body=dict(
+                    pool=s.a.number,
+                    requestId=rid(),
+                    memberId=mid,
+                    expectedVersion=idle["version"],
+                    inactiveSince=idle["inactiveSince"],
+                ),
+            )
+            s.data(endpoint, body=edit(s.b, s.data(source)["members"][0], "Second"))
+            issue("Second")
+            fresh = local()
+            self.assertEqual(fresh["version"], 1)
+            legacy = edit(s.a, fresh, "Legacy")
+            del legacy["expectedProfile"]
+            for body in (idle_form, active_form, legacy):
+                response = s.request(endpoint, body=dict(body, requestId=rid()))
+                self.assertEqual(response.status_code, 409)
+            # A committed receipt remains valid even though its precondition changed.
+            s.data(endpoint, body=first)
+            self.assertEqual(local(), fresh)
+            self.assertEqual(s.data(source)["members"][0]["fullname"], "Second")
+            s.data(endpoint, body=edit(s.a, fresh, "Final"))
+            self.assertEqual(s.data(source)["members"][0]["fullname"], "Final")
+
+    def test_saved_import_placeholder_requires_matching_relink_even_while_idle(self):
+        for inactive in (False, True):
+            with self.subTest(inactive=inactive), site() as s:
+                original = s.directory()["keys"][0]
+                mid = original["memberId"]
+                with s.state.db() as db:
+                    db.execute(
+                        "INSERT INTO profiles VALUES(?,?,?,?,1)", (s.a.id, mid, "local", "未命名")
+                    )
+                    db.execute("INSERT INTO members VALUES(?,?,?)", (s.a.id, original["id"], mid))
+                    db.execute(
+                        "INSERT INTO profiles VALUES(?,?,?,?,4)", (s.b.id, mid, "prior", "Private")
+                    )
+                if inactive:
+                    s.cpa.keys.clear()
+                s.grant()
+                scoped = s.data("/ops-pool-api/spruce/keys?pool=" + s.a.number, MEMBER)
+                self.assertNotIn("Private", str(scoped))
+                local = scoped["members"][0]
+                self.assertEqual("inactiveSince" in local, inactive)
+                self.assertTrue(local["linkRequired"])
+                self.assertFalse(local["canEditMember"])
+                owner = s.directory()["members"][0]
+                self.assertTrue(owner["canEditMember"])
+                self.assertTrue(owner["linkRequired"])
+                cmd = dict(
+                    memberId=mid,
+                    expectedProfile=edit_snapshot(owner),
+                    expectedVersion=1,
+                    alias="PRIOR",
+                    fullname="Private",
+                    request=rid(),
+                )
+                update = s.state.update_member
+                self.assertEqual(update(OWNER, s.a.id, lambda: s.cpa.keys, cmd), (s.a.id,))
+                self.assertEqual(update(OWNER, s.a.id, lambda: s.cpa.keys, cmd), ())
+                linked = s.directory()["members"][0]
+                self.assertEqual(linked["alias"], "prior")
+                self.assertNotIn("linkRequired", linked)
+                self.assertEqual("inactiveSince" in linked, inactive)
+
+    def test_old_relink_form_cannot_turn_into_a_local_rename(self):
+        with site() as s:
+            mid = s.directory()["members"][0]["memberId"]
+            with s.state.db() as db:
+                db.execute(
+                    "INSERT INTO profiles VALUES(?,?,?,?,1)", (s.b.id, mid, "origin", "Original")
+                )
+            original = s.directory()["members"][0]
+            self.assertTrue(original["linkRequired"])
+            with s.state.db() as db:
+                db.execute("DELETE FROM profiles WHERE pool=?", (s.b.id,))
+            body = dict(
+                memberId=mid,
+                pool=s.a.number,
+                requestId=rid(),
+                expectedVersion=1,
+                expectedProfile=edit_snapshot(original),
+                alias="origin",
+                fullname="Original",
+            )
+            self.assertEqual(s.request("/ops-api/members/update", body=body).status_code, 409)
+            self.assertTrue(s.directory()["members"][0]["generatedName"])
+
     def test_placeholder_text_is_unique_only_for_operator_named_members(self):
         with site() as s:
             first = s.directory()["members"][0]
@@ -555,6 +1022,7 @@ class ClientTests(TestCase):
                     requestId=rid(),
                     memberId=first["memberId"],
                     expectedVersion=1,
+                    expectedProfile=edit_snapshot(first),
                     alias="imported",
                     fullname="未命名",
                 ),
@@ -582,6 +1050,7 @@ class ClientTests(TestCase):
                         requestId=rid(),
                         memberId=first["memberId"],
                         expectedVersion=first["version"],
+                        expectedProfile=edit_snapshot(first),
                         alias="updated",
                         fullname=name,
                     ),

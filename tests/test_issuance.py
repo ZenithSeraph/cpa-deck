@@ -93,7 +93,21 @@ class StandaloneToolTests(TestCase):
                 self.assertEqual(send("savedModels", ref=ref).status_code, 200)
             self.assertEqual(len(tools.probes), len(seen))
             edit(s, "lead", "Set")
-            ref = send("providers").json()["result"]["providers"][-1]["ref"]
+            rows = send("providers").json()["result"]
+            ref = next(r["ref"] for r in rows["providers"] if r["type"] == "deepseekCodex")
+            self.assertEqual(send("providerEdit", ref=ref, key="", models=[]).status_code, 400)
+            self.assertEqual(
+                send(
+                    "providerAdd",
+                    type="deepseekCodex",
+                    name="",
+                    key="new-sample",
+                    version=rows["version"],
+                    models=[],
+                ).status_code,
+                400,
+            )
+            self.assertEqual(tools.generation, 0)
             self.assertEqual(
                 send("providerEdit", ref=ref, key="updated-test", models=None).status_code, 200
             )

@@ -14,11 +14,43 @@ from cpa_deck.demo import demo
 from cpa_deck.http import application
 from cpa_deck.service import Service
 from cpa_deck.state import Problem, State
-from tests.support import site, OWNER, MEMBER, PUBLIC, BILLING_LINK, Issuer, local_server, rid
+from tests.support import (
+    site,
+    OWNER,
+    MEMBER,
+    PUBLIC,
+    BILLING_LINK,
+    Issuer,
+    local_server,
+    rid,
+    edit_snapshot,
+)
 import httpx
 
 
 class IdentityTests(unittest.TestCase):
+    def test_public_errors_keep_the_public_revision_and_omit_admin_write_metadata(self):
+        from cpa_deck.assets import MANAGEMENT_UI, PUBLIC_UI
+
+        with site(public_slug="one", public_name="One") as s:
+            route = "/ops-public-api/one/status"
+            headers = {"Host": PUBLIC}
+            missing = s.request("/ops-public-api/missing/status", None, headers=headers)
+            with patch.object(Service, "public", side_effect=OSError("fixture")):
+                failed = s.request(route, None, headers=headers)
+            invalid = s.request("/admin/", None, headers=headers, body={})
+            for response, status in ((missing, 404), (failed, 503), (invalid, 405)):
+                self.assertEqual(response.status_code, status)
+                data = response.json()
+                self.assertEqual(data["uiRevision"], PUBLIC_UI)
+                self.assertFalse(data["ok"])
+                self.assertNotIn("version", data)
+                self.assertNotIn("operationStatus", data)
+                self.assertNotIn("fixture", response.text)
+            denied = s.request("/admin/", None)
+            self.assertEqual(denied.status_code, 401)
+            self.assertEqual(denied.json()["uiRevision"], MANAGEMENT_UI)
+
     def test_crawler_guidance_is_read_only_and_public_host_only(self):
         with site(public_slug="one", public_name="One") as s:
             path = "/robots.txt"
@@ -65,6 +97,11 @@ class IdentityTests(unittest.TestCase):
         with site() as s:
             for route in (
                 "/",
+                "/admin/",
+                "/account/",
+                "/pools/",
+                "/pools/spruce/",
+                "/pools/spruce/app.js",
                 "/ops/",
                 "/ops-access",
                 "/ops/app.js",
@@ -89,7 +126,7 @@ class IdentityTests(unittest.TestCase):
                 self.assertEqual(invalid.status_code, 401, route)
             self.assertEqual(s.fetch.call_count, 0)
             self.assertEqual(s.cpa.trace, [])
-            data = s.request("/ops/")
+            data = s.request("/admin/")
             self.assertEqual(data.status_code, 200)
             self.assertIn("frame-ancestors 'none'", data.headers["content-security-policy"])
             self.assertIn("no-store", data.headers["cache-control"])
@@ -117,7 +154,7 @@ class IdentityTests(unittest.TestCase):
         from cpa_deck import __version__
 
         with site() as s:
-            for path in ("/ops/", "/ops/app.js", "/ops/admins.css", "/ops/admins.js"):
+            for path in ("/admin/", "/admin/app.js", "/admin/admins.css", "/admin/admins.js"):
                 raw = s.request(path, headers={"Accept-Encoding": "br, gzip;q=0"})
                 packed = s.request(path, headers={"Accept-Encoding": "gzip;q=0.9, br"})
                 self.assertNotIn("content-encoding", raw.headers)
@@ -130,7 +167,7 @@ class IdentityTests(unittest.TestCase):
                     raw.headers["content-security-policy"],
                 )
                 self.assertIn("no-store", packed.headers["cache-control"])
-            self.assertIn("?v=" + __version__, s.request("/ops/").text)
+            self.assertIn("?v=" + __version__, s.request("/admin/").text)
             for response in (
                 s.request("/ops/", None),
                 s.request("/ops-access"),
@@ -386,6 +423,7 @@ class PublicRefreshTests(unittest.TestCase):
         body = dict(
             memberId=member["memberId"],
             expectedVersion=member["version"],
+            expectedProfile=edit_snapshot(member),
             alias="ChangedAlias",
             fullname="Changed Name",
             requestId=rid(),
@@ -780,21 +818,122 @@ class ScopeTests(unittest.TestCase):
         with site() as s:
             s.grant()
             for path, who, destination in [
-                ("/?lang=en", OWNER, "/ops/?lang=en"),
-                ("/", MEMBER, "/ops/pools/#enter"),
-                ("/?lang=en&pool=ocean", MEMBER, "/ops/pools/?lang=en#enter"),
-                ("/ops/?lang=en", MEMBER, "/ops/pools/?lang=en"),
-                ("/ops?lang=zh&pool=ocean", MEMBER, "/ops/pools/?lang=zh"),
-                ("/ops/?lang=%2Focean", MEMBER, "/ops/pools/"),
+                ("/?lang=en", OWNER, "/admin/?lang=en"),
+                ("/", MEMBER, "/pools/spruce/"),
+                ("/?lang=en&pool=ocean", MEMBER, "/pools/spruce/?lang=en"),
+                ("/admin?lang=en", OWNER, "/admin/?lang=en"),
+                ("/pools?lang=zh&pool=ocean", MEMBER, "/pools/?lang=zh"),
+                ("/pools?lang=%2Focean", MEMBER, "/pools/"),
+                ("/pools/spruce?lang=en", MEMBER, "/pools/spruce/?lang=en"),
+                ("/pools?next=/admin/", MEMBER, "/pools/"),
             ]:
                 reply = s.request(path, who, follow_redirects=False)
                 self.assertEqual(reply.status_code, 303)
                 self.assertEqual(reply.headers["location"], destination)
-            self.assertEqual(s.request("/ops/pools/ocean/?lang=en", MEMBER).status_code, 403)
+            self.assertEqual(s.request("/pools/ocean/?lang=en", MEMBER).status_code, 403)
             s.grant(pools=[s.a.number, s.b.number])
             check = s.request("/", MEMBER, follow_redirects=False)
-            self.assertEqual(check.headers["location"], "/ops/pools/")
+            self.assertEqual(check.headers["location"], "/pools/")
             self.assertEqual(s.request("/ops/?lang=en", None).status_code, 401)
+
+    def test_page_scope_is_live_and_separate_from_public_and_api_routes(self):
+        with site() as s:
+            s.grant()
+            for base, actor, files in (
+                ("/admin/", OWNER, ["admins.js", "admins.css", "app.js"]),
+                ("/pools/", MEMBER, ["pool-select.js", "styles.css"]),
+                ("/pools/spruce/", MEMBER, ["members.js", "app.js", "upstream.js"]),
+                ("/pools/spruce/", OWNER, ["workspace.js"]),
+            ):
+                for file in ("", *files):
+                    path = base + file
+                    with self.subTest(path=path, actor=actor):
+                        reply = s.request(path, actor)
+                        self.assertEqual(reply.status_code, 200)
+                        self.assertIn("no-store", reply.headers["cache-control"])
+                        head = s.request(path, actor, method="HEAD")
+                        self.assertEqual((head.status_code, head.content), (200, b""))
+                        size = reply.headers["content-length"]
+                        self.assertEqual(head.headers["content-length"], size)
+                        self.assertEqual(s.request(path, headers={"Host": PUBLIC}).status_code, 404)
+            for path in (
+                "/ops",
+                "/ops/?lang=en",
+                "/ops/index.html",
+                "/ops/admins.html",
+                "/ops/pools",
+                "/ops/pools/",
+                "/ops/pools/spruce",
+                "/ops/pools/spruce/",
+                "/ops/pools/spruce/index.html?lang=zh",
+                "/ops/pools/ocean/",
+                "/ops/app.js",
+                "/ops/pools/spruce/app.js",
+                "/ops/pools/pool-select.js",
+            ):
+                for who in (OWNER, MEMBER):
+                    reply = s.request(path, who, follow_redirects=False)
+                    self.assertEqual(reply.status_code, 404, path)
+                    self.assertNotIn("location", reply.headers)
+            for path in ("/admin/", "/pools/ocean/"):
+                denied = s.request(path, MEMBER)
+                self.assertEqual(denied.status_code, 403)
+                self.assertIn('href="/"', denied.text)
+                self.assertNotIn("ocean", denied.text)
+                self.assertNotIn("location", denied.headers)
+            for path in (
+                "/ops/admins.js",
+                "/admin/admins.css",
+                "/pools/ocean/styles.css",
+                "/ops/pools/spruce/admins.js",
+                "/pools/spruce/admins.js",
+                "/pools/spruce/status",
+                "/pools/spruce/index.html",
+                "/pools/spruce/entry.html",
+                "/admin/navigation.js",
+            ):
+                denied = s.request(path, MEMBER)
+                self.assertIn(denied.status_code, (403, 404), path)
+                self.assertIn("application/json", denied.headers["content-type"])
+            self.assertEqual(s.request("/ops-api/status", method="HEAD").status_code, 405)
+            s.grant(pools=[s.b.number])
+            self.assertEqual(s.request("/pools/spruce/", MEMBER).status_code, 403)
+            self.assertEqual(s.request("/pools/spruce/app.js", MEMBER).status_code, 403)
+            self.assertEqual(s.request("/pools/ocean/", MEMBER).status_code, 200)
+            self.assertEqual(s.cpa.trace, [])
+            self.assertEqual(s.other.trace, [])
+
+    def test_account_link_has_no_client_selected_destination(self):
+        with site() as s:
+            s.grant(permissions=[])
+            for method in ("GET", "HEAD"):
+                for site_name in ("none", "same-origin", "cross-site", "same-site"):
+                    reply = s.request(
+                        "/account/",
+                        MEMBER,
+                        method=method,
+                        follow_redirects=False,
+                        headers={"Sec-Fetch-Site": site_name},
+                    )
+                    if site_name in ("none", "same-origin"):
+                        self.assertEqual(reply.status_code, 302)
+                        self.assertEqual(reply.headers["location"], s.cfg.issuer + "/")
+                    else:
+                        self.assertEqual(reply.status_code, 403)
+                        self.assertNotIn("location", reply.headers)
+            for path, who in (("/account/?lang=en", OWNER), ("/account/", None)):
+                reply = s.request(path, who, follow_redirects=False)
+                self.assertIn(reply.status_code, (401, 405))
+                self.assertNotIn("location", reply.headers)
+            for path in ("/account/", "/ops-api/account-security"):
+                reply = s.request(
+                    path,
+                    MEMBER,
+                    headers={"Origin": "https://other.example.com"},
+                    follow_redirects=False,
+                )
+                self.assertEqual(reply.status_code, 403)
+                self.assertNotIn("location", reply.headers)
 
     def test_standalone_update_requires_owner_and_origin(self):
         from cpa_deck import updates
@@ -844,7 +983,7 @@ class ScopeTests(unittest.TestCase):
                 "/ops-api/pools",
                 "/ops-api/admins",
                 "/ops-api/operations",
-                "/ops/pools/ocean/",
+                "/pools/ocean/",
                 "/ops-pool-api/ocean/status",
                 "/ops-pool-api/spruce/keys?pool=" + s.b.number,
             ]:
@@ -1438,6 +1577,7 @@ class JournalTests(unittest.TestCase):
             update = dict(
                 memberId=m["memberId"],
                 expectedVersion=m["version"],
+                expectedProfile=edit_snapshot(m),
                 alias="demo",
                 fullname="Demo",
                 requestId=rid(),

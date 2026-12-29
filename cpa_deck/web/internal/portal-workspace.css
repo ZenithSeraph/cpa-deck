@@ -37,6 +37,8 @@
 }
 .pool-choice .portal-login-help { margin-top: 14px; }
 .pool-choice-status { margin: 14px 0; color: var(--muted); }
+.pool-choice-status.bad, #opsAccessState { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+#opsAccessState > p { flex-basis:100%; }
 .pool-choice-status.bad { color: var(--error); }
 .pool-choice-list { display: grid; gap: 9px; }
 .pool-choice-link {
@@ -45,8 +47,12 @@
   border: 1px solid var(--line); border-radius: 8px; text-decoration: none; overflow-wrap: anywhere;
 }
 .pool-choice-link:hover { border-color: var(--text); }
-.pool-choice-link h2 { margin: 0; font-size: 16px; }
-.pool-choice-link span { color: var(--text); flex: 0 0 auto; }
+.pool-choice-link h2 { min-width:0; margin: 0; font-size: 16px; }
+.pool-choice-link span { color: var(--muted); flex: 0 0 auto; font-size:14px; }
+@media (max-width: 480px) {
+  .pool-choice-link { flex-direction:column; align-items:flex-start; gap:2px; padding:12px 14px; }
+  .pool-choice-link h2 { max-width:100%; }
+}
 /* Monochrome console surfaces. */
 html body {
   color: var(--text); background: var(--bg); font: 14px/1.6 var(--font);

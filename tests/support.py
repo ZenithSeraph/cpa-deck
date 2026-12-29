@@ -36,6 +36,17 @@ def rid():
     return secrets.token_hex(16)
 
 
+def edit_snapshot(member):
+    """Mirror the fields captured by the standalone member form."""
+    return dict(
+        alias=member["alias"],
+        fullname=member["fullname"],
+        inactiveSince=member.get("inactiveSince"),
+        generatedName=member.get("generatedName", False),
+        linkRequired=member.get("linkRequired", False),
+    )
+
+
 class MockCPA:
     def __init__(self):
         self.keys = [secrets.token_hex(32)]

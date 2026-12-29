@@ -25,7 +25,7 @@ async function loadAccess() {
         }
       } catch { /* Allow manual navigation without storage. */ }
       const login = document.createElement('a');
-      login.href = location.href;
+      login.href = deckLocale.link('/');
       login.textContent = deckT("重新登录");
       status.replaceChildren(login);
       return;
@@ -42,26 +42,32 @@ async function loadAccess() {
           typeof pool.name !== 'string' || !pool.name.trim() || pool.name.length > 120 ||
           pool.role !== 'admin' || seen.has(pool.slug)) throw new Error();
       seen.add(pool.slug);
-      pools.push(pool);
+      const path = deckPages.pool(pool.slug, data.capabilities, data.role === 'full-admin');
+      if (!path) throw new Error();
+      pools.push({name:pool.name, path});
     }
     try { sessionStorage.removeItem('cpa-ops-access-redirect'); } catch { /* Storage is optional. */ }
     for (const pool of pools) {
       const heading = document.createElement('h2'); heading.textContent = pool.name;
       const link = document.createElement('a'); link.className = 'pool-choice-link';
-      const scoped = data.capabilities?.deckWorkspace === true && data.role === 'pool-admin';
-      link.href = deckLocale.link(scoped ? '/ops-pool-api/' + pool.slug + '/workspace/' : '/ops/pools/' + pool.slug + '/');
-      if (data.role === 'pool-admin' && (scoped || data.capabilities?.standalone === true) &&
-          pools.length === 1 && location.hash === '#enter') {
+      link.href = deckLocale.link(pool.path);
+      if (data.role === 'pool-admin' && pools.length === 1 && location.hash === '#enter') {
         location.replace(link.href);
         return;
       }
-      const action = document.createElement('span'); action.textContent = deckT("进入管理 →");
+      const action = document.createElement('span'); action.textContent = deckT("进入工作区 →");
       link.append(heading, action); list.append(link);
     }
-    document.getElementById('globalLink').href = deckLocale.link('/ops/');
-    document.getElementById('globalLink').hidden = data.role !== 'full-admin';
-    document.querySelector('.portal-login-help').hidden = !pools.length || data.accessMode !== 'https' ||
-      !!data.capabilities?.demo || data.capabilities?.accountSecurity !== true;
+    if (data.role === 'full-admin') {
+      const admin = document.getElementById('globalLink');
+      admin.href = deckLocale.link(deckPages.admin);
+      admin.hidden = false;
+    }
+    if (pools.length && data.accessMode === 'https' && !data.capabilities?.demo && data.capabilities?.accountSecurity === true) {
+      const security = document.querySelector('.portal-login-help');
+      security.href = deckPages.account;
+      security.hidden = false;
+    }
     status.textContent = pools.length ? '' : deckT("没有可管理的号池。");
   } catch {
     if (accessRead !== request) return;
@@ -72,7 +78,10 @@ async function loadAccess() {
     retry.textContent = deckT("重试");
     retry.onclick = loadAccess;
     status.textContent = denied ? deckT("当前没有可用的管理权限。") : deckT("暂时无法读取权限。");
-    status.append(' ', retry);
+    const home = document.createElement('a');
+    home.href = deckLocale.link('/');
+    home.textContent = deckT("返回管理入口");
+    status.append(' ', retry, ' ', home);
     status.classList.add('bad');
   } finally {
     clearTimeout(timer);
@@ -81,9 +90,11 @@ async function loadAccess() {
 function clearAccess() {
   accessRead?.abort();
   accessRead = null;
-  document.querySelector('.portal-login-help').hidden = true;
+  for (const link of document.querySelectorAll('.portal-login-help, #globalLink')) {
+    link.hidden = true;
+    link.removeAttribute('href');
+  }
   document.getElementById('authorizedPools').replaceChildren();
-  document.getElementById('globalLink').hidden = true;
 }
 window.addEventListener('pagehide', clearAccess);
 window.addEventListener('pageshow', event => { if (event.persisted && !accessRead) void loadAccess(); });

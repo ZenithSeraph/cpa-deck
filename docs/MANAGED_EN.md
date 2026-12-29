@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.12.0.tar.gz
-cd cpa-deck-0.12.0
+tar -xzf cpa-deck-0.13.0.tar.gz
+cd cpa-deck-0.13.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.12.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.12.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.12.0
+  --wheel ../cpa_deck-0.13.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.13.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.13.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.12.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.13.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -101,9 +101,30 @@ deck_managed render-gateway /etc/cpa-deck/new-gateway
 ```
 
 1. Review the new gateway directory for the API, portal and optional public site. The default bind is loopback. Only `gateway.wildcard=true` permits wildcard API and public listeners. Configure TLS, origin restrictions and the firewall before enabling it.
-2. Point the admin Tunnel at the Nginx portal on `127.0.0.1:18742` with a fixed portal Host and [Access policy](INSTALL_EN.md#2-prepare-cloudflare-access). Keep `127.0.0.1:18741` private to the gateway and approved local maintenance. Overwrite incoming proof and identity headers. Disable admin caching.
+2. For the full gateway, point the admin Tunnel at the default Nginx portal on `127.0.0.1:18742` with a fixed portal Host and [Access policy](INSTALL_EN.md#2-prepare-cloudflare-access). Keep `127.0.0.1:18741` private to the gateway and approved local maintenance. Overwrite incoming proof and identity headers. Disable admin caching. The wizard’s [private portal](#private-portal-installed-by-the-wizard) listens on `127.0.0.1:18743`.
 3. Check `paths.cert_root/<host>/fullchain.pem`, `privkey.pem`, `acme_root`, optional `origin_policy`, both private proof includes and `gzip_config`. The latter must be a valid location snippet and can contain only comments if unused. `gateway.extra_api_routes` accepts [allowlisted routes](../cpa_deck/managed/settings.py).
 4. Compare with existing files before installing `gateway_api`, `gateway_portal` and `gateway_public`. Use `deck_managed verify-gateway` for an exact comparison. With `lifecycle` enabled the strict preflight also compares them. Keep lifecycle disabled for a different custom gateway. Run `sudo nginx -t` and reload Nginx only for an approved change.
+
+### Migrate the admin entry
+
+**Fresh installs** use the new gateway. **Existing sites** upgrade Deck and its 17 exported files first, then migrate the admin gateway separately. A program update leaves Nginx untouched. The old entry still works during this transition and editing a pool preserves the installed gateway layout. Reopen old tabs at the admin site's root `/`.
+
+Follow the steps below for the full gateway. If `cpa-deck-portal.service` still serves the admin host on its own, follow [Private portal installed by the wizard](#private-portal-installed-by-the-wizard).
+
+1. Pause pool edits. Check `deck_managed verify-gateway` and any gateway digests pinned by the installer. Back up the admin configuration, registry, permissions, manifests and previous program. Keep independent host access.
+2. Use the new release with the **current registry**. Run `deck_managed render-gateway /etc/cpa-deck/preview-portal portal` with an unused destination. This checks all installed files byte for byte, then writes just the candidate for `gateway_portal`. Nothing is installed or reloaded. Skip replacement and reload if the files already match.
+3. Review the diff. Check the listener, proofs, admin hostname and native console restrictions. Recheck the registry and original digests. With approval, replace only the admin file, preserving ownership and permissions. Run `deck_managed verify-gateway` and `sudo nginx -t` before a graceful reload. If the installer pins gateway files, approve the changed digest using the site's procedure and verify the complete manifest. Keep the API and public files unchanged.
+4. Start at `/`. Expect `/admin/` for the owner, `/pools/<slug>/` for a single assigned pool and `/pools/` for several. Workspaces use the internal slug. Send an unauthenticated loopback GET with the admin Host. Both gateway generations must return 401 for `/`. Check that the old admin pages and workspace document return 404 without a `Location` header. Update monitors that still probe `/ops/` to use `/`. Verify that the on-demand workspace assets `upstream.js` and `upstream.css` still require access to that pool. Denied native consoles, API calls and assets must not redirect to other pages. Check **Sign-in security**, existing public links and the model endpoint.
+5. Stop on any discrepancy. Check for intervening edits before restoring the matching admin file and manifest. Verify again and reload if needed. **Before reverting to 0.12.0 or earlier**, render the full set in a new directory using that version's `render-gateway` and the **latest registry**. Take only the admin file and follow the same review and activation procedure. Keep the API, grants and pool data unchanged. Preserve the current public gateway unless the target is 0.10.2 or earlier and the newer crawler rules are active. In that case also follow step 5 under [Crawler rules](#crawler-rules-for-the-public-site) to restore the matching public template separately. Wait for the target version’s full `verify-gateway` to pass before reverting the program and UI.
+
+### Private portal installed by the wizard
+
+Confirm that `cpa-deck-portal.service` uses `/etc/cpa-deck/nginx.conf` on `127.0.0.1:18743` with no public host or pool lifecycle changes enabled. Verify only `/etc/cpa-deck/portal.conf`. There are no model API or public virtual hosts to generate here. Sites converted to the full gateway use the procedure above.
+
+1. Pause admin writes and keep independent host access. Point `deck_managed` at the new program and active configuration as in section 2. Run `deck_managed verify-gateway private`. Back up the current configuration, permissions, registry and digests in a restricted location.
+2. Run `deck_managed render-gateway /etc/cpa-deck/preview-private private` with a new directory. Compare the two copies of `portal.conf`. Check the listener, proofs, disabled access log and native console permissions. For byte-identical files, verify the routes and skip replacement and reload.
+3. Once the program and matching UI are active, recheck the registry and original digests. With approval, replace only this file, preserving ownership and permissions. Run `deck_managed verify-gateway private` and `sudo /usr/sbin/nginx -t -e stderr -c /etc/cpa-deck/nginx.conf`. After both pass, use `sudo /usr/sbin/nginx -e stderr -c /etc/cpa-deck/nginx.conf -s reload` for a graceful reload of the private master only. Repeat step 4 of the preceding section with the private listener and admin Host, skipping disabled sites. Use section 4 to check the service and installer digests. Skip first-install commands. Leave shared Nginx alone.
+4. Before rollback, check for intervening registry and grant changes. Stop if the backup no longer matches and prepare an old template for the latest registry. Restore the approved file and digest. Run the new version's `verify-gateway private` and the syntax check above before reloading. Verify the previous routes before reverting the program and UI together.
 
 ### Crawler rules for the public site
 
@@ -114,9 +135,9 @@ User-agent: *
 Disallow: /
 ```
 
-**Existing sites can upgrade Deck first.** `verify-gateway` compares each file byte for byte against the current pool registry and prints the matched file's digest. It also accepts the previous template. Pool edits retain the installed version. Partial changes and other differences fail verification. Sites without a public host need no additional file.
+**Migrate public rules separately from the admin entry.** `verify-gateway` compares complete files against the current registry and prints each installed digest. A partial migration or an unrelated edit fails verification. Sites without a public host need no additional file.
 
-1. Schedule a separate gateway change after checking the upgrade. Pause pool edits and back up the registry, gateway files and permissions. Run `render-gateway` as above into a new directory. The API and portal files must match. Expect only two identical `location = /robots.txt` additions on the public site. Stop on any other difference.
+1. Schedule a separate public gateway change. Pause pool edits and back up the registry, gateway files and permissions. Run `deck_managed render-gateway /etc/cpa-deck/preview-public public` with an unused destination. It produces only the public candidate. Skip the change if the files already match. Otherwise expect only two identical `location = /robots.txt` additions. Stop on any other difference.
 2. Check that the registry and file digests still match the preview. With site approval, replace only `gateway_public`, preserving ownership and permissions. Run `deck_managed verify-gateway` and `sudo nginx -t` before a graceful reload. If a check fails, restore the matching pre-change file, protecting any subsequent edits. Verify it again before reloading.
 3. Check the origin and visitor-facing responses on both hostnames. Verify the body, HEAD, HTTPS `X-Robots-Tag` and `Cache-Control`. Check existing pages, status requests and certificate challenges. Edge services may [add directives or comments](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/). Inspect the rules visitors receive.
 4. If the site installer pins gateway digests, confirm that only the approved public file changed. Update its entry using the site procedure and verify the entire manifest. Keep both digests and use the one matching the active gateway during rollback.
@@ -166,7 +187,7 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 ### Accounts and pool settings
 
-New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins choose an assigned pool at `/ops/pools/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
+New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins open the admin root `/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
 
 - In **Pool overview**, copy the base URL beside the pool name. Open **Upstream settings** for **Auto-pause & resume**. Turning it off requires **Manage credit protection**. Wait for quota recovery or, with **Enable or disable accounts** as well, request immediate recovery. Manually disabled accounts stay disabled.
 - [Allow Fast](MAINTENANCE_EN.md#allow-fast) is in **Upstream settings**. The gateway option `disable_fast` sets the starting policy for newly provisioned pools only. Changing a pool in Deck leaves that default and Billing untouched.
@@ -189,7 +210,16 @@ Deck allows one sign-in at a time per pool. After a reload or disconnect, the sa
 
 ### Provider keys
 
-Open **Pool overview → Provider keys** and select a provider such as DeepSeek. Enter the group name and key, then type model IDs or pick them from the fetched list. Picking a model also adds it to the forwarding list when editable. Review additions and removals before saving. You can add a key to an existing group. The owner manages models shared by multiple keys.
+1. In the target pool open **Pool overview → Provider keys → Add provider**. Choose the provider and check its endpoint. Keep the suggested group name if applicable. Switching providers clears the entered key and models.
+2. Enter the **Provider key** and click **Fetch models**. Under **Models for clients**, select the models to offer. Click a model again to deselect it. Fetching the list sends no inference request and selects nothing. If the catalog is empty or unavailable, use **Enter manually** to type model IDs.
+3. **Test an entered key** is optional. Choose **Test field only** before clicking a model, or enter the test model directly. Only **Test → Run test** sends a short model request that may incur charges. Testing leaves the client selection unchanged.
+4. Click **Save**, review the endpoint, group and model changes, then **Save changes**.
+
+For existing keys, expand the provider row and check the channel, group number and any visible key suffix. **Add key to group** keeps the group settings. The count shows configured models. Expanding a row makes no provider request.
+
+**Models for clients** covers this group in the current pool. Other groups can offer the same model. The catalog may be incomplete. Missing entries stay configured. Access still depends on provider permissions, quotas and price protection. The owner manages lists shared by multiple keys in the native CPA console.
+
+DeepSeek Chat Completions and Codex (Responses) are separate routes. Specify at least one model when creating either group or editing its models. Without an explicit list, CPA may use Codex defaults for DeepSeek Responses. Adding or replacing a key preserves an existing empty configuration. Check that configuration first. Match keys to their actual Zhipu standard, Z.ai, Coding, Moonshot CN, Moonshot Global or Kimi Code endpoint.
 
 | Entry | Model list | Optional test |
 | --- | --- | --- |
@@ -247,7 +277,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.12.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.13.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```
@@ -261,9 +291,10 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 1. Record the release, commit, wheel digest, unit, drop-ins, current link, asset hashes and compatibility pointer. Freeze new writes and scheduled writers. Wait for diagnostics, lifecycle operations and refreshes to finish. Retain independent host access.
 2. Privately back up configuration, both proofs, gateway files, registry, admins, members, credentials and operation records. Use a consistent online SQLite backup or a stopped-service snapshot. Preserve pending operations and automatic pauses. Include the verified wheel, dependencies, wrappers and pointer in recovery materials.
-3. Stage the new release as in step 2. Preserve the unit name and paths. Skip `init`. Test in isolation, then validate existing state with `check`, `pools`, `verify-gateway` and the matching UI. Resolve missing fields, dangling grants, owner problems, pending writes and gateway drift before switching.
+3. Stage the new release as in step 2. Preserve the unit name and paths. Skip `init`. Test in isolation, then validate existing state with `check`, `pools`, `verify-gateway` (add `private` for the wizard portal) and the matching UI. Resolve missing fields, dangling grants, owner problems, pending writes and gateway drift before switching.
 4. Stop the management unit and confirm the process exited. Switch both static directories and the compatibility pointer. For the default link on one filesystem, use the following commands. Run `systemctl daemon-reload` only for unit changes. Keep custom service isolation.
 5. Start Deck and repeat step 4's checks. Compare pool order, limits, quotas, pauses, denied anonymous access and role boundaries. Observe a complete refresh before reopening writes and maintenance. A routine Deck upgrade leaves CPA, Keeper, databases and the host running.
+6. If the old admin gateway is still active, [migrate the admin entry](#migrate-the-admin-entry) and verify the routes. A program update completes only the first stage.
 
 ```bash
 ACTIVE=/opt/cpa-deck/managed-current
@@ -273,7 +304,9 @@ printf 'Previous release %s\n' "$OLD"
 sudo ln -sT "$VENV" "$ACTIVE.next" && sudo mv -T "$ACTIVE.next" "$ACTIVE"
 ```
 
-If verification fails, restrict writes and stop the new service. Confirm the previous version reads current state. Restore the recorded target, unit, matching UI and pointer, then start and verify again. For a first migration restore the original launch command and files. Avoid overwriting newer data. A program rollback cannot undo accepted upstream changes.
+**Rollback**. If verification fails, restrict writes. Before returning to 0.12.0 or earlier, restore the compatible admin template and its approved digest using the [full gateway](#migrate-the-admin-entry) or [wizard portal](#private-portal-installed-by-the-wizard) procedure. Verify the old routes first. If the gateway did not change, skip replacement and reload.
+
+Stop the new service. Confirm the previous version reads current state. Restore the recorded target, unit, matching UI and pointer, then start and verify again. For a first migration restore the original launch command and files. Avoid overwriting newer data. A program rollback cannot undo accepted upstream changes.
 
 ### Troubleshooting
 

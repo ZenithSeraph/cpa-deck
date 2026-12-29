@@ -1,6 +1,6 @@
 """Synthetic targets only. No third-party sessions, credits or running services."""
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -336,11 +336,42 @@ class MaintenanceTests(unittest.TestCase):
             m.record(self.cfg, job, "running")
             self.assertEqual(m.last(self.cfg)["status"], "interrupted")
 
+    def test_rollback_explanation_is_bound_to_the_preview_and_cannot_grant_a_switch(self):
+        self.item.update(actions=["check", "backup", "upgrade"], reason="incompatible")
+        legacy = self.call()["items"][0]
+        self.assertEqual(legacy["rollbackReason"], "incompatible")
+        self.assertNotIn("rollbackCheckedAt", legacy)
+        for code in m.ROLLBACK_REASONS:
+            self.item.update(rollbackReason=code, rollbackCheckedAt=234)
+            row = self.call()["items"][0]
+            self.assertEqual((row["rollbackDetail"], row["rollbackCheckedAt"]), (code, 234))
+            self.assertEqual(row["rollbackReason"], "")
+            self.assertEqual(row["reason"], "")
+            self.assertNotIn("rollback", row["actions"])
+            self.assertNotIn("private output", str(row))
+            self.assertNotEqual(row["expected"], legacy["expected"])
+        draft = self.draft()
+        self.item.update(rollbackCheckedAt=235)
+        with self.assertRaises(m.Rejected):
+            self.call(draft)
+        self.item.pop("rollbackReason")
+        with self.assertRaises(m.Rejected):
+            self.call()
+        for value in ("", "private output", "constructor", None, [], {}, True):
+            self.item.update(rollbackReason=value)
+            with self.assertRaises(m.Rejected):
+                self.call()
+        for stamp in (0, -1, True, "now", 253402300800):
+            self.item.update(rollbackReason="schema", rollbackCheckedAt=stamp)
+            with self.assertRaises(m.Rejected):
+                self.call()
+
     def test_bad_target_or_rollback_fails_closed(self):
         for update in [
             dict(scope="spruce"),
             dict(component="other"),
             dict(reason="new_data"),
+            dict(rollbackReason="schema"),
             dict(point=""),
             dict(current="https://example.com"),
             dict(healthy=1),
@@ -399,6 +430,8 @@ class LinkTests(unittest.TestCase):
         )
 
     def test_pin_and_recovery(self):
+        row = link.Component(self.config, ["spruce"]).status()
+        self.assertEqual(row["rollbackReason"], "no_target")
         self.act("upgrade")
         self.assertEqual(self.link.read_bytes(), b"2.0")
         self.act("rollback")
@@ -409,6 +442,9 @@ class LinkTests(unittest.TestCase):
         self.act("upgrade")
         self.data.write_bytes(b"new")
         self.hook.side_effect = lambda phase, *args: phase != "compatible"
+        row = link.Component(self.config, ["spruce"]).status()
+        self.assertEqual(row["rollbackReason"], "unverified")
+        self.assertNotIn("rollback", row["actions"])
         with self.assertRaises(m.Rejected):
             self.act("rollback")
         self.assertEqual(self.data.read_bytes(), b"new")
@@ -426,3 +462,55 @@ class LinkTests(unittest.TestCase):
             self.act("upgrade")
         self.assertEqual(self.link.read_bytes(), b"1.0")
         self.assertEqual(self.data.read_bytes(), b"current")
+
+    def test_compatible_hook_can_use_a_disposable_read_write_check(self):
+        """Synthetic SQL clients stand in for two programs. No code is loaded from the point."""
+        from cpa_deck.managed.stack_adapter import save_data, schema
+
+        self.act("upgrade")
+        path = self.root / "ledger.db"
+        live = self.enterContext(closing(sqlite3.connect(path, isolation_level=None)))
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("PRAGMA wal_autocheckpoint=0")
+        live.execute("CREATE TABLE events (amount INTEGER NOT NULL)")
+        live.execute("INSERT INTO events VALUES(5)")
+        self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+
+        def check_copy():
+            with TemporaryDirectory(dir=self.root) as scratch:
+                copy = Path(scratch) / "copy.db"
+                save_data(path, copy)
+                before = schema(copy)
+                with closing(sqlite3.connect(copy)) as old, old:
+                    self.assertEqual(old.execute("SELECT * FROM events").fetchall(), [(5,)])
+                    old.execute("INSERT INTO events(amount) VALUES(7)")
+                with closing(sqlite3.connect(copy)) as current:
+                    total = current.execute("SELECT sum(amount) FROM events").fetchone()
+                    self.assertEqual(total, (12,))
+                self.assertEqual(schema(copy), before)
+                return before, self.data.read_bytes()
+
+        evidence = check_copy()
+
+        def hook(phase, version, *args):
+            if phase == "compatible" and version == "1.0":
+                return evidence == (schema(path), self.data.read_bytes())
+            return True
+
+        self.hook.side_effect = hook
+        target = link.Component(self.config, ["spruce"])
+        preview = target.status()
+        self.assertIn("rollback", preview["actions"])
+        self.data.write_bytes(b"changed configuration")
+        with self.assertRaises(m.Rejected):
+            target.run(
+                dict(action="rollback", expected=preview["revision"], point=preview["point"])
+            )
+        self.assertEqual(self.link.read_bytes(), b"2.0")
+        evidence = check_copy()
+        live.execute("INSERT INTO events VALUES(11)")
+        self.act("rollback")
+        self.assertEqual(self.link.read_bytes(), b"1.0")
+        self.assertEqual(self.data.read_bytes(), b"changed configuration")
+        amounts = live.execute("SELECT amount FROM events ORDER BY rowid").fetchall()
+        self.assertEqual(amounts, [(5,), (11,)])

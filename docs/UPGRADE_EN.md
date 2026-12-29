@@ -6,25 +6,32 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ## Choose the right procedure
 
-**Standalone releases 0.1.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, and 0.11.1 can upgrade directly to 0.12.0.** The configuration, SQLite schema 1 and `2.0.0-portal` UI protocol remain compatible. The tools reject unknown database versions. Keep the old release directory and its working configuration for rollback. Upgrading standalone does not start a managed service.
+**Target version 0.13.0.** Standalone retains the configuration format and SQLite schema `1`. For releases 0.1.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, 0.11.1 and 0.12.0, check the current configuration and state with the staged version first. If the same-schema checks pass, skip intermediate installations. The tools reject unknown database versions. Preserve the data and follow the specific migration guide if that happens. Keep the old version and configuration for rollback. A standalone upgrade leaves managed services off.
 
 **Managed hosts** use a separate state directory and their own [cutover procedure](MANAGED_EN.md#upgrades-and-rollback). Changing profiles requires an explicit review of roles, member mappings and accounting. For a backend that only consumes the shared pages, use [the exporter](COMPATIBILITY_EN.md#export-the-dashboards).
 
+### Steps for this upgrade
+
+1. **Before switching**, back up the site. Finish or cancel sign-ins and admin writes. Point the CPA Deck tile to the admin root `/` and keep the entire admin hostname protected by Access.
+2. **Standalone** serves the new pages from the wheel. **Managed sites** switch the program and all 17 matching exports together, then [migrate the admin gateway](MANAGED_EN.md#migrate-the-admin-entry) separately. For wizard installations, use the [private portal steps](MANAGED_EN.md#private-portal-installed-by-the-wizard). A program-only upgrade keeps the old gateway routes.
+3. **Reopen `/`**. Expect `/admin/` for the owner, `/pools/<internal-slug>/` for a single assigned pool or `/pools/` for several. Close old tabs and start again at the root. In standalone mode, reopen member forms to capture the current profile before editing. Visitors keep their existing `/<team>/` links and clients keep their model endpoints.
+4. **To return to 0.12.0 or earlier**, restore and verify the matching admin gateway and digest against the latest registry before switching the program and pages together. Keep current grants and data. Standalone skips the gateway step.
+
 ### Permissions and configuration during upgrades
 
-**[Allow Fast](MAINTENANCE_EN.md#allow-fast) is new in 0.12.0.** Upgrading preserves each pool’s CPA forwarding rules, Billing settings and admin grants. The owner and admins newly assigned the pool lead preset can change this setting. For an existing lead, select just **Manage Fast** in the individual adjustments. Reload open tabs after upgrading.
+**[Allow Fast](MAINTENANCE_EN.md#allow-fast) is available from 0.12.0.** Upgrading preserves each pool’s CPA forwarding rules, Billing settings and admin grants. The owner and admins newly assigned the pool lead preset can change this setting. For an existing lead, select just **Manage Fast** in the individual adjustments. Reload open tabs after upgrading.
 
 **For both modes**, [set up App Launcher](ACCESS_EN.md#2-protect-the-entire-admin-hostname). Verify that administrators can reach their authenticators and passkeys and use the CPA Deck tile to return. **Sign-in security** uses your configured team domain. Upgrading leaves Cloudflare policies and device enrollments unchanged.
 
-**From 0.10.0 through 0.10.2, 0.11.0 or 0.11.1**, keep the current configuration and grants. Reload open dashboards after switching the program and pages together.
+**From 0.12.0**, keep current pool settings and assignments. Older installations should also review the changes below. A standard upgrade leaves the roster intact and does not automatically grant Fast.
 
 **Review provider permissions.** Since 0.11.1, Deck recognizes more existing configurations for official endpoints. Some keys previously managed in CPA are now accessible in Deck under existing grants. Check who can add, replace, reveal or delete keys and edit model lists. The upgrade leaves provider settings and member profiles intact.
 
 **From 0.8.0 or earlier**, skip the source-only 0.9.0 tag. Sites running the 0.9.0 source keep their assignments. **Existing OAuth grants now cover [additional sign-in services](MANAGED_EN.md#upstream-sign-in).** Review the roster before upgrading. Before any upgrade, finish sign-ins or confirm cancellation in CPA. Device codes can remain pending for up to 30 minutes. Closing a window does not confirm cancellation.
 
-**Review managed access before switching.** Managed pool admins work in Deck. Ask them to finish editing and signing in, then use `/ops/pools/`. The old single-pool bookmarks, three native panels and management proxies are now owner-only. Keep the whole management hostname behind Access. The upgrade retains your gateway and the 17 exported paths. Reload old tabs and [check allowed and denied operations](ACCESS_EN.md#4-assign-and-check-a-pool).
+**Managed access.** Pool admins work in Deck. The three native panels and their management proxies remain restricted to the owner. Old admin pages return 404 without redirecting once the gateway is migrated. After the switch, start at `/` and [check allowed and denied operations](ACCESS_EN.md#4-assign-and-check-a-pool).
 
-**Apply crawler rules separately on managed hosts.** Standalone serves `/robots.txt` after the upgrade. Fresh managed templates include the rule. Managed upgrades, verification and pool edits preserve the existing gateway version. Follow the [public site instructions](MANAGED_EN.md#crawler-rules-for-the-public-site) for a separate review and activation. Versions 0.11.0, 0.11.1 and 0.12.0 accept the same two gateway templates. If you adopt the new template, restore and verify the old one against the latest registry before reverting to 0.10.2 or earlier.
+**Apply crawler rules separately on managed hosts.** Standalone serves `/robots.txt` after the upgrade. Fresh managed templates include the rule. Managed upgrades, verification and pool edits preserve the existing gateway version. Follow the [public site instructions](MANAGED_EN.md#crawler-rules-for-the-public-site) for a separate review and activation. Versions from 0.11.0 accept both public templates. If you adopt the new template, restore and verify the old one against the latest registry before reverting to 0.10.2 or earlier.
 
 **Check three settings before switching.**
 
@@ -52,7 +59,7 @@ Retained grants cover the actions available in Deck. The owner handles custom en
 
 **Before rollback**, pause issuance, rotation, limit changes and roster edits. Restore access to any unreadable operation history. Check outstanding writes by their original request IDs without resubmitting them. Rolling back the application cannot undo a completed rotation or restore expired membership links.
 
-**Rolling back from 0.12.0 to 0.11.1 or 0.11.0** Admins with the `fast` grant will lose all delegated pool access on these older releases. To keep their access, remove just **Manage Fast** on the new version before rollback and verify their other actions. Standalone stores assignments with Fast in a separate table on first use. Managed hosts mark unknown actions for review on older versions. Do not reassign these users from an old editor. Rolling back Deck leaves the saved CPA filter in place.
+**Rolling back from 0.12.0 or later to 0.11.1 or 0.11.0** Admins with the `fast` grant will lose all delegated pool access on these older releases. To keep their access, remove just **Manage Fast** on the new version before rollback and verify their other actions. Standalone stores assignments with Fast in a separate table on first use. Managed hosts mark unknown actions for review on older versions. Do not reassign these users from an old editor. Rolling back Deck leaves the saved CPA filter in place.
 
 Keep the current roster, key defaults, member data, operation history, verified gateway and matching checksums. Restore Deck and its matching pages together. Reload old tabs and check each pool's grants, keys and limits. Older versions may omit pending-write warnings. Resolve outstanding results before resuming edits.
 
@@ -90,35 +97,35 @@ Use `{"schema":1,"ownerMemberId":"owner-example"}`. Review each position in `cha
 1. Back up the roster, state, current grants and update binding privately. Verify access as the designated owner on the running release.
 2. On older managed sites, use **Administrators** on the old release to restrict every other active global admin to specific pools or revoke them. A previously revoked row can retain its historical global flag. It provides no access. In this version, reactivation requires selected pools and cannot restore that flag.
 3. Review scheduled backups, component upgrades, price refresh and Deck updates. Withdraw grants from former admins and have the owner explicitly approve any that should continue. Do not transfer grants by editing identifiers.
-4. Run the staged managed `check` against the intended configuration **before activation**. It rejects a conflicting roster and checks the owners of configured component and price grants. Check the separate Deck updater's authorization as well. Retest [role boundaries](ACCESS_EN.md#6-decide-whether-to-share-usage) after switching. Review them again before reverting to a version that allows additional global admins.
+4. Run the staged managed `check` against the intended configuration **before activation**. It rejects a conflicting roster and checks the owners of configured component and price grants. Check the separate Deck updater's authorization as well. Retest [role boundaries](ACCESS_EN.md#4-assign-and-check-a-pool) after switching. Review them again before reverting to a version that allows additional global admins.
 
 If the owner is missing, disabled or ambiguous, leave the working release in place. Use a verified local backup of the roster or state and reconcile subsequent revocations before restoring access. Recheck ownership, user sessions and task grants. Never reset the database, rerun `init` or let a web visitor claim the site.
 
 If you set `keeper_base_path` in standalone mode, use the original configuration for rollback to 0.6.3 or earlier. Older versions recognize only a root deployment and reject this field. Keep the latest state database and operation history.
 
-Upgrades from versions 0.6.2 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, and 0.11.1 preserve existing grants, schedules and daily claims. They leave external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
+Upgrades from versions 0.6.2 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, 0.11.1 and 0.12.0 preserve existing grants, schedules and daily claims. They leave external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
 
 **Before using new features**, back up your registry, gateway configuration, authorizations and schedules. Standalone `codex_login` defaults to false. Pool edits require the [managed lifecycle](MANAGED_EN.md). Old releases cannot parse custom display names, public codes or retired codes. Reconcile the registry, gateway configuration and client endpoints before a downgrade. Preserve subsequent permission changes and live databases.
 
 [Maintenance windows and reference refresh](SCHEDULES_EN.md) are opt-in. Verify adapters, unique triggers and task state first. Before downgrade, pause new policies and restore the matching configuration, clocks, timers and commands together. Install the new version before editing schedules. The retiming guard is absent from 0.6.0 and 0.6.1.
 
-If the updater is already bound on **0.6.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, and 0.11.1**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.12.0 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
+If the updater is already bound on **0.6.0 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, 0.11.1 and 0.12.0**, the owner can open **Updates & maintenance → CPA Deck → Check**. Confirm the offer is 0.13.0 before installing. Leave **Manual only** selected for on-demand updates. Standard installations need no external script. Custom hosts should [review their current activator](UPDATES_EN.md) first. The old updater performs this installation. If the updater is unbound, follow the offline steps on this page or in the managed guide.
 
 The database format, dependency locks and 17 asset names are unchanged. Back up configuration and state and record update modes and next runs. After upgrading, verify the service version, UI and permissions, then check that each task has a single trigger. For rollback restore the old program and matching UI together, preserving later data and task records.
 
 From 0.5.0, use the installation procedure below or the [managed cutover](MANAGED_EN.md) for the wheel and 17 matching assets. Preserve the adapter, time zone, exact timer values, grants and job records. No first-run wizard, new timers, automatic updates or release feeds are enabled by upgrading.
 
-**The global console now uses one confirmation per component across active pools.** Existing backup grants remain effective. Partial auto-update coverage blocks automatic switches. Review all affected pools in Updates & maintenance and confirm or disable the policy. New pools need fresh approval.
+**Site admin uses one confirmation per component across active pools.** Existing backup grants remain effective. Partial auto-update coverage blocks automatic switches. Review all affected pools in Updates & maintenance and confirm or disable the policy. New pools need fresh approval.
 
 After [binding the optional updater](UPDATES_EN.md) you can check and install future compatible releases in Deck. Before rolling back to 0.5.0, disable the updater as documented, retain schedule and grant records, restore compatible service bindings and verify the next execution times.
 
 The first redemption adds a `deck_resets` deduplication table to the existing SQLite database. The first maintenance job creates `paths.jobs/maintenance.sqlite3`. Take consistent backups of both databases and retain the adapter and verified recovery points. For rollback, finish jobs and restore the original configuration, [verified release files](OFFLINE_EN.md) and matching UI. Keep current records. Never overwrite new usage or replay an uncertain action.
 
-### Bilingual upgrade from 0.2.0
+### Bilingual interface and deployment checks
 
-The Python package dependencies, 17 asset names and gateway paths stay the same. On managed hosts with `lifecycle` enabled, verify that `/usr/bin/python3` is 3.11 or later and run the [managed preflight](MANAGED_EN.md). Standalone serves the translated scripts from the wheel. For managed installations, deploy the same release's wheel and both exported directories together. Restore them together on rollback. The raw `web` sources require assembly by the exporter.
+The admin UI uses `2.1.0-portal` and public usage retains `2.0.0-portal`. The Python dependency locks and 17 asset names stay the same. On managed hosts with `lifecycle` enabled, verify that `/usr/bin/python3` is 3.11 or later and run the [managed preflight](MANAGED_EN.md). Use the exporter to assemble translations, navigation and cache labels before deployment.
 
-Check the usual roles, then open `/ops/pools/?lang=en`. In a published pool, switch the period, model and language. Verify that unauthorized pools stay inaccessible. On managed hosts, verify that the owner alone can open the native panels. Use `?lang=zh` to switch back to Chinese on that origin.
+Check the usual roles, then open `/?lang=en`. In a published pool, switch the period, model and language. Verify that unauthorized pools stay inaccessible. On managed hosts, verify that the owner alone can open the native panels. Use `?lang=zh` to switch back to Chinese on that origin.
 
 ### Connecting an existing CPA
 

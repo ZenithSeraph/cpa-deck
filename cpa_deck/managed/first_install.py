@@ -598,14 +598,7 @@ def activate_portal(src, cfg, registry, approve, owner, schedule):
     require(approve(), "grant changed")
     preflight.render_includes(CONF / "includes")
     put(Path(cfg.paths.gzip_config), "gzip on;\n")
-    template = gateway.files(registry)[Path(cfg.paths.gateway_portal)]
-    portal = template.replace(
-        b"access_log /var/log/nginx/cpa-portal-access.log cpa_local_portal;", b"access_log off;"
-    )
-    require(
-        b"/var/log/" not in portal and b"listen 127.0.0.1:18743;" in portal, "unsupported portal"
-    )
-    put(Path(cfg.paths.gateway_portal), portal)
+    put(Path(cfg.paths.gateway_portal), gateway.private_portal(registry))
     put(CONF / "nginx.conf", NGINX)
     command(
         MANAGED / "bin/python",

@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.12.0 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.13.0 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.12.0.tar.gz
-cd cpa-deck-0.12.0
+tar -xzf cpa-deck-0.13.0.tar.gz
+cd cpa-deck-0.13.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.12.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.12.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.12.0
+  --wheel ../cpa_deck-0.13.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.13.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.13.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.12.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.13.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -102,10 +102,31 @@ deck_managed check
 deck_managed render-gateway /etc/cpa-deck/new-gateway
 ```
 
-- `render-gateway` 只写新目录。逐一核对 API、管理和可选的公开域配置。默认只监听回环地址，`gateway.wildcard=true` 才允许 API 和公开站点使用通配监听。启用之前配置防火墙、源站限制和 TLS。管理入口始终只监听 `127.0.0.1:18742`，使用 [安装指南](INSTALL.md) 的 Access 设置，将管理 Tunnel 指向这个 Nginx 入口并固定管理域 Host。
+- `render-gateway` 只写新目录。逐一核对 API、管理和可选的公开域配置。默认只监听回环地址，`gateway.wildcard=true` 才允许 API 和公开站点使用通配监听。启用之前配置防火墙、源站限制和 TLS。完整网关的管理入口默认监听 `127.0.0.1:18742`，使用 [安装指南](INSTALL.md) 的 Access 设置，将管理 Tunnel 指向这个 Nginx 入口并固定管理域 Host。向导安装的[专用入口](#向导安装的专用入口)使用 `127.0.0.1:18743`。
 - 后端 `127.0.0.1:18741` 仅供本机网关和授权的维护程序使用。不要将它接入 Tunnel 或映射到公网。入口必须覆盖访客传入的证明与身份头，禁止为管理请求开启缓存。
 - 检查 `paths.cert_root/<host>/fullchain.pem`、`privkey.pem`、`acme_root`、可选的 `origin_policy`、两个私有片段和 `gzip_config`。后者是可在 location 内使用的 Nginx 配置片段，无压缩需求时可使用只含注释的文件。`gateway.extra_api_routes` 只接受 [允许的路由](../cpa_deck/managed/settings.py)。
 - 逐项审核后才将网关文件安装到各自的 `gateway_api`、`gateway_portal`、`gateway_public`。已有网关不要直接覆盖。`deck_managed verify-gateway` 逐字节验证受管文件，启用 `lifecycle` 时 `check` 也执行此项。自定义网关若不一致，先保持生命周期功能关闭。使用 `sudo nginx -t` 检查完整配置，仅在确认需要变更时重载 Nginx。
+
+### 迁移管理入口
+
+**新装**直接使用新模板。**已有站点**先升级 Deck 和同版的 17 项导出，再单独迁移管理网关。程序更新不会改 Nginx。过渡期间原入口继续工作，编辑号池也不会顺带切换模板。旧页面请从管理域根地址 `/` 重新打开。
+
+下列步骤适用于完整托管网关。使用首池向导且由 `cpa-deck-portal.service` 独立服务管理域时，直接按[向导安装的专用入口](#向导安装的专用入口)操作。
+
+1. 暂停改池，核对 `deck_managed verify-gateway` 与现用安装器的固定文件摘要。备份管理配置、池目录、权限、相关清单和回退所需的旧程序。确认部署者有独立的主机管理通道。
+2. 使用新版本和**当前池目录**运行 `deck_managed render-gateway /etc/cpa-deck/preview-portal portal`。输出目录必须不存在。命令先逐字节检查所有在用模板，再只生成 `gateway_portal` 对应的候选文件。它不会安装或重载。若与在用文件相同，跳过替换和重载。
+3. 对比文件，确认监听地址、证明、管理域和原生面板限制未变。重核目录与原文件摘要，经授权只替换管理文件，保留属主和权限。依次执行 `deck_managed verify-gateway` 和 `sudo nginx -t`，两者通过后才平滑重载。若安装器固定了文件摘要，按站点流程核准这一项并复验全表。API 与公开站文件保持原样。
+4. 从管理域 `/` 验收。总管理员进入 `/admin/`，单池管理员直接进入 `/pools/<slug>/`，多池管理员先到 `/pools/`。这里用内部池标识。用管理域的 Host 从回环发起不带凭据的 GET 请求。新旧网关的 `/` 都应返回 401。确认旧管理页和旧工作区页面均返回 404，且不含 `Location`。监控脚本如仍探测 `/ops/`，请改为探测管理根入口。核对工作区按需加载的 `upstream.js` 和 `upstream.css` 仍需本池授权。原生面板、接口和资源拒绝访问时不应跳到其他页面。另查「登录安全」、访客用量链接与模型接入地址。
+5. 任一步失败先停止。核对无后续变更再恢复匹配的管理文件和清单，重新校验，按需平滑重载。**退回 0.12.0 或更早版本前**，先用目标版本的 `render-gateway` 按最新池目录在空路径生成全套候选，只取管理文件，按上述步骤恢复、验证和回读。保持 API、名单和池数据不变。保留现用公开站规则，除非目标版本为 0.10.2 或更早且已启用新版抓取规则，此时还需按[公开站的抓取规则](#公开站的抓取规则)第 5 步单独恢复匹配的公开模板。等目标版本的 `verify-gateway` 全部通过，再回退程序和页面。
+
+### 向导安装的专用入口
+
+先确认 `cpa-deck-portal.service` 使用 `/etc/cpa-deck/nginx.conf`，管理入口监听 `127.0.0.1:18743`，没有启用公开站或号池增删。只核对 `/etc/cpa-deck/portal.conf`，无需生成模型 API 或公开站的虚拟主机。曾扩展为完整网关的站点按上一节操作。
+
+1. 暂停管理写入，保留独立访问主机的方式。按第 2 节将 `deck_managed` 指向新程序和现用配置。运行 `deck_managed verify-gateway private`，保存现有配置、权限、池目录和摘要的受限备份。
+2. 运行 `deck_managed render-gateway /etc/cpa-deck/preview-private private`，选择尚不存在的目录。只比较候选和现有的 `portal.conf`。核实监听地址、证明、日志关闭和原生面板权限。文件逐字节相同时直接验收入口，跳过替换和重载。
+3. 在程序与同版页面已就绪、目录与摘要未变后，经授权只替换该文件，保留属主和权限。再次运行 `deck_managed verify-gateway private` 和 `sudo /usr/sbin/nginx -t -e stderr -c /etc/cpa-deck/nginx.conf`。均通过后，用 `sudo /usr/sbin/nginx -e stderr -c /etc/cpa-deck/nginx.conf -s reload` 只通知专用主进程平滑重载。用专用监听端口和管理域的 Host 执行上一节第 4 步的路由验收，跳过未启用的站点。按第 4 节核对服务状态及安装器登记的摘要，跳过首次安装命令。共享 Nginx 保持原样。
+4. 如需回退，先核实目录和授权没有后续变更。如果旧文件已不匹配，停止回退并按最新目录准备匹配的旧模板。恢复核准的旧文件及相应摘要，用新版的 `verify-gateway private` 和上述语法检查复核后再重载。确认旧入口正常，最后成套回退程序和页面。
 
 ### 公开站的抓取规则
 
@@ -116,9 +137,9 @@ User-agent: *
 Disallow: /
 ```
 
-**已有站点可以先只升级程序。** `verify-gateway` 对照当前号池目录逐字节核对，显示实际匹配文件的摘要。旧模板也能通过。修改号池会沿用已安装的模板，只有单个入口被改过或存在其他差异时，校验会拒绝。没有公开站时无需添加文件。
+**公开站规则与管理入口分开迁移。** `verify-gateway` 使用当前池目录核对整份文件并显示已安装文件的摘要。两处规则只装一处、手改其他内容都会被拒绝。未开公开站无需添加文件。
 
-1. 升级验收后另约网关变更。暂停改池，备份当前网关、目录和权限，用上面的 `render-gateway` 命令输出到一个全新目录。确认 API 和管理配置不变，公开站仅新增两处相同的 `location = /robots.txt`。如有其他差异，先停止并核对。
+1. 单独安排公开站变更。暂停改池，备份当前网关、目录和权限。运行 `deck_managed render-gateway /etc/cpa-deck/preview-public public`，使用不存在的目录。只应生成公开站候选，与在用文件相同则无需变更。否则只允许新增两处相同的 `location = /robots.txt`。如有其他差异，先停止并核对。
 2. 核实刚才的目录和网关摘要仍相同。经站点授权，只替换 `gateway_public`，保持属主和权限。再执行 `deck_managed verify-gateway` 和 `sudo nginx -t`，均通过才平滑重载。失败时恢复此次变更前的匹配配置，重新验证后再重载，避免覆盖后续改动。
 3. 分别检查源站与访客入口、主域与 `www`。核对正文、HEAD 和 HTTPS 上的 `X-Robots-Tag` 与 `Cache-Control`，再核对原有公开页、状态查询和证书验证路径。边缘服务可能[附加规则或注释](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/)，需检查访客实际收到的规则。
 4. 如果站点安装器固定了网关文件摘要，核实只有已批准的公开站文件发生变化，按站点流程更新这一项并复验整份清单。保留变更前后的摘要，回退时使用与实际网关匹配的一份。
@@ -139,7 +160,7 @@ curl -fsS http://127.0.0.1:18741/healthz
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 ```
 
-健康检查应返回 `ok=true`，无身份的管理访问应为 403。测试真实入口时，退出登录的浏览器应被 Access 拦截。使用一个全局管理员和只获一个池的测试管理员，分别核对总览、成员、原生入口、越权拒绝及撤权后的下一次请求。已开启公开站点时，从访客窗口检查可见字段。写操作先在隔离测试池验证。
+健康检查应返回 `ok=true`，无身份的管理访问应为 403。测试真实入口时，退出登录的浏览器应被 Access 拦截。使用一个总管理员和只获一个池的测试管理员，分别核对总览、成员、原生入口、越权拒绝及撤权后的下一次请求。已开启公开站点时，从访客窗口检查可见字段。写操作先在隔离测试池验证。
 
 ## 5. 按需开启功能
 
@@ -151,7 +172,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 | `monitor`、`billing_sync` | 周期性采集与 Billing 成员同步。同步会修改上游数据，依赖监控。未核对历史成员和预算前不要开启 |
 | `keys`、`billing` | 发放与撤销原生 Key、管理预算与并发。`keys` 需要 `billing_sync`。现有预算沿用原 ID、窗口与锚点，复杂共享计划仍在原系统处理 |
 | `native`、`native_write` | `native` 只让总管理员从 Deck 打开 CPA、Billing 和 Keeper 面板。Deck 上游操作还需开启 `native_write`，依赖 `native`、`keys` 和 `billing` |
-| `host`、`actions` | 主机指标、预定义服务操作。操作依赖主机指标，只有全局管理员能执行。核对 Docker、systemd、服务名和环境后再开放 |
+| `host`、`actions` | 主机指标、预定义服务操作。操作依赖主机指标，只有总管理员能执行。核对 Docker、systemd、服务名和环境后再开放 |
 | `diagnostics` | 允许总管理员发起整池模型检查。需填写 `site.diagnostic_model`，**可能产生费用** |
 | `quota_refresh`、`quota_guard` | 定时及手动刷新 Codex 额度。「账号自动启停」依赖自动刷新，沿用已有策略。开启此功能后，未单独设置的池默认启用。CPA 原生手动启停优先 |
 | `banked_reset` | 允许管理员通过 CPA 查询并使用本池单个账号的 Banked Reset，与账号自动启停分开 |
@@ -168,7 +189,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ### 添加账号与设置
 
-每个新池由服务器分别生成随机的 CPA 管理密钥和 Keeper 登录密码。只有总管理员可从 Deck 进入 CPA、Billing、Keeper 原面板和对应代理。池管理员从 `/ops/pools/` 选择自己的池，在 Deck 内操作。不要公开原生管理端口。独立模式的外部链接仍需目标站点自行鉴权。
+每个新池由服务器分别生成随机的 CPA 管理密钥和 Keeper 登录密码。只有总管理员可从 Deck 进入 CPA、Billing、Keeper 原面板和对应代理。池管理员从管理域根地址 `/` 进入获准的池，在 Deck 内操作。不要公开原生管理端口。独立模式的外部链接仍需目标站点自行鉴权。
 
 - 在**号池概览**的池名旁复制 Base URL。进入**上游设置**，有「设置 Credit 保护」权限的人可切换本池的「账号自动启停」。关闭时默认等待额度恢复，如需立即恢复还要有「启停上游账号」权限。手动停用的账号保持停用。
 - [允许 Fast](MAINTENANCE.md#允许-fast) 也在**上游设置**里。`[gateway]` 的 `disable_fast` 只决定新建池的初始规则。修改现有池不会改变建池默认值和 Billing。
@@ -191,7 +212,16 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ### 上游密钥
 
-在目标池的**号池概览 → 供应商 Key**选择服务，例如 DeepSeek。填写组名和上游 Key，再手填模型 ID 或从列表中点选。转发列表可编辑时，点选的模型会加入列表。保存前核对新增和移除的模型。已有组可以**同组加 Key**，多把 Key 共用的模型由总管理员维护。
+1. 在目标池打开**号池概览 → 供应商 Key → 添加供应商**。选好供应商后核对接口地址。若有组名，可沿用默认值。切换供应商会清空已填的 Key 和模型。
+2. 填写**上游 Key**，点**获取模型**。在**下游可用模型**里勾选要提供的模型，再点一次可取消。获取目录只读，不会发起推理或自动选中。目录为空或不可读时，可展开**手动填写**输入模型 ID。
+3. 可选的**测试手填 Key**需要单独确认。选**仅填入测试框**再点模型，或直接填写测试模型。点**测试 → 确认测试**才会发一笔可能计费的短请求，测试不会增加下游模型。
+4. 点**保存**，核对接口、组名和模型增删，再点**确认保存**。
+
+管理已有 Key 时，点供应商所在行展开操作。先核对通道、组号和可见的 Key 尾号。**同组加 Key** 沿用组设置。列表中的模型数只表示已配置的数量。展开不会请求供应商。
+
+**下游可用模型**指本池通过这组凭据配置的范围。其他组可提供同名模型。目录可能不完整，未列出也不会删除原配置。实际调用仍受供应商权限、额度和定价保护限制。多把 Key 共用的模型列表请由总管理员在 CPA 原生面板维护。
+
+DeepSeek 的 Chat Completions 和 Codex（Responses）是两个入口。新增两者或修改模型时至少指定一个模型。DeepSeek 走 Codex 且未指定模型时，CPA 可能沿用 Codex 默认目录。旧空配置仅换 Key 或同组追加时保持不变，应先核对。智谱通用、Z.ai 和 Coding，以及 Moonshot 国内、国际和 Kimi Code 都要按实际的凭据通道选择。
 
 | 入口 | 模型列表来源 | 可选测试 |
 | --- | --- | --- |
@@ -204,7 +234,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 新预设都能在支持的接口上获取模型、测试手填 Key 和测试已保存凭据。旧名单沿用原授权。获取模型不会生成内容。测试前核对池、凭据和模型，确认后会发起一次可能收费的请求。保存无需测试，是否可用要以实际响应为准。
 
-- [供应商权限](ACCESS.md#4-分配和验收池权限)分为新增、更换、查看明文、删除及修改已有转发模型。新增时可以设置初始模型，更换时直接输入新密钥。修改已有模型要另外授权。
+- [供应商权限](ACCESS.md#4-分配和验收池权限)分为新增、更换、查看明文、删除及修改下游可用模型。新增时可以设置初始模型，更换时直接输入新密钥。修改已有模型要另外授权。
 - Deck 只接受预设供应商和固定 HTTPS 地址。自定义地址、代理、特殊请求头或共享路由可能需要原面板。总管理员可从提示进入本池的 CPA 供应商页。未接入原面板时请检查本池 CPA 配置。供应商检查不会跟随重定向、使用环境代理或自动重试。
 - 在**上游设置**可以查看所选账号的模型，按权限测试、改备注或优先级、启停或删除。只处理能唯一匹配的 OAuth 文件账号。自动暂停的账号需另获保护权限才能手动启停，不能直接删除或测试。
 - 若提示配置已变化，重新加载后核对。保存或测试结果未确认时，先查现状，不要直接重发。以上范围按 CPA v8 和兼容插件设计，使用模拟上游验证，不承诺具体供应商或模型可用。
@@ -249,7 +279,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.12.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.13.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```
@@ -263,9 +293,10 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 1. 记录旧版本、提交号、wheel 摘要、服务单元与 drop-in、当前软链接、前端文件摘要和兼容指针。停止新的写请求和相关定时写任务，等待诊断、建池和刷新完成。关闭入口时保留 SSH 等独立管理通道。
 2. 以私有权限备份配置、两份证明、网关、注册表、管理员、成员文件、凭据和操作库。SQLite 使用一致性在线备份或停服后完整快照，保留未决操作和自动暂停记录。把版本目录或核验过的 wheel、依赖清单、兼容脚本和指针一起纳入恢复范围。
-3. 依第 2 节准备新版本，保留旧服务名和原路径。禁止重新 `init`。先在隔离环境验证，再用新版本 `check` 核对现有状态，并验证 `pools`、`verify-gateway` 和同版页面。旧格式缺字段、所有者异常、角色悬挂、有未决写入或网关漂移时先处理差异。
+3. 依第 2 节准备新版本，保留旧服务名和原路径。禁止重新 `init`。先在隔离环境验证，再用新版本 `check` 核对现有状态，并验证 `pools`、`verify-gateway`（向导专用入口加 `private`）和同版页面。旧格式缺字段、所有者异常、角色悬挂、有未决写入或网关漂移时先处理差异。
 4. 暂停管理服务，确认旧进程退出。切换同版页面和兼容指针。已有默认软链接时可用下面的命令在同一文件系统切换。仅在单元变化时执行 `systemctl daemon-reload`。自定义单元沿用已有启动方式与隔离限制。
 5. 启动 Deck，按第 4 节验收。比较池顺序、预算、并发、套餐样本、自动暂停、登录拒绝和跨池访问。核验一轮刷新后再恢复写入和维护任务。常规同版迁移无需重启 CPA、Keeper、数据库或整台主机。
+6. 如仍使用旧管理入口，按[迁移管理入口](#迁移管理入口)完成网关切换及验证。单独升级程序只能完成第一阶段。
 
 ```bash
 ACTIVE=/opt/cpa-deck/managed-current
@@ -275,7 +306,9 @@ printf 'Previous release %s\n' "$OLD"
 sudo ln -sT "$VENV" "$ACTIVE.next" && sudo mv -T "$ACTIVE.next" "$ACTIVE"
 ```
 
-**回滚**　验收异常先限制写入并停止新服务。确认同格式旧版本仍可读取当前状态后，用上面的切换命令将目标换为已核实的 `"$OLD"`，同时恢复原单元、原页面和兼容指针，再启动并复验。首次接管已有管理系统则恢复原启动命令与配套文件。不要直接用旧快照覆盖切换后产生的有效数据，程序回滚也不会撤销已执行的上游写入。
+**回滚**　验收异常先限制写入。回到 0.12.0 或更早版本时，若已切换管理网关，先按[完整网关](#迁移管理入口)或[向导专用入口](#向导安装的专用入口)恢复兼容模板和对应摘要，确认旧入口可用。网关未变则跳过替换和重载。
+
+停用新服务后，确认同格式旧版本仍可读取当前状态后，用上面的切换命令将目标换为已核实的 `"$OLD"`，同时恢复原单元、原页面和兼容指针，再启动并复验。首次接管已有管理系统则恢复原启动命令与配套文件。不要直接用旧快照覆盖切换后产生的有效数据，程序回滚也不会撤销已执行的上游写入。
 
 ### 故障处理
 

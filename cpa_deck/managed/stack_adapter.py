@@ -309,6 +309,30 @@ class Target:
                 return False
         return True
 
+    def rollback_issue(self):
+        """Explain the first failed status check without starting a compatibility probe."""
+        if not self.old:
+            return "no_target"
+        if not self.switchable:
+            return "unverified"
+        if self.meta.get("successor") != self.identity:
+            return "identity"
+        if self.old["pools"] != self.mapping:
+            return "scope"
+        version = self.old["version"]
+        if version not in self.ids:
+            return "materials"
+        if self.ids[version] != self.old["identity"]:
+            return "image" if self.component == "keeper" else "identity"
+        try:
+            if not newer(version, self.version):
+                return "version"
+        except Rejected:
+            return "version"
+        if self.db and self.old["objects"]["schema"] != self.schemas():
+            return "schema"
+        return ""
+
     def status(self):
         healthy = self.healthy(self.version)
         reason = "" if healthy else "unhealthy"
@@ -322,19 +346,13 @@ class Target:
                     offer = ""
             except Rejected:
                 reason = "candidate_incompatible"
-        if self.old:
-            if (
-                self.switchable
-                and self.meta.get("successor") == self.identity
-                and self.old["pools"] == self.mapping
-                and (self.ids.get(self.old["version"]) == self.old["identity"])
-                and (not self.db or self.old["objects"]["schema"] == self.schemas())
-            ):
-                actions.append("rollback")
-            elif not reason:
-                reason = "incompatible"
+        issue = self.rollback_issue()
+        if not issue:
+            actions.append("rollback")
+        elif self.old and not reason:
+            reason = "incompatible"
         if self.meta.get("pending"):
-            actions, reason = [], "review"
+            actions, reason, issue = [], "review", ""
         latest = self.store.summary(self.key)
         point = self.old or latest
         return dict(
@@ -345,7 +363,10 @@ class Target:
             healthy=healthy,
             actions=actions,
             reason=reason,
-            revision=checksum([self.mapping, self.catalog, self.meta, self.version, actions]),
+            revision=checksum(
+                [self.mapping, self.catalog, self.meta, self.version, actions, issue]
+            ),
+            **({"rollbackReason": issue} if issue else {}),
             **({"candidateDigest": checksum(self.offer)} if self.offer and offer else {}),
             automatic=self.switchable,
             timeGuard=True,
@@ -375,13 +396,13 @@ class Target:
                         files[pool.slug + "/auths/" + path.relative_to(folder).as_posix()] = path
         return files
 
-    def state(self):
+    def state(self, *, include_database=True):
         state = dict(files=checksum(path_hashes(self.snapshot_files())), schema=self.schemas())
         if self.component == "billing" and self.switchable:
             settings_file = self.p.config / "config.yaml"
             trusted(settings_file)
             state["config"] = digest(settings_file)
-        if self.db:
+        if self.db and include_database:
             # Include uncheckpointed writes, not only size and mtime.
             wal = Path(str(self.db) + "-wal")
             state["database"] = checksum([digest(self.db), digest(wal) if wal.exists() else None])
@@ -416,19 +437,24 @@ class Target:
             verify_keeper(folder / "keeper.tar", self.versions[self.version])
         return validate_data(folder / "data.db", self.schemas())
 
-    def compatible(self, obj):
+    def compatible(self, obj, current=None):
+        if current is None:
+            current = self.state(include_database=False)
         ensure(
-            obj["pools"] == self.mapping and obj["objects"]["schema"] == self.schemas(),
+            obj["pools"] == self.mapping and obj["objects"]["schema"] == current["schema"],
             "incompatible",
         )
         if self.component == "keeper":
             archived = self.store.root / obj["id"]
             ensure(digest(archived / "keeper.env") == digest(self.files["keeper.env"]), "changed")
         elif self.component == "cpa":
-            ensure(obj["objects"]["files"] == self.state()["files"], "changed")
-
+            ensure(obj["objects"]["files"] == current["files"], "changed")
         elif self.component == "billing":
-            ensure(obj["objects"].get("config") == self.state().get("config"), "changed")
+            ensure(obj["objects"].get("config") == current.get("config"), "changed")
+
+    def check_plugin(self, version, point, baseline):
+        probe_plugin(self.p, self.plugin_file(version, point), version)
+        ensure(self.state() == baseline, "changed")
 
     def change(self, before, version, point=""):
         if self.component == "billing":
@@ -489,15 +515,15 @@ class Target:
             for pool in self.pools:
                 self.service.verify_pool(pool)
         source = self.rollback if action == "rollback" else ""
-        if source:
-            self.compatible(self.store.inspect(self.key, source))
+        origin = self.store.inspect(self.key, source) if source else None
+        probe_state = self.state() if self.component == "billing" and action != "backup" else None
+        if origin:
+            self.compatible(origin, probe_state)
         target = self.old["version"] if source else self.candidate
         if action != "backup":
             if self.component == "billing":
                 # Require the same schema and a matching loaded version on an isolated copy.
-                probe_state = self.state()
-                probe_plugin(self.p, self.plugin_file(target, source), target)
-                ensure(self.state() == probe_state, "changed")
+                self.check_plugin(target, source, probe_state)
             else:
                 self.program(target)
         estimate = sum(p.stat().st_size for p in self.snapshot_files().values())
@@ -527,7 +553,14 @@ class Target:
         if action == "backup":
             return
         obj = self.store.inspect(self.key, pid)
-        ensure(obj["objects"] == self.state(), "changed")
+        snapshot = self.state()
+        ensure(obj["objects"] == snapshot, "changed")
+        # A change before capture can be present in a perfectly valid new
+        # backup but absent from the rollback or plugin preflight above.
+        if origin:
+            self.compatible(origin, snapshot)
+        if probe_state is not None:
+            ensure(probe_state == snapshot, "changed")
         check_time(request)
         self.store.begin(self.key, pid, source)
         self.change(self.version, target, source)
@@ -535,9 +568,13 @@ class Target:
             self.activate(target)
         except Exception:
             # A schema change or a modified account prevents blind automatic recovery.
-            self.compatible(self.store.inspect(self.key, pid))
+            restore = self.store.inspect(self.key, pid)
             if self.component == "billing":
-                probe_plugin(self.p, self.plugin_file(self.version, pid), self.version)
+                baseline = self.state()
+                self.compatible(restore, baseline)
+                self.check_plugin(self.version, pid, baseline)
+            else:
+                self.compatible(restore)
             self.change(target, self.version, pid)
             self.activate(self.version)
             self.store.finish(self.key, pid)

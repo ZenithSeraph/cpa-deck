@@ -7,9 +7,10 @@ import re
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from ..assets import PUBLIC_ROBOTS
+from ..assets import PUBLIC_ROBOTS, entry_hint
+from .boundary import PORTAL_ENTRY
 from .pool_registry import active_pools, validate_registry
-from .settings import current
+from .settings import current, require
 
 CONFIG = current()
 P = CONFIG.paths
@@ -204,8 +205,14 @@ _ROBOTS_LOCATION = (
 )
 
 
-def installed_layout(path, rendered, previous):
+def installed_layout(path, rendered, previous, data, *, private=False):
     """Preserve the installed generation. Callers check the entire file, byte for byte."""
+    if path == Path(P.gateway_portal) and b"/portal-entry;" in previous:
+        # Only the selector comes from disk. Regenerate the whole template with
+        # the current (or proposed) registry; never copy locations from disk.
+        if private:
+            return private_portal(data, legacy=True)
+        return _portal(_active(data), legacy=True)
     if path == Path(P.gateway_public) and _ROBOTS_LOCATION.encode() not in previous:
         # Through 0.10.2 neither public server had a robots location.
         return rendered.replace(_ROBOTS_LOCATION.encode(), b"")
@@ -344,16 +351,42 @@ def portal_auth(host, ops_port, scope):
 
 
 OPS_GZIP = f"        include {P.gzip_config};\n"
+_NAVIGATION = (
+    method_guard(("GET", "HEAD"))
+    + '        if ($content_length !~ "^(0)?$") { return 400; }\n'
+    + '        if ($http_transfer_encoding != "") { return 400; }\n'
+)
 
 
-def portal_proxy(location, host, ops_port, target="", pool="", read_timeout=60, compress=False):
+def portal_proxy(
+    location,
+    host,
+    ops_port,
+    target="",
+    pool="",
+    read_timeout=60,
+    compress=False,
+    *,
+    page=False,
+    guard="",
+):
     return (
         f"    location {location} {{\n"
-        "        client_max_body_size 8m;\n"
-        f"        proxy_pass http://127.0.0.1:{ops_port}{target};\n"
+        + guard
+        + (_NAVIGATION + "        proxy_method GET;\n" if page else "")
+        + ("        proxy_intercept_errors on;\n" + _PAGE_ERROR if page else "")
+        + "        client_max_body_size 8m;\n"
+        + f"        proxy_pass http://127.0.0.1:{ops_port}{target};\n"
         + portal_headers(host, pool)
         + '        proxy_set_header X-Ops-Portal-Scope "";\n'
-        + "        proxy_set_header Authorization $http_authorization;\n"
+        + (
+            "        proxy_pass_request_body off;\n"
+            '        proxy_set_header Content-Length "";\n'
+            '        proxy_set_header Authorization "";\n'
+            '        proxy_set_header Cookie "";\n'
+            if page
+            else "        proxy_set_header Authorization $http_authorization;\n"
+        )
         + "        proxy_cache off;\n"
         + "        proxy_hide_header Cache-Control;\n"
         + "        proxy_connect_timeout 5s;\n"
@@ -364,14 +397,35 @@ def portal_proxy(location, host, ops_port, target="", pool="", read_timeout=60, 
     )
 
 
-def portal_ops_api(host, ops_port, pool=""):
+def portal_ops_api(host, ops_port, pool="", *, legacy=False):
     prefix = f"/ops-pool-api/{pool}/" if pool else "/ops-api/"
+    # The new gateway retires the old workspace document. Only the two
+    # lazy assets still come from the package. Do not filter the hot status path.
+    guard = ""
+    if pool and not legacy:
+        guard = (
+            f'        if ($uri ~ "^{prefix}workspace(?:$|/(?!upstream[.](js|css)$))") '
+            "{ return 404; }\n"
+        )
     return portal_proxy(
         f"= {prefix}status", host, ops_port, pool=pool, compress=True
-    ) + portal_proxy(f"^~ {prefix}", host, ops_port, pool=pool)
+    ) + portal_proxy(f"^~ {prefix}", host, ops_port, pool=pool, guard=guard)
 
 
-def portal_file(uri, file_path, scope, mime, native_bootstrap=None):
+_PAGE_ERROR = "        error_page 403 =403 @deck_entry;\n"
+# This self-contained text is part of the installed template. Keep it stable
+# across package upgrades just like the fixed public robots directive.
+_ENTRY_HINT = (
+    "    location @deck_entry {\n"
+    "        default_type text/html;\n"
+    "        charset utf-8;\n"
+    f"        return 403 {json.dumps(entry_hint(), ensure_ascii=False)};\n"
+    "    }\n"
+)
+
+
+def portal_file(uri, file_path, scope, mime, native_bootstrap=None, *, hint=False):
+    navigation = hint or uri.startswith(("/admin/", "/pools/"))
     if uri.endswith("/"):
         directory, name = file_path.rsplit("/", 1)
         file_mapping = f"        root {directory};\n        try_files /{name} =404;\n"
@@ -379,12 +433,15 @@ def portal_file(uri, file_path, scope, mime, native_bootstrap=None):
         file_mapping = f"        alias {file_path};\n"
     text = (
         f"    location = {uri} {{\n"
-        + method_guard(("GET", "HEAD"))
+        + (_NAVIGATION if navigation else method_guard(("GET", "HEAD")))
         + f"        auth_request {auth_uri(scope)};\n"
         + file_mapping
         + f"        default_type {mime};\n"
     )
-    if uri.startswith("/ops/"):
+    if hint:
+        text += "        auth_request_set $cpa_deck_policy $upstream_http_x_deck_page_policy;\n"
+        text += _PAGE_ERROR
+    if uri.startswith(("/ops/", "/admin/", "/pools/")):
         text += OPS_GZIP
     if native_bootstrap:
         text += (
@@ -431,8 +488,19 @@ def portal_native_billing(slug, port, bootstrap, paths):
     )
 
 
-def render_portal(host, port, ops_port, pools, billing_paths, web_root, native_root):
-    text = (
+def render_portal(
+    host, port, ops_port, pools, billing_paths, web_root, native_root, *, legacy=False
+):
+    text = ""
+    if not legacy:
+        text += (
+            "map $args $cpa_deck_language {\n"
+            '    default "";\n'
+            '    ~^lang=en$ "?lang=en";\n'
+            '    ~^lang=zh$ "?lang=zh";\n'
+            "}\n"
+        )
+    text += (
         "# Management hostname is served only through the local Cloudflare Tunnel origin.\n"
         "# Keep the plugin's CSP. Permit only this pool's local bridge in its script policy.\n"
         "map $uri $cpa_billing_csp {\n"
@@ -460,40 +528,71 @@ def render_portal(host, port, ops_port, pools, billing_paths, web_root, native_r
     )
     for scope in ("any", "global", *(f"pool:{slug}" for slug in pools)):
         text += portal_auth(host, ops_port, scope)
-    text += portal_proxy("= /", host, ops_port, "/portal-entry")
+    if legacy:
+        text += portal_proxy("= /", host, ops_port, "/portal-entry")
+    else:
+        # The installed service supplies the current preload hash. It must not
+        # be pinned in a gateway file that outlives the package and its assets.
+        text += "    add_header Content-Security-Policy $cpa_deck_policy always;\n"
+        text += _ENTRY_HINT
+        text += portal_proxy("= /", host, ops_port, PORTAL_ENTRY, page=True)
+        text += portal_proxy("= /account/", host, ops_port, "/ops-api/account-security", page=True)
     text += portal_proxy("= /ops-access", host, ops_port)
     text += portal_ops_api(host, ops_port)
-    text += "    location = /ops { return 308 /ops/; }\n"
-    text += "    location = /ops/pools { return 308 /ops/pools/; }\n"
-    text += portal_file("/ops/", web_root + "/index.html", "global", "text/html")
-    text += portal_file("/ops/index.html", web_root + "/index.html", "global", "text/html")
-    for name, mime in (
-        ("admins.html", "text/html"),
-        ("admins.css", "text/css"),
-        ("admins.js", "application/javascript"),
-    ):
-        text += portal_file("/ops/" + name, web_root + "/" + name, "global", mime)
-    text += portal_file("/ops/pools/", web_root + "/pool-select.html", "any", "text/html")
-    for name, mime in (
-        ("pool-select.js", "application/javascript"),
-        ("styles.css", "text/css"),
-        ("workspace.css", "text/css"),
-        ("portal-workspace.css", "text/css"),
-    ):
-        text += portal_file("/ops/pools/" + name, web_root + "/" + name, "any", mime)
-    for name, mime in OPS_ASSETS.items():
-        text += portal_file("/ops/" + name, web_root + "/" + name, "global", mime)
+
+    def page(uri, scope, name="index.html"):
+        return portal_file(uri, web_root + "/" + name, scope, "text/html", hint=not legacy)
+
+    def assets(prefix, scope, names):
+        return "".join(
+            portal_file(prefix + "/" + name, web_root + "/" + name, scope, mime)
+            for name, mime in names.items()
+        )
+
+    def directory(path):
+        if legacy:
+            return f"    location = {path} {{ return 308 {path}/; }}\n"
+        return (
+            f"    location = {path} {{\n"
+            + _NAVIGATION
+            + f"        return 308 {path}/$cpa_deck_language;\n    }}\n"
+        )
+
+    admin, chooser = ("/ops", "/ops/pools") if legacy else ("/admin", "/pools")
+    text += directory(admin) + directory(chooser)
+    text += page(admin + "/", "global")
+    if legacy:
+        text += page(admin + "/index.html", "global")
+        text += page(admin + "/admins.html", "global", "admins.html")
+    text += assets(
+        admin, "global", {"admins.css": "text/css", "admins.js": "application/javascript"}
+    )
+    text += page(chooser + "/", "any", "pool-select.html")
+    text += assets(
+        chooser,
+        "any",
+        {
+            "pool-select.js": "application/javascript",
+            "styles.css": "text/css",
+            "workspace.css": "text/css",
+            "portal-workspace.css": "text/css",
+        },
+    )
+    text += assets(admin, "global", OPS_ASSETS)
     for slug, pool in pools.items():
         scope = f"pool:{slug}"
-        workspace = f"/ops/pools/{slug}"
+        workspace = f"{chooser}/{slug}"
         native = f"/pool-native/{slug}"
         bootstrap = native + "/portal-native-scope.js"
-        text += f"    location = {workspace} {{ return 308 {workspace}/; }}\n"
-        text += portal_file(workspace + "/", web_root + "/index.html", scope, "text/html")
-        text += portal_file(workspace + "/index.html", web_root + "/index.html", scope, "text/html")
-        for name, mime in OPS_ASSETS.items():
-            text += portal_file(workspace + "/" + name, web_root + "/" + name, scope, mime)
-        text += portal_ops_api(host, ops_port, slug)
+        grant = scope if legacy else f"workspace:{slug}"
+        if not legacy:
+            text += portal_auth(host, ops_port, grant)
+        text += directory(workspace)
+        text += page(workspace + "/", grant)
+        if legacy:
+            text += page(workspace + "/index.html", scope)
+        text += assets(workspace, grant, OPS_ASSETS)
+        text += portal_ops_api(host, ops_port, slug, legacy=legacy)
         if not CONFIG.features.native:
             continue
         text += portal_file(
@@ -514,8 +613,43 @@ def render_portal(host, port, ops_port, pools, billing_paths, web_root, native_r
     return text + "    location / { return 404; }\n}\n"
 
 
+def _active(data):
+    return {p["slug"]: p for p in validate_registry(data)["pools"] if p["enabled"]}
+
+
+def _portal(pools, *, legacy=False):
+    return render_portal(
+        CONFIG.site.portal_host,
+        CONFIG.site.portal_port,
+        CONFIG.site.port,
+        pools,
+        DEFAULT_BILLING_ACCOUNT_PATHS,
+        P.internal_root,
+        P.native_root,
+        legacy=legacy,
+    ).encode()
+
+
+def private_portal(data, *, legacy=False):
+    """The first-pool wizard runs its own Nginx with no public or API vhosts."""
+    require(
+        CONFIG.site.portal_port == 18743
+        and not CONFIG.site.public_host
+        and not CONFIG.features.lifecycle
+        and Path(P.gateway_portal).name == "portal.conf",
+        "expected the private first-pool portal",
+    )
+    portal = _portal(_active(data), legacy=legacy).replace(
+        b"access_log /var/log/nginx/cpa-portal-access.log cpa_local_portal;", b"access_log off;"
+    )
+    require(
+        b"/var/log/" not in portal and b"listen 127.0.0.1:18743;" in portal, "unsupported portal"
+    )
+    return portal
+
+
 def files(data):
-    pools = {p["slug"]: p for p in validate_registry(data)["pools"] if p["enabled"]}
+    pools = _active(data)
     site = CONFIG.site
 
     def tls(host):
@@ -530,15 +664,7 @@ def files(data):
             CONFIG.gateway.extra_api_routes,
             P.origin_policy,
         ).encode(),
-        Path(P.gateway_portal): render_portal(
-            site.portal_host,
-            site.portal_port,
-            site.port,
-            pools,
-            DEFAULT_BILLING_ACCOUNT_PATHS,
-            P.internal_root,
-            P.native_root,
-        ).encode(),
+        Path(P.gateway_portal): _portal(pools),
     }
     if site.public_host:
         visible = {

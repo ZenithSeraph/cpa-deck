@@ -8,6 +8,8 @@
 
 ![演示环境的号池概览和账号额度](docs/images/console.png)
 
+*上图为早期只读演示。新版侧栏的「全站管理」集中处理站点事务，「用量查询」打开可分享的用量页。*
+
 ## 在 Linux 上试用
 
 在[源码包](https://github.com/ZenithSeraph/cpa-deck/releases/latest)根目录使用 Python 3.11–3.14 运行。只读演示使用虚构数据，跳过身份验证，仅限本机访问。
@@ -18,7 +20,9 @@ python3 -m venv .venv
 .venv/bin/python -m cpa_deck demo
 ```
 
-[总管理员](http://127.0.0.1:8741/ops/?lang=zh) · [池管理员](http://127.0.0.1:8741/ops/pools/demo/?lang=zh#members) · [公开用量页](http://127.0.0.1:8741/demo/?lang=zh)
+[全站管理](http://127.0.0.1:8741/?lang=zh) · [号池工作区](http://127.0.0.1:8741/pools/demo/?lang=zh#members) · [用量查询](http://127.0.0.1:8741/demo/?lang=zh)
+
+正式部署后，管理员只需收藏**管理域根地址**。总管理员进入全站管理，池管理员有一个可用池就直接进入工作区，有多个池再选择。访客只需收到「用量查询」的分享链接。模型客户端继续用原来的 Base URL。
 
 ## 部署
 

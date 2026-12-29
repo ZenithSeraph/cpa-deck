@@ -19,7 +19,7 @@ flowchart LR
 
 | Hostname | Who uses it | What to verify |
 | --- | --- | --- |
-| `deck.example.com` | Owner at `/ops/` and pool admins at `/ops/pools/` | Sign-in covers **every path**, including management APIs, assets and native panels. Deck checks each grant. |
+| `deck.example.com` | Every admin starts at `/` | Require sign-in for the **entire hostname**, including pages, management APIs and native consoles. Deck checks identity, pool assignments and actions. |
 | `api.example.com` | Model clients | A client key works on the intended pool. The gateway never serves management routes. Keep an existing working API URL. |
 | `usage.example.com` | Visitors, if you opt in | Only the selected public view and its data are available. No admin session is necessary. |
 
@@ -48,7 +48,7 @@ In **Access controls → Applications**, create a [self-hosted application](http
 
 Keep default denial. Each policy requires one login method. Remove any broad group-only Allow on this new application. Check for Everyone, Bypass and overlapping paths. Disabling independent MFA across the application would override the policy requiring TOTP. Review [policy logic](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/) and [MFA precedence](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/mfa-requirements/) before saving.
 
-Under **Experience settings**, enable **Show application in App Launcher**. In **Application domains**, choose the admin hostname at its root, for example `https://deck.example.com/`. Save and check the tile destination. Keep it off the owner-only `/ops/` route. The portal policy controls entry to the portal. Clicking **CPA Deck** still requires the admin application policy. Deck then checks local access and pool assignments.
+Under **Experience settings**, enable **Show application in App Launcher**. In **Application domains**, choose the admin hostname at its root, for example `https://deck.example.com/`. Save and check the tile destination. Avoid linking the tile to a subpage or the setup wizard. The portal policy controls entry to the portal. Clicking **CPA Deck** still requires the admin application policy. Deck then checks local access and pool assignments.
 
 ### Connect and verify the admin hostname
 
@@ -77,15 +77,21 @@ Follow the [launcher steps](GUIDE_EN.md#1-establish-a-trusted-entry) on the serv
 
 **Edit the existing admin route** after setup succeeds. Preserve Access and the Host header. Leave backend port `18741` private. For a manually built portal use its configured port in the [managed guide](MANAGED_EN.md). Never run two portals on the same listener.
 
-Open `https://deck.example.com/ops/?lang=en#guide`. Confirm **Global admin**, the intended pool and the expected shortcuts. Repeat in a signed-out window to check the sign-in challenge. The old setup URL must no longer offer an installer.
+Open `https://deck.example.com/?lang=en`. Check **Global admin**, your current pool and its shortcuts. Repeat in a signed-out window to check the Access challenge. The old setup URL must no longer offer an installer.
 
-![Owner quick start on an example managed site](images/quick-start-en.png)
+**Bookmark only the admin site’s root `/`.** Deck chooses the page after sign-in. Use that same root while a managed site is [migrating its gateway](MANAGED_EN.md#migrate-the-admin-entry).
 
-**Prepare the pool.** Skip this step if an upstream already works. On managed sites, open Pool overview and choose [Add upstream account](MANAGED_EN.md#upstream-sign-in) or [Provider keys](MANAGED_EN.md#provider-keys). In standalone mode, [configure the pool](CONFIGURATION_EN.md#pool-settings). Enable `codex_login` for Codex, then also enable `upstream` for more sign-in options. Keep links, callbacks and device codes private.
+| Page after sign-in | Who can use it |
+| --- | --- |
+| Site admin `/admin/` | Only the owner, who can also enter any enabled pool |
+| Select a pool `/pools/` | Lists the enabled pools assigned to the current admin |
+| Pool workspace `/pools/<internal-slug>/` | Both roles use the same URL. Each sees actions granted for this pool. |
+
+**Prepare the pool.** Skip this step if an upstream already works. In **Pool overview**, choose [Add upstream account](MANAGED_EN.md#upstream-sign-in) or [Provider keys](MANAGED_EN.md#provider-keys). For standalone sites, [configure the pool](CONFIGURATION_EN.md#pool-settings). Provider keys require `upstream`. Codex sign-in requires `codex_login`. To sign in to other providers, enable both. Keep sign-in links, callbacks and device codes private.
 
 You can copy the address even if the local page fails to load. If parameters are missing or the URL belongs to another sign-in, paste the full address from this attempt in the original dialog. If submission is unconfirmed, check the account in CPA before starting over. Never resend or share the callback.
 
-**Prepare the model address.** With an existing gateway, verify its external HTTPS URL and set [`api_url`](CONFIGURATION_EN.md) for that pool. On a new managed site, arrange DNS and TLS for the API hostname. [Render and review the gateway](MANAGED_EN.md#3-export-pages-and-review-the-gateway) before enabling it. Route only approved model paths to CPA. Keep native management ports private. The display name **Spruce** in these screenshots has code `demo`, so the managed example ends in `/api/demo/v1`. A displayed URL is not a connectivity test.
+**Prepare the model address.** With an existing gateway, verify its external HTTPS URL and set [`api_url`](CONFIGURATION_EN.md) for that pool. On a new managed site, arrange DNS and TLS for the API hostname. [Render and review the gateway](MANAGED_EN.md#3-export-pages-and-review-the-gateway) before enabling it. Route only approved model paths to CPA. Keep native management ports private. The example pool **Spruce** uses the code `demo`, so the managed example ends in `/api/demo/v1`. A displayed URL is not a connectivity test.
 
 ## 4. Assign and check a pool
 
@@ -95,13 +101,17 @@ You can copy the address even if the local page fails to load. If parameters are
 
 One set of permissions applies to all pools assigned to a person, including future pools and retained pools when reactivated. Choose the closest preset, then use **Customize** for individual exceptions. New admins start with **Daily admin**. Deck hides unavailable actions and checks the same permissions on the server.
 
-**Basic actions for all three presets** include viewing pool status, members, masked keys and recorded usage and costs by person and key. A masked key helps identify an entry but cannot authenticate requests. Admins can edit local names and aliases, list models and test a supplied key or saved credential. Listing models generates no content. A confirmed test sends one potentially billable request. Only the owner can edit a profile shared across pools.
+**Basic actions for all three presets** include viewing pool status, members, masked keys and recorded usage and costs by person and key. A masked key helps identify an entry but cannot authenticate requests. Admins can edit local names and aliases, list models and test a supplied key or saved credential. Listing models generates no content. A confirmed test sends one potentially billable request.
+
+**Shared members.** Only the owner can change their names or aliases. Edits apply to every linked pool, including paused pools. Each pool controls whether its aliases are public. Matching names appear together in the list. Profiles with different IDs remain independent.
+
+In standalone mode, a key can reappear after its pool membership expires. If the member still belongs to another pool, the owner must match the original name exactly. Alias matching ignores case and preserves the original spelling. This restores the link in the current pool only. Pool admins can reopen **Members & keys** to refresh edit access.
 
 **19 adjustable permissions** are cumulative across the columns. Each action can be changed individually.
 
 | Area | Daily admin · 4 | Advanced admin · 6 more | Pool lead · 9 more |
 | --- | --- | --- | --- |
-| [Provider keys](MANAGED_EN.md#provider-keys) | Add | Replace | Reveal, delete, change model routing |
+| [Provider keys](MANAGED_EN.md#provider-keys) | Add | Replace | Reveal, delete, edit models for clients |
 | [Upstream accounts](MANAGED_EN.md#upstream-sign-in) | Add via OAuth | Edit priority and note | Enable or disable, delete |
 | [Fast forwarding](MAINTENANCE_EN.md#allow-fast) | — | — | Manage Fast |
 | Quotas | Refresh | Redeem a reset, manage credit protection | — |
@@ -113,9 +123,9 @@ One set of permissions applies to all pools assigned to a person, including futu
 <details>
 <summary>Which actions need more than one permission?</summary>
 
-- Adding a new provider includes choosing initial models. Appending or replacing a key leaves existing model routing unchanged. Replacement alone keeps the old value hidden. For custom configurations the owner can open the provider list in CPA.
+- Adding a new provider includes choosing initial models. Appending or replacing a key keeps the group’s model settings. Replacement alone keeps the old value hidden. For custom configurations the owner can open the provider list in CPA.
 - **Auto-pause & resume** under **Upstream settings** requires credit protection rights. Immediate recovery of an automatically paused account also requires account status rights. Protected accounts cannot be deleted directly. A manual reset can use a credit and leaves the account disabled until separately cleared for use.
-- Rotation needs both issuance and revocation. It verifies the new key before revoking the old one. Existing connections may continue. The new key starts with its own allowance and the historical ledger remains intact.
+- Rotation requires both issuance and revocation. In standalone mode, if an imported key has a placeholder name, set the member’s full name in **Members & keys** to make rotation available. Standalone sites reject renaming a member to the reserved placeholder “未命名”. Existing profiles with that name are preserved. Deck verifies the new key before revoking the old one. Existing connections may continue. The new key starts with its own allowance and the historical ledger remains intact.
 - The last 24 or 72 hours of spending follow ledger timestamps. Viewing a budget, current-period spending, remaining allowance and concurrency requires the individual limit permission. Key defaults only affect future keys.
 
 </details>
@@ -131,13 +141,18 @@ Search by name, pool and action together. Choose a specific action under **Any c
 1. Ask the owner for the team portal address. Sign in there using the code sent to your approved email. You do not need a Cloudflare dashboard account.
 2. Skip this step if you already have an authenticator. First enrollment does not require a code from an existing device. At the top right, open **Account → Account → MFA Devices → Add an MFA device**. Select the authenticator app, scan the QR code on your own device and enter the six-digit code. Keep both the QR code and your codes private.
 3. Return to the portal and select **CPA Deck**. When prompted, use your email PIN and authenticator code or a registered passkey. You can also open the admin hostname directly, for example `https://deck.example.com/`.
-4. Deck opens your only available pool automatically. If you have several, choose one. Open **Quick start** to see what you can do. **Sign-in security** at the bottom left takes you back to the portal. On a phone, open the menu first.
+4. With one available pool, Deck opens its workspace. With several, **Select a pool** first. Open **Quick start** to see the actions you can use. To manage your authenticator or passkeys, open **Sign-in security** at the bottom left, then **Account → Account** at the top right of the team portal. On a phone, open the menu first.
 
-If the portal has no **CPA Deck** tile, ask the owner to check application visibility and the access group. If sign-in works but no pool opens, try `/ops/pools/` and ask the owner to check your email, assignment and pool status. On managed sites, only the owner can open `/ops/`.
+**Sign-in troubleshooting**
+
+- **No CPA Deck tile** — Ask the owner to check application visibility and group membership.
+- **An old bookmark returns 404** — Replace it with the admin root `/`. After the standalone upgrade or managed gateway switch, old pages no longer load or redirect.
+- **Sign-in security returns 403** — Sign in again from the admin root and use the menu. Avoid sharing a callback URL or adding parameters to the security link.
+- **No pool after sign-in** — Ask the owner to check the approved email, Deck assignment and pool status. Only the owner can use the native consoles.
 
 For acceptance, a test admin assigned only Spruce should see neither Ocean nor site-wide controls. Managing all current pools still excludes creating pools, assigning roles and maintaining the host. Verify allowed and denied actions with a test admin. After revocation, check both the open tab and a fresh session.
 
-![An assigned operator sees only the current pool and its handoff](images/pool-guide-en.png)
+Check the model endpoint in **Quick start**, then select **Copy instructions**. Send the user’s key separately. If sharing usage is allowed, also send the usage link for this pool.
 
 **Issue the first key**
 
@@ -175,7 +190,9 @@ Expect a JSON model list. A sign-in page usually means the client was given the 
 
 ## 6. Decide whether to share usage
 
-Keep this step off for private groups. To publish, use the **separate** usage hostname and explicit pools. A public view can reveal activity even when it contains only totals.
+Skip this step for private groups. Use a **separate usage hostname** and select each pool to publish. Open **Public usage** for that pool. In a signed-out window, check the link, such as `https://usage.example.com/demo/`, and what it shows. Share only that link with visitors. Keep admin usage reports, background API paths and the model client’s Base URL separate.
+
+Even totals can reveal activity. If rankings are enabled, one person may appear alone. If public names are enabled, historical usage within the window can still show the original public name.
 
 - **Standalone** — Set `site.public_host` and configure `public_slug` and `public_name` only for the chosen pools. Review the [model allowlist, quota and ranking options](CONFIGURATION_EN.md) and [optional Tunnel rule](../deploy/tunnel.example.yml).
 - **Managed** — Set `site.public_host` and list internal pool IDs in `[public].pools`. Avoid `all_pools` if future pools must stay private. Leave models, weekly samples, rankings and aliases off unless approved. Review the [publication settings](MANAGED_EN.md#publication), export the pages with the intended public origin and install only the reviewed gateway routes.

@@ -27,7 +27,7 @@ python tools/audit.py
 
 Linux 持续集成使用 `pip install --require-hashes --only-binary=:all: -r requirements-managed.txt` 安装两种模式的运行依赖。托管测试使用临时文件和虚构服务，部分 Linux 专用检查会在其他系统跳过。无需以 root 身份运行单测。
 
-使用已安装的 Chrome 时可运行 `python tools/browser_check.py --channel chrome`。追加 `--screenshots` 仅覆盖文档中的七张合成演示截图，不读取任何真实管理会话。测试启动临时回环服务、临时 RSA 密钥和模拟 CPA，浏览器写入场景使用拦截的示例域名。不要使用线上令牌或数据。
+使用已安装的 Chrome 时可运行 `python tools/browser_check.py --channel chrome`。追加 `--screenshots` 会更新 `docs/images/` 中对应检查的演示截图。发布前逐张核对界面名称、入口和脱敏结果。测试启动临时回环服务、临时 RSA 密钥和模拟 CPA，浏览器写入场景使用拦截的示例域名。不要使用线上令牌或数据。
 
 ## 修改与评审
 
@@ -61,7 +61,7 @@ Linux 持续集成使用 `pip install --require-hashes --only-binary=:all: -r re
 
 Start with the [offline demo](README.md#try-it-on-linux). Include the version, platform, browser, steps, expected result and observed behavior. Use fictional data. Report [security problems privately](SECURITY.md#security).
 
-Run the commands in [local checks](#本地检查) in an isolated Python 3.11–3.14 environment. Use `python tools/browser_check.py --channel chrome` with an existing Chrome installation, or `--only language` to check the bilingual workflows. The optional `--screenshots` refreshes documentation images from the demo. Tests use local mock services and temporary signing keys. Never point them at a production environment.
+Run the commands in [local checks](#本地检查) in an isolated Python 3.11–3.14 environment. Use `python tools/browser_check.py --channel chrome` with an existing Chrome installation, or `--only language` to check the bilingual workflows. The optional `--screenshots` refreshes the corresponding demo images in `docs/images/`. Review each screenshot for current labels, routes and private information before publishing. Tests use local mock services and temporary signing keys. Never point them at a production environment.
 
 - Keep the shared UI in `cpa_deck/web`. Use `deckT` with numbered placeholders and update `cpa_deck/locales/en.json`. Preserve user data and translate only system labels. Verify narrow screens, keyboard access, refresh and both languages.
 - Document who can read every new field. Test global, scoped, cross-pool, revoked and anonymous access. Keep writes and publication opt-in.

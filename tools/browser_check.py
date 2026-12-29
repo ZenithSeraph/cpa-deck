@@ -27,6 +27,7 @@ from tests.support import (  # noqa: E402
     MEMBER,
     ORIGIN,
     OWNER,
+    edit_snapshot,
     local_server,
     rid,
     site,
@@ -433,6 +434,19 @@ def inspect_directory_order(page):
         Object.assign(b,{memberRevision:'v1',writePending:false});
         await loadKeyDirectory(true);
         check(memberInventory().size===2, 'same ID in independent pools');
+        const aliases=[deckPool(a.id).publicAliases,deckPool(b.id).publicAliases];
+        deckPool(a.id).publicAliases=false;
+        deckPool(b.id).publicAliases=true;
+        try {
+          await openHttpsMember(memberInventory().get(memberGroupId(a.publicSlug,memberId)));
+          const form=document.getElementById('httpsMemberForm');
+          check(form?.dataset.pool===a.id && form.innerText.includes(deckT("简称（按各池设置公开）")) &&
+            form.innerText.includes(deckT("修改会同步到此成员关联的所有号池，含停用池。")),
+            'shared profile visibility depends on every linked pool');
+        } finally {
+          closeModal();
+          [deckPool(a.id).publicAliases,deckPool(b.id).publicAliases]=aliases;
+        }
         const remote = memberKeyDirectory.get(b.publicSlug).members[0];
         remote.alias='Reader2';
         const otherPool = memberKeyDirectory.get(b.publicSlug);
@@ -519,6 +533,11 @@ def inspect_directory_order(page):
         const select=document.createElement('select');
         select.innerHTML=memberChoiceOptions([profile(1),other]);
         check(select.options[2].text!==select.options[3].text, 'member choice suffix collision');
+        for (const bad of [profile(2), {...profile(2),alias:null}, {...profile(2),memberId:[memberId]}]) {
+          let blocked=false;
+          try { currentMembers([profile(1),bad]); } catch { blocked=true; }
+          check(blocked,'ambiguous member choice');
+        }
         const keys=currentMemberKeys([key(1),{...key(1),id:'e'.repeat(12)+'c'.repeat(6)}]);
         check(keys[0].maskedKey!==keys[1].maskedKey, 'identical key hints');
         requests.length=0;
@@ -1047,7 +1066,7 @@ def inspect_deferred_rankings(page):
 
 def inspect_demo_roles(page, address, lang):
     """Only the local demo offers links between roles. Keep the same pool."""
-    page.goto(f"{address}/ops/?lang={lang}#guide")
+    page.goto(f"{address}/admin/?lang={lang}#guide")
     guide = page.locator("#guideView")
     preview = guide.locator(".guide-preview > a")
     chooser = page.locator("#workspacePool")
@@ -1055,7 +1074,7 @@ def inspect_demo_roles(page, address, lang):
     if page.locator("#navToggle").is_visible():
         page.locator("#navToggle").click()
     chooser.select_option("ocean")
-    expect(preview.first).to_have_attribute("href", f"/ops/pools/ocean/?lang={lang}#members")
+    expect(preview.first).to_have_attribute("href", f"/pools/ocean/?lang={lang}#members")
     expect(preview.last).to_have_attribute("href", f"/ocean/?lang={lang}")
     expect(guide.locator("[data-copy]")).to_have_count(0)
     fits(page)
@@ -1069,7 +1088,7 @@ def inspect_demo_roles(page, address, lang):
     expect(page.locator("#maintenance-link")).to_be_hidden()
     expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
     page.evaluate("location.hash = 'guide'")
-    expect(preview.first).to_have_attribute("href", f"/ops/?lang={lang}#pool-ocean")
+    expect(preview.first).to_have_attribute("href", f"/admin/?lang={lang}#pool-ocean")
     expect(preview.last).to_have_attribute("href", f"/ocean/?lang={lang}")
     fits(page)
     if lang == "en":
@@ -1086,7 +1105,7 @@ def inspect_resume(page, address):
     """Simulate a background tab returning just before the old polling tick."""
     page.clock.install(time="2026-01-01T00:00:00Z")
     page.clock.pause_at("2026-01-01T00:00:15Z")
-    page.goto(address + "/ops/")
+    page.goto(address + "/admin/")
     page.locator(".pool-health:visible").first.wait_for()
     page.evaluate("""async () => {
       await loadPromise;
@@ -1126,7 +1145,7 @@ def inspect_resume(page, address):
       window.accessReads = 0;
       const send = window.fetch;
       window.fetch = (url, options) => {
-        if (url === '/ops-access' && ++window.accessReads === 1 && location.pathname === '/ops/pools/') {
+        if (url === '/ops-access' && ++window.accessReads === 1 && location.pathname === '/pools/') {
           return new Promise((_, reject) => options.signal.addEventListener('abort', () => {
             reject(new Error('private network diagnostic'));
           }));
@@ -1134,7 +1153,7 @@ def inspect_resume(page, address):
         return send(url, options);
       };
     }""")
-    for path in ("/ops/", "/ops/pools/"):
+    for path in ("/admin/", "/pools/"):
         page.goto(address + path + "?lang=en")
         page.clock.run_for(60_000)
         assert page.evaluate("accessReads") == 0
@@ -1142,7 +1161,7 @@ def inspect_resume(page, address):
           delete document.hidden;
           document.dispatchEvent(new Event('visibilitychange'));
         }""")
-        if path == "/ops/":
+        if path == "/admin/":
             page.locator(".pool-health:visible").first.wait_for()
             assert page.evaluate("accessReads") == 1
         else:
@@ -1158,9 +1177,35 @@ def inspect_resume(page, address):
             assert page.evaluate("accessReads") == 2
 
 
+def inspect_mixed_pages(browser, address):
+    """A mismatched set of page files must not start the status loop or a write."""
+    for missing in ("markup", "workspace", "members"):
+        page = browser.new_page(service_workers="block")
+        calls, errors = [], []
+        watch(page, errors)
+        page.on("request", lambda r: calls.append((r.method, urlsplit(r.url).path)))
+        page.add_init_script(
+            """window.addEventListener('DOMContentLoaded', () => {
+              const part = location.hash.slice(1);
+              if (part === 'markup') document.getElementById('workspaceBack')?.remove();
+              if (part === 'workspace') delete window.workspaceRender.pages;
+              if (part === 'members') delete window.refreshMemberUsage.pages;
+            }, {capture:true, once:true})"""
+        )
+        page.goto(address + "/admin/?lang=en#" + missing, wait_until="commit")
+        expect(page.locator('body > a[href="/"]')).to_be_visible()
+        page.wait_for_function("location.search.includes('_ops_ui=shell')")
+        expect(page.locator('body > a[href="/"]')).to_be_visible()
+        assert calls.count(("GET", "/admin/")) == 2, calls
+        assert all(verb == "GET" and not path.endswith("/status") for verb, path in calls)
+        assert not errors, errors
+        page.close()
+
+
 def inspect_demo(browser, save):
     errors = []
     with local_server(demo, factory=True) as address:
+        inspect_mixed_pages(browser, address)
         for width in (1440, 390, 320, 375, 768, 860, 900, 1024, 1280):
             page = browser.new_page(
                 viewport={"width": width, "height": 1000 if width > 768 else 844},
@@ -1176,7 +1221,7 @@ def inspect_demo(browser, save):
                 if route.request.url.startswith(address + "/")
                 else route.abort(),
             )
-            page.goto(address + "/ops/")
+            page.goto(address + "/admin/")
             health = page.locator(".pool-health:visible").first
             check_price_summary(health, page, english=False)
             expect(page.locator("#opsLoginHelp")).to_have_attribute("hidden", "")
@@ -1206,7 +1251,7 @@ def inspect_demo(browser, save):
             fits(page)
             if width in (1440, 390):
                 inspect_deferred_rankings(page)
-            page.goto(address + "/ops/#usage")
+            page.goto(address + "/admin/#usage")
             picker = page.locator("select[data-usage-model]:visible").first
             if width in (1440, 390):
                 usage = page.locator(".usage-column-list:visible").first
@@ -1257,7 +1302,7 @@ def inspect_demo(browser, save):
                 ("registry", "#registry-list article"),
                 ("admins", "#admin-list article"),
             ]:
-                page.goto(address + "/ops/#" + path)
+                page.goto(address + "/admin/#" + path)
                 page.locator(ready + ":visible").first.wait_for()
                 fits(page)
                 if path == "members" and width == 1440:
@@ -1273,7 +1318,7 @@ def inspect_demo(browser, save):
                     # The order tests replaced this tab's pools and access mode.
                     page.reload()
                     page.locator(".member-person:visible").first.wait_for()
-            page.goto(address + "/ops/#maintenance")
+            page.goto(address + "/admin/#maintenance")
             expect(page.locator(".maintenance-row")).to_have_count(5)
             expect(page.locator(".maintenance-summary")).to_contain_text("全部启用池")
             fits(page)
@@ -1319,7 +1364,7 @@ def inspect_demo(browser, save):
                 # An old tab may first open the lazy admin module after an upgrade.
                 # Require a reload there, while keeping the pool overview usable.
                 page.mouse.move(0, 0)
-                page.goto(address + "/ops/?lang=en#pools")
+                page.goto(address + "/admin/?lang=en#pools")
                 expect(page.locator(".pool-health:visible")).to_have_count(1)
                 page.evaluate("document.querySelector('#admin-search').remove()")
                 page.evaluate("workspaceNavigate('admins')")
@@ -1380,7 +1425,7 @@ def inspect_language(browser, save):
 
             page.route("**/*", local_only)
             toggle = page.locator("[data-deck-language]")
-            page.goto(address + "/ops/")
+            page.goto(address + "/admin/")
             expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
             expect(toggle).to_have_accessible_name("Switch to English")
             toggle.press("Enter")
@@ -1412,7 +1457,7 @@ def inspect_language(browser, save):
                 !/[\\u3400-\\u9fff]/.test(data.jobs[0].summary + data.plans[0].label) &&
                 deckT('{0} 个账号',1)==='1 account' && deckT('{0} 个账号',2)==='2 accounts';
             }""")
-            page.goto(address + "/ops/#usage")
+            page.goto(address + "/admin/#usage")
             picker = page.locator("select[data-usage-model]:visible").first
             if width in (1440, 390):
                 usage = page.locator(".usage-column-list:visible").first
@@ -1457,23 +1502,23 @@ def inspect_language(browser, save):
                 ("registry", "#registry-list article"),
                 ("admins", "#admin-list article"),
             ]:
-                page.goto(address + "/ops/#" + view)
+                page.goto(address + "/admin/#" + view)
                 page.locator(selector + ":visible").first.wait_for()
                 if view == "members":
                     page.locator(".member-person summary").first.click()
                     page.locator(".member-key-usage:visible").first.wait_for()
                     expect(page.locator(".member-key-budget")).to_have_count(0)
                 english_ui(page)
-            page.goto(address + "/ops/pools/?lang=en")
+            page.goto(address + "/pools/?lang=en")
             pool = page.locator("#authorizedPools a").first
-            expect(pool).to_have_attribute("href", "/ops/pools/demo/?lang=en")
+            expect(pool).to_have_attribute("href", "/pools/demo/?lang=en")
             check_heading(page)
             english_ui(page)
             pool.click()
             expect(health).to_be_visible()
             expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
             english_ui(page)
-            page.goto(address + "/ops/?lang=en#maintenance")
+            page.goto(address + "/admin/?lang=en#maintenance")
             expect(page.locator(".maintenance-row")).to_have_count(5)
             english_ui(page)
             if width == 1440:
@@ -1544,7 +1589,7 @@ def inspect_language(browser, save):
         page.goto(address + "/demo/?lang=en")
         expect(page.locator("#statusFooter")).to_be_visible()
         expect(page.locator("[data-timezone-footer]")).to_contain_text("UTC")
-        page.goto(address + "/ops/?lang=en#maintenance")
+        page.goto(address + "/admin/?lang=en#maintenance")
         expect(page.locator('[data-target="keeper-all"]')).to_be_visible()
         assert "UTC" in page.evaluate("fmtShortTs(1800000000)")
         page.close()
@@ -1554,7 +1599,7 @@ def inspect_language(browser, save):
 def inspect_quick_start(page, address, save, scoped):
     """Use the same exported files for the owner and a single delegated pool."""
     for language in ("zh", "en"):
-        path = "/ops-pool-api/demo/workspace/" if scoped else "/ops/"
+        path = "/pools/demo/" if scoped else "/admin/"
         page.set_viewport_size(dict(width=1440, height=900))
         page.goto(f"{address}{path}?lang={language}#guide")
         guide = page.locator("#guideView")
@@ -1568,6 +1613,7 @@ def inspect_quick_start(page, address, save, scoped):
             expect(page.locator("#opsAdministratorsLink")).to_be_hidden()
             expect(page.locator("#maintenance-link")).to_be_hidden()
         expect(guide).to_contain_text("Account → Account")
+        expect(guide).not_to_contain_text("/ops/")
         name = "ACCESS_EN.md" if language == "en" else "ACCESS.md"
         expect(guide.locator("a[target=_blank]")).to_have_attribute(
             "href", re.compile(r"/docs/" + re.escape(name) + "$")
@@ -1638,7 +1684,7 @@ def inspect_quick_start(page, address, save, scoped):
 def inspect_pool_headings(page, address, names):
     original = names.copy()
     page.set_viewport_size(dict(width=390, height=844))
-    page.goto(address + "/ops/?lang=en#members")
+    page.goto(address + "/admin/?lang=en#members")
     label = page.locator("#navPool")
     choice = page.locator("#peerPoolFilter")
     expect(label).to_have_text("All pools")
@@ -2069,6 +2115,12 @@ def inspect_managed_language(browser, save=False):
                                     rollbackReason="incompatible"
                                     if component == "keeper" and slug == "ocean"
                                     else "",
+                                    rollbackDetail="schema"
+                                    if component == "keeper" and slug == "ridge"
+                                    else "",
+                                    rollbackCheckedAt=1735689630
+                                    if component == "keeper" and slug == "ridge"
+                                    else 0,
                                 )
                                 for slug in ("demo", "ocean", "ridge")
                             ],
@@ -2316,7 +2368,7 @@ def inspect_managed_language(browser, save=False):
                 errors.append("unexpected managed request")
                 return route.abort()
             path = urlsplit(url).path
-            if path.startswith("/ops/"):
+            if path.startswith(("/admin/", "/pools/")):
                 file = path.rsplit("/", 1)[-1] or "index.html"
                 return route.fulfill(path=Path(target, "internal", file))
             if path.startswith("/ops-"):
@@ -2551,7 +2603,7 @@ def inspect_managed_language(browser, save=False):
         page = browser.new_page(viewport={"width": 360, "height": 820}, service_workers="block")
         watch(page, errors)
         page.route("**/*", respond)
-        page.goto(address + "/ops/?lang=zh")
+        page.goto(address + "/admin/?lang=zh")
 
         def open_accounts():
             page.locator("[data-pool-tool=accounts]:visible").first.click()
@@ -2577,7 +2629,7 @@ def inspect_managed_language(browser, save=False):
         page.keyboard.press("Escape")
         check_diagnostic_confirmation(page, diagnostic_requests, english=False)
         page.set_viewport_size(dict(width=360, height=820))
-        page.goto(address + "/ops/?lang=en")
+        page.goto(address + "/admin/?lang=en")
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         check_model_rows(page)
         expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text("Codex · 0/2")
@@ -2718,7 +2770,7 @@ def inspect_managed_language(browser, save=False):
         expect(page.locator(".guard-result")).to_contain_text("One banked reset was used")
         expect(page.locator(".guard-result")).to_contain_text("does not directly enable")
         page.keyboard.press("Escape")
-        page.goto(address + "/ops/?lang=en#maintenance")
+        page.goto(address + "/admin/?lang=en#maintenance")
         expect(page.locator("#maintenance-view")).to_be_visible()
         expect(page.locator(".maintenance-group")).to_have_count(5)
         expect(page.locator(".maintenance-row")).to_have_count(5)
@@ -2765,6 +2817,12 @@ def inspect_managed_language(browser, save=False):
         keeper.locator(".maintenance-toggle").click()
         expect(keeper.locator(".maintenance-members li")).to_have_count(3)
         expect(keeper.locator(".maintenance-members li").nth(1)).to_contain_text("Rollback blocked")
+        expect(keeper.locator(".maintenance-members li").first).to_contain_text(
+            "No direct rollback"
+        )
+        expect(keeper.locator(".maintenance-members li").nth(1)).not_to_contain_text("schema")
+        expect(keeper.locator(".maintenance-members li").last).to_contain_text("Database schema")
+        expect(keeper.locator(".maintenance-members li").last).to_contain_text("Rollback check")
         expect(keeper.locator(".maintenance-members li").nth(1)).to_contain_text(
             "Reverified and reused"
         )
@@ -3035,7 +3093,7 @@ def inspect_managed_language(browser, save=False):
                         starts,
                     )
         page.set_viewport_size(dict(width=360, height=820))
-        page.goto(address + "/ops/?lang=en#members")
+        page.goto(address + "/admin/?lang=en#members")
         page.locator(".member-person summary").first.click()
         expect(page.locator(".member-key-budget:visible").first).to_contain_text(
             "Waiting for Billing sync"
@@ -3054,7 +3112,7 @@ def inspect_managed_language(browser, save=False):
         expect(page.locator("#keyConcurrencyForm")).to_have_count(0)
         english_ui(page)
         page.keyboard.press("Escape")
-        page.goto(address + "/ops/?lang=en#host")
+        page.goto(address + "/admin/?lang=en#host")
         expect(page.locator("#hostView")).to_be_visible()
         expect(page.locator("#alertList > .alert-row.bad")).to_have_count(1)
         expect(page.locator("#alertList .host-notes")).to_be_visible()
@@ -3063,7 +3121,7 @@ def inspect_managed_language(browser, save=False):
         expect(page.locator("#alertList .host-notes .alert-row")).to_be_visible()
         check_service_action(page)
         english_ui(page)
-        page.goto(address + "/ops/?lang=en#registry")
+        page.goto(address + "/admin/?lang=en#registry")
         page.locator("#registry-list article").first.wait_for()
         page.locator("#registry-add").click()
         expect(page.locator("#registry-dialog")).to_be_visible()
@@ -3111,7 +3169,7 @@ def inspect_managed_language(browser, save=False):
         expect(status).to_contain_text("Completed")
         assert len(pool_edits) == 2
         mode = "scoped"
-        page.goto(address + "/ops/pools/demo/?lang=en")
+        page.goto(address + "/pools/demo/?lang=en")
         expect(page.locator("#maintenance-link")).to_be_hidden()
         page.locator("[data-codex-pool]:visible").first.click()
         with page.expect_response("**/codex/connect"):
@@ -3128,7 +3186,7 @@ def inspect_managed_language(browser, save=False):
         expect(form).to_be_hidden()
         assert guard_calls == [dict(action="disable-resume", expectedVersion="sample", pool="8001")]
         mode = "standalone"
-        page.goto(address + "/ops/pools/demo/?lang=en&fresh=1")
+        page.goto(address + "/pools/demo/?lang=en&fresh=1")
         scoped = page.locator(".quota-account-details:visible").first
         scoped.locator("summary").click()
         expect(page.locator(".guard-switch")).to_have_count(0)
@@ -3268,7 +3326,7 @@ def inspect_sign_in_recovery(browser):
                 route.fallback()
 
             tab.route("**" + path, intercept)
-            tab.goto(ORIGIN + "/ops/pools/spruce/?lang=en")
+            tab.goto(ORIGIN + "/pools/spruce/?lang=en")
             tab.locator("[data-codex-pool]:visible").first.click()
             form = tab.locator(".codex-connect")
             form.locator("input").fill(CALLBACK)
@@ -3312,7 +3370,7 @@ def inspect_member_directory(browser):
 
         page = authenticated(browser, server, OWNER, 1280, errors)
         page.route("**/ops-api/keys?*", directory)
-        page.goto(ORIGIN + "/ops/?lang=en#members")
+        page.goto(ORIGIN + "/admin/?lang=en#members")
         status = page.locator("#peerStatus")
         workspace = page.locator("#workspacePool")
         selected = page.locator("#peerPoolFilter")
@@ -3482,7 +3540,7 @@ def inspect_limit_confirmation(browser):
         server.grant()
         key = server.directory()["keys"][0]
         page = authenticated(browser, server, MEMBER, 390, errors)
-        page.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+        page.goto(ORIGIN + "/pools/spruce/?lang=en#members")
         page.click(".member-person summary")
         page.click("[data-member-key-budget]")
         page.click('[data-limit-view="concurrency"]')
@@ -3495,6 +3553,7 @@ def inspect_limit_confirmation(browser):
                 requestId=rid(),
                 memberId=key["memberId"],
                 expectedVersion=key["version"],
+                expectedProfile=edit_snapshot(key),
                 alias="Holly",
                 fullname="Renamed Member",
             ),
@@ -3540,7 +3599,7 @@ def inspect_pending_access(browser):
                 else None
             ),
         )
-        tab.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+        tab.goto(ORIGIN + "/pools/spruce/?lang=en#members")
         tab.click(".member-person summary")
         expect(tab.locator("[data-key-limit-cell]")).to_contain_text("Unlimited concurrency")
         tab.evaluate("async () => { await load(); await load(); }")
@@ -3625,7 +3684,7 @@ def inspect_lost_replies(browser):
 
         page.route("**/keys/create", lose_reply)
         page.route("**/keys/limits", lose_reply)
-        page.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+        page.goto(ORIGIN + "/pools/spruce/?lang=en#members")
 
         def receipt_fields(name):
             return page.evaluate(
@@ -3701,7 +3760,7 @@ def inspect_lost_replies(browser):
         page.close()
         # A fresh browser has no saved request and cannot reuse the old session.
         page = authenticated(browser, server, MEMBER, 390, errors)
-        page.goto(ORIGIN + "/ops/pools/spruce/?lang=en#pools")
+        page.goto(ORIGIN + "/pools/spruce/?lang=en#pools")
         page.click(".operation-history:has(#operationEvents) > summary")
         events = page.locator("#operationEvents")
         expect(events.locator("[data-check-operation]")).to_have_count(2)
@@ -3817,16 +3876,18 @@ def check_security_link(page, english=False):
     expect(link).to_have_attribute("title", re.compile("Account → Account"))
     expect(link).to_have_attribute("target", "_blank")
     expect(link).to_have_attribute("rel", "noopener noreferrer")
-    expect(link).to_have_attribute("href", "/ops-api/account-security")
     base = urlsplit(page.url)
-    url = base._replace(path="/ops-api/account-security", query="", fragment="").geturl()
+    modern = base.path.startswith(("/pools/", "/admin/"))
+    path = "/account/" if modern else "/ops-api/account-security"
+    expect(link).to_have_attribute("href", path)
+    url = base._replace(path=path, query="", fragment="").geturl()
     visits = []
 
     def stub(route):
         visits.append((route.request.url, route.request.headers.get("referer")))
         route.fulfill(status=200, body="<title>Account</title>", content_type="text/html")
 
-    page.context.route("**/ops-api/account-security*", stub)
+    page.context.route("**" + path + "*", stub)
     try:
         with page.expect_popup() as pending:
             link.click()
@@ -3836,7 +3897,7 @@ def check_security_link(page, english=False):
         assert visits == [(url, None)]
         tab.close()
     finally:
-        page.context.unroute("**/ops-api/account-security*", stub)
+        page.context.unroute("**" + path + "*", stub)
     if toggle.is_visible() and toggle.get_attribute("aria-expanded") == "true":
         page.keyboard.press("Escape")
 
@@ -3849,7 +3910,7 @@ def inspect_personal_permissions(browser, save=False):
     with site(codex_login=True) as server:
         server.grant([server.a.number, server.b.number], permissions=["issue"])
         owner = authenticated(browser, server, OWNER, 390, errors)
-        owner.goto(ORIGIN + "/ops/?lang=en#admins")
+        owner.goto(ORIGIN + "/admin/?lang=en#admins")
         owner.locator("#admin-list article").first.wait_for()
         check_security_link(owner, english=True)
         editor = owner.locator("#admin-dialog")
@@ -3857,7 +3918,7 @@ def inspect_personal_permissions(browser, save=False):
         tabs = []
         for slug in ("spruce", "ocean"):
             tab = authenticated(browser, server, MEMBER, 390, errors)
-            tab.goto(ORIGIN + f"/ops/pools/{slug}/?lang=en#members")
+            tab.goto(ORIGIN + f"/pools/{slug}/?lang=en#members")
             expect(tab.locator("#admin-dialog")).to_be_hidden()
             tabs.append(tab)
         first = tabs[0]
@@ -3962,7 +4023,7 @@ def inspect_personal_permissions(browser, save=False):
 
             page = authenticated(browser, server, OWNER, 1200, errors)
             page.route("**/ops-api/admins", reply)
-            page.goto(ORIGIN + "/ops/" + ("?lang=en" if english else "") + "#admins")
+            page.goto(ORIGIN + "/admin/" + ("?lang=en" if english else "") + "#admins")
             page.click("#add-admin")
             for name, value in (
                 ("alias", "team"),
@@ -4396,7 +4457,7 @@ def inspect_new_admin(browser, *, managed):
     from tests.pool_portal import portal, roster, signed_page
 
     def invite(owner, root):
-        owner.goto(root + "/ops/#admins")
+        owner.goto(root + "/admin/#admins")
         owner.click("#add-admin")
         editor = owner.locator("#admin-dialog")
         for field, value in (("email", MEMBER), ("alias", "NewAdmin"), ("fullname", "New Admin")):
@@ -4408,16 +4469,16 @@ def inspect_new_admin(browser, *, managed):
         expect(owner.locator("#admin-list article").filter(has_text=MEMBER)).to_have_count(1)
 
     def visit(page, owner, root, landing, cpa):
-        assert landing == "/ops/pools/#enter"
+        assert landing == "/pools/spruce/"
         # Keep the signed fixture local even on redirect hops.
         page.goto(root + landing)
-        target = "/ops-pool-api/spruce/workspace/" if managed else "/ops/pools/spruce/"
-        page.wait_for_url(root + target)
+        page.wait_for_url(root + landing)
         page.wait_for_function("() => typeof lastPayload !== 'undefined' && !!lastPayload")
         assert set(page.evaluate("operationGrants")) == set(BASIC) | set(DAILY)
         expect(page.locator("#workspacePool")).to_be_disabled()
         expect(page.locator("#workspacePool option")).to_have_count(1)
         expect(page.locator("[data-global-view]:visible, #officialTools:visible")).to_have_count(0)
+        expect(page.locator("#workspaceBack")).not_to_have_attribute("href", re.compile("."))
         check_security_link(page)
         for view in ("guide", "usage", "members"):
             toggle = page.locator("#navToggle")
@@ -4482,10 +4543,10 @@ def inspect_new_admin(browser, *, managed):
         ):
             headers = test.headers("member")
             root = "https://" + headers["Host"]
-            assert test.request("/portal-entry", headers)[0] in (401, 403)
+            assert test.request("/portal-home", headers)[0] in (401, 403)
             invite(owner, root)
             assert writes == [1]
-            code, redirect = test.request("/portal-entry", headers)
+            code, redirect = test.request("/portal-home", headers)
             assert code == 302
             page = signed_page(browser, test, "member", calls, errors)
             page.set_viewport_size({"width": 390, "height": 840})
@@ -4493,7 +4554,7 @@ def inspect_new_admin(browser, *, managed):
             assert writes == [1, 1] and not api.probes
             failures = [(path, code) for _, path, code in calls if code >= 400]
             assert failures == [("/ops-access", 403)], failures
-            assert test.request("/portal-entry", headers)[0] in (401, 403)
+            assert test.request("/portal-home", headers)[0] in (401, 403)
     else:
         with site() as server:
             assert server.request("/", MEMBER).status_code == 403
@@ -4533,13 +4594,13 @@ def inspect_pool_entry(browser):
         assert not errors and not api.probes, errors
     with portal(browser, "multi") as (page, path, test, api, calls, errors):
         test.restrict("multi", "models")
-        page.goto(path.split("/ops-pool-api/")[0] + "/ops/pools/")
+        page.goto(path.split("/ops-pool-api/")[0] + "/pools/")
         links = page.locator("#authorizedPools a")
         expect(links).to_have_count(2)
         check_security_link(page)
         expect(page.locator("#globalLink")).to_be_hidden()
-        page.locator("a[href*='/ocean/workspace/']").click()
-        page.wait_for_url("**/ocean/workspace/**")
+        page.locator("a[href='/pools/ocean/']").click()
+        page.wait_for_url("**/pools/ocean/")
         page.wait_for_function("() => typeof lastPayload !== 'undefined' && !!lastPayload")
         assert page.evaluate("scopedPoolSlug === 'ocean' && scopedPoolId === workspacePool")
         pools = page.locator("#workspacePool")
@@ -4548,16 +4609,31 @@ def inspect_pool_entry(browser):
             pools.select_option("spruce")
         page.wait_for_function("() => typeof lastPayload !== 'undefined' && !!lastPayload")
         assert page.evaluate("scopedPoolSlug === 'spruce' && scopedPoolId === workspacePool")
+        assert urlsplit(page.url).path == "/pools/spruce/"
+        expect(page.locator("#workspaceBack")).to_be_hidden()
         expect(page.locator("[data-pool-tool=accounts]")).to_be_visible()
         for name in ("nativeKeeper", "nativeConsole", "nativeBilling"):
             expect(page.locator("#" + name)).to_be_hidden()
         assert all(status == 200 for _, _, status in calls), calls
         assert not errors and not api.probes, errors
+    with portal(browser, "owner") as (page, path, test, api, calls, errors):
+        root = path.split("/ops-pool-api/")[0]
+        page.goto(root + "/pools/?lang=en")
+        expect(page.locator("#globalLink")).to_have_attribute("href", "/admin/?lang=en")
+        page.locator("#authorizedPools a").first.click()
+        page.wait_for_function("() => typeof lastPayload !== 'undefined' && !!lastPayload")
+        expect(page.locator("#workspaceBack")).to_have_attribute("href", "/admin/?lang=en")
+        expect(page.locator("[data-global-view]:visible")).to_have_count(0)
+        page.locator("#workspaceBack").click()
+        page.wait_for_url("**/admin/?lang=en*")
+        expect(page.locator("#opsAdministratorsLink")).to_be_visible()
+        expect(page.locator("#workspaceBack")).to_be_hidden()
+        assert not errors and not api.probes and all(code == 200 for _, _, code in calls), calls
     with (
         portal(browser, "owner") as (page, path, test, api, calls, errors),
         roster(test) as writes,
     ):
-        page.goto(path.split("/ops-pool-api/")[0] + "/ops/?lang=en#admins")
+        page.goto(path.split("/ops-pool-api/")[0] + "/admin/?lang=en#admins")
         editor = page.locator("#admin-dialog")
         page.locator("#batch-admins").click()
         people = editor.locator(".batch-people input")
@@ -5018,6 +5094,7 @@ def inspect_managed_logins(browser):
 def inspect_pool_tools(browser):
     """The existing HTTP gateway supplies proofs. No external provider or user traffic."""
     from cpa_deck.managed.deck_providers import TYPES
+    from cpa_deck.managed.portal_admin_roster import with_policy
     from tests.pool_portal import portal
     from cpa_deck.permissions import LEGACY_DAILY as DAILY
 
@@ -5029,8 +5106,17 @@ def inspect_pool_tools(browser):
         def control(name):
             return modal.locator(f"[data-tool-action={name}]")
 
+        def expand_action(button):
+            row = button.locator("xpath=ancestor::details[1]")
+            if row.get_attribute("open") is None:
+                row.locator("summary").click()
+            expect(button).to_be_visible()
+
         def choose(name):
-            control(name).first.click()
+            button = control(name).first
+            if name in ("provider-reveal", "provider-models", "provider-append", "provider-edit"):
+                expand_action(button)
+            button.click()
 
         def grant(*actions, live=False):
             if live:
@@ -5085,10 +5171,27 @@ def inspect_pool_tools(browser):
             providers.click()
             opened("provider-add")
             assert api.provider not in modal.inner_text()
+            summary = modal.locator(".provider-record > summary").first
+            expect(summary).to_be_visible()
+            expect(modal.locator(".provider-record[open]")).to_have_count(0)
+            expect(control("provider-reveal").first).to_be_hidden()
+            reads = len(api.native)
+            control("provider-add").press("Tab")
+            expect(summary).to_be_focused()
+            page.keyboard.press("Tab")
+            expect(page.locator("#modalClose")).to_be_focused()
+            page.keyboard.press("Shift+Tab")
+            expect(summary).to_be_focused()
+            page.keyboard.press("Enter")
+            expect(control("provider-reveal").first).to_be_visible()
+            summary.press("Space")
+            expect(control("provider-reveal").first).to_be_hidden()
+            assert len(api.native) == reads and len(api.probes) == count
             if english:
                 english_ui(page)
             for width in (320, 375, 1080):
                 page.set_viewport_size(dict(width=width, height=728))
+                expand_action(control("provider-reveal").first)
                 opened("provider-reveal")
             choose("provider-reveal")
             expect(modal.locator("[name=displaySecret]")).to_have_value(api.provider)
@@ -5104,17 +5207,54 @@ def inspect_pool_tools(browser):
             key.fill("sample-temporary")
             kind.select_option("gemini")
             expect(key).to_have_value("")
+            expect(modal.locator("[name=name]")).to_be_hidden()
             kind.select_option("deepseek")
+            expect(page.locator("#modalTitle")).to_have_text(
+                "Add provider" if english else "添加供应商"
+            )
+            expect(modal.locator(".provider-endpoint")).to_contain_text("api.deepseek.com")
+            group = modal.locator("[name=name]")
+            expect(group).to_have_value("DeepSeek")
+            trial = modal.locator(".provider-test > summary")
+            expect(model).to_be_hidden()
+            for width in (320, 375, 1080):
+                page.set_viewport_size(dict(width=width, height=728))
+                opened("provider-review")
+                a, b = kind.bounding_box(), group.bounding_box()
+                if width < 561:
+                    assert b["y"] >= a["y"] + a["height"]
+                else:
+                    assert abs(a["y"] - b["y"]) < 2 and b["x"] >= a["x"] + a["width"]
+                trial.click()
+                opened("try-model")
+                trial.click()
+                expect(model).to_be_hidden()
+            assert len(api.probes) == count
             key.fill("sample-form")
+            trial.click()
             model.fill("sample-form")
             choose("try-model")
             expect(control("confirm")).to_have_count(0)
             expect(key).to_have_value("sample-form")
             assert len(api.probes) == count
             choose("fetch-models")
+            expect(control("select-downstream")).to_have_attribute("aria-pressed", "true")
+            catalog_field = modal.locator("[name=models]")
+            expect(catalog_field).to_be_hidden()
+            expect(catalog_field).to_have_value("")
+            choose("choose-model")
+            expect(catalog_field).to_have_value(api.model)
+            expect(model).to_have_value("sample-form")
+            expect(control("choose-model").first).to_have_attribute("aria-pressed", "true")
+            choose("choose-model")
+            expect(catalog_field).to_have_value("")
+            choose("select-test")
             choose("choose-model")
             expect(model).to_have_value(api.model)
-            expect(modal.locator("[name=models]")).to_have_value(api.model)
+            expect(catalog_field).to_have_value("")
+            choose("select-downstream")
+            choose("choose-model")
+            expect(catalog_field).to_have_value(api.model)
             choose("try-model")
             opened("confirm")
             assert len(api.probes) == count + 1
@@ -5132,6 +5272,10 @@ def inspect_pool_tools(browser):
             expect(modal.locator("[name=models]")).to_have_value(api.model)
             assert len(api.probes) == count + 2
             key.fill("demo-from-form")
+            expect(model).to_have_value("")
+            expect(control("choose-model")).to_have_count(0)
+            expect(catalog_field).to_have_value(api.model)
+            modal.locator(".provider-manual > summary").click()
             modal.locator("[name=models]").fill(api.model)
             choose("provider-review")
             opened("confirm")
@@ -5141,6 +5285,7 @@ def inspect_pool_tools(browser):
             opened("close")
             choose("back")
             expect(control("provider-edit")).to_have_count(2)
+            expand_action(control("provider-delete").last)
             control("provider-delete").last.click()
             opened("confirm")
             choose("confirm")
@@ -5226,7 +5371,11 @@ def inspect_pool_tools(browser):
                 if not source.count():
                     continue
                 source.click()
-                modal.locator("[data-tool-action]").first.wait_for()
+                modal.locator("[data-tool-action]").first.wait_for(state="attached")
+                rows = modal.locator(".provider-record > summary")
+                if rows.count():
+                    rows.first.click()
+                modal.locator("[data-tool-action]:visible").first.wait_for()
                 visible.update(
                     modal.locator("[data-tool-action]").evaluate_all(
                         "xs=>xs.map(el=>el.dataset.toolAction)"
@@ -5258,10 +5407,22 @@ def inspect_pool_tools(browser):
             expect(control("provider-append")).to_have_count(5)
             for action in ("provider-edit", "provider-delete", "provider-reveal"):
                 expect(control(action)).to_have_count(0)
-            expect(modal).to_contain_text("DeepSeek · Codex")
+            headings = modal.locator(".provider-record > summary")
+            expect(headings.filter(has_text="Codex (Responses)").first).to_contain_text("DeepSeek")
             expect(modal).to_contain_text("GLM")
             expect(modal).to_contain_text("Kimi")
             expect(modal).not_to_contain_text("fixture-")
+            expect(modal.locator(".provider-actions:visible")).to_have_count(0)
+            control("provider-add").press("Tab")
+            expect(headings.first).to_be_focused()
+            page.keyboard.press("Enter")
+            actions = modal.locator(".provider-record[open] .provider-actions button")
+            expect(actions.first).to_be_visible()
+            actions.last.press("Tab")
+            expect(headings.nth(1)).to_be_focused()
+            page.keyboard.press("Space")
+            expect(modal.locator(".provider-record[open]")).to_have_count(1)
+            expect(modal.locator(".provider-actions").nth(1)).to_be_visible()
             if lang == "en":
                 english_ui(page)
             for width in (320, 760, 1280):
@@ -5276,13 +5437,19 @@ def inspect_pool_tools(browser):
             types.select_option("deepseekCodex")
             expect(modal.locator("[name=apiKey]")).to_have_value("")
             expect(modal).to_contain_text("api.deepseek.com")
+            modal.locator("[name=apiKey]").fill("fixture-not-submitted")
+            choose("provider-review")
+            expect(control("confirm")).to_have_count(0)
+            expect(modal.locator("[name=models]")).to_be_visible()
             close()
             profile("lead")
             providers.click()
+            expand_action(control("provider-edit").first)
             opened("provider-edit")
             expect(control("provider-edit")).to_have_count(5)
             expect(control("provider-delete")).to_have_count(5)
             expect(control("provider-reveal")).to_have_count(5)
+            expand_action(control("provider-edit").last)
             control("provider-edit").last.click()
             opened("provider-review")
             expect(control("fetch-models")).to_have_count(0)
@@ -5299,6 +5466,7 @@ def inspect_pool_tools(browser):
         providers.click()
         expect(control("provider-test")).to_have_count(2)
         expect(modal).not_to_contain_text("••••")
+        expand_action(control("provider-test").nth(1))
         control("provider-test").nth(1).click()
         modal.locator("[name=model]").fill(api.model)
         choose("saved-test")
@@ -5327,8 +5495,12 @@ def inspect_pool_tools(browser):
         expect(choices).to_have_count(0)
         pattern.fill(api.model.upper())
         expect(choices.first).to_have_text(api.model)
+        expect(model).to_be_hidden()
+        choose("select-test")
         choose("choose-model")
         expect(model).to_have_value(api.model)
+        expect(model).to_be_visible()
+        expect(modal.locator("[name=models]")).to_have_value("")
         assert len(api.probes) == before_probes + 1
         # A definite refusal can return to the form. The confirmation ticket
         # is spent. A server failure must not be presented as a safe retry.
@@ -5388,10 +5560,11 @@ def inspect_pool_tools(browser):
         choose("more")
         expect(control("provider-edit")).to_have_count(44)
         expect(control("provider-append")).to_have_count(1)
-        first_new = control("provider-models").nth(40)
+        first_new = modal.locator(".provider-record > summary").nth(40)
         expect(first_new).to_be_focused()
         expect(first_new).to_be_in_viewport()
         last = control("provider-edit").nth(42)
+        expand_action(last)
         last.click()
         choose("back")
         expect(last).to_be_focused()
@@ -5475,6 +5648,30 @@ def inspect_pool_tools(browser):
         choose("cancel")
         expect(selected.locator("[data-tool-action=account-status]")).to_be_focused()
         close()
+        # With only one append action for this entire group, the final page
+        # is read-only. Removing Show more must not let Tab leave the dialog.
+        page.goto("about:blank")
+        test.accounts["single@example.com"] = with_policy(
+            original_account, ["spruce"], dict(profile="legacy", actions=["providerAdd"])
+        )
+        api.groups = {api.family: [dict(updated_group, keys=expected_keys[:41])]}
+        page.goto(url)
+        page.wait_for_function("() => !!lastPayload && !!workspacePool")
+        providers.click()
+        opened("more")
+        requests = len(api.native)
+        choose("more")
+        rows = modal.locator(".provider-record")
+        expect(rows).to_have_count(41)
+        expect(rows.last).to_be_focused()
+        expect(rows.last.locator("summary, button")).to_have_count(0)
+        expect(control("more")).to_have_count(0)
+        page.keyboard.press("Tab")
+        expect(page.locator("#modalClose")).to_be_focused()
+        page.keyboard.press("Shift+Tab")
+        expect(rows.first.locator("summary")).to_be_focused()
+        assert len(api.native) == requests
+        close()
         assert [(m, p, s) for m, p, s in calls if s != 200] == [
             ("POST", "/ops-pool-api/spruce/upstream", 502)
         ] * 3
@@ -5529,7 +5726,7 @@ def inspect_batch(browser, server, english, errors):
 
     page = authenticated(browser, server, OWNER, 1200, errors)
     page.route("**/ops-api/admins", reply)
-    page.goto(ORIGIN + "/ops/" + ("?lang=en" if english else "") + "#admins")
+    page.goto(ORIGIN + "/admin/" + ("?lang=en" if english else "") + "#admins")
     editor = page.locator("#admin-dialog")
     batch = page.locator("#batch-admins")
     directory = page.locator("#admin-search")
@@ -5756,7 +5953,7 @@ def inspect_roster_recovery(browser):
                 route.fulfill(status=502, json={"ok": False})
 
         page.route("**/ops-api/admins", lost_reply)
-        page.goto(ORIGIN + "/ops/?lang=en#admins")
+        page.goto(ORIGIN + "/admin/?lang=en#admins")
         row = page.locator("#admin-list article").filter(has_text=MEMBER)
         tally = page.locator("#permission-tally")
         expect(row).to_contain_text(server.b.name + " (disabled)")
@@ -5805,7 +6002,7 @@ def inspect_edit_conflicts(browser):
         server.grant()
         first, second = [authenticated(browser, server, OWNER, w, errors) for w in (390, 1100)]
         for page in (first, second):
-            page.goto(ORIGIN + "/ops/?lang=en#admins")
+            page.goto(ORIGIN + "/admin/?lang=en#admins")
             row = page.locator("#admin-list article").filter(has_text=MEMBER)
             row.locator("button").first.click()
         first.check(f'#pool-list [value="{server.b.number}"]')
@@ -5823,7 +6020,7 @@ def inspect_edit_conflicts(browser):
         )
         assert server.state.role(MEMBER) == (False, {"spruce", "ocean"})
         for page in (first, second):
-            page.goto(ORIGIN + "/ops/?lang=en#members")
+            page.goto(ORIGIN + "/admin/?lang=en#members")
             page.select_option("#peerPoolFilter", "spruce")
             page.click("[data-member-edit]")
             expect(page.locator("#httpsMemberForm")).to_be_visible()
@@ -5895,7 +6092,7 @@ def inspect_budget_recovery(browser):
             page.on(
                 "request", lambda r: requests.append(r.method) if "/keys/limits" in r.url else None
             )
-            page.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+            page.goto(ORIGIN + "/pools/spruce/?lang=en#members")
             summary = page.locator(".member-person summary")
             summary.click()
             expect(page.locator("[data-key-limit-cell]")).to_contain_text("Unlimited concurrency")
@@ -5974,7 +6171,7 @@ def inspect_limits_on_return(browser):
             page.on(
                 "request", lambda r: calls.append(r.method) if "/keys/limits" in r.url else None
             )
-            page.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+            page.goto(ORIGIN + "/pools/spruce/?lang=en#members")
             summary = page.locator(".member-person summary")
             summary.click()
             cell = page.locator("[data-key-limit-cell]")
@@ -6120,7 +6317,7 @@ def inspect_directory_recovery(browser):
         page = authenticated(browser, server, MEMBER, 390, errors)
         page.on("request", lambda r: reads.append(r.method) if "/keys?" in r.url else None)
         server.cpa.fail = 503
-        page.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+        page.goto(ORIGIN + "/pools/spruce/?lang=en#members")
         create = page.locator("#createCpaKey")
         expect(page.locator("#peerStatus")).to_have_text("Could not load members")
 
@@ -6156,7 +6353,7 @@ def inspect_directory_recovery(browser):
         # The owner's write went unconfirmed without changing the directory.
         # The other operator already has both forms open.
         other = authenticated(browser, server, MEMBER, 900, errors)
-        other.goto(ORIGIN + "/ops/pools/spruce/?lang=en#members")
+        other.goto(ORIGIN + "/pools/spruce/?lang=en#members")
         other.click(".member-person summary")
         other.click("[data-member-key-budget]")
         other.click('[data-limit-view="concurrency"]')
@@ -6210,7 +6407,7 @@ def inspect_existing(browser):
         page.route(other, lambda route: slow.append(route))
         page.route("**/ops-api/status?*", lambda route: delayed.append(route), times=1)
         with page.expect_request("**/ops-api/status?*"):
-            page.goto(ORIGIN + "/ops/?lang=en#members")
+            page.goto(ORIGIN + "/admin/?lang=en#members")
         page.select_option("#peerPoolFilter", "spruce")
         with page.expect_request(other):
             delayed.pop().fallback()
@@ -6237,7 +6434,7 @@ def inspect_existing(browser):
     with connected(empty=True, codex=True) as server:
         server.grant()
         page = authenticated(browser, server, MEMBER, 320, errors)
-        url = ORIGIN + "/ops/pools/spruce/?lang=en"
+        url = ORIGIN + "/pools/spruce/?lang=en"
         page.goto(url)
         connect_codex(page, server, True, errors, issue=False)
         page.goto(url + "#members")
@@ -6390,7 +6587,7 @@ def exercise(browser, english=False, save=False):
     errors = []
     with site(codex_login=True) as server:
         page = authenticated(browser, server, OWNER, 1440, errors)
-        page.goto(ORIGIN + "/ops/" + suffix)
+        page.goto(ORIGIN + "/admin/" + suffix)
         link = page.locator("#nativeBilling")
         expect(page.locator("[data-codex-pool]")).to_be_visible()
         expect(link).to_have_attribute("href", BILLING_LINK)
@@ -6403,7 +6600,7 @@ def exercise(browser, english=False, save=False):
             "href", "https://metrics.example.com/"
         )
         page.select_option("#workspacePool", "spruce")
-        page.goto(ORIGIN + "/ops/#registry")
+        page.goto(ORIGIN + "/admin/#registry")
         disable, enable = ("Disable", "Enable") if english else ("停用", "恢复")
         for action, after in ((disable, enable), (enable, disable)):
             page.get_by_role("button", name=action + " Ocean").click()
@@ -6412,7 +6609,7 @@ def exercise(browser, english=False, save=False):
             page.click("#registry-confirm")
             expect(page.get_by_role("button", name=after + " Ocean")).to_be_visible()
             assert server.state.enabled(server.b) == (action == enable)
-        page.goto(ORIGIN + "/ops/#admins")
+        page.goto(ORIGIN + "/admin/#admins")
         page.click("#add-admin")
         expect(page.locator("#admin-form [name=role]")).to_have_count(0)
         for name, value in (("alias", "team"), ("fullname", "Example User"), ("email", MEMBER)):
@@ -6452,7 +6649,7 @@ def exercise(browser, english=False, save=False):
         page.close()
         print("Admin grant and links OK", flush=True)
         page = authenticated(browser, server, MEMBER, 390, errors)
-        page.goto(ORIGIN + "/ops/pools/spruce/" + suffix)
+        page.goto(ORIGIN + "/pools/spruce/" + suffix)
         connect_codex(page, server, english, errors, issue=True)
         expect(page.locator('#workspaceNav a[href="#members"] .nav-icon')).to_have_attribute(
             "aria-hidden", "true"
@@ -6507,7 +6704,7 @@ def exercise(browser, english=False, save=False):
         expect(member.locator("[data-member-key-budget],[data-member-key-delete]")).to_have_count(0)
         expect(page.locator("#keyConcurrencyForm")).to_have_count(0)
         owner = authenticated(browser, server, OWNER, 1100, errors)
-        owner.goto(ORIGIN + "/ops/?lang=en#admins")
+        owner.goto(ORIGIN + "/admin/?lang=en#admins")
         row = owner.locator("#admin-list article").filter(has_text=MEMBER)
         row.locator("button").first.click()
         owner.locator("[data-plan=custom]").click()
@@ -6683,7 +6880,7 @@ def inspect_pool_profiles(browser):
             if not owner:
                 edit(server, level, "Set")
             page = authenticated(browser, server, OWNER if owner else MEMBER, width, errors)
-            page.goto(ORIGIN + ("/ops/" if owner else "/ops/pools/spruce/"))
+            page.goto(ORIGIN + ("/admin/" if owner else "/pools/spruce/"))
             providers = page.locator("[data-pool-tool=providers]:visible").first
             accounts = page.locator("[data-pool-tool=accounts]:visible").first
             providers.click()
@@ -6693,6 +6890,8 @@ def inspect_pool_profiles(browser):
                 return modal.locator(f"[data-tool-action={name}]")
 
             expect(action("provider-add")).to_be_visible()
+            expect(action("provider-models")).to_be_hidden()
+            modal.locator(".provider-record > summary").first.click()
             expect(action("provider-models")).to_be_visible()
             expect(action("provider-test")).to_be_visible()
             expect(action("provider-delete")).to_have_count(int(level in ("lead", "owner")))
@@ -6793,7 +6992,7 @@ def inspect_issuance(browser):
         def open_profile(name, width=390, english=False, **options):
             edit(server, name, "Set", **options)
             page = authenticated(browser, server, MEMBER, width, errors)
-            page.goto(ORIGIN + "/ops/pools/spruce/" + ("?lang=en" if english else "") + "#members")
+            page.goto(ORIGIN + "/pools/spruce/" + ("?lang=en" if english else "") + "#members")
             expect(page.locator("#createCpaKey")).to_be_visible()
             fits(page)
             return page
@@ -6834,6 +7033,17 @@ def inspect_issuance(browser):
             "version => memberKeyDirectory.get('spruce')?.templateVersion === version",
             arg=server.directory()["templateVersion"],
         )
+        # Imported keys need a named member before CPA Deck can rotate them.
+        expect(page.locator(".member-person")).to_have_count(1)
+        expect(page.locator("[data-member-key-rotate]")).to_have_count(0)
+        page.locator("[data-member-edit]").click()
+        profile_form = page.locator("#httpsMemberForm")
+        expect(profile_form.locator("[name=fullname]")).to_have_value("")
+        profile_form.locator("[name=fullname]").fill("Example Import")
+        profile_form.locator("[type=submit]").click()
+        expect(page.locator("#modalTitle")).to_have_text("成员资料已保存")
+        page.click("#modalClose")
+        expect(page.locator(".member-person")).to_contain_text("Example Import")
         page.locator(".member-person summary").first.click()
         page.locator("[data-member-key-rotate]").first.click()
         rotation = page.locator("#rotateKeyForm")
@@ -6947,7 +7157,7 @@ def inspect_issuance(browser):
     ):
         edit(server)
         page = authenticated(browser, server, MEMBER, 375, errors)
-        page.goto(ORIGIN + "/ops/pools/spruce/")
+        page.goto(ORIGIN + "/pools/spruce/")
         button = page.locator("[data-quota-refresh]")
         expect(button).to_be_enabled()
         enqueue.assert_not_called()

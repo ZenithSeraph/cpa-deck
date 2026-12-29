@@ -537,7 +537,7 @@ class PortalTests(unittest.TestCase):
                 self.app.worker.join(2)
             for lang in ("zh", "en"):
                 done = self.http(setup.ROUTE + "?lang=" + lang)[1]
-                self.assertIn('href="/ops/?lang=' + lang + '#guide"', done)
+                self.assertIn('href="/?lang=' + lang + '#guide"', done)
                 self.assertIn("http://127.0.0.1:" + port, done)
                 self.assertNotRegex(done, "18741|18742|name=.ticket")
                 self.assertNotIn(OWNER, done)

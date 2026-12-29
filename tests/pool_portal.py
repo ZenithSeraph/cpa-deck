@@ -34,6 +34,15 @@ _STATIC = {
         )
     },
 }
+_STATIC.update(
+    {
+        path.replace("/ops/pools/", "/pools/").replace("/ops/", "/admin/"): row
+        for path, row in _STATIC.items()
+    }
+)
+for _slug in ("spruce", "ocean"):
+    for _asset in ("", *_SHELL, "fullname-forms.css", "app.js", "members.js", "workspace.js"):
+        _STATIC[f"/pools/{_slug}/{_asset}"] = ("workspace:" + _slug, _asset or "index.html")
 _TYPES = {"html": "text/html", "js": "application/javascript", "css": "text/css"}
 
 
@@ -69,7 +78,8 @@ def signed_page(browser, test, actor, calls, failures):
             failures.append("Unexpected external request")
             return route.abort()
         path = url.path
-        target = path + ("?" + url.query if url.query else "")
+        upstream = {"/": "/portal-home", "/account/": "/ops-api/account-security"}.get(path, path)
+        target = upstream + ("?" + url.query if url.query else "")
         conn = http.client.HTTPConnection("127.0.0.1", test.app.server_port, timeout=4)
         outgoing = {k: v for k, v in headers.items() if k != "Origin"}
         if path.startswith("/ops-pool-api/"):
@@ -92,8 +102,14 @@ def signed_page(browser, test, actor, calls, failures):
             if path in _STATIC and reply.status == 204:
                 calls.append((req.method, path, 200))
                 mime = _TYPES[asset.rsplit(".", 1)[1]]
+                policy = response.get("X-Deck-Page-Policy")
+                page_headers = {}
+                if policy and mime == "text/html" and not path.startswith("/ops/"):
+                    page_headers["Content-Security-Policy"] = policy
                 return route.fulfill(
-                    content_type=mime + "; charset=utf-8", body=asset_bytes("internal", asset)
+                    content_type=mime + "; charset=utf-8",
+                    headers=page_headers,
+                    body=asset_bytes("internal", asset),
                 )
             calls.append((req.method, path, reply.status))
             return route.fulfill(status=reply.status, headers=response, body=data)

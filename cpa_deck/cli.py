@@ -50,7 +50,7 @@ def main():
 
             number = port(args.port)
             print(
-                f"Offline demo: http://127.0.0.1:{number}/ops/  http://127.0.0.1:{number}/demo/",
+                f"Offline demo: http://127.0.0.1:{number}/  http://127.0.0.1:{number}/demo/",
                 flush=True,
             )
             serve(demo(number), number)

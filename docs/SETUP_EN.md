@@ -57,4 +57,4 @@ Install the two private proxy snippets per the [managed guide](MANAGED_EN.md). C
 
 Identify the failing stage. Check architecture, ports, directory ownership, network, free space, the Docker bridge and Access session. The installer refuses to overwrite existing programs, services, registry or state. On failure it attempts to undo only the new services. Failed resources may remain under `paths.backups/failed-pools`. Empty directories and locally cached images can remain. Power loss, termination, cross-filesystem moves and failed rollback require inspection. Keep recovery material private. Preserve all state and the existing owner. Repeat only `deck_managed setup spruce` once conflicts have been ruled out.
 
-This release checks official downloads and the image manifest and exercises simulated installation and rollback in isolation. Verify a real clean host and service startup at boot separately.
+Check downloads and image manifests. Rehearse installation and rollback in isolation. Verify service startup, startup after a reboot and entry permissions separately on the target system.

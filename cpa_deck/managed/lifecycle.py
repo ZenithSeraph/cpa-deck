@@ -96,7 +96,7 @@ def current(data):
     for path, rendered in old.items():
         check(path.resolve() == path, mismatch)
         existing = path.read_bytes()
-        check(web.installed_layout(path, rendered, existing) == existing, mismatch)
+        check(web.installed_layout(path, rendered, existing, data) == existing, mismatch)
         old[path] = existing
     check(registry.load_registry() == data, "号池目录已变更，请刷新")
     return old
@@ -159,7 +159,7 @@ def refresh_catalog(pool):
 def publish(old, new, init=None):
     before = current(old)
     after = {
-        path: web.installed_layout(path, content, before[path])
+        path: web.installed_layout(path, content, before[path], new)
         for path, content in gateway(new).items()
     }
     idle()

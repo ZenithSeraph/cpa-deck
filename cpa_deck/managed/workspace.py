@@ -58,6 +58,16 @@ def _preload():
     return b64encode(sha256(script).digest()).decode("ascii")
 
 
+@lru_cache(maxsize=1)
+def document_policy():
+    """Keep the same preload and framing policy for both delivery paths."""
+    return (
+        f"default-src 'self'; script-src 'self' 'sha256-{_preload()}'; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+        "img-src 'self' data:; style-src 'self' 'unsafe-inline'; form-action 'none'"
+    )
+
+
 def serve(handler, slug, name, query):
     from . import server
 
@@ -95,11 +105,6 @@ def serve(handler, slug, name, query):
     if compress:
         handler.send_header("Content-Encoding", "gzip")
     if name == "index.html":
-        handler.send_header(
-            "Content-Security-Policy",
-            f"default-src 'self'; script-src 'self' 'sha256-{_preload()}'; "
-            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
-            "img-src 'self' data:; style-src 'self' 'unsafe-inline'; form-action 'none'",
-        )
+        handler.send_header("Content-Security-Policy", document_policy())
     handler.end_headers()
     handler.wfile.write(data)

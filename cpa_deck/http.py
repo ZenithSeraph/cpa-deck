@@ -14,33 +14,35 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response, RedirectResponse
 from starlette.routing import Route
 
-from .assets import PUBLIC_ROBOTS, accepts_gzip, asset_bytes
+from .assets import MANAGEMENT_UI as UI
+from .assets import PUBLIC_ROBOTS, PUBLIC_UI, accepts_gzip, asset_bytes, entry_hint
 from .auth import Access, parse
 from . import __version__, updates
 from .config import check
 from .service import Service, StatusRead
 from .state import Problem
 
-UI = "2.0.0-portal"
 NAME = r"[a-z][a-z0-9-]{0,35}"
-ASSETS = {
+SHELL_ASSETS = {
     "styles.css",
     "app.js",
     "workspace.css",
     "workspace.js",
-    "admins.js",
-    "admins.css",
     "portal-workspace.css",
     "fullname-forms.css",
     "members.js",
-    "pool-select.js",
     "upstream.js",
     "upstream.css",
 }
+ADMIN_ASSETS = SHELL_ASSETS | {"admins.js", "admins.css"}
+CHOOSER_ASSETS = {"styles.css", "workspace.css", "portal-workspace.css", "pool-select.js"}
+POOL_PAGE = re.compile(r"/pools/(?P<slug>" + NAME + r")(?P<file>/[a-z.-]*)?")
 MESSAGES = {
     "changed": "内容已变化，请刷新后再操作。",
     "last-key": "请保留至少一把有效 Key。",
     "alias-in-use": "姓名或公开简称已占用，请加上区分标识或选择已有成员。",
+    "placeholder-name": "已填写的姓名不能改为“未命名”。请换一个姓名。",
+    "confirm-link": "请核对并填写与原成员一致的姓名和简称。",
     "pending": "写入结果待核实，已暂停本池变更，请联系总管理员。",
     "pool-held": "本池有其他变更待核实。本次未执行，请联系总管理员。",
     "duplicate": "请求已登记，请先查阅操作记录。新密钥仅在首次成功时返回。",
@@ -54,16 +56,19 @@ MESSAGES = {
 }
 
 
-def answer(value, code=200):
-    return JSONResponse({"ok": code == 200, "uiRevision": UI, **value}, status_code=code)
+def answer(value, code=200, *, revision=UI):
+    return JSONResponse({"ok": code == 200, "uiRevision": revision, **value}, status_code=code)
 
 
-def error(problem):
+def error(problem, *, public=False):
+    message = MESSAGES.get(problem.code, "无法完成请求，请核对权限和配置。")
+    if public:
+        return answer(dict(code=problem.code, error=message), problem.status, revision=PUBLIC_UI)
     return answer(
         dict(
             code=problem.code,
             version=__version__,
-            error=MESSAGES.get(problem.code, "无法完成请求，请核对权限和配置。"),
+            error=message,
             operationStatus="reconcile_required" if problem.code == "pending" else "failed",
         ),
         problem.status,
@@ -101,16 +106,23 @@ def page(kind, name):
     return StaticPage(data, media_type=media)
 
 
+@lru_cache(maxsize=4)
+def _inline_hashes(data):
+    # Only fixed package pages reach this cache. Use browser newline normalization.
+    return " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(script).digest()).decode() + "'"
+        for script in re.findall(b"<script>(.*?)</script>", data.replace(b"\r\n", b"\n"), re.S)
+    )
+
+
 def protect(response):
-    hashes = []
-    if response.media_type == "text/html":
-        for fragment in re.findall(b"<script>(.*?)</script>", response.body, re.S):
-            digest = base64.b64encode(hashlib.sha256(fragment).digest()).decode()
-            hashes.append("'sha256-" + digest + "'")
+    hashes = ""
+    if isinstance(response, StaticPage) and response.media_type == "text/html":
+        hashes = _inline_hashes(response.body)
     response.headers.update(
         {
             "Content-Security-Policy": "default-src 'none'; script-src 'self' "
-            + " ".join(hashes)
+            + hashes
             + "; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
             "Cache-Control": "private, no-store",
@@ -152,12 +164,51 @@ def public_page(path, service):
         return page("public", path[1:])
     stats = re.fullmatch(r"/ops-public-api/(" + NAME + r")/status", path)
     if stats:
-        return answer(service.public(stats[1]))
+        return answer(service.public(stats[1]), revision=PUBLIC_UI)
     home = re.fullmatch(r"/(" + NAME + r")/(?:index\.html)?", path)
     if home and any(
         p.public_slug == home[1] and service.state.enabled(p) for p in service.config.pools.values()
     ):
         return page("public", "index.html")
+    raise Problem("missing", 404)
+
+
+def _console(path, owner, allowed, language):
+    suffix = "?lang=" + language if language in ("en", "zh") else ""
+    if path == "/":
+        destination = "/admin/" if owner else "/pools/"
+        if not owner and len(allowed) == 1:
+            destination += allowed[0].id + "/"
+        return RedirectResponse(destination + suffix, 303)
+    if path in ("/admin", "/pools"):
+        return RedirectResponse(path + "/" + suffix, 303)
+    if path == "/admin/":
+        if not owner:
+            return Response(entry_hint(), 403, media_type="text/html")
+        return page("internal", "index.html")
+    if path == "/pools/":
+        return page("internal", "pool-select.html")
+    directory, _, name = path.rpartition("/")
+    if directory == "/pools" and name in CHOOSER_ASSETS:
+        return page("internal", name)
+    if directory == "/admin" and name in ADMIN_ASSETS:
+        if not owner:
+            raise Problem("forbidden", 403)
+        return page("internal", name)
+    match = POOL_PAGE.fullmatch(path)
+    if match:
+        slug, resource = match.groups()
+        document = resource in (None, "/")
+        if not any(p.id == slug for p in allowed):
+            if document:
+                return Response(entry_hint(), 403, media_type="text/html")
+            raise Problem("forbidden", 403)
+        if resource is None:
+            return RedirectResponse(f"/pools/{slug}/" + suffix, 303)
+        if document:
+            return page("internal", "index.html")
+        if name in SHELL_ASSETS:
+            return page("internal", name)
     raise Problem("missing", 404)
 
 
@@ -182,32 +233,7 @@ def admin_read(path, service, actor, params, *, defer_status=False):
                 request if any(not job.done() for job in request.jobs) else answer(request.finish())
             )
         return answer(service.read(actor, slug, route, params))
-    owner, allowed = service.authorized(actor)
-    language = params.get("lang")
-    suffix = "?lang=" + language if language in ("en", "zh") else ""
-    if path in ("/", "/ops"):
-        # Let the chooser recheck the assignment after a cross-site sign-in.
-        if path == "/" and not owner and len(allowed) == 1:
-            suffix += "#enter"
-        return RedirectResponse(("/ops/" if owner else "/ops/pools/") + suffix, 303)
-    if path in ("/ops/", "/ops/index.html"):
-        if not owner:
-            return RedirectResponse("/ops/pools/" + suffix, 303)
-        return page("internal", "index.html")
-    if path == "/ops/pools/":
-        return page("internal", "pool-select.html")
-    page_match = re.fullmatch(
-        r"/ops/(?:pools/(?:(?P<slug>" + NAME + r")/)?)?(?P<file>[a-z.-]*)", path
-    )
-    if page_match:
-        slug = page_match["slug"]
-        if slug and not any(p.id == slug for p in allowed):
-            raise Problem("forbidden", 403)
-        if slug and page_match["file"] in ("", "index.html"):
-            return page("internal", "index.html")
-        if page_match["file"] in ASSETS:
-            return page("internal", page_match["file"])
-    raise Problem("missing", 404)
+    return _console(path, *service.authorized(actor), params.get("lang"))
 
 
 def api_route(path):
@@ -254,12 +280,19 @@ def application(config):
             actor = await run_in_threadpool(access.verify, one(req, "cf-access-jwt-assertion"))
         except Exception:
             raise Problem("access", 401) from None
-        if path == "/ops-api/account-security":
+        if path in ("/account/", "/ops-api/account-security"):
             from .managed.portal_auth import team_portal_url
 
-            if req.method != "GET" or req.url.query:
+            head = req.method == "HEAD" and path == "/account/"
+            if (req.method != "GET" and not head) or req.url.query:
                 raise Problem("method", 405)
             await run_in_threadpool(service.authorized, actor)
+            if one(req, "origin") not in ("", "https://" + host) or one(
+                req, "sec-fetch-site"
+            ) not in ("", "same-origin", "none"):
+                if path == "/account/":
+                    return Response(entry_hint(), 403, media_type="text/html")
+                raise Problem("origin", 403)
             return RedirectResponse(team_portal_url(config.issuer), 302)
         if path == "/ops-api/maintenance" and updates.bound():
             if req.url.query or not (await run_in_threadpool(service.authorized, actor))[0]:
@@ -273,7 +306,7 @@ def application(config):
                 updates.command, "standalone", subject, payload, one(req, "cf-access-jwt-assertion")
             )
             return answer(result, code)
-        if req.method == "GET":
+        if req.method in ("GET", "HEAD"):
             params = dict(req.query_params)
             check(len(params) == len(req.query_params.multi_items()))
             result = await run_in_threadpool(
@@ -320,6 +353,11 @@ def application(config):
 
 
 def router(handle, lifecycle=None, *, public_host=None):
+    def failure(req, problem):
+        # Only a single matching Host can select the public UI contract.
+        public = bool(public_host and req.headers.getlist("host") == [public_host])
+        return error(problem, public=public)
+
     async def endpoint(req):
         try:
             raw = req.scope.get("raw_path", b"")
@@ -330,20 +368,22 @@ def router(handle, lifecycle=None, *, public_host=None):
                 and b".." not in raw
                 and raw.decode() == req.scope["path"]
             )
-            if req.method not in ("GET", "POST") and not (
-                req.method == "HEAD"
-                and raw == b"/robots.txt"
-                and public_host
-                and one(req, "host") == public_host
-            ):
+            if req.method == "HEAD":
+                public = bool(public_host and one(req, "host") == public_host)
+                page = raw in (b"/", b"/account/") or raw.startswith((b"/admin/", b"/pools/"))
+                if not (raw == b"/robots.txt" if public else page):
+                    raise Problem("method", 405)
+            elif req.method not in ("GET", "POST"):
                 raise Problem("method", 405)
+            if req.method in ("GET", "HEAD"):
+                check(one(req, "content-length") in ("", "0") and not one(req, "transfer-encoding"))
             response = await handle(req, raw.decode())
         except Problem as exc:
-            response = error(exc)
+            response = failure(req, exc)
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            response = error(Problem("invalid", 400))
+            response = failure(req, Problem("invalid", 400))
         except Exception:
-            response = error(Problem("unavailable", 503))
+            response = failure(req, Problem("unavailable", 503))
         protect(response)
         if isinstance(response, StaticPage):
             response.negotiate(req)
