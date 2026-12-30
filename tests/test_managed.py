@@ -1491,6 +1491,7 @@ class RankingTests(unittest.TestCase):
                 for read, args in paths if first_pool else reversed(paths):
                     result = read(*args, _for_http=True)
                     selected = result["cliproxyStacks"][0]
+                    self.assertEqual(selected["poolStatus"], "unknown")
                     usage = selected["keyUsage"]
                     self.assertIs(usage["items"][0], data["items"][0])
                     self.assertIsNot(usage["modelUsage"][0], data["modelUsage"][0])
@@ -1501,7 +1502,8 @@ class RankingTests(unittest.TestCase):
                     result["operations"]["events"].clear()
                     self.assertEqual(stack, original)
                 again = server.build_status_payload()
-                self.assertEqual(again["cliproxyStacks"], [original])
+                self.assertEqual(again["cliproxyStacks"], [dict(original, poolStatus="unknown")])
+                self.assertEqual(stack, original)
                 self.assertEqual(again["operations"]["events"], [1])
 
     def test_failed_force_and_late_collection_never_replace_a_new_generation(self):

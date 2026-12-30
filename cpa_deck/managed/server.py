@@ -5077,6 +5077,8 @@ def get_pool_status(
             )
             if not isinstance(stack, dict) or stack.get("id") != cfg["id"]:
                 raise RuntimeError("pool status unavailable")
+            # Attach display fields to this snapshot without copying shared ranking rows.
+            stack = dict(stack)
             # Keep ok/checks intact for maintenance and upgrade safeguards.
             signal = model_signal(stack)
             stack["poolStatus"] = pool_status(signal, stack.get("quotaSummary") or {})
