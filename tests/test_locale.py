@@ -99,7 +99,13 @@ class LanguageTests(TestCase):
         ):
             labels = Labels()
             if entry == "app.js":
-                files.extend(["../shared/ranking.js", "../shared/reset-notice.js"])
+                files.extend(
+                    [
+                        "../shared/ranking.js",
+                        "../shared/reset-notice.js",
+                        "../shared/pool-status.js",
+                    ]
+                )
             for file in files:
                 source = (WEB / area / file).read_text(encoding="utf8")
                 if file.endswith(".html"):

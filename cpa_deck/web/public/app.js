@@ -21,6 +21,8 @@ function requireCurrentUi(data) {
 
 const els = {
   title: document.getElementById('pageTitle'),
+  statusRow: document.getElementById('poolStatusRow'),
+  status: document.getElementById('poolStatus'),
   weekly: document.getElementById('weeklyQuota'),
   weeklyContent: document.getElementById('weeklyContent'),
   panel: document.getElementById('usagePanel'),
@@ -150,14 +152,23 @@ function modelEntries(stack) {
   return Array.isArray(items) ? items.filter(item => item && (item.model === null || typeof item.model === 'string')) : [];
 }
 
+function renderPoolStatus(stack) {
+  if (!els.status || !els.statusRow) return;
+  const {condition, label} = deckPoolStatus(stack?.poolStatus);
+  els.statusRow.hidden = false;
+  if (els.status.dataset.condition !== condition) els.status.dataset.condition = condition;
+  if (els.status.textContent !== label) els.status.textContent = label;
+}
+
 function renderWeeklyQuota(stack) {
   const quota = stack.weeklyQuota || {};
   const groups = Array.isArray(quota.groups) ? quota.groups.filter(item => item && typeof item === 'object') : [];
+  els.weekly.hidden = !groups.length;
   if (!sectionChanged('weekly', [quota.available, groups.map(item => [
     item.plan, item.planLabel, item.window, item.remainingPct, item.sampleCount, item.accountCount,
   ])])) return;
   if (!groups.length) {
-    updateMarkup(els.weeklyContent, `<p class="weekly-empty" data-weekly-empty>${deckT("暂无可展示的周额度。")}</p>`);
+    updateMarkup(els.weeklyContent, '');
     return;
   }
   const planCounts = new Map();
@@ -312,6 +323,7 @@ function renderUsage(stack, change = '') {
 function renderStatus() {
   const stack = lastPayload?.stacks?.[0];
   if (!stack) return;
+  renderPoolStatus(stack);
   renderWeeklyQuota(stack);
   syncModelOptions(stack);
   renderUsage(stack);
@@ -342,6 +354,8 @@ function clearUnavailablePool() {
   document.title = publicPageTitle;
   els.title.textContent = deckT("用量");
   els.updatedAt.textContent = '';
+  if (els.statusRow) els.statusRow.hidden = true;
+  if (els.status) els.status.textContent = '';
   els.weekly.hidden = els.controls.hidden = els.modelNotice.hidden = true;
   updateMarkup(els.model, `<option value="">${deckT("全部模型")}</option>`);
   els.model.title = deckT("全部模型");
@@ -421,9 +435,9 @@ async function readStatus(interactive) {
       showPoolTitle(stack, data.demo);
     }
     if (data.displayTimeZone && deckResetNotice.setZone(data.displayTimeZone)) publicTime = makePublicTime();
+    if (delayed) stack.poolStatus = 'unknown';
     lastPayload = data;
     deckResetNotice.update(delayed ? null : data.codexReset, noticeStart);
-    els.weekly.hidden = !stack.weeklyQuota?.groups?.length;
     els.controls.hidden = false;
     els.error.hidden = !delayed;
     if (delayed) els.error.textContent = deckT("数据更新延迟，当前显示的是较早的统计结果。");
@@ -432,6 +446,14 @@ async function readStatus(interactive) {
     renderStatus();
   } catch (error) {
     deckResetNotice.clear();
+    // A dated usage report can remain, but publication of quota may have been withdrawn.
+    if (lastPayload) {
+      const {weeklyQuota, ...stack} = lastPayload.stacks[0];
+      stack.poolStatus = 'unknown';
+      lastPayload = {...lastPayload, stacks:[stack]};
+      renderPoolStatus(stack);
+      renderWeeklyQuota(stack);
+    }
     setPublicReadState(lastPayload ? 'stale' : 'failed');
     els.error.textContent = lastPayload ? deckT("同步失败，保留上次数据。可点击刷新重试。") : deckT("暂时无法读取用量，请点击刷新重试。");
     els.error.hidden = false;
@@ -496,7 +518,6 @@ els.model.addEventListener('focusout', () => {
   });
 });
 if (publicSlug) {
-  els.weekly.hidden = false;
   els.panel.hidden = false;
   els.footer.hidden = false;
   let pollTimer;

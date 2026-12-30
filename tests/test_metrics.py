@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from cpa_deck.config import Pool
 from cpa_deck.ledger import _epoch_ns, read_usage
+from cpa_deck.pool_display import pool_status
 from cpa_deck.metrics import Keeper, ledger, management_usage, publication, quotas
 from cpa_deck.native import scope, key_id
 from cpa_deck.state import Problem
@@ -433,6 +434,24 @@ def item(name, plan="pro-10x", stamp=STAMP, used=50):
 
 
 class QuotaTests(TestCase):
+    def test_standalone_status_uses_individual_limits_not_plan_averages(self):
+        def state(rows):
+            quota = quotas({"a", "b"}, rows, STAMP)
+            return pool_status("unknown", quota)
+
+        rows = [item(i, plan="plus") for i in "ab"]
+        for row in rows:
+            for period in row["quota"]["quota"]:
+                period["allowed"] = True
+        self.assertEqual(state(rows), "estimated")
+        rows[0]["quota"]["quota"][0]["usedPercent"] = 100
+        rows[1]["quota"]["quota"][1]["allowed"] = False
+        self.assertEqual(state(rows), "limited")
+        self.assertEqual(state(rows[:1]), "unknown")
+        rows[1]["refreshed_at"] = STAMP - 3700
+        self.assertEqual(state(rows), "unknown")
+        self.assertEqual(pool_status("online", {"sourceAvailable": False}), "online")
+
     def test_ambiguous_cache_metadata_cannot_make_a_previous_sample_current(self):
         valid = item("x", used=0)
         other = item("y", used=60)

@@ -17,13 +17,6 @@ async function loadAccess() {
     });
     if (accessRead !== request) return;
     if (response.type === 'opaqueredirect') {
-      try {
-        if (!sessionStorage.getItem('cpa-ops-access-redirect')) {
-          sessionStorage.setItem('cpa-ops-access-redirect', '1');
-          location.reload();
-          return;
-        }
-      } catch { /* Allow manual navigation without storage. */ }
       const login = document.createElement('a');
       login.href = deckLocale.link('/');
       login.textContent = deckT("重新登录");
@@ -46,7 +39,6 @@ async function loadAccess() {
       if (!path) throw new Error();
       pools.push({name:pool.name, path});
     }
-    try { sessionStorage.removeItem('cpa-ops-access-redirect'); } catch { /* Storage is optional. */ }
     for (const pool of pools) {
       const heading = document.createElement('h2'); heading.textContent = pool.name;
       const link = document.createElement('a'); link.className = 'pool-choice-link';

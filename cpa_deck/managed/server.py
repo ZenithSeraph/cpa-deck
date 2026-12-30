@@ -50,6 +50,7 @@ from ..cpa_api import (
 )
 from ..assets import MANAGEMENT_UI as UI_REVISION
 from ..assets import PUBLIC_UI
+from ..pool_display import PoolDisplay, WeeklyVisibility, model_signal, pool_status
 from ..reset_notice import ResetNotices
 from ..plans import PLANS as QUOTA_PLAN_LABELS
 from ..plans import (
@@ -105,6 +106,7 @@ from .rankings import (
 CONFIG = current()
 S, P, F, PUBLIC = CONFIG.site, CONFIG.paths, CONFIG.features, CONFIG.public
 RESET_NOTICES = ResetNotices(ops_runtime.db) if S.tibosay else None
+WEEKLY_VISIBILITY = WeeklyVisibility(ops_runtime.db)
 USER_API_HOST = S.api_host
 USER_API_ORIGIN = "https://" + USER_API_HOST
 USER_API_PORT = 443
@@ -242,6 +244,8 @@ STATUS_CACHE = {"generatedAt": 0, "builtAt": 0, "expiresAt": 0, "generation": 0,
 STATUS_LOCK = threading.Lock()
 STATUS_BUILD_LOCK = threading.Lock()
 POOL_STATUS_CONTEXT = None
+# The monitor runs about once a minute. Public polls must never start probes.
+POOL_MODEL_SIGNALS = {}
 POOL_BUILD_LOCKS = {}
 POOL_USAGE_BUILD_LOCKS = {}
 KEY_META_PATH = P.key_meta
@@ -262,6 +266,7 @@ def invalidate_status_cache():
         STATUS_CACHE["generation"] += 1
         STATUS_CACHE["payload"] = None
         POOL_STATUS_CONTEXT = None
+        POOL_MODEL_SIGNALS.clear()
 
 
 def run_cmd(cmd, timeout=TIMEOUT, env=None):
@@ -5072,6 +5077,9 @@ def get_pool_status(
             )
             if not isinstance(stack, dict) or stack.get("id") != cfg["id"]:
                 raise RuntimeError("pool status unavailable")
+            # Keep ok/checks intact for maintenance and upgrade safeguards.
+            signal = model_signal(stack)
+            stack["poolStatus"] = pool_status(signal, stack.get("quotaSummary") or {})
             if F.monitor and F.host:
                 stack["serviceHistory"] = incidents.snapshot(cfg)
             with selected["billingLock"]:
@@ -5092,6 +5100,8 @@ def get_pool_status(
             with STATUS_LOCK:
                 # A failed pool must not discard another pool's in-flight snapshot.
                 selected["building"] -= 1
+                if selected["generation"] == STATUS_CACHE["generation"]:
+                    POOL_MODEL_SIGNALS.pop(pool, None)
                 if (
                     selected is POOL_STATUS_CONTEXT
                     and not selected["building"]
@@ -5111,6 +5121,11 @@ def get_pool_status(
                 if force:
                     parent["builtAt"] = parent["builtAt"] or selected["builtAt"]
                     parent["scoped"][pool] = selected
+                POOL_MODEL_SIGNALS[pool] = (
+                    ops_runtime.pool_ref(cfg),
+                    selected["createdAt"],
+                    signal,
+                )
                 if force or selected is parent:
                     selected["stacks"][pool] = stack
     return (stack if _for_cache else copy.deepcopy(stack)), selected, False
@@ -5288,6 +5303,7 @@ def collect_status_payload(context=None, *, _for_cache=False):
                         "publicSlug": cfg["publicSlug"],
                         "ok": False,
                         "unavailable": True,
+                        "poolStatus": "unknown",
                         "statusText": "状态暂不可用",
                         "checks": [
                             make_check(
@@ -5486,6 +5502,17 @@ def public_weekly_quota(value):
     return {"available": any(item["remainingPct"] is not None for item in groups), "groups": groups}
 
 
+def public_pool_status(cfg, quota):
+    with STATUS_LOCK:
+        saved = POOL_MODEL_SIGNALS.get(cfg["id"])
+    signal = "unknown"
+    if saved is not None:
+        reference, stamp, previous = saved
+        if reference == ops_runtime.pool_ref(cfg) and 0 <= time.monotonic() - stamp <= 120:
+            signal = previous
+    return pool_status(signal, quota or {})
+
+
 def public_stack_status(stack):
     from .projection import publishable_label
 
@@ -5530,6 +5557,7 @@ def public_stack_status(stack):
         **public_usage_rankings(key_usage, cfg["slug"], available),
         "modelUsage": models,
         "billingCoverage": public_billing_coverage(key_usage.get("billingCoverage")),
+        "poolStatus": public_pool_status(cfg, stack.get("quotaSummary")),
         "weeklyQuota": published_quota(stack.get("quotaSummary")),
     }
 
@@ -5964,6 +5992,9 @@ def pool_quota_summary(value, cfg):
 
 
 def pool_business_stack(value, cfg, *, summary=False):
+    status = value.get("poolStatus")
+    if status not in ("online", "abnormal", "empty", "limited", "estimated"):
+        status = "unknown"
     result = {
         **pool_fields(
             value, ("userNetworkReady", "apiKeyCount", "apiKeysAvailable", "emptyPool", "ok")
@@ -5975,6 +6006,7 @@ def pool_business_stack(value, cfg, *, summary=False):
         "publicPath": cfg["publicPath"],
         "role": cfg["name"] + " 号池",
         "summary": "模型接口、账号额度与使用量",
+        "poolStatus": status,
         "statusText": (
             "额度耗尽，等待恢复"
             if value.get("quotaWaiting")
@@ -6321,9 +6353,7 @@ class Handler(BaseHTTPRequestHandler):
         if public_match:
             directory = CLIPROXY_STACKS
             try:
-                notice_pool = (
-                    _public_pool(public_match.group(1), directory) if RESET_NOTICES else None
-                )
+                notice_pool = _public_pool(public_match.group(1), directory)
                 payload = build_public_status_payload(public_match.group(1))
             except ValueError:
                 self._send(404, {"ok": False, "error": "unknown public pool"})
@@ -7357,7 +7387,7 @@ class Handler(RequestBoundary, LegacyHandler):
     def _send_status(self, parsed, build, *args):
         qs = parse_qs(parsed.query, keep_blank_values=True)
         notice_pool = None
-        if RESET_NOTICES and "noticePool" in qs:
+        if "noticePool" in qs:
             values = qs["noticePool"]
             notice_pool = args[0] if args else stack_by_id(values[0])
             if not notice_pool or values != [notice_pool["id"]]:
@@ -7478,6 +7508,9 @@ class Handler(RequestBoundary, LegacyHandler):
                         payload["capabilities"]["batchLimits"] = True
                     if RESET_NOTICES:
                         payload["capabilities"]["tibosay"] = True
+                    public = payload["capabilities"]["publicPools"]
+                    if PUBLIC.weekly and public:
+                        payload["capabilities"]["weeklyPools"] = public
                     if (
                         F.native
                         and F.native_write
@@ -7540,32 +7573,30 @@ class Handler(RequestBoundary, LegacyHandler):
                     stack.pop("quotaGuard", None)
         if code == 200 and is_status:
             payload = dict(payload, displayTimeZone=updates.display_zone(CONFIG))
-        notices = RESET_NOTICES if notice_pool and code == 200 else None
-        choice = None
-        if notices:
-            key = ops_runtime.pool_ref(notice_pool)
-            choice = notices.choice(key)
+
+        def encode_status(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        display = None
+        if notice_pool and code == 200:
+            admin = None
             if public_directory is None:
-                pool = notice_pool["id"]
                 if cfg != notice_pool and response_scope != "global":
                     return self._send(403, {"ok": False})
-                if choice:
-                    try:
-                        binding = (self._grant_revision(), portal_admin_roster.access_stamp())
-                    except OSError:
-                        choice = None
-                    else:
-                        payload = dict(payload, tibosay=notices.control(key, choice, pool, binding))
-            if choice and choice.enabled:
-                payload = notices.cached(payload)
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if choice and not notices.current(key, choice):
-            # A switch committed during encoding. Recheck the directory after the final encode.
-            choice = None
-            payload = dict(payload)
-            payload.pop("codexReset", None)
-            payload.pop("tibosay", None)
-            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                try:
+                    binding = (self._grant_revision(), portal_admin_roster.access_stamp())
+                except OSError:
+                    binding = None
+                admin = (notice_pool["id"], binding)
+            weekly = PUBLIC.weekly and PUBLIC.includes(notice_pool["slug"])
+            display = PoolDisplay(
+                ops_runtime.pool_ref(notice_pool),
+                RESET_NOTICES,
+                WEEKLY_VISIBILITY if weekly else None,
+            )
+            raw = display.project(payload, encode_status, admin=admin)
+        else:
+            raw = encode_status(payload)
         # Directory reloads replace the list. Recheck just the requested pool
         # after encoding, without holding a write lock during a public read.
         if public_directory is not None and public_directory is not CLIPROXY_STACKS:
@@ -7579,13 +7610,16 @@ class Handler(RequestBoundary, LegacyHandler):
             if not unchanged:
                 return self._send(404, {"ok": False, "error": "unknown public pool"})
         if (
-            notices
+            display
             and public_directory is None
-            and (stack_by_id(pool) != notice_pool or not self._can_admin_pool(notice_pool["slug"]))
+            and (
+                stack_by_id(notice_pool["id"]) != notice_pool
+                or not self._can_admin_pool(notice_pool["slug"])
+            )
         ):
             return self._send(403, {"ok": False})
-        if choice and choice.enabled:
-            notices.refresh_if_due(key, choice)
+        if display:
+            display.refresh()
         self.send_response(code)
         for name, value in (
             ("Content-Type", "application/json; charset=utf-8"),
@@ -8115,11 +8149,13 @@ class Handler(RequestBoundary, LegacyHandler):
         self._pool_scope = cfg
         return True
 
-    def _configure_notice(self, cfg):
-        notices = RESET_NOTICES
+    def _configure_display(self, cfg, suffix):
+        setting = RESET_NOTICES
+        if suffix == "quota/weekly":
+            setting = WEEKLY_VISIBILITY if PUBLIC.weekly and PUBLIC.includes(cfg["slug"]) else None
         if (
-            not notices
-            or self.path != f"/ops-pool-api/{cfg['slug']}/quota/notice"
+            not setting
+            or self.path != f"/ops-pool-api/{cfg['slug']}/{suffix}"
             or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
         ):
             self._send(403, {"ok": False})
@@ -8142,7 +8178,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         and portal_admin_roster.access_stamp() == stamp
                     )
 
-                code = notices.save(ops_runtime.pool_ref(cfg), cfg["id"], data, binding, authorized)
+                code = setting.save(ops_runtime.pool_ref(cfg), cfg["id"], data, binding, authorized)
         except OSError:
             code = 503
         self._send(code, {"ok": code == 200})
@@ -8961,8 +8997,8 @@ class Handler(RequestBoundary, LegacyHandler):
         if suffix in ("upstream", "keys/reveal"):
             self._deck_action(cfg, suffix)
             return
-        if suffix == "quota/notice":
-            self._configure_notice(cfg)
+        if suffix in ("quota/notice", "quota/weekly"):
+            self._configure_display(cfg, suffix)
             return
         required = permissions.ROUTES.get(suffix)
         if not required or not permissions.permits(self._principal(), required):

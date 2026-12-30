@@ -29,10 +29,16 @@
       </header>
 
       <p class="codex-reset-notice" id="codexResetNotice" role="status" hidden></p>
-      <section class="weekly-quota" id="weeklyQuota" aria-labelledby="weeklyTitle" hidden>
-        <div class="weekly-heading"><h2 id="weeklyTitle">周额度剩余</h2><span class="weekly-note" title="仅统计 Codex OAuth 账号，不含 API Key 供应商。">各套餐账号均值</span></div>
-        <div id="weeklyContent" aria-live="polite"><p class="weekly-empty">正在读取周剩余…</p></div>
-      </section>
+      <div class="weekly-quota">
+        <div id="poolStatusRow" hidden>
+          <h2 id="poolStatusTitle">号池状态</h2>
+          <span id="poolStatus" role="status" aria-labelledby="poolStatusTitle"></span>
+        </div>
+        <section id="weeklyQuota" aria-labelledby="weeklyTitle" hidden>
+          <div class="weekly-heading"><h2 id="weeklyTitle">周额度剩余</h2><span class="weekly-note" title="仅统计 Codex OAuth 账号，不含 API Key 供应商。">各套餐账号均值</span></div>
+          <div id="weeklyContent" aria-live="polite"><p class="weekly-empty">正在读取周剩余…</p></div>
+        </section>
+      </div>
 
       <section class="usage-panel" aria-label="用量" id="usagePanel" hidden>
         <div class="usage-controls">

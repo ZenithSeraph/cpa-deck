@@ -29,7 +29,7 @@ Without a bound schedule, set `timezone = "Europe/Paris"` in `[site]`, validate 
 
 **For existing deployments**, add `tibosay = true` to the active `[site]` section. Remove the line to disable lookups site-wide. After either change, validate the configuration and restart the corresponding Deck service. If an installer tracks the configuration digest, update and verify it through that installer. Public access and permissions stay unchanged.
 
-Once the site opts in, **each pool starts with notices on**. In **Pool overview** or **Usage**, toggle **Extra Codex reset**. Any admin assigned to the pool can do this. The owner can manage all pools. No separate grant is needed. The change appears on the admin dashboard and any existing public usage page for that pool at the next normal refresh. Visitors have read-only access. Deck keeps each pool's preference and hides all notices while site permission is off.
+Once the site opts in, **each pool starts with notices on**. In **Pool overview** or **Usage**, open **Display settings** and toggle **Extra Codex reset**. Any admin assigned to the pool can do this. The owner can manage all pools. No separate grant is needed. The change appears on the admin dashboard and any existing public usage page for that pool at the next normal refresh. Visitors have read-only access. Deck keeps each pool's preference and hides all notices while site permission is off.
 
 **Enabled pools share one lookup.** Suppose pools A and B are on and C is off. Admin and public status views for A and B use the same [TiboSay result](https://tibosay.com/cli). Pool C neither displays notices nor triggers a request. Each Deck service process allows one lookup at a time and waits at least 10 minutes after completion before another. A restart clears the announcement cache. The first status response does not wait for TiboSay. A valid notice appears on a later refresh.
 
@@ -99,12 +99,13 @@ public_ranking = false
 
 - Set both `public_slug` and `public_name`. The slug follows the pool ID rules and may differ from it. Provide a ledger or explicitly enable weekly quotas with Keeper.
 - A configured ledger publishes aggregate history across all models, including request and failure counts, tokens and billed amounts. `public_models` controls the named breakdowns. It cannot exclude a model from the totals.
-- `public_quota = true` publishes weekly averages and sample counts by subscription with at least three valid samples per group. Supported windows must still be current, with cache entries from the last hour.
+- **Pool status** uses the same criteria on both pages. Standalone mode uses available quota samples. A ready account gives **Codex likely available**. If every account has a current sample showing a limit, the status is **Codex quota limited**. Insufficient evidence gives **Unknown status**. Access to the management API alone cannot confirm model availability.
+- `public_quota = true` permits weekly averages and sample counts by subscription with at least three valid samples per group. Supported windows must still be current, with cache entries from the last hour. Each pool starts with the site setting. A pool admin or the owner can turn off **Show exact weekly quota** in **Display settings** while keeping pool status visible.
 - `public_ranking = true` publishes rankings by member within each pool, period and model, even for one member. Attributable usage of revoked keys remains visible as historical usage within the window. Unmatched records count toward totals only.
 - `public_aliases = true` requires rankings. It permits published aliases, including historical ones. Leave it off for temporary numbers.
 - The public response omits full names, account identities, raw keys, key identifiers, management links and private diagnostics. Check the aliases for private information. Even anonymized totals can reveal individual behavior in a small group.
 
-Open `https://usage.example.com/demo/?lang=en` using your hostname. Visitors read periodic snapshots without starting upstream queries. Expect 503 until the first snapshot or when it is older than 120 seconds. Check that both `/ops-access` and `/admin/app.js` return 404 on the public host. On that host, `/<team>/` may show only an enabled usage page.
+Open `https://usage.example.com/demo/?lang=en` using your hostname. Visitors read usage and quota snapshots without triggering model requests or quota refreshes. With extra reset notices enabled, a status read can start a shared server-side forecast lookup. Expect 503 until the first snapshot or when it is older than 120 seconds. Check that both `/ops-access` and `/admin/app.js` return 404 on the public host. On that host, `/<team>/` may show only an enabled usage page.
 
 ## Read-only databases
 

@@ -245,10 +245,8 @@ class RequestBoundary:
             if self.command == "POST" and suffix == "operations":
                 # Exact receipt read without exposing an identifier in URLs.
                 return True
-            if (
-                self.command == "POST"
-                and server.RESET_NOTICES is not None
-                and re.fullmatch(r"/ops-pool-api/[a-z][a-z0-9]{1,19}/quota/notice", self.path)
+            if self.command == "POST" and re.fullmatch(
+                r"/ops-pool-api/[a-z][a-z0-9]{1,19}/quota/(?:notice|weekly)", self.path
             ):
                 # Every administrator of this pool can set its display preference.
                 return True

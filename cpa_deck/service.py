@@ -14,6 +14,7 @@ from .metrics import collect, Keeper
 from .cpa_api import plan_members
 from .native import Native, budget, key_id, limit_version, reading, scope
 from .managed import codex_login
+from .pool_display import PoolDisplay, WeeklyVisibility
 from .reset_notice import ResetNotices
 from .state import KEY_RESULTS, State, Problem, expect, member_revision, request_id, version
 
@@ -90,6 +91,7 @@ class Service:
         self.state = State(config)
         self.state.validate()
         self.reset_notices = ResetNotices(self.state.db) if config.tibosay else None
+        self.weekly_visibility = WeeklyVisibility(self.state.db)
         self.native = {p.id: Native(p) for p in config.pools.values()}
         self.keeper = {p.id: Keeper(p) for p in config.pools.values()}
         self.locks = {p: threading.Lock() for p in config.pools}
@@ -366,10 +368,21 @@ class Service:
             raise Problem("missing", 404)
         return self.protection[slug].configure(actor, body, verify_actor)
 
+    @staticmethod
+    def _offers_weekly(pool):
+        return bool(pool and pool.public_slug and pool.public_quota)
+
     def configure_notice(self, actor, slug, body, verify_actor):
-        notices = self.reset_notices
+        return self._configure_display(self.reset_notices, actor, slug, body, verify_actor)
+
+    def configure_weekly(self, actor, slug, body, verify_actor):
+        if not self._offers_weekly(self.config.pools.get(slug)):
+            raise Problem("missing", 404)
+        return self._configure_display(self.weekly_visibility, actor, slug, body, verify_actor)
+
+    def _configure_display(self, setting, actor, slug, body, verify_actor):
         pool = self.config.pools.get(slug)
-        if not notices or not pool:
+        if not setting or not pool:
             raise Problem("missing", 404)
         generation = self.directory_generation
         grant = self.state.access(actor)
@@ -387,7 +400,7 @@ class Service:
 
         binding = (self._access_revision(actor, *grant), generation)
         with self.mutation:
-            code = notices.save(self._notice_key(pool), pool.number, body, binding, allowed)
+            code = setting.save(self._notice_key(pool), pool.number, body, binding, allowed)
         if not allowed():
             raise Problem("forbidden", 403)
         return {"ok": code == 200}, code
@@ -484,13 +497,14 @@ class Service:
 
         return checked
 
+    def _display(self, pool):
+        weekly = self.weekly_visibility if self._offers_weekly(pool) else None
+        return PoolDisplay(self._notice_key(pool), self.reset_notices, weekly)
+
     def public(self, slug, *, encode=None):
         for pool in self.config.pools.values():
             if pool.public_slug != slug:
                 continue
-            notices = self.reset_notices
-            key = self._notice_key(pool) if notices else None
-            choice = notices.choice(key) if notices else None
             generation = self.directory_generation
             if self.state.enabled(pool):
                 cached = self.published.get(pool.id)
@@ -498,9 +512,7 @@ class Service:
                     raise Problem("not-ready", 503)
                 data = dict(cached[1], displayTimeZone=updates.display_zone(self.config))
                 output = self._status_encoder(encode, generation, pool)
-                if choice and choice.enabled:
-                    return notices.project(data, key, choice, output)
-                return output(data) if output else data
+                return self._display(pool).response(data, output)
         raise Problem("missing", 404)
 
     def authorized(self, actor, permission=None):
@@ -527,6 +539,9 @@ class Service:
             options["batchLimits"] = True
         if self.reset_notices:
             options["tibosay"] = True
+        weekly = [p.id for p in allowed if self._offers_weekly(p)]
+        if weekly:
+            options["weeklyPools"] = weekly
         if any(p.upstream for p in allowed):
             from .managed import deck_providers
 
@@ -657,10 +672,9 @@ class Service:
 
     def start_status(self, actor, slug, params, *, encode=None):
         owner, pools = self._read_scope(actor, slug)
-        notices = self.reset_notices
         selected = params.get("noticePool")
         target = None
-        if notices and selected is not None:
+        if selected is not None:
             target = next((p for p in pools if p.number == selected), None)
             if target is None:
                 raise Problem("forbidden", 403)
@@ -689,8 +703,7 @@ class Service:
                 cliproxyStacks=stacks,
                 operations=self.events(pools, owner, actor),
             )
-            key = self._notice_key(target) if target else None
-            choice = notices.choice(key) if target else None
+            display = self._display(target) if target else None
             generation = self.directory_generation
             active, rights = self._confirm_scope(actor, owner, pools)
             if live_resets and "reset" not in rights:
@@ -723,12 +736,11 @@ class Service:
                     raise Problem("forbidden", 403)
             result["displayTimeZone"] = updates.display_zone(self.config)
             output = self._status_encoder(encode, generation)
-            # An independent site announcement can change on an unchanged pool snapshot.
-            if choice and notices.current(key, choice):
+            if display:
                 revision = self._access_revision(actor, owner, active, rights)
-                binding = (revision, generation)
-                result["tibosay"] = notices.control(key, choice, target.number, binding)
-                return notices.project(result, key, choice, output)
+                return display.response(
+                    result, output, admin=(target.number, (revision, generation))
+                )
             return output(result) if output else result
 
         return StatusRead(jobs, finish)

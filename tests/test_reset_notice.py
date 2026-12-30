@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from cpa_deck import config, reset_notice as notices
 from cpa_deck.managed import settings
+from cpa_deck.pool_display import Choice, PoolDisplay, WeeklyVisibility
 from tests.managed_support import config_text
 
 
@@ -169,6 +170,61 @@ class ResetNoticeTests(unittest.TestCase):
                 writer.join(4)
             self.assertEqual(results, [200])
             self.assertFalse(feed.choice("a").enabled)
+
+    def test_weekly_choice_is_independent_persistent_and_never_in_public_responses(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "choices.db"
+
+            @contextmanager
+            def database():
+                db = sqlite3.connect(path)
+                try:
+                    yield db
+                finally:
+                    db.close()
+
+            feed = notices.ResetNotices(database)
+            weekly = WeeklyVisibility(database)
+            first = PoolDisplay("a", feed, weekly)
+            controls = first.project({}, admin=("1", "user"))
+            public = {"stacks": [{"weeklyQuota": {"groups": [1]}, "name": "Example"}]}
+            hidden = {"stacks": [{"name": "Example"}]}
+            body = dict(controls["weeklyVisibility"], enabled=False)
+            self.assertEqual(feed.save("a", "1", body, "user", lambda: True), 409)
+            self.assertEqual(weekly.save("a", "1", body, "user", lambda: True), 200)
+            self.assertEqual(first.project(public), hidden)
+            self.assertTrue(feed.choice("a").enabled)
+            self.assertTrue(weekly.choice("b").enabled)
+            self.assertFalse(WeeklyVisibility(database).choice("a").enabled)
+            with database() as db:
+                db.execute("UPDATE reset_notice_settings SET revision='broken'")
+                db.commit()
+            broken = PoolDisplay("a", None, WeeklyVisibility(database))
+            self.assertEqual(broken.project(public), hidden)
+            self.assertEqual(broken.project({}, admin=("1", "user")), {})
+            self.assertIn("weeklyQuota", public["stacks"][0])
+
+    def test_overlapping_display_changes_during_encoding_never_resurrect_public_data(self):
+        feed = notices.ResetNotices()
+        weekly = WeeklyVisibility()
+        feed.choices["a"] = weekly.choices["a"] = Choice(True, "")
+        feed._finish(int(notices.time.time()) + 600)
+        public = {"stacks": [{"poolStatus": "online", "weeklyQuota": {"groups": [1]}}]}
+        for order in ((weekly, feed), (feed, weekly)):
+            feed.choices["a"] = weekly.choices["a"] = Choice(True, "")
+            changes = list(order)
+
+            def encode(data):
+                raw = json.dumps(data)
+                if changes:
+                    changes.pop().choices["a"] = Choice(False, "off")
+                return raw
+
+            with patch.object(feed, "refresh_if_due") as refresh:
+                raw = PoolDisplay("a", feed, weekly).response(public, encode)
+                self.assertEqual(json.loads(raw), {"stacks": [{"poolStatus": "online"}]})
+                refresh.assert_not_called()
+            self.assertIn("weeklyQuota", public["stacks"][0])
 
     def test_both_site_switches_are_opt_in_booleans(self):
         with TemporaryDirectory() as folder:
@@ -339,8 +395,8 @@ class ResetNoticeTests(unittest.TestCase):
 
     def test_one_nonblocking_refresh_for_all_pools_and_unchanged_status(self):
         feed = notices.ResetNotices()
-        choice = notices.Choice(True, "")
-        feed.choices.update(a=choice, b=choice, c=notices.Choice(False, "disabled"))
+        choice = Choice(True, "")
+        feed.choices.update(a=choice, b=choice, c=Choice(False, "disabled"))
         started = threading.Event()
         release = threading.Event()
         complete = threading.Event()
@@ -356,6 +412,9 @@ class ResetNoticeTests(unittest.TestCase):
             finish(value)
             complete.set()
 
+        def read_status(key):
+            return PoolDisplay(key, feed, None).response(payload, identity)
+
         payload = {"unchanged": True}
         with (
             patch.object(notices, "_read", side_effect=read) as fetch,
@@ -363,18 +422,18 @@ class ResetNoticeTests(unittest.TestCase):
             patch.object(notices.time, "time", return_value=NOW),
         ):
             try:
-                self.assertIs(feed.project(payload, "c", feed.choices["c"], identity), payload)
+                self.assertIs(read_status("c"), payload)
                 self.assertFalse(feed.pending)
-                self.assertIs(feed.project(payload, "a", choice, identity), payload)
+                self.assertIs(read_status("a"), payload)
                 self.assertTrue(started.wait(1))
                 for _ in range(30):
-                    self.assertIs(feed.project(payload, "b", choice, identity), payload)
+                    self.assertIs(read_status("b"), payload)
                 self.assertFalse(complete.is_set())
             finally:
                 release.set()
             self.assertTrue(complete.wait(2))
             for _ in range(30):
-                result = feed.project(payload, "b", choice, identity)
+                result = read_status("b")
                 self.assertTrue(result["unchanged"])
                 self.assertEqual(set(result["codexReset"]), {"by", "validFor"})
                 self.assertEqual(result["codexReset"]["by"], NOW + 3600)
@@ -384,11 +443,11 @@ class ResetNoticeTests(unittest.TestCase):
     def test_expiry_failures_and_retry_budget_are_independent_of_pool_data(self):
         feed = notices.ResetNotices()
         payload = {"ok": True}
-        choice = notices.Choice(True, "")
+        choice = Choice(True, "")
         feed.choices["a"] = choice
 
         def status():
-            return feed.project(payload, "a", choice, identity)
+            return PoolDisplay("a", feed, None).response(payload, identity)
 
         with (
             patch.object(notices.time, "time", return_value=NOW) as clock,

@@ -67,8 +67,15 @@
     </aside>
     <header class="topbar">
       <div class="overview-heading"><div><p class="eyebrow">管理控制台</p><h1 id="overviewTitle" tabindex="-1">号池概览</h1></div><p class="sync-status" id="syncStatus" role="status">正在读取状态…</p><p class="sync-status" id="peerStatus" role="status" hidden></p></div>
+      <p class="codex-reset-notice" id="codexResetNotice" role="status" hidden></p>
       <div class="top-controls">
         <div class="top-actions">
+          <button type="button" class="btn" id="poolDisplayButton" aria-haspopup="dialog" aria-controls="poolDisplayDialog" aria-label="显示设置" title="显示设置" hidden>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>
+            </svg>
+            <span>显示设置</span>
+          </button>
           <button type="button" class="deck-language" data-deck-language lang="en" aria-label="Switch to English" title="Switch to English">EN</button>
           <button class="btn" type="button" id="refreshBtn" aria-label="刷新号池概览" title="刷新号池概览" aria-busy="false">
             <svg width="16" height="16" class="control-icon" data-icon="refresh-cw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -78,6 +85,30 @@
         </div>
       </div>
     </header>
+    <dialog id="poolDisplayDialog" aria-labelledby="poolDisplayTitle" aria-describedby="poolDisplayName">
+      <header>
+        <div>
+          <h2 id="poolDisplayTitle">显示设置</h2>
+          <p id="poolDisplayName" dir="auto"></p>
+        </div>
+        <button type="button" class="btn" id="poolDisplayClose" aria-label="关闭" autofocus>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div id="poolWeeklySetting" hidden>
+        <button type="button" id="poolWeeklyToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolWeeklyTitle" aria-describedby="poolWeeklyHint" disabled>
+          <span><strong id="poolWeeklyTitle">公开精确周额度</strong><small id="poolWeeklyHint">关闭后，公开页只显示号池状态。管理端仍可查看详细额度。</small></span>
+          <i aria-hidden="true"></i>
+        </button>
+      </div>
+      <div id="poolNoticeSetting" hidden>
+        <button type="button" id="poolNoticeToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolNoticeTitle" aria-describedby="poolNoticeHint" disabled>
+          <span><strong id="poolNoticeTitle">Codex 额外重置预告</strong><small id="poolNoticeHint">同步控制本池管理端和已启用的公开用量页。</small></span>
+          <i aria-hidden="true"></i>
+        </button>
+      </div>
+      <p role="status" id="poolNoticeStatus"></p>
+    </dialog>
     <section class="panel operations-panel" id="operationsPanel" aria-labelledby="operationsTitle" hidden>
       <div class="panel-header"><div><h2 id="operationsTitle">操作记录</h2></div><span class="operations-status" id="operationsStatus" role="status">正在读取记录…</span></div>
       <div class="operations-body">
@@ -223,15 +254,6 @@
 
     <section class="dashboard-grid workspace-view" id="poolsView" data-workspace-section="pools">
       <main class="primary-column">
-        <div class="pool-reset-bar">
-          <p class="codex-reset-notice" id="codexResetNotice" role="status" hidden></p>
-          <div id="poolNoticeSetting" hidden>
-            <button type="button" id="poolNoticeToggle" class="notice-switch" role="switch" aria-checked="false" disabled>
-              <span>Codex 额外重置预告</span><i aria-hidden="true"></i>
-            </button>
-            <span role="status" id="poolNoticeStatus"></span>
-          </div>
-        </div>
         <div class="overview-grid" id="overviewGrid"><div class="loading-state">正在读取号池…</div></div>
         <section class="panel">
           <div class="panel-header sr-only">

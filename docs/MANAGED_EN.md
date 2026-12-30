@@ -47,7 +47,7 @@ Keep `paths.cpa_binary` pointing to the stable executable maintained by your upd
 }
 ```
 
-Use a stable 2–20 character lowercase alphanumeric slug starting with a letter. Check the [reserved names](../cpa_deck/managed/pool_registry.py). The display name is its uppercase form. For CPA port P, reserve P+470, P+10 and P+10000 without collisions with any pool or Deck. New CPA ports default to 8400–8499. Use `site.new_port_first` and `site.new_port_last` to change the range. The decimal port string identifies historical budgets, operations and pause records. Never renumber or reuse it.
+Use a stable 2–20 character lowercase alphanumeric slug starting with a letter. Check the [reserved names](../cpa_deck/managed/pool_registry.py). The display name is its uppercase form. Keep an existing CPA on its port P. P+10 is for Keeper and P+10000 for its local relay to CPA. P+470 is reserved in the registry and checked for conflicts at creation. Keep it private. Avoid collisions with Deck and all other pools. New CPA ports default to 8400–8499. Use `site.new_port_first` and `site.new_port_last` to change the range. The decimal port string identifies historical budgets, operations and pause records. Never renumber or reuse it.
 
 ## 2. Stage and check
 
@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.14.0.tar.gz
-cd cpa-deck-0.14.0
+tar -xzf cpa-deck-0.15.0.tar.gz
+cd cpa-deck-0.15.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.14.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.14.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.14.0
+  --wheel ../cpa_deck-0.15.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.15.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.15.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.14.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.15.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -185,11 +185,19 @@ Pool administrators may manage one or more assigned, enabled pools. The server c
 
 **Lifecycle prerequisites** include a verified reference pool, trusted plugin and panel files, and a JSON-formatted Keeper `compose.yaml` with `services.keeper.image` pinned to an installed `sha256` image ID. Check Docker Compose, `systemd-run`, `socat`, Nginx, ports, private work paths and names `<slug>.service`, `<slug>-relay.service` and `cpa-usage-keeper-<port>`. New pools receive independent secrets. `gateway.disable_fast` and `filter_image_tools` set new-pool defaults. Existing per-pool settings are retained. Operations check registry versions, gateway changes and concurrent jobs. Applying a change can reload Nginx. Leave this off without a full test host.
 
+### Optional summary edit receipts
+
+A deployment with a custom whole-file check may need these receipts. Deck creates no journal by default. To opt in, independently preserve the verified registry and admin roster. Provision `summary-receipts.json` under the private `paths.jobs` directory. The worker's effective user must own both the directory and file. Only the owner may write the directory. Use a regular file with one link, mode 0600 and no symlinks in its path. Start with a JSON object containing only `schema` (integer 1), `baseSha256` and `head` (both set to the lowercase SHA-256 hex digest of the original registry bytes) and an empty `records` array.
+
+A successful authorized edit can append a receipt only when the exact bytes can be reproduced by changing one pool summary and the gateway is unchanged. Records contain a job ID, time and digests. They omit the original text, emails and keys. The limits are 1024 records and 1 MiB. If evidence cannot be recorded, a completed edit still stands. Check the directory before retrying.
+
+Keep a trusted starting point, current head and any intermediate originals needed to reconstruct each step independently. The journal establishes internal continuity only. Verify its origin and freshness separately. Review gaps, renames, other field changes and mismatches manually. Receipts leave installation metadata and upgrade checks untouched.
+
 ### Extra Codex reset notices
 
 Pages and reset notices follow the confirmed [maintenance time zone](SCHEDULES_EN.md). Without a bound schedule, they use the existing managed `[site].timezone`. Check all next run times when changing it.
 
-**Allow TiboSay lookups** defaults to off in the [setup guide](GUIDE_EN.md). For an existing site, use the [managed configuration and privacy instructions](CONFIGURATION_EN.md#extra-codex-reset-notices). No standalone configuration is needed. Once enabled, pool admins can toggle **Extra Codex reset** in **Pool overview** or **Usage**. Each pool has one setting for its dashboard and any existing public usage page.
+**Allow TiboSay lookups** defaults to off in the [setup guide](GUIDE_EN.md). For an existing site, use the [managed configuration and privacy instructions](CONFIGURATION_EN.md#extra-codex-reset-notices). No standalone configuration is needed. Once enabled, pool admins can open **Display settings** in **Pool overview** or **Usage** and toggle **Extra Codex reset**. Each pool has one setting for its dashboard and any existing public usage page.
 
 ### Accounts and pool settings
 
@@ -253,7 +261,13 @@ Tell clients before changing a code. Once confirmed, the previous `/api/<old-cod
 
 ### Publication
 
-Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The latter also publishes future enabled pools. `models` exposes model names and usage, `weekly` exposes weekly quotas and `ranking` enables rankings. `aliases` can reveal personal information. Enable it only after reviewing the names and obtaining consent.
+Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The latter also publishes future enabled pools. `models` exposes model names and usage, `weekly` permits weekly quota publication and `ranking` enables rankings. `aliases` can reveal personal information. Enable it only after reviewing the names and obtaining consent.
+
+**Pool status** follows the same rules on both pages. A successful, nonempty model list gives **Service online**. A confirmed empty pool gives **No upstreams**. A model API 5xx response or a stopped CPA service with a confirmed missing listener gives **Service issue**. When all Codex accounts have reached their limits or have paused for quota, the status is **Codex quota limited**. Without recent service evidence, a ready account can give **Codex likely available**. Insufficient evidence gives **Unknown status**. These estimates cannot guarantee a successful request.
+
+The public page reuses service checks from the last two minutes and existing quota data. It does not probe models. Individual issues with the native admin page, WebSocket setup, usage page, Keeper or relay appear in admin diagnostics. Maintenance and upgrades retain their own checks. Ports, diagnostic details and account identities stay private.
+
+Pools that allow weekly quota publication initially show eligible samples. The owner or any current admin of the pool can turn off **Show exact weekly quota** in **Display settings**. The public response then omits plan groups, percentages and account counts while keeping pool status visible. Other pools and admin quota details are unaffected.
 
 `minimum` defaults to 3 and applies only to weekly quota samples per plan. Rankings combine each member's keys within a pool, separately per model and per 24-hour or 72-hour window. Previously linked usage remains marked as historical after key revocation or member removal. Enabled aliases also apply to historical rows. Review the audience first, since even one member can appear.
 
@@ -285,7 +299,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.14.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.15.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

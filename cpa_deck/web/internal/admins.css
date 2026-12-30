@@ -28,7 +28,9 @@
 :is(#admin-form,#registry-form) h2, :is(#admin-form,#registry-form) p { margin: 0; }
 :is(#admin-form,#registry-form) label { display: grid; gap: 6px; font-size: 13px; min-width: 0; }
 :is(#admin-form,#registry-form) input:not([type="checkbox"]), :is(#admin-form,#registry-form) select { width: 100%; box-sizing: border-box; padding: 8px; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; }
-.admin-grid { margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.admin-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+:is(#admin-form,#registry-form) :is(input,select) { min-width:0; }
+#admin-form select, .admin-filter select { text-overflow:ellipsis; }
 #pool-options { min-width: 0; margin: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
 #pool-list { display: flex; flex-wrap: wrap; gap: 9px 14px; }
 #pool-list label { display: flex; align-items: center; min-height: 36px; cursor: pointer; overflow-wrap: anywhere; }
@@ -49,8 +51,8 @@
 #permission-delta { padding: 8px 0 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 #permission-delta summary { font-weight: 600; cursor: pointer; }
 #admin-form #permission-delta p { margin-top: 4px; color: var(--muted); }
-@media (max-width: 390px) {
-  #admin-dialog { scroll-padding-bottom: 120px; }
+@media (max-width: 510px) {
+  #admin-dialog { scroll-padding-bottom: 126px; }
   #permission-tally { flex-basis: 100%; display: flex; gap: 6px; justify-content: space-between; }
   #permission-tally span { flex: 0 0 auto; max-width: 66%; text-align: right; }
 }
@@ -101,7 +103,7 @@
 #admin-dialog:has(.batch-mode) { width: min(580px, calc(100% - 28px)); }
 .admin-actions .admin-delete { color: var(--error); }
 .batch-fields, .batch-review { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
-.batch-people, .batch-choices { overflow-y: auto; max-height: min(46vh, 420px); padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; scrollbar-width: thin; }
+.batch-people, .batch-choices { min-width:0; overscroll-behavior:contain; overflow-y: auto; max-height: min(46vh, 420px); padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; scrollbar-width: thin; }
 .batch-people label + label, .batch-choice + .batch-choice, .batch-review article + article { border-top: 1px solid var(--line); }
 #admin-form .batch-people label { display: flex; align-items: center; gap: 10px; cursor: pointer; padding: 10px 0; }
 .batch-editor small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
@@ -142,7 +144,9 @@
   .permission-choice .permission-help { padding-left: 35px; }
   .batch-roles { grid-template-columns: minmax(0,1fr); }
   .batch-search { grid-template-columns: minmax(0,1fr); }
-  #admin-form .batch-search .granted-filter, .batch-editor .btn { min-height: 40px; }
+  #admin-form .batch-search .granted-filter, .batch-editor .btn { min-height: 44px; }
+  .batch-options span { min-height:44px; text-align:center; overflow-wrap:anywhere; }
+  .batch-people, .batch-choices { padding-inline:8px; }
 }
 
 #permission-options :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
@@ -153,8 +157,13 @@
   #permission-restore { min-height: 44px; }
   #permission-picker input[type="search"] { font-size: 16px; }
 }
-@media (max-width: 24em) {
+@media (max-width: 440px) {
   .permission-tools { grid-template-columns: minmax(0, 1fr); }
+  #permission-options { grid-template-columns:minmax(0,1fr); }
+  #permission-list { grid-area:2 / 1; justify-content:space-between; margin-left:0; }
+  #permission-presets .btn, .batch-editor .btn { overflow-wrap:anywhere; text-wrap:balance; }
+  .admin-filter :is(input,select) { width:100%; min-height:44px; }
+  .admin-row .admin-actions .btn { flex:1 1 auto; }
   #permission-picker select { min-height: 44px; font-size: 16px; }
 }
 @media (forced-colors: active) {

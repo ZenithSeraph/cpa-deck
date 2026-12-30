@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.14.0 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.15.0 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -49,7 +49,7 @@
 }
 ```
 
-`slug` 是 2–20 位小写字母和数字，以字母开头，避开 [保留词](../cpa_deck/managed/pool_registry.py)。名称为其大写形式。对本机 CPA 端口 P，三个派生端口依次为 P+470、P+10、P+10000，不能与任何池和 Deck 的端口冲突。默认新端口范围为 8400–8499，可用 `site.new_port_first` 和 `site.new_port_last` 调整。池的内部 ID 沿用十进制端口字符串，关系到历史预算、操作和暂停记录，请勿重排或复用。
+`slug` 是 2–20 位小写字母和数字，以字母开头，避开 [保留词](../cpa_deck/managed/pool_registry.py)。名称为其大写形式。接入已有 CPA 时保留原端口 P。P+10 用于 Keeper，P+10000 用于 Keeper 到 CPA 的本机中继。P+470 为目录中的预留端口，创建时检查冲突，无需对外开放。各端口均不能与其他池及 Deck 冲突。默认新端口范围为 8400–8499，可用 `site.new_port_first` 和 `site.new_port_last` 调整。池的内部 ID 沿用十进制端口字符串，关系到历史预算、操作和暂停记录，请勿重排或复用。
 
 ## 2. 安装版本并只读预检
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.14.0.tar.gz
-cd cpa-deck-0.14.0
+tar -xzf cpa-deck-0.15.0.tar.gz
+cd cpa-deck-0.15.0
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.14.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.14.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.14.0
+  --wheel ../cpa_deck-0.15.0-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.15.0-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.15.0
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.14.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.15.0`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -187,11 +187,19 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18741/ops-access
 
 **生命周期的额外要求**　已有至少一个验收过的参考池，插件与原生页面是本机可信文件，Keeper 的 `compose.yaml` 使用 JSON 格式且 `services.keeper.image` 为已安装的 `sha256` 镜像 ID。需要 Docker Compose、`systemd-run`、`socat`、Nginx 以及可用的端口和受保护的工作目录。检查 `<slug>.service`、`<slug>-relay.service` 和 `cpa-usage-keeper-<port>` 命名。新池使用独立凭据。`gateway.disable_fast` 与 `filter_image_tools` 用于新池配置，既有池保留各自的设置。池变更会检查目录版本、网关漂移与并行任务，应用后可能重载 Nginx。没有完整测试主机时保持关闭。
 
+### 简介变更记录（可选）
+
+只有使用自定义整文件校验的部署才可能需要这项记录。默认不创建文件。若要启用，先封存经核验的目录和管理员名单，在 `paths.jobs` 指向的私有目录预置 `summary-receipts.json`。目录归任务进程的有效用户所有，仅属主可写。文件须为同一属主、0600、单链接的普通文件，路径不能经过符号链接。初始 JSON 只含 `schema`（整数 1）、`baseSha256` 和 `head`（都填写已封存目录原始字节的 SHA-256 小写十六进制值）以及空数组 `records`。
+
+只有经授权的任务成功编辑单池简介、可逐字节重建目录且网关未变时才可追加。记录包含事务号、时间和校验值，不含简介原文、邮箱或密钥。上限为 1024 条、1 MiB。记录不可用时，已完成的目录变更仍有效，不要重复提交。
+
+部署者须独立保管可信起点、最新记录摘要和逐笔重建所需的中间文件。记录可校验连续性，无法单独证明来源或时效。缺失、断链、改名、其他字段变化或任何证据不符时都应人工复核。此功能不修改安装登记，也不放宽升级校验。
+
 ### Codex 额外重置预告
 
 页面与预告沿用已确认的[自动维护时区](SCHEDULES.md)。没有绑定计划时，使用本模式原有的 `[site].timezone`。变更计划前核对所有任务的下次执行时刻。
 
-[初始引导](GUIDE.md)中的**允许查询 TiboSay** 默认关闭。已有站点可按[配置与隐私说明](CONFIGURATION.md#codex-额外重置预告)设置托管配置，无需创建独立模式配置。允许后，各池管理员可在**号池概览**或**用量统计**切换 **Codex 额外重置预告**。同一池的管理端和已开放的公开用量页共用这个设置。
+[初始引导](GUIDE.md)中的**允许查询 TiboSay** 默认关闭。已有站点可按[配置与隐私说明](CONFIGURATION.md#codex-额外重置预告)设置托管配置，无需创建独立模式配置。允许后，各池管理员可在**号池概览**或**用量统计**打开**显示设置**，切换 **Codex 额外重置预告**。同一池的管理端和已开放的公开用量页共用这个设置。
 
 ### 添加账号与设置
 
@@ -255,7 +263,13 @@ DeepSeek 的 Chat Completions 和 Codex（Responses）是两个入口。新增�
 
 ### 公开数据
 
-`[public]` 中选择 `pools = ["spruce"]` 或 `all_pools = true`，只能使用一种。后者会自动包含将来启用的池。`models` 公开模型名称及用量，`weekly` 公开周额度，`ranking` 公开排名。`aliases` 还会公开别名，只有在已取得相应同意且确认名称不含个人信息时才开启。技术过滤不能代替人工检查。
+`[public]` 中选择 `pools = ["spruce"]` 或 `all_pools = true`，只能使用一种。后者会自动包含将来启用的池。`models` 公开模型名称及用量，`weekly` 允许公开精确周额度，`ranking` 公开排名。`aliases` 还会公开别名，只有在已取得相应同意且确认名称不含个人信息时才开启。技术过滤不能代替人工检查。
+
+**号池状态**在管理端和公开页采用同一规则。已有模型目录检查返回可用模型时显示「服务在线」，确认空池时显示「暂无上游」。模型接口返回 5xx，或 CPA 服务已停止且确认端口未监听，显示「服务异常」。全部 Codex 账号确认受限或因额度暂停时，显示「Codex 额度受限」。缺少服务检查时，有有效可用样本可显示「Codex 预计可用」，证据不足则显示「状态未知」。这些状态不保证每次请求都能成功。
+
+公开页复用最近两分钟内的服务检查和已有额度数据，不主动测试模型。原生管理页、WebSocket 配置、统计页、Keeper 和中继的单独故障由管理端诊断，升级与维护仍执行各自的检查。公开页不披露端口、错误详情或账号身份。
+
+允许公开周额度的池默认显示符合样本要求的明细。总管理员或在任池管理员可在**显示设置**中关闭**公开精确周额度**。公开接口随后省略分组、比例和账号数，保留号池状态。其他池和管理端额度不受影响。
 
 `minimum` 默认 3，仅用于按套餐核对周额度的有效账号数。排行按同池同人合并，每个模型、24 小时和 72 小时分别统计。撤销 Key 或移除成员后，窗口内已归属的用量仍标注为历史。启用简称时，历史行也会显示公开简称。人数少时仍会展示排行，请在公开前确认范围。
 
@@ -287,7 +301,7 @@ DeepSeek 的 Chat Completions 和 Codex（Responses）是两个入口。新增�
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.14.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.15.0",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

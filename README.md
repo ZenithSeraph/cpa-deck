@@ -6,7 +6,9 @@
 
 Share one pool with friends or give each research team its own CPA instance. The owner assigns pools and picks a starting role for each admin. Adjust individual actions or review a batch before saving. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
 
-**Upgrading to 0.14.0?** [Check pool assignments](docs/UPGRADE_EN.md) first. All current admins, including those previously read-only, can add provider keys, connect upstream accounts and refresh quotas in assigned active pools where enabled.
+**New in 0.15.0** · Show pool status on the public usage page and choose whether to share exact weekly quota. Each pool's admins can change this in **Display settings** within the site's publication policy.
+
+**Upgrading from before 0.14.0?** [Check pool assignments](docs/UPGRADE_EN.md) first. All current admins, including those previously read-only, can add provider keys, connect upstream accounts and refresh quotas in assigned active pools where enabled.
 
 ![Pool overview with account quotas in the read-only demo](docs/images/console-en.png)
 

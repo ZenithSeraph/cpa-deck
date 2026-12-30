@@ -12,7 +12,7 @@ from anyio.to_thread import current_default_thread_limiter
 from cpa_deck.auth import Access, parse
 from cpa_deck.demo import demo
 from cpa_deck.http import application
-from cpa_deck.reset_notice import Choice
+from cpa_deck.pool_display import Choice
 from cpa_deck.service import Service
 from cpa_deck.state import Problem, State
 from tests.support import (
@@ -450,6 +450,57 @@ class PublicRefreshTests(unittest.TestCase):
                     finally:
                         change(self.a, True)
                         change(self.b, True)
+
+    def test_public_weekly_choice_is_scoped_and_requires_no_optional_permission(self):
+        with (
+            site(public_slug="one", public_name="One", public_quota=True) as s,
+            patch("cpa_deck.reset_notice.HTTPSConnection") as transport,
+        ):
+            path = "/ops-pool-api/spruce/quota/weekly"
+            mine = "/ops-pool-api/spruce/status?compact=2&noticePool=" + s.a.number
+            owner = "/ops-api/status?compact=2&noticePool="
+            public = "/ops-public-api/one/status?compact=1"
+
+            def published():
+                data = s.data(public, None, headers={"Host": PUBLIC})
+                self.assertTrue({"weeklyVisibility", "tibosay", "codexReset"}.isdisjoint(data))
+                return data["stacks"][0]
+
+            s.grant(permissions=[])
+            access = s.data("/ops-access", MEMBER)
+            self.assertEqual(access["capabilities"]["weeklyPools"], ["spruce"])
+            self.assertNotIn("tibosay", access["capabilities"])
+            self.assertNotIn("weeklyVisibility", s.data(owner + s.b.number))
+            first = s.data(mine, MEMBER)
+            row = first["weeklyVisibility"]
+            self.assertTrue(row["enabled"])
+            status = first["cliproxyStacks"][0]["poolStatus"]
+            self.assertEqual(published()["poolStatus"], status)
+            self.assertIn("weeklyQuota", published())
+            body = dict(row, enabled=False)
+            self.assertEqual(s.request(path, MEMBER).status_code, 405)
+            self.assertEqual(s.request(path, OWNER, body=body).status_code, 409)
+            for bad in (dict(body, enabled=0), dict(body, extra=True)):
+                self.assertEqual(s.request(path, MEMBER, body=bad).status_code, 400)
+            foreign = {"Origin": "https://other.example.com"}
+            self.assertEqual(s.request(path, MEMBER, body, foreign).status_code, 403)
+            self.assertEqual(s.request(path, MEMBER, dict(body, pool=s.b.number)).status_code, 403)
+            self.assertTrue(s.data(path, MEMBER, body)["ok"])
+            self.assertEqual(s.request(path, MEMBER, body).status_code, 409)
+            same = s.data(mine + "&since=" + first["snapshotId"], MEMBER)
+            self.assertTrue(same["unchanged"])
+            self.assertFalse(same["weeklyVisibility"]["enabled"])
+            self.assertNotIn("weeklyQuota", published())
+            self.assertEqual(published()["poolStatus"], status)
+            row = s.data(owner + s.a.number)["weeklyVisibility"]
+            self.assertFalse(row["enabled"])
+            self.assertTrue(s.data(path, OWNER, dict(row, enabled=True))["ok"])
+            self.assertIn("weeklyQuota", published())
+            s.grant([s.b.number], permissions=[])
+            self.assertEqual(s.request(path, MEMBER, body).status_code, 403)
+            self.assertNotIn("weeklyVisibility", s.data(owner + s.b.number))
+            self.assertIn("weeklyQuota", published())
+            transport.assert_not_called()
 
     def test_notice_scope_persists_independently_and_keeps_public_responses_minimal(self):
         path = "/ops-pool-api/spruce/quota/notice"

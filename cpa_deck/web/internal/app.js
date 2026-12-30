@@ -124,7 +124,7 @@ const deckPool = id => poolDefinitions[poolSlugById[String(id)]];
 function deckAccess(data) {
   if (data.displayTimeZone) applyDeckZone(data.displayTimeZone);
   deckOptions = data.capabilities || {};
-  if (deckOptions.tibosay !== true) poolNotices.clear();
+  if (!deckOptions.tibosay && !deckOptions.weeklyPools?.length) poolNotices.clear();
   isPortalOwner = data.role === 'full-admin';
   operationGrants = data.permissions ?? null;
   accessRevision = data.accessRevision || null;
@@ -277,7 +277,6 @@ let managementAccessEpoch = 0;
 let managementAccessBlocked = false;
 let accessCheck = null;
 const managementRequests = new Set();
-const renewalAttemptKey = 'cpa-ops-access-redirect';
 let sessionActor = null;
 let renewalPending = false;
 let renewalNotice;
@@ -647,23 +646,14 @@ function finishSessionRenewal() {
   renewalNotice?.close();
   renewalNotice?.remove();
   renewalNotice = null;
-  try { sessionStorage.removeItem(renewalAttemptKey); } catch { /* Storage is optional. */ }
 }
 
 function renewAccessSession() {
   renewalPending = true;
   document.body.classList.add('access-pending');
   const editor = document.querySelector('dialog[open]:not(#opsSessionRenewal), #modalBackdrop.open [role="dialog"]');
-  if (!editor && !modalMutationPending) {
-    try {
-      // Stop automatic navigation if the renewed document still gets redirected.
-      if (!sessionStorage.getItem(renewalAttemptKey)) {
-        sessionStorage.setItem(renewalAttemptKey, '1');
-        window.location.reload();
-        return;
-      }
-    } catch { /* A manual link is safe even when storage is unavailable. */ }
-  }
+  // Access can require another passkey. Never turn a background read into
+  // navigation, even if there is no unsaved form or storage is unavailable.
   if (!renewalNotice) {
     renewalNotice = document.createElement('dialog');
     renewalNotice.id = 'opsSessionRenewal';
@@ -676,12 +666,24 @@ function renewAccessSession() {
     login.rel = 'noopener noreferrer';
     login.textContent = deckT("在新标签页续签");
     message.id = 'renewalMessage';
-    renewalNotice.append(message, login);
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn btn-ghost';
+    retry.textContent = deckT("重新确认权限");
+    retry.addEventListener('click', async () => {
+      if (!renewalPending || accessCheck || document.hidden) return;
+      retry.disabled = true;
+      try { await refreshVisibleView({type:'renewal'}); }
+      finally { retry.disabled = false; }
+    });
+    const actions = document.createElement('div');
+    actions.append(login, retry);
+    renewalNotice.append(message, actions);
   }
   renewalNotice.firstElementChild.textContent = editor
     ? deckT("登录需要续签。请在新标签页完成后返回，当前表单会保留。")
     : deckT("登录需要续签。请完成登录后返回此页。");
-  renewalNotice.lastElementChild.href = deckLocale.link('/');
+  renewalNotice.querySelector('a').href = deckLocale.link('/');
   if (!renewalNotice.open) {
     document.body.append(renewalNotice);
     renewalNotice.showModal();
@@ -727,7 +729,7 @@ function verifyManagementAccess() {
         (modalPoolSlug
           ? JSON.stringify(poolDefinitions[modalPoolSlug]) !== JSON.stringify(scope.entries[modalPoolSlug])
           : JSON.stringify(poolDefinitions) !== JSON.stringify(scope.entries));
-      const renewedGrantChanged = renewalPending && (
+      const renewedGrantChanged = renewalPending && workspaceStarted && (
         !actor || !sessionActor || JSON.stringify(poolDefinitions) !== JSON.stringify(scope.entries));
       finishSessionRenewal();
       if (!scope.current || managementAccessBlocked || actorChanged || optionsChanged || dialogChanged || renewedGrantChanged) {
@@ -1264,7 +1266,8 @@ function servicePanel(stack) {
   const actions = (stack.actions || []).filter(key => actionMap.has(key));
   if (!checks.length && !actions.length) return '';
   const groups = [
-    ['cliproxy', 'CPA', ['unit','tcp','api','api-guard','websocket','management-page','management-guard']],
+    ['cliproxy', 'CPA', ['unit','tcp','api']],
+    ['support', deckT("管理与连接检查"), ['api-guard','websocket','management-page','management-guard']],
     ['usage', 'Usage Keeper', ['keeper','usage-page']],
     ['relay', 'Keeper → CPA', ['relay-unit','relay-port']],
   ];
@@ -3798,10 +3801,7 @@ function renderOverview(data) {
     const total = quota.sourceAvailable === false ? null : quota.codexAccounts;
     const accounts = measured ? deckT("Codex 预计可用 {0}/{1}", fmtNumber(capacity.readyAccounts), fmtNumber(capacity.totalAccounts))
       : Number.isInteger(total) ? deckT("{0} 个 Codex", fmtNumber(total)) : '';
-    const limited = stack.quotaWaiting || (measured && !capacity.readyAccounts && capacity.limitedAccounts === capacity.totalAccounts);
-    const condition = !stack.ok ? 'bad' : limited ? 'warn' : 'ok';
-    const label = !stack.ok ? stack.statusText || deckT("异常") : stack.emptyPool && !stack.quotaWaiting ? deckT("暂无上游")
-      : limited ? deckT("Codex 额度受限") : deckT("服务在线");
+    const {condition, label} = deckPoolStatus(stack.poolStatus);
     const keys = deckT("{0} 把 Key", fmtNumber(stack.apiKeyCount));
     const traffic = Number.isFinite(calls) ? [fmtNumber(calls), deckT("近 24h 请求")] : [fmtNumber(stack.apiKeyCount), deckT("API 密钥")];
     return `<button type="button" class="pool-tile" data-condition="${condition}" data-workspace-pool="${escapeHtml(stack.id)}">
@@ -4006,7 +4006,7 @@ function renderPoolOperations(stacks) {
   const focusIndex = [...target.querySelectorAll('button,a,summary,select')].indexOf(focused);
   const markup = stacks.map(stack => {
     if (stack.unavailable) return '';
-    return `<article class="operation-stack-row ${stack.ok ? '' : 'is-bad'}" id="operations-pool-${encodeURIComponent(stack.id)}" data-operations-pool="${escapeHtml(stack.id)}">
+    return `<article class="operation-stack-row" id="operations-pool-${encodeURIComponent(stack.id)}" data-operations-pool="${escapeHtml(stack.id)}">
       <div class="operation-stack-main">
         ${deckOptions.standalone || !deckFeature('diagnostics') || !deckAllows('diagnostics') ? "" : renderCompatibility(stack)}
         ${servicePanel(stack)}
@@ -4046,16 +4046,17 @@ function renderDeckUsage(stack) {
 }
 function renderStacks(stacks) {
   const render = stack => {
-    if (stack.unavailable) return `<article class="stack-row is-bad" id="pool-${encodeURIComponent(stack.id)}">
+    const {condition, label} = deckPoolStatus(stack.poolStatus);
+    if (stack.unavailable) return `<article class="stack-row" id="pool-${encodeURIComponent(stack.id)}">
       <div class="stack-main"><div class="stack-heading"><h3>${escapeHtml(stack.name)}</h3>
-        <div class="stack-status bad">${deckT("状态暂不可用")}</div></div>
+        <div class="stack-status neutral">${escapeHtml(label)}</div></div>
         <p class="empty">${deckT("暂时无法读取本池信息，将在下次同步时重试。")}</p></div></article>`;
-    return `<article class="stack-row ${stack.ok ? '' : 'is-bad'}" id="pool-${encodeURIComponent(stack.id)}">
+    return `<article class="stack-row ${condition === 'bad' ? 'is-bad' : ''}" id="pool-${encodeURIComponent(stack.id)}">
       <div class="stack-main">
-        <div class="stack-heading"><div class="stack-title"><span class="status-dot ${stack.ok ? 'ok' : 'bad'}"></span>
+        <div class="stack-heading"><div class="stack-title"><span class="status-dot ${condition}"></span>
           <h3>${escapeHtml(stack.name)}</h3></div>
           ${poolEndpoint(stack)}
-          <div class="stack-status ${stack.ok ? 'ok' : 'bad'}">${escapeHtml(stack.quotaWaiting ? deckT("额度耗尽，等待恢复") : stack.ok ? (stack.emptyPool ? deckT("服务在线 · 暂无上游") : deckT("服务在线")) : stack.statusText || deckT("异常"))}</div></div>
+          <div class="stack-status ${condition}">${escapeHtml(label)}</div></div>
         <div data-pool-content="pools">
           ${poolTools(stack)}
           ${renderQuotaSummary(stack)}
@@ -4156,7 +4157,7 @@ function renderResources(data) {
 async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
   const managed = managementRequestUrl(url);
   if (managed && managementAccessBlocked) throw managementAccessError();
-  if (managed && renewalPending && !await verifyManagementAccess()) {
+  if (managed && renewalPending) {
     throw new Error(deckT("请先完成登录续签，再重试。"));
   }
   const epoch = managementAccessEpoch;
@@ -4169,7 +4170,7 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
     }
     const response = await fetch(url, { ...opts, ...(managed ? {redirect: 'manual'} : {}), signal: ctrl.signal });
     if (managed && response.type === 'opaqueredirect') {
-      await verifyManagementAccess();
+      if (!renewalPending) await verifyManagementAccess();
       throw new Error(deckT("请确认登录状态后重试。"));
     }
     const data = await response.json().catch(() => {
@@ -4177,7 +4178,7 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
       if (response.ok) throw new Error(deckT("未能读取完整响应，请核对结果。"));
       return {ok:false, error:`HTTP ${response.status}`};
     });
-    if (managed && [401, 403, 404].includes(response.status)) await verifyManagementAccess();
+    if (managed && !renewalPending && [401, 403, 404].includes(response.status)) await verifyManagementAccess();
     // An unchanged status or a freshly reloaded directory can be the first
     // response after a personal grant changes. Keep the common path local.
     if (managed && epoch === managementAccessEpoch && accessRevision && data?.accessRevision &&
@@ -4193,49 +4194,91 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
 }
 
 function statusPaused() {
-  return document.hidden || (accessCheck && document.body.classList.contains('access-pending'));
+  return document.hidden || renewalPending || (accessCheck && document.body.classList.contains('access-pending'));
 }
 
-// The notice is shared. Its switch belongs to exactly one authorized pool.
+// Display choices and stale-write protection belong to one authorized pool.
 const poolNotices = (() => {
-  const host = document.getElementById('poolNoticeSetting');
-  const button = document.getElementById('poolNoticeToggle');
+  const open = document.getElementById('poolDisplayButton');
+  const dialog = document.getElementById('poolDisplayDialog');
+  const name = document.getElementById('poolDisplayName');
   const feedback = document.getElementById('poolNoticeStatus');
-  let current, saving = false, serial = 0, uncertain = false, checkedAccess = false;
-  function target() {
-    if (!button || !host || !feedback || deckOptions.tibosay !== true || deckOptions.demo ||
-        !httpsAccess || managementAccessBlocked || !['pools','usage'].includes(workspaceView)) return '';
-    if (scopedAdmin) return scopedPoolId;
-    return (deckPool(workspacePool) || poolDefinitions[workspacePool] || Object.values(poolDefinitions)[0])?.id || '';
+  const weekly = option('Weekly', 'weeklyVisibility', 'weekly');
+  const notice = option('Notice', 'tibosay', 'notice');
+  const options = [weekly, notice];
+  let saving = false, serial = 0, checkedAccess = false, shownPool = '';
+
+  function option(id, field, route) {
+    const host = document.getElementById('pool' + id + 'Setting');
+    const button = document.getElementById('pool' + id + 'Toggle');
+    const item = {host, button, field, route, current:null, uncertain:false};
+    button?.addEventListener('click', () => toggle(item));
+    return item;
   }
-  function clear(keepResult = false) {
+  function offered(item, pool) {
+    if (!pool || !item.host || !item.button) return false;
+    if (item === notice) return deckOptions.tibosay === true;
+    return Array.isArray(deckOptions.weeklyPools) && deckOptions.weeklyPools.includes(poolSlugById[pool]);
+  }
+  function target() {
+    if (!open || !dialog || !name || !feedback || deckOptions.demo || !httpsAccess ||
+        managementAccessBlocked || !['pools','usage'].includes(workspaceView)) return '';
+    const pool = scopedAdmin ? scopedPoolId :
+      (deckPool(workspacePool) || poolDefinitions[workspacePool] || Object.values(poolDefinitions)[0])?.id;
+    return options.some(item => offered(item, pool)) ? pool : '';
+  }
+  function clear() {
     serial++;
     saving = false;
-    current = null;
-    if (!keepResult) uncertain = false;
-    deckResetNotice.clear();
-    if (host) host.hidden = true;
-    if (button) button.disabled = true;
+    shownPool = '';
+    if (dialog?.open) dialog.close();
+    if (open) open.hidden = true;
+    if (name) name.textContent = '';
     if (feedback) feedback.textContent = '';
+    for (const item of options) {
+      item.current = null;
+      item.uncertain = false;
+      if (item.host) item.host.hidden = true;
+      if (item.button) {
+        item.button.disabled = true;
+        item.button.removeAttribute('aria-disabled');
+        item.button.removeAttribute('aria-checked');
+      }
+    }
+    deckResetNotice.clear();
+  }
+  function prepare() {
+    const pool = target();
+    if (pool === shownPool) return pool;
+    clear();
+    if (!pool) return '';
+    shownPool = pool;
+    name.textContent = deckPool(pool)?.name || '';
+    for (const item of options) if (item.host) item.host.hidden = !offered(item, pool);
+    open.toggleAttribute('data-notices', offered(notice, pool));
+    feedback.textContent = deckT("正在读取状态…");
+    open.hidden = false;
+    return pool;
   }
   function reread() {
     if (loadPromise) queuedStatus ||= 'notice';
     else void load();
   }
-  // A switch or a new workspace invalidates any status read already in flight.
   function navigate() {
     clear();
-    if (target() && (lastPayload || loadPromise)) reread();
+    if (prepare() && (lastPayload || loadPromise)) reread();
     else if (queuedStatus === 'notice') queuedStatus = null;
   }
   function begin() {
-    return {pool:target(), serial, started:performance.now(), saving};
+    return {pool:prepare(), serial, started:performance.now(), saving};
   }
   function active(read) {
     return read.serial === serial && !saving && !read.saving;
   }
   function failed(read) {
-    if (active(read)) clear(!!read.pool && read.pool === target());
+    if (!active(read) || !read.pool) return;
+    if (read.pool !== target()) return navigate();
+    receive({}, read);
   }
   async function checkAccess(read) {
     // An older standalone server can reject noticePool before reporting its UI revision.
@@ -4246,55 +4289,72 @@ const poolNotices = (() => {
   function receive(data, read) {
     if (!active(read)) return;
     if (read.pool !== target()) return navigate();
-    checkedAccess = false;
-    const row = data.tibosay;
-    if (read.pool && row === undefined) return clear(true);
-    if (!read.pool || row?.pool !== read.pool || typeof row.enabled !== 'boolean' ||
-        typeof row.version !== 'string' || !/^[a-f0-9]{32}$/.test(row.version)) return clear();
-    const name = deckPool(read.pool)?.name;
-    if (!name) return clear();
-    if (!current || current.version !== row.version) {
-      current = {pool:read.pool, enabled:row.enabled, version:row.version};
-      button.setAttribute('aria-checked', String(row.enabled));
-      button.setAttribute('aria-label', deckT("{0} 的 Codex 额外重置预告", name));
-      button.title = deckT("同步控制本池管理端和已启用的公开用量页。");
-      button.disabled = host.hidden = false;
-      feedback.textContent = uncertain ? deckT("上次提交结果未知，当前显示最新设置。") : '';
+    if (!read.pool) return;
+    let unavailable = false;
+    for (const item of options) {
+      if (!offered(item, read.pool)) continue;
+      const row = data[item.field];
+      const valid = row?.pool === read.pool && typeof row.enabled === 'boolean' &&
+        typeof row.version === 'string' && /^[a-f0-9]{32}$/.test(row.version);
+      item.current = valid ? {pool:read.pool, enabled:row.enabled, version:row.version} : null;
+      item.button.disabled = !valid;
+      item.button.removeAttribute('aria-disabled');
+      if (valid) item.button.setAttribute('aria-checked', String(row.enabled));
+      else {
+        item.button.removeAttribute('aria-checked');
+        unavailable = true;
+      }
     }
-    deckResetNotice.update(row.enabled ? data.codexReset : null, read.started);
+    if (!unavailable) checkedAccess = false;
+    const uncertain = options.find(item => item.uncertain);
+    feedback.textContent = uncertain ? (uncertain.current
+      ? deckT("上次提交结果未知，当前显示最新设置。") : deckT("未确认设置结果，请刷新后核对。"))
+      : unavailable ? deckT("暂时无法读取部分设置，请刷新后重试。") : deckT("更改自动保存，适用于本池。");
+    deckResetNotice.update(notice.current?.enabled ? data.codexReset : null, read.started);
   }
-  async function toggle() {
-    if (!current || saving || current.pool !== target() || renewalPending) return;
-    const {pool, enabled, version} = current;
+  async function toggle(item) {
+    if (!dialog?.open || !item.current || saving || item.current.pool !== target() ||
+        !offered(item, shownPool) || renewalPending || statusPaused()) return;
+    const {pool, enabled, version} = item.current;
     const slug = poolSlugById[pool];
     if (!slug || (scopedAdmin && slug !== scopedPoolSlug)) return;
     const guard = ++serial;
-    button.disabled = saving = true;
-    uncertain = false;
+    saving = true;
+    // Disabling a focused switch moves keyboard focus out of its row. Keep
+    // the active control in the tab order until the authoritative reread.
+    for (const option of options) {
+      if (!option.button) continue;
+      if (option === item) option.button.setAttribute('aria-disabled', 'true');
+      else option.button.disabled = true;
+    }
+    item.uncertain = false;
     feedback.textContent = deckT("保存中…");
     let result = 'unknown';
     try {
-      const res = await fetchWithTimeout('/ops-pool-api/' + slug + '/quota/notice', {
+      const res = await fetchWithTimeout('/ops-pool-api/' + slug + '/quota/' + item.route, {
         method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({pool, enabled:!enabled, version}),
       });
-      if (res.ok && res.data?.ok === true) result = 'saved';
+      if (res.status === 200 && res.data?.ok === true) result = 'saved';
       else if (res.status === 409) result = 'conflict';
     } catch {
-      // A failed response is not proof the write failed. Only reread the setting.
+      // Check the same pool with a GET. Never replay an uncertain write.
     }
     if (guard !== serial) return;
     if (pool !== target()) return navigate();
     serial++;
-    current = null;
     saving = false;
-    deckResetNotice.clear();
-    uncertain = result === 'unknown';
-    feedback.textContent = uncertain ? deckT("未确认设置结果，请刷新后核对。")
+    item.current = null;
+    if (item === notice && (result !== 'saved' || enabled)) deckResetNotice.clear();
+    item.uncertain = result === 'unknown';
+    feedback.textContent = item.uncertain ? deckT("未确认设置结果，请刷新后核对。")
       : result === 'conflict' ? deckT("设置已变化，正在重新读取…") : deckT("正在读取状态…");
     reread();
   }
-  button?.addEventListener('click', toggle);
+  open?.addEventListener('click', () => {
+    if (shownPool && shownPool === target() && !dialog.open && !renewalPending) dialog.showModal();
+  });
+  document.getElementById('poolDisplayClose')?.addEventListener('click', () => dialog.close());
   return {begin, receive, clear, navigate, failed, checkAccess};
 })();
 
@@ -4312,7 +4372,7 @@ function load(force = false) {
 
 async function readStatus(force = false) {
   if (managementAccessBlocked) { await verifyManagementAccess(); return; }
-  if (renewalPending && !await verifyManagementAccess()) return;
+  if (renewalPending) return;
   const timeoutMs = force ? 45000 : 20000;
   const read = ++operationsRead;
   const notice = poolNotices.begin();
@@ -4336,7 +4396,7 @@ async function readStatus(force = false) {
         && (!scopedAdmin || (data.scope?.pool === scopedPoolId && data.scope.name === scopedPoolName))) {
       if (data.displayTimeZone && data.displayTimeZone !== lastPayload.displayTimeZone) {
         // Reformat the last authorized snapshot. Ephemeral fields only come from this response.
-        const {operations,codexReset,tibosay,...snapshot} = lastPayload;
+        const {operations,codexReset,tibosay,weeklyVisibility,...snapshot} = lastPayload;
         data = {...snapshot, ...data, unchanged:false};
         zoneOnly = true;
       } else {
@@ -4710,6 +4770,8 @@ let workspaceStarted = false;
 let workspacePoll = null;
 async function refreshVisibleView(event) {
   const returning = event?.type === 'visibilitychange';
+  const retry = event?.type === 'renewal';
+  if (renewalPending && !returning && !retry) return;
   if (!document.hidden) deckResetNotice.render();
   if (returning) {
     // Stop the old tick too. It could request status during the access check.
@@ -4725,7 +4787,7 @@ async function refreshVisibleView(event) {
     stopViewAnimation();
     return;
   }
-  if (!workspaceStarted || window.isAdminView() || returning) {
+  if (!workspaceStarted || window.isAdminView() || returning || retry) {
     const verified = await verifyManagementAccess();
     if (document.hidden || accessCheck) return;
     if (verified && !workspaceStarted) {

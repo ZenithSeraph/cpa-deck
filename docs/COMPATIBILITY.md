@@ -79,7 +79,7 @@ python3 tools/export_ui.py --output ./exported \
 | `POST quota/refresh` | 主动向 Keeper 请求本池 Codex 额度。独立模式要求 `keeper_refresh`。受理不能证明已完成 |
 | `POST quota/guard` | 独立模式要求 `quota_guard`，使用本池前缀。设置自动启停需要 Credit 保护权限，立即恢复还需账号启停权限 |
 | `GET/POST /ops-api/maintenance` | 仅总管理员。两种模式绑定本机更新服务后均可更新 Deck。托管模式另可启用 CPA、Keeper、Billing 维护 |
-| `/<code>/`、`/ops-public-api/<code>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`，可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
+| `/<code>/`、`/ops-public-api/<code>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`。0.15.0 起提供 `poolStatus`。池关闭精确周额度后不返回 `weeklyQuota`，客户端应清空旧值。可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
 
 独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable`、`bankedReset`、`codexLogin`、`upstream`、`keeperRefresh`、`quotaGuard` 和操作者的当前权限控制显示。池管理员进入工作区时必须确认独立模式或获知 `deckWorkspace` 能力。不能确认时返回首页重读权限。托管后端还可提供主机指标、网关与上游事件、价格检查、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
 

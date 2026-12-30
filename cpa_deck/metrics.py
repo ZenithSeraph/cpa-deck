@@ -11,6 +11,7 @@ from .config import check
 from .ledger import read_usage, _aggregate_money
 from .native import exchange, key_id, scope
 from .managed.projection import people, publishable_label
+from .pool_display import pool_status
 from .state import Problem, member_revision, version
 
 from .plans import (
@@ -105,6 +106,7 @@ def publication(pool, data, quota, generated, directory):
     stack = dict(
         name=pool.public_name if publishable_label(pool.public_name, 48) else pool.public_slug,
         publicSlug=pool.public_slug,
+        poolStatus=pool_status("unknown", quota),
         publicPath=f"/{pool.public_slug}/",
         weeklyQuota={"available": False},
         usageSummary={"available": False},
@@ -174,6 +176,7 @@ def quotas(ids, items, now):
     latest = latest_samples(items, ids, now)
     now = int(now)
     times = []
+    ready = limited = stale = 0
     missing = len(ids) - len(latest)
     if missing:
         plans["unknown"] += missing
@@ -186,10 +189,15 @@ def quotas(ids, items, now):
             rows = []
         code = subscription(quota, rows)
         plans[code] += 1
-        if not stamp or now - stamp > 3600 or item.get("status") not in (None, "", "completed"):
+        if not stamp or item.get("status") not in (None, "", "completed"):
+            continue
+        if now - stamp > 3600:
+            stale += 1
             continue
         used_windows = set()
-        readable, _ = shared_windows(rows, code)
+        readable, conflict = shared_windows(rows, code)
+        exhausted = False
+        allowed = not conflict
         for w in readable:
             if not isinstance(w, dict):
                 continue
@@ -207,12 +215,19 @@ def quotas(ids, items, now):
                 or (w.get("resetAt") not in (None, "") and reset is None)
                 or (reset is not None and reset <= now)
             ):
+                allowed = False
                 continue
             used_windows.add(seconds)
             available = w.get("limitReached") is not True and w.get("allowed") is not False
+            exhausted |= not available or used >= 100
+            allowed &= w.get("allowed") is True
             windows[code, seconds].append(max(0, 100 - used) if available else 0)
         if used_windows:
             times.append(stamp)
+            if exhausted and not conflict:
+                limited += 1
+            elif allowed:
+                ready += 1
     groups = []
     for (plan, seconds), samples in sorted(windows.items()):
         remaining = round(sum(samples) / len(samples), 2)
@@ -233,6 +248,14 @@ def quotas(ids, items, now):
         sourceAvailable=True,
         codexAccounts=len(ids),
         cachedAccounts=len(times),
+        capacity=dict(
+            available=True,
+            totalAccounts=len(ids),
+            readyAccounts=ready,
+            limitedAccounts=limited,
+            staleAccounts=stale,
+            unknownAccounts=len(ids) - ready - limited - stale,
+        ),
         plans=[
             dict(plan=plan, label=PLANS.get(plan, "其他"), count=n)
             for plan, n in sorted(plans.items())
@@ -411,6 +434,8 @@ def collect(state, native, keeper):
         publicSlug=pool.id,
         apiExternalUrl=pool.api_url,
         ok=ok,
+        # A successful management read alone does not verify the model route.
+        poolStatus=pool_status("unknown", quota),
         statusText="管理接口在线" if ok else "管理接口不可用",
         apiKeyCount=len(keys) if ok else None,
         apiKeysAvailable=ok,

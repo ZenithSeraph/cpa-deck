@@ -59,6 +59,7 @@ def fixtures(pool, n, now):
         for window in windows:
             window.update(
                 remainingPct=100 - window["usedPercent"],
+                allowed=window["usedPercent"] < 100,
                 label="5 小时" if window["windowSeconds"] == 18000 else "7 天",
                 resetAt=now + window["windowSeconds"] // 2 + i * 60,
             )
@@ -145,6 +146,7 @@ def fixtures(pool, n, now):
         ],
     )
     public = publication(pool, data, quota, now, people)
+    stack["poolStatus"] = public["stacks"][0]["poolStatus"] = "online"
     rows = [
         {**people[row["keyId"]], **row, "id": row["keyId"], "maskedKey": "•••• " + row["keyId"][:6]}
         for row in usage["items"]

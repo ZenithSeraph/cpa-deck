@@ -239,8 +239,10 @@ function renderGuide() {
     external ? deckT("从侧栏打开「用量查询」。知道地址的人都能查看，分享前请用隐私窗口核对单人用量、历史记录和公开简称。")
       : deckT("当前池没有公开页入口。需要时由总管理员单独配置，使用者无需登录 Deck。")
   ];
+  if (!demo && deckOptions.weeklyPools?.includes(poolSlugById[pool.id])) usageHelp.push(
+    deckT("在「号池概览」或「用量统计」打开「显示设置」，可关闭「公开精确周额度」。公开页保留号池状态，隐藏周额度、套餐和账号数。"));
   if (deckOptions.tibosay === true && !demo) usageHelp.push(
-    deckT("在「号池概览」切换「Codex 额外重置预告」，本池管理端和已开放的公开用量页会同步更新。预告时间仅供参考。"));
+    deckT("在「显示设置」切换「Codex 额外重置预告」，本池管理端和公开用量页会同步更新。预告时间仅供参考。"));
   step(deckT("核对用量与公开范围"), usageHelp, ledger ? jump('usage') : '');
   if (!scopedAdmin && !demo && canMaintain) {
     step(deckT("安排维护"), [deckOptions.deckUpdates
@@ -383,7 +385,7 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
     window.clearAdminView?.();
   }
   workspaceView = view;
-  if (deckOptions.tibosay === true && typeof poolNotices !== 'undefined' &&
+  if (typeof poolNotices !== 'undefined' &&
       (previousPool !== workspacePool || ['pools','usage'].includes(previousView) !== ['pools','usage'].includes(view))) {
     poolNotices.navigate();
   }

@@ -4,17 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime
 import gzip
-import hashlib
 from http.client import HTTPSConnection
 from io import BytesIO
 import json
 import re
-import secrets
 import socket
-import sqlite3
 import threading
 import time
-from typing import NamedTuple
+
+from .pool_display import PoolSetting
 
 
 HOST = "tibosay.com"
@@ -127,114 +125,14 @@ def _read():
     return announced_by(raw, int(time.time()))
 
 
-class Choice(NamedTuple):
-    enabled: bool
-    revision: str
-
-
-def _choice(db, scope):
-    if db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reset_notice_settings'"
-    ).fetchone():
-        row = db.execute(
-            "SELECT enabled,revision FROM reset_notice_settings WHERE scope=?", (scope,)
-        ).fetchone()
-        if row is not None:
-            if (
-                type(row[0]) is not int
-                or row[0] not in (0, 1)
-                or not isinstance(row[1], str)
-                or not re.fullmatch("[0-9a-f]{32}", row[1])
-            ):
-                raise ValueError("invalid notice setting")
-            return Choice(bool(row[0]), row[1])
-    # Only a site whose operator explicitly opted in creates this service.
-    return Choice(True, "")
-
-
-class ResetNotices:
+class ResetNotices(PoolSetting):
     """One on-demand refresh across all viewers, pools and both UIs per process."""
 
     def __init__(self, database=None):
-        self.database = database
-        self.choices = {}
-        self.salt = secrets.token_hex(16)
-        self.lock = threading.Lock()
+        super().__init__(database)
         self.pending = False
         self.next_read = float("-inf")
         self.by = None
-
-    def choice(self, scope):
-        """Deck's single service owns all changes. Never cache a failed read."""
-        with self.lock:
-            if scope in self.choices:
-                return self.choices[scope]
-        try:
-            with self.database() as db:
-                saved = _choice(db, scope)
-        except (sqlite3.Error, OSError, ValueError):
-            return None
-        with self.lock:
-            return self.choices.setdefault(scope, saved)
-
-    def current(self, scope, choice):
-        with self.lock:
-            return choice is not None and self.choices.get(scope) == choice
-
-    def control(self, scope, choice, pool, binding):
-        raw = json.dumps([self.salt, scope, choice, pool, binding], separators=(",", ":"))
-        version = hashlib.sha256(raw.encode()).hexdigest()[:32]
-        return dict(pool=pool, enabled=choice.enabled, version=version)
-
-    def save(self, scope, pool, body, binding, authorize):
-        """Compare the exact reviewed choice under the caller's mutation lock."""
-        if (
-            type(body) is not dict
-            or body.keys() != {"pool", "enabled", "version"}
-            or type(body["enabled"]) is not bool
-            or not isinstance(body["version"], str)
-            or not re.fullmatch("[0-9a-f]{32}", body["version"])
-        ):
-            return 400
-        if body["pool"] != pool or not authorize():
-            return 403
-        try:
-            with self.database() as db:
-                db.execute("BEGIN IMMEDIATE")
-                old = _choice(db, scope)
-                if body["version"] != self.control(scope, old, pool, binding)["version"]:
-                    with self.lock:
-                        self.choices[scope] = old
-                    return 409
-                if not authorize():
-                    return 403
-                saved = old
-                if old.enabled != body["enabled"]:
-                    saved = Choice(body["enabled"], secrets.token_hex(16))
-                    db.execute(
-                        "CREATE TABLE IF NOT EXISTS reset_notice_settings ("
-                        "scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),"
-                        "revision TEXT NOT NULL)"
-                    )
-                    db.execute(
-                        "INSERT OR REPLACE INTO reset_notice_settings VALUES(?,?,?)",
-                        (scope, int(saved.enabled), saved.revision),
-                    )
-                    if not authorize():
-                        db.rollback()
-                        return 403
-                    # Retire this scope before committing. Other pools can use their
-                    # cached settings without waiting for SQLite or a slow filesystem.
-                    with self.lock:
-                        self.choices[scope] = None
-                db.commit()
-                with self.lock:
-                    self.choices[scope] = saved
-        except (sqlite3.Error, OSError, ValueError):
-            with self.lock:
-                self.choices.pop(scope, None)
-            return 503
-        return 200
 
     def _finish(self, by):
         with self.lock:
@@ -272,15 +170,3 @@ class ResetNotices:
             threading.Thread(target=self._refresh, name="reset-notice", daemon=True).start()
         except (RuntimeError, OSError):
             self._finish(None)
-
-    def project(self, payload, scope, choice, encode):
-        """A plain service read can use the cache. Only a completed HTTP projection can refresh."""
-        data = self.cached(payload) if choice.enabled else payload
-        result = encode(data) if encode else data
-        if not self.current(scope, choice):
-            clean = dict(payload)
-            clean.pop("tibosay", None)
-            return encode(clean) if encode else clean
-        if encode and choice.enabled:
-            self.refresh_if_due(scope, choice)
-        return result

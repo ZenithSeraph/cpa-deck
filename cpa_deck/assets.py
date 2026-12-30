@@ -53,7 +53,7 @@ def language_script(area, name):
     if area == "internal":
         script += (WEB / "internal" / "navigation.js").read_bytes() + b"\n"
     if name == "app.js":
-        for part in ("ranking.js", "reset-notice.js"):
+        for part in ("ranking.js", "reset-notice.js", "pool-status.js"):
             script += (WEB / "shared" / part).read_bytes() + b"\n"
     return script
 

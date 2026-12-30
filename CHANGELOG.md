@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.0
+
+- Show the same pool status in the console and on public usage pages. Model service and Codex capacity determine the label. Separate admin diagnostics still cover reporting and native tools.
+- Let every assigned pool admin and the owner turn off exact public weekly quota in **Display settings**. The server omits the plan breakdown, percentages and account counts while keeping the status visible.
+- Group reset notices and weekly quota controls in one dialog. Reserve space for reset notices, keep keyboard focus during saves and improve narrow navigation and permission forms.
+- Ask before opening a new sign-in when a background access check encounters a login redirect. Avoid automatic navigation while a user renews a session.
+- Support optional, local receipts for completed managed pool summary edits. Recording is off by default. It does not bypass an installer's integrity checks.
+- Read the [rollback guidance](docs/UPGRADE_EN.md) before switching back. Versions through 0.14.0 can show details hidden by the new per-pool control.
+
 ## 0.14.0
 
 - Choose whether Deck may check TiboSay for announced Codex resets during [initial setup](docs/GUIDE_EN.md) or in [site configuration](docs/CONFIGURATION_EN.md#extra-codex-reset-notices). Lookups default to off. When allowed, each pool starts with notices enabled and its admins can switch them off for both the console and the public usage page.

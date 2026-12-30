@@ -807,6 +807,136 @@ class SettingsTests(unittest.TestCase):
                 with self.assertRaises(life.Conflict):
                     life.change(request)
 
+    @unittest.skipUnless(os.name == "posix", "Linux lifecycle")
+    def test_summary_receipts_only_follow_completed_worker_edits(self):
+        from cpa_deck.managed import lifecycle as life, pool_registry as reg
+        from cpa_deck.managed import portal_admin_roster as roster, summary_receipts as log
+
+        state = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path = state / "registry.json"
+        path.write_bytes(life.encode(reg.load_registry()))
+        journal = state / "summary-receipts.json"
+        roster_path = state / "accounts.json"
+        owner = "member-" + "1" * 32
+        accounts = {"owner@example.com": dict(memberId=owner, globalAdmin=True)}
+        roster_path.write_bytes(life.encode(dict(ownerMemberId=owner, accounts=accounts)))
+        read_registry = reg.load_registry
+
+        def run(slug, text, display=None):
+            current = read_registry(path)
+            request = dict(
+                actor=owner,
+                phase="apply",
+                action="edit",
+                slug=slug,
+                code=slug,
+                displayName=display or slug.upper(),
+                summary=text,
+                version=reg.registry_version(current),
+            )
+            job = dict(id=secrets.token_hex(12), status="queued", action="edit", request=request)
+            life.JOB.write_bytes(life.encode(job))
+            self.assertEqual(life.worker(job["id"]), 0)
+            return job["id"]
+
+        with (
+            patch.object(life, "STATE", state),
+            patch.object(life, "JOB", state / "job.json"),
+            patch.object(life, "ROSTER", roster_path),
+            patch.object(life, "LOCKS", [state / "maintenance.lock", state / "prices.lock"]),
+            patch.object(reg, "REGISTRY_PATH", path),
+            patch.object(reg, "load_registry", side_effect=lambda: read_registry(path)),
+            patch.object(roster, "ROSTER", roster_path),
+            patch.object(roster, "read_roster", side_effect=lambda: (roster_path.read_bytes(), {})),
+            patch.object(life, "gateway", return_value={}),
+            patch.object(life, "idle"),
+            patch.object(life, "reload_ops") as reload,
+            patch.object(life, "command") as command,
+        ):
+            run("spruce", "Initial note")
+            self.assertFalse(journal.exists())
+            original = path.read_bytes()
+            base = log.digest(original)
+            seed = life.encode(dict(schema=1, baseSha256=base, head=base, records=[]))
+            life.atomic(journal, seed)
+            first = run("spruce", "First note")
+            middle = path.read_bytes()
+            second = run("ocean", "Second note")
+            raw = journal.read_bytes()
+            rows = log.parse(raw, now=int(time.time()))["records"]
+            self.assertEqual([row["requestId"] for row in rows], [first, second])
+            self.assertEqual(rows[0]["beforeSha256"], base)
+            self.assertEqual(rows[0]["afterSha256"], log.digest(middle))
+            self.assertEqual(rows[1]["afterSha256"], log.digest(path.read_bytes()))
+            self.assertEqual(rows[1]["afterVersion"], reg.registry_version(read_registry(path)))
+            self.assertEqual(rows[1]["grantRef"], log.digest(roster_path.read_bytes()))
+            self.assertEqual(rows[1]["actorRef"], log.digest(owner.encode()))
+            self.assertEqual(rows[1]["poolRef"], log.pool_ref(read_registry(path)["pools"][1]))
+            self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
+            for private in (owner, "owner@example.com", "Second note", "spruce"):
+                self.assertNotIn(private.encode(), raw)
+            old = path.read_bytes()
+            reload.side_effect = [OSError("synthetic failure"), None]
+            new, _ = reg.plan_change(
+                read_registry(path), "edit", "ocean", "Failed", code="ocean", display="OCEAN"
+            )
+            args = dict(request_id=secrets.token_hex(12), actor=owner, slug="ocean")
+            with self.assertRaises(OSError):
+                life.publish(read_registry(path), new, summary=args)
+            self.assertEqual(path.read_bytes(), old)
+            self.assertEqual(journal.read_bytes(), raw)
+            reload.side_effect = None
+            run("ocean", "Combined", "Harbor")
+            self.assertEqual(journal.read_bytes(), raw)
+            run("spruce", "Cannot bridge a gap")
+            self.assertEqual(journal.read_bytes(), raw)
+            command.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "Linux lifecycle")
+    def test_summary_receipt_refuses_unsafe_files_and_changed_inputs(self):
+        from cpa_deck.managed import lifecycle as life, pool_registry as reg
+        from cpa_deck.managed import summary_receipts as log
+
+        state = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path = state / "registry.json"
+        journal = state / "summary-receipts.json"
+        data = reg.load_registry()
+        new, _ = reg.plan_change(
+            data, "edit", "spruce", "New summary", code="spruce", display="SPRUCE"
+        )
+        before, after = life.encode(data), life.encode(new)
+        base = log.digest(before)
+        seed = life.encode(dict(schema=1, baseSha256=base, head=base, records=[]))
+        args = dict(request_id=secrets.token_hex(12), actor="synthetic", slug="spruce")
+        with (
+            patch.object(reg, "REGISTRY_PATH", path),
+            patch.object(log, "_grant", return_value=("a" * 64, 1)) as grant,
+        ):
+            path.write_bytes(before)
+            life.atomic(journal, seed, 0o644)
+            self.assertIsNone(log.prepare(journal, before, after, **args))
+            life.atomic(journal, seed)
+            link = state / "link"
+            link.symlink_to(journal)
+            self.assertIsNone(log.prepare(link, before, after, **args))
+            (state / "hard").hardlink_to(journal)
+            self.assertIsNone(log.prepare(journal, before, after, **args))
+            life.atomic(journal, seed)
+            self.assertIsNone(log.prepare(journal, before, after, **dict(args, slug="ocean")))
+            self.assertIsNone(log.prepare(journal, before, after + b" ", **args))
+            pending = log.prepare(journal, before, after, **args)
+            self.assertIsNotNone(pending)
+            log.finish(pending)
+            self.assertEqual(journal.read_bytes(), seed)
+            path.write_bytes(after)
+            grant.return_value = ("a" * 64, 2)
+            log.finish(pending)
+            self.assertEqual(journal.read_bytes(), seed)
+            grant.return_value = ("a" * 64, 1)
+            life.atomic(journal, seed)
+            log.finish(pending)
+            self.assertEqual(journal.read_bytes(), seed)
+
     def test_pool_start_timeout_never_overwrites_the_worker_or_frees_a_live_queue(self):
         from subprocess import TimeoutExpired
         from cpa_deck.managed import lifecycle as life
@@ -1159,6 +1289,58 @@ class RankingTests(unittest.TestCase):
                 server.build_pool_status_payload(cfg)
             build.assert_not_called()
             self.assertFalse(server.get_status_collection()["stacks"])
+
+    def test_model_signal_is_shared_without_repeating_private_probes(self):
+        cfg = server.stack_by_id("8317")
+        self.addCleanup(server.invalidate_status_cache)
+        limited = dict(
+            sourceAvailable=True,
+            capacity=dict(available=True, totalAccounts=2, readyAccounts=0, limitedAccounts=2),
+        )
+        supporting = ("management-page", "keeper", "usage-page", "relay-unit", "relay-port")
+        for fields, quota, expected in (
+            (dict(models=dict(ok=True, count=1)), {}, "online"),
+            (dict(models=dict(ok=True, count=1)), limited, "limited"),
+            (dict(models=dict(ok=False, code=503)), limited, "abnormal"),
+            (dict(models=dict(ok=False, code=401)), {}, "unknown"),
+            (dict(models=dict(ok=False, code=None)), {}, "unknown"),
+            (dict(tcp=dict(ok=False), systemd=dict(active="inactive")), {}, "abnormal"),
+            (
+                dict(tcp=dict(ok=False, error="failed"), systemd=dict(active="failed")),
+                {},
+                "unknown",
+            ),
+            (dict(emptyPool=True), {}, "empty"),
+            (dict(quotaWaiting=True), {}, "limited"),
+        ):
+            server.invalidate_status_cache()
+            item = dict(
+                id=cfg["id"],
+                ok=False,
+                quotaSummary=quota,
+                checks=[server.make_check(key, key, False) for key in supporting],
+                **fields,
+            )
+            with (
+                self.subTest(fields=fields, expected=expected),
+                patch.object(server, "build_cliproxy_stack", return_value=item) as build,
+                patch.object(server.incidents, "snapshot", return_value={}),
+                patch.object(server, "read_billing_refresh", return_value={}),
+                patch.object(server, "get_pool_usage", return_value=dict(quotaSummary=quota)),
+            ):
+                stack = server.get_pool_status(cfg)[0]
+                self.assertEqual(stack["poolStatus"], expected)
+                self.assertEqual(server.pool_business_stack(stack, cfg)["poolStatus"], expected)
+                self.assertFalse(stack["ok"])  # maintenance safeguards still see the failure
+                shown = server.build_public_status_payload("spruce")["stacks"][0]
+                self.assertEqual(shown["poolStatus"], expected)
+                self.assertTrue({"checks", "models", "capacity", "api"}.isdisjoint(shown))
+                build.assert_called_once()
+                replaced = dict(cfg, billingIntroducedAt="2030-01-01T00:00:00Z")
+                self.assertEqual(server.public_pool_status(replaced, {}), "unknown")
+                ref, stamp, signal = server.POOL_MODEL_SIGNALS[cfg["id"]]
+                server.POOL_MODEL_SIGNALS[cfg["id"]] = (ref, stamp - 121, signal)
+                self.assertEqual(server.public_pool_status(cfg, {}), "unknown")
 
     def test_pool_status_rechecks_slow_and_compact_replies_without_repeating_probes(self):
         cfg = server.stack_by_id("8317")
@@ -2019,7 +2201,8 @@ class AccessTests(unittest.TestCase):
             patch.object(life, "change") as change,
         ):
 
-            def switching(_):
+            def switching(_, *, request_id):
+                self.assertEqual(request_id, "edit")
                 with self.assertRaises(roster.RosterConflict):
                     roster.apply_change({"phase": "Apply"})
                 execute.assert_not_called()
@@ -5141,6 +5324,85 @@ class AccessTests(unittest.TestCase):
             self.assertNotIn("nextVersion", replay)
             self.assertNotIn("keys", replay)
             send.assert_called_once()
+
+    def test_public_weekly_card_is_controlled_by_the_current_pool_without_notices(self):
+        from dataclasses import replace
+
+        route = "/ops-pool-api/spruce/quota/weekly"
+        status = "/ops-pool-api/spruce/status?compact=2&noticePool=8317"
+        global_status = "/ops-api/status?compact=2&noticePool="
+        public = "/ops-public-api/spruce/status"
+        admin, owner, visitor = self.headers(), self.headers("owner"), self._public_headers()
+        self.restrict("single")
+        snapshot = dict(ok=True, cached=True, snapshotId="weekly", operations={}, generatedAt=5)
+        quota = dict(
+            available=True,
+            sourceAvailable=True,
+            capacity=dict(available=True, totalAccounts=4, readyAccounts=0, limitedAccounts=4),
+            windows=[
+                dict(
+                    key="rate_limit.primary_window",
+                    windowSeconds=604800,
+                    plan="plus",
+                    remainingPct=67,
+                    sampleCount=4,
+                )
+            ],
+        )
+
+        def published(suffix=""):
+            code, data = self.request(public + suffix, visitor)
+            self.assertEqual(code, 200)
+            self.assertTrue({"weeklyVisibility", "tibosay", "codexReset"}.isdisjoint(data))
+            return data["stacks"][0]
+
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(server.ops_runtime, "DB_PATH", str(Path(temp) / "weekly.db")),
+            patch.object(server.ops_runtime, "_ready_path", None),
+            patch.object(
+                server, "WEEKLY_VISIBILITY", server.WeeklyVisibility(server.ops_runtime.db)
+            ),
+            patch.object(server, "build_pool_status_payload", return_value=snapshot),
+            patch.object(server, "build_status_payload", return_value=snapshot),
+            patch.object(server, "get_pool_usage", return_value=dict(quotaSummary=quota)),
+            patch("cpa_deck.reset_notice.HTTPSConnection") as transport,
+        ):
+            self.assertIsNone(server.RESET_NOTICES)
+            access = self.request("/ops-access", admin)[1]
+            self.assertEqual(access["capabilities"]["weeklyPools"], ["spruce"])
+            self.assertNotIn("weeklyVisibility", access["permissions"])
+            self.assertNotIn("weeklyVisibility", self.request(global_status + "8402", owner)[1])
+            row = self.request(status, admin)[1]["weeklyVisibility"]
+            self.assertTrue(row["enabled"])
+            self.assertEqual(published()["weeklyQuota"]["groups"][0]["remainingPct"], 67)
+            self.assertEqual(published()["poolStatus"], "limited")
+            hide = dict(row, enabled=False)
+            for actor in (visitor, self.headers("viewer"), dict(admin, Origin="https://x.invalid")):
+                self.assertIn(self.request(route, actor, "POST", hide)[0], (403, 404))
+            for bad in (route + "?pool=8317", route.replace("spruce", "ocean")):
+                self.assertEqual(self.request(bad, admin, "POST", hide)[0], 403)
+            self.assertEqual(self.request(route, owner, "POST", hide)[0], 409)
+            self.assertEqual(self.request(route, admin, "POST", hide)[0], 200)
+            self.assertEqual(self.request(route, admin, "POST", hide)[0], 409)
+            same = self.request(status + "&since=weekly", admin)[1]
+            self.assertTrue(same["unchanged"])
+            self.assertFalse(same["weeklyVisibility"]["enabled"])
+            self.assertNotIn("weeklyQuota", published())
+            compact = published("?compact=1")
+            self.assertNotIn("weeklyQuota", compact)
+            self.assertEqual(compact["poolStatus"], "limited")
+            self.assertNotIn("remainingPct", json.dumps(compact))
+            self.assertNotIn("accountCount", json.dumps(compact))
+            row = self.request(global_status + "8317", owner)[1]["weeklyVisibility"]
+            show = dict(row, enabled=True)
+            with patch.object(server, "PUBLIC", replace(server.PUBLIC, weekly=False)):
+                self.assertNotIn("weeklyVisibility", self.request(status, admin)[1])
+                self.assertEqual(self.request(route, owner, "POST", show)[0], 403)
+            self.assertEqual(self.request(route, owner, "POST", show)[0], 200)
+            self.assertEqual(published()["weeklyQuota"]["groups"][0]["sampleCount"], 4)
+            self.assertNotIn("weeklyVisibility", snapshot)
+            transport.assert_not_called()
 
     def test_pool_notice_is_a_display_setting_for_all_current_admins_only(self):
         route = "/ops-pool-api/spruce/quota/notice"

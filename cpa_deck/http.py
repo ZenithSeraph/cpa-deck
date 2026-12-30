@@ -224,6 +224,7 @@ def admin_read(path, service, actor, params, *, defer_status=False):
             "quota/refresh",
             "quota/guard",
             "quota/notice",
+            "quota/weekly",
         ):
             raise Problem("method", 405)
         allowed_params = {
@@ -247,7 +248,7 @@ def api_route(path):
     m = re.fullmatch(
         r"/(?:ops-api|ops-pool-api/("
         + NAME
-        + r"))/(status|latency|keys(?:/limits|/create|/delete|/rotate|/template|/reveal)?|upstream|members/(?:update|delete)|operations|admins|pools|quota/(?:reset|refresh|guard|notice)|codex/connect)",
+        + r"))/(status|latency|keys(?:/limits|/create|/delete|/rotate|/template|/reveal)?|upstream|members/(?:update|delete)|operations|admins|pools|quota/(?:reset|refresh|guard|notice|weekly)|codex/connect)",
         path,
     )
     if not m:
@@ -330,7 +331,7 @@ def application(config):
             return result
         slug, route = api_route(path)
         check(not req.url.query)
-        limit = 65536 if route == "upstream" else 1024 if route == "quota/notice" else 16384
+        limit = {"upstream": 65536, "quota/notice": 1024, "quota/weekly": 1024}.get(route, 16384)
         command = await body(req, host, limit=limit)
         if route in ("upstream", "keys/reveal"):
             token = one(req, "cf-access-jwt-assertion")
@@ -343,12 +344,14 @@ def application(config):
             "quota/refresh",
             "quota/guard",
             "quota/notice",
+            "quota/weekly",
             "codex/connect",
         ):
             handle_action = {
                 "quota/reset": service.redeem,
                 "quota/guard": service.configure_protection,
                 "quota/notice": service.configure_notice,
+                "quota/weekly": service.configure_weekly,
                 "quota/refresh": service.refresh_quota,
                 "codex/connect": service.connect_codex,
             }[route]

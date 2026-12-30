@@ -71,6 +71,7 @@ Deck verifies the signed assertion, issuer, audience and time limits. A forwarde
 - **First sign-in.** If you have no passkey yet, enroll an authenticator as above and select **CPA Deck** in the portal. Choose email sign-in. When prompted, enter the PIN from the email followed by the code from your authenticator. An enrolled passkey also works on its own.
 - **Add a passkey.** On the Access sign-in page, select **Sign in with a passkey → Don't have a passkey? Set one up**. Verify your identity and save the passkey on your device. Test it in a private window and keep a working backup method.
 - **Daily use.** Bookmark the admin home page. Select **Sign-in security** at the bottom left in Deck. On mobile, open the menu first. Under **Account** in the portal, manage your authenticators in **MFA Devices** and passkeys in **Passkeys**. Select **CPA Deck** to return. Keep authenticator secrets, verification codes and Cloudflare tokens out of Deck.
+- **Expired session.** On the pool chooser, select **Sign in again**. In an open workspace, choose **Renew in a new tab**. Return after signing in and select **Verify access** if needed. Deck pauses background polling while you renew. Check the current record before retrying an action whose result is uncertain.
 - **Verify access.** Check both sign-in paths and denial of an unauthorized user in separate browser sessions. For a missing Deck tile, check the display setting and group membership. If the portal opens but Deck does not, check the application policy, email, Deck application AUD and local administrator assignment.
 
 ## 3. Install and finish the handover
@@ -112,7 +113,10 @@ You can copy the address even if the local page fails to load. If parameters are
 
 New admins start as **Daily admin**. Click anywhere on an action label to toggle it. **?** shows help. **Restore permissions** returns the selection to the one you opened. **Save permissions** applies it to all assigned pools, including later assignments and retained pools when reactivated. Site settings can limit which actions are available.
 
-If the site allows TiboSay queries, every current pool admin can toggle the notice in their assigned pools. The owner can manage all pools. Each setting applies to that pool's dashboard and any enabled public usage page. No separate action permission is needed.
+In **Pool overview** or **Usage**, open **Display settings**. All active pool admins can change these settings in their assigned pools. The owner can change them in any pool. No separate grant is needed. Admins of a pool share the settings. Other pages pick them up on their next refresh.
+
+- **Show exact weekly quota** appears only when the site allows weekly quota publication for the pool. Turn it off to keep the public pool status while withholding weekly percentages, plan groups and account counts from the public response. Admin quota details, usage and rankings are unaffected.
+- **Extra Codex reset** requires the site to allow TiboSay lookups. The setting applies to the pool's dashboard and its public usage page if enabled.
 
 **Every active admin** can add provider keys, connect upstream accounts and refresh account quotas for their assigned active pools, subject to site and pool settings. These actions have no individual switches. An admin can create a provider group or append a key to an existing group and see masked suffixes and model information. Refreshing quotas can trigger existing credit protection. Manually redeeming a reset still needs a separate grant.
 
@@ -228,7 +232,7 @@ Anyone with the address can still view a shared page. The standalone public host
 
 <img src="images/usage-en-mobile.png" width="300" alt="Fictional public summary with optional quotas and numbered rankings enabled">
 
-The screenshot shows an earlier demo. Starting with 0.14.0, the footer shows the [Deck time zone](CONFIGURATION_EN.md#deck-time-zone) so visitors see the same times across regions. If you enable extra reset notices, a current forecast appears above the weekly quota.
+The screenshot shows an earlier demo. Starting with 0.14.0, the footer shows the [Deck time zone](CONFIGURATION_EN.md#deck-time-zone) so visitors see the same times across regions. Enabled forecasts appear above the pool status when available. Visitors still see the pool status, including Codex quota limits when known, if you turn off exact weekly quotas.
 
 | Check in a clean session | Expected result |
 | --- | --- |

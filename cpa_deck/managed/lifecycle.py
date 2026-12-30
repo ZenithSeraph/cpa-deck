@@ -16,7 +16,7 @@ from pathlib import Path
 from . import gateway as web
 from . import pool_registry as registry
 from . import pool_service as service
-from . import storage
+from . import storage, summary_receipts
 from .settings import current as settings
 
 CONFIG = settings()
@@ -156,7 +156,7 @@ def refresh_catalog(pool):
     raise Conflict("首次价格目录校验未通过")
 
 
-def publish(old, new, init=None):
+def publish(old, new, init=None, *, summary=None):
     before = current(old)
     after = {
         path: web.installed_layout(path, content, before[path], new)
@@ -166,6 +166,11 @@ def publish(old, new, init=None):
     reg = registry.REGISTRY_PATH
     original, candidate = reg.read_bytes(), encode(new)
     check(registry.load_registry() == old, "号池目录已变更，请刷新")
+    pending = None
+    if summary and before == after:
+        pending = summary_receipts.prepare(
+            STATE / "summary-receipts.json", original, candidate, **summary
+        )
     written = []
     ops_attempted = nginx_attempted = False
     try:
@@ -204,6 +209,7 @@ def publish(old, new, init=None):
                 command("nginx", "-t")
                 command("systemctl", "reload", "nginx.service")
         raise
+    summary_receipts.finish(pending)
 
 
 def plan(data):
@@ -236,11 +242,12 @@ def plan(data):
     return old, new, pool
 
 
-def change(data):
+def change(data, *, request_id=None):
     old, new, pool = plan(data)
     action = data["action"]
     if action == "edit":
-        publish(old, new)
+        summary = dict(request_id=request_id, actor=data["actor"], slug=pool["slug"])
+        publish(old, new, summary=summary)
         return
     if action == "enable":
         from .ledger_probe import NAME, probe
@@ -283,7 +290,7 @@ def worker(job_id):
                 lock(stack, path)
             # Keep administrator changes out of a pool switch and its rollback.
             lock(stack, ROSTER.parent / ".portal-admin.lock")
-            change(job["request"])
+            change(job["request"], request_id=job_id)
     except Exception as exc:
         message = (
             str(exc) if isinstance(exc, Conflict) else "操作未完成，请核对服务、网关及号池目录"

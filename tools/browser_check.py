@@ -126,13 +126,13 @@ def inspect_navigation(page, width):
     assert page.evaluate("""() => {
       const stacks = lastPayload.cliproxyStacks;
       const before = [...els.stackList.children];
-      const changed = stacks.map((s,i) => i === 1 ? {...s,ok:false,statusText:'测试更新'} : s);
+      const changed = stacks.map((s,i) => i === 1 ? {...s,poolStatus:'abnormal'} : s);
       renderStacks(changed);
       const after = [...els.stackList.children];
       renderStacks(stacks);
       workspaceUpdate();
       return before[0] === after[0] && before[1] !== after[1] && before[2] === after[2] &&
-        after[1].querySelector('.stack-status.bad')?.textContent === '测试更新' &&
+        after[1].querySelector('.stack-status.bad')?.textContent === deckT('服务异常') &&
         !els.stackList.children[1].querySelector('.stack-status.bad') &&
         !document.getAnimations().some(a=>a.playState==='running');
     }""")
@@ -1080,7 +1080,22 @@ def check_public_scope(page):
         renderUsage(fixture(false));
         if (els.content.querySelector('[data-total-requests]')) throw Error('invalid count shown as zero');
         renderStatus();
+        const {weeklyQuota, ...redacted} = stack;
+        const exact = {available:true, groups:[{plan:'example',planLabel:'Example',
+          window:'week',accountCount:1,sampleCount:1,remainingPct:52}]};
+        await read(200,{...snapshot, stacks:[{...stack,poolStatus:'online',weeklyQuota:exact}]});
+        if (els.statusRow.hidden || els.status.textContent !== deckT('服务在线') ||
+            els.weekly.hidden || !els.weeklyContent.querySelector('[data-weekly-remaining]'))
+          throw Error('missing status or weekly detail');
+        for (const poolStatus of ['online','limited','empty','estimated','abnormal','unknown']) {
+          await read(200,{...snapshot, stacks:[{...redacted,poolStatus}]});
+          if (els.statusRow.hidden || els.status.textContent !== deckPoolStatus(poolStatus).label ||
+              !els.weekly.hidden || els.weeklyContent.textContent) throw Error('redacted quota');
+        }
+        await read(200,{...snapshot, stacks:[{...stack,poolStatus:'online',weeklyQuota:exact}]});
         await read(503, {});
+        if (els.status.textContent !== deckT('状态未知') || !els.weekly.hidden ||
+            els.weeklyContent.textContent) throw Error('stale publication');
         if (els.updateStatus.dataset.state !== 'stale' || !lastPayload || !els.updatedAt.textContent ||
             !els.content.querySelector('[data-usage-user]')) throw Error('lost the last dated snapshot');
         for (const [code, body] of [[401,{}], [403,{}], [404,{}], [410,{}],
@@ -1089,6 +1104,7 @@ def check_public_scope(page):
           [200,{...snapshot, stacks:[{...stack, publicPath:'/other/'}]}]]) {
           await read(code,body);
           if (lastPayload || selectedModel || els.content.textContent || els.weeklyContent.textContent ||
+              !els.statusRow.hidden || els.status.textContent ||
               !els.controls.hidden || !els.weekly.hidden || els.updatedAt.textContent ||
               els.model.options.length !== 1) throw Error('retained a withdrawn public view');
           await read(200,snapshot);
@@ -1262,6 +1278,16 @@ def inspect_resume(page, address):
             expect(page.locator("#authorizedPools a").first).to_be_visible()
             expect(retry).to_have_count(0)
             assert page.evaluate("accessReads") == 2
+            assert page.evaluate("""async () => {
+              const original = window.fetch;
+              let reads = 0;
+              try {
+                window.fetch = async () => { reads++; return {type:'opaqueredirect'}; };
+                await loadAccess();
+                return reads === 1 && !!document.querySelector('#accessStatus a') &&
+                  !document.querySelector('#authorizedPools a');
+              } finally { window.fetch = original; }
+            }""")
 
 
 def inspect_mixed_pages(browser, address):
@@ -1877,6 +1903,30 @@ def inspect_pool_headings(page, address, names):
         fits(page)
     page.keyboard.press("Escape")
     names.update(original)
+
+
+def check_admin_nav_spacing(page):
+    """Keep the guide aligned with adjacent links in both sidebar densities."""
+    nav = page.locator("#workspaceNav")
+    guide = nav.locator('[data-workspace-view="guide"]')
+    original = page.viewport_size
+    for width, height in ((1280, 960), (1024, 768)):
+        page.set_viewport_size(dict(width=width, height=height))
+        expect(nav.locator(".nav-section")).to_be_visible()
+        expect(guide).to_be_visible()
+        assert nav.evaluate("""nav => {
+          const gap = parseFloat(getComputedStyle(nav).rowGap);
+          const rows = [...nav.querySelectorAll('a[data-global-view], a[data-workspace-view="guide"]')]
+            .filter(item => item.getClientRects().length).map(item => item.getBoundingClientRect());
+          return rows.length >= 3 && rows.slice(1).every((row, i) =>
+            Math.abs(row.left - rows[i].left) < 1 && Math.abs(row.top - rows[i].bottom - gap) < 1);
+        }""")
+    page.set_viewport_size(original)
+    page.locator("#navToggle").click()
+    expect(guide).to_be_visible()
+    expect(guide).to_have_css("margin-top", "0px")
+    page.keyboard.press("Escape")
+    expect(nav).to_be_hidden()
 
 
 def check_model_rows(page):
@@ -2599,6 +2649,7 @@ def inspect_managed_language(browser, save=False):
                         ]
                         if mode == "global":
                             if stack["publicSlug"] == "demo":
+                                stack["poolStatus"] = "limited"
                                 stack["identitySummary"] = dict(codexEnabled=0)
                                 quota.update(
                                     codexAccounts=2,
@@ -2621,7 +2672,7 @@ def inspect_managed_language(browser, save=False):
                             else:
                                 # A stale endpoint for another pool is never copied.
                                 stack["apiExternalUrl"] = "https://api.example.com/api/ocean/v1"
-                                stack.update(emptyPool=True, quotaGuard=None)
+                                stack.update(emptyPool=True, quotaGuard=None, poolStatus="empty")
                             stack["checks"] = [
                                 dict(key=key, label=key, ok=True, detail="Ready")
                                 for key in (
@@ -2711,6 +2762,7 @@ def inspect_managed_language(browser, save=False):
 
         expect(page.locator(".quota-heading [data-quota-guard]")).to_have_count(0)
         check_model_rows(page)
+        check_admin_nav_spacing(page)
         open_accounts()
         toggle = page.locator("#modalBody .account-protection").get_by_role("switch")
         expect(toggle).to_have_text("账号自动启停")
@@ -2732,6 +2784,7 @@ def inspect_managed_language(browser, save=False):
         page.goto(address + "/admin/?lang=en")
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         check_model_rows(page)
+        check_admin_nav_spacing(page)
         expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text("Codex · 0/2")
         check_diagnostic_confirmation(page, diagnostic_requests, english=True)
         expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text(
@@ -6792,10 +6845,13 @@ def inspect_existing(browser):
 
 def inspect_renewal(page, protected):
     # Expired Access must not leave a profile or a one-time key visible.
-    page.route(
-        "**/ops-access",
-        lambda r: r.fulfill(status=302, headers={"Location": "/sign-in"}),
-    )
+    expired = []
+
+    def expire(route):
+        expired.append(True)
+        route.fulfill(status=302, headers={"Location": "/sign-in"})
+
+    page.route("**/ops-access", expire)
     assert not page.evaluate("verifyManagementAccess()")
     login = page.locator("#opsSessionRenewal")
     expect(login).to_be_visible()
@@ -6805,8 +6861,10 @@ def inspect_renewal(page, protected):
     expect(login).to_be_visible()
     expect(protected).to_be_hidden()
     fits(page)
-    page.unroute("**/ops-access")
-    assert page.evaluate("verifyManagementAccess()")
+    page.evaluate("refreshVisibleView()")
+    assert len(expired) == 1
+    page.unroute("**/ops-access", expire)
+    login.get_by_role("button").click()
     expect(login).to_have_count(0)
     expect(protected).to_be_visible()
 
@@ -6827,6 +6885,7 @@ def exercise(browser, english=False, save=False):
         page.goto(ORIGIN + "/admin/" + suffix)
         link = page.locator("#nativeBilling")
         expect(page.locator("[data-codex-pool]")).to_be_visible()
+        inspect_renewal(page, page.locator("[data-codex-pool]"))
         expect(link).to_have_attribute("href", BILLING_LINK)
         expect(link).to_have_attribute("rel", "noopener noreferrer")
         page.select_option("#workspacePool", "ocean")
@@ -7223,21 +7282,56 @@ def inspect_notice_and_controls(browser):
     errors = []
     with (
         patch("cpa_deck.reset_notice._read", return_value=int(time.time()) + 3600),
-        site(tibosay=True) as server,
+        site(tibosay=True, public_slug="one", public_name="One", public_quota=True) as server,
     ):
         path = "/ops-api/status?compact=2&noticePool="
         server.grant(permissions=[])
         page = authenticated(browser, server, MEMBER, 320, errors)
-        page.goto(ORIGIN + "/pools/spruce/?lang=en#pools")
+        for lang in ("zh", "en"):
+            page.goto(ORIGIN + f"/pools/spruce/?lang={lang}#pools")
+            opener = page.locator("#poolDisplayButton")
+            expect(opener).to_be_visible()
+            expect(page.locator("#poolWeeklyToggle")).to_be_enabled()
+            for width in (320, 390, 421, 861, 1121, 1280):
+                page.set_viewport_size(dict(width=width, height=740))
+                assert page.evaluate("""() => {
+                  const bar = document.querySelector('.topbar');
+                  const notice = document.getElementById('codexResetNotice');
+                  deckResetNotice.clear();
+                  const before = bar.getBoundingClientRect().bottom;
+                  const by = Math.floor(Date.now()/1000) + 3600;
+                  deckResetNotice.update({by, validFor:60}, performance.now());
+                  const rect = notice.getBoundingClientRect();
+                  const steady = Math.abs(before - bar.getBoundingClientRect().bottom) <= 1;
+                  deckResetNotice.clear();
+                  return steady && rect.width > 0 && rect.right <= bar.getBoundingClientRect().right + 1;
+                }"""), (lang, width)
+                fits(page)
+            page.set_viewport_size(dict(width=320, height=740))
+            opener.click()
+            expect(page.locator("#poolDisplayDialog")).to_be_visible()
+            fits(page)
+            page.keyboard.press("Escape")
+            expect(opener).to_be_focused()
+        opener.click()
+        weekly = page.locator("#poolWeeklyToggle")
+        expect(weekly).to_have_attribute("aria-checked", "true")
+        weekly.click()
+        expect(weekly).to_have_attribute("aria-checked", "false")
+        assert not server.data(path + server.a.number)["weeklyVisibility"]["enabled"]
         switch = page.locator("#poolNoticeToggle")
         expect(switch).to_have_attribute("aria-checked", "true")
         expect(switch).to_be_enabled()
         switch.press("Space")
         expect(switch).to_have_attribute("aria-checked", "false")
+        expect(switch).to_be_focused()
         expect(page.locator("#codexResetNotice")).to_be_hidden()
         assert not server.data(path + server.a.number)["tibosay"]["enabled"]
         assert server.data(path + server.b.number)["tibosay"]["enabled"]
+        expect(weekly).to_have_attribute("aria-checked", "false")
+        page.locator("#poolDisplayClose").click()
         page.evaluate("workspaceNavigate('members')")
+        expect(opener).to_be_hidden()
         check_member_toolbar(page, 0)
         page.close()
         edit(server, "advanced", "Set", permissions=["template"])
