@@ -1477,6 +1477,8 @@ class RankingTests(unittest.TestCase):
 
 
 class AccessTests(unittest.TestCase):
+    fixed = ["providerAdd", "oauth", "refresh"]
+
     @classmethod
     def setUpClass(cls):
         cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -1997,7 +1999,7 @@ class AccessTests(unittest.TestCase):
             directory(paused)
             self.assertEqual(save(form()), 200)
             self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user", "ocean": "user"})
-            self.assertEqual(self.accounts[email]["deckActions"], ["issue"])
+            self.assertEqual(self.accounts[email]["deckActions"], ["oauth", "refresh", "issue"])
             directory(active)
             self.assertEqual(save(form()), 200)
             self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user"})
@@ -2045,7 +2047,7 @@ class AccessTests(unittest.TestCase):
             saved = roster.propose(change, email, self.accounts, active, owner)
             self.assertEqual(roster.suspended_pools(saved), ["ocean"])
             peer = server.PORTAL_AUTH._account_principal(saved, "sample")
-            self.assertEqual(peer["permissions"], ["issue"])
+            self.assertEqual(set(peer["permissions"]), {"issue", *self.fixed})
             self.assertEqual(peer_policy.admin_pools(peer), [])
             paused["enabled"] = True
             active["ocean"] = {"id": "8318"}
@@ -2097,13 +2099,19 @@ class AccessTests(unittest.TestCase):
             principal.update(
                 poolRoles={"spruce": "user"}, deckPools=["spruce"], deckActions=["issue"]
             )
-            self.assertEqual(auth.principal(token, roster=reader)["permissions"], ["issue"])
+            self.assertEqual(
+                auth.principal(token, roster=reader)["permissions"], ["issue", *self.fixed]
+            )
             principal["deckActions"] = ["guard"]  # Same length, different grant.
-            self.assertEqual(auth.principal(token, roster=reader)["permissions"], ["guard"])
+            self.assertEqual(
+                auth.principal(token, roster=reader)["permissions"], ["guard", *self.fixed]
+            )
             principal["enabled"] = False
             self.assertIsNone(auth.principal(token, roster=reader))
             principal["enabled"] = True
-            self.assertEqual(auth.principal(token, roster=reader)["permissions"], ["guard"])
+            self.assertEqual(
+                auth.principal(token, roster=reader)["permissions"], ["guard", *self.fixed]
+            )
             self.accounts["owner@example.com"]["enabled"] = False
             self.assertIsNone(auth.principal(token, roster=reader))
             with patch.object(auth, "_roster_bytes", side_effect=OSError):
@@ -2235,6 +2243,45 @@ class AccessTests(unittest.TestCase):
         row = self.accounts[name + "@example.com"]
         row.update(poolRoles=dict.fromkeys(row["poolRoles"], "user"), poolActions=list(rights))
 
+    def test_pool_defaults_apply_only_to_valid_assignments_and_preserve_older_bits(self):
+        from cpa_deck import permissions as grants
+
+        options = grants.catalogue()
+        self.assertEqual(len(options["permissionOptions"]), 16)
+        self.assertEqual(list(map(len, options["profiles"].values())), [1, 9, 16])
+        self.assertEqual(len(grants.BASIC), 7)
+        for profile in ("daily", "advanced", "lead", "legacy"):
+            for saved in ([], ["oauth"], self.fixed):
+                with self.subTest(profile=profile, saved=saved):
+                    old = [] if profile == "legacy" else ["models", "test", "testSaved", "members"]
+                    policy = dict(profile=profile, actions=[*saved, *old])
+                    self.assertTrue(grants.valid_policy(policy))
+                    row = deepcopy(self.accounts["single@example.com"])
+                    row.update(
+                        poolRoles={"spruce": "user"}, poolPolicy=dict(policy, pools=["spruce"])
+                    )
+                    original = deepcopy(row)
+                    auth = server.PORTAL_AUTH._account_principal
+                    peer = auth(row, "sample")
+                    self.assertEqual(peer["poolRoles"], {"spruce": "admin"})
+                    self.assertEqual(set(peer["permissions"]), {*self.fixed, *old})
+                    self.assertEqual(row, original)
+                    self.assertIsNone(auth(dict(row, enabled=False), "sample"))
+                    self.assertIsNone(auth(dict(row, deckActions=[]), "sample"))
+                    for key in self.fixed:
+                        with self.assertRaises(ValueError):
+                            grants.edit_policy(dict(profile=profile, permissions=[key]), policy)
+                    edited = grants.edit_policy(
+                        dict(profile=profile, permissions=["limits"]), policy
+                    )
+                    self.assertEqual(set(edited["actions"]), {*saved, *old, "limits"})
+                    batch = dict(emails=["a"], profile="adjust", add=["issue"], remove=[])
+                    plan = grants.batch_policies(batch, {"a": policy})["a"]
+                    self.assertEqual(set(plan["actions"]), {*saved, *old, "issue"})
+                    for key in self.fixed:
+                        with self.assertRaises(ValueError):
+                            grants.batch_policies(dict(batch, remove=[key]), {"a": policy})
+
     def test_daily_preset_is_an_explicit_owner_operation_and_does_not_revive_assignments(self):
         from cpa_deck import permissions as grants
         from cpa_deck.managed.owner_grants import plan
@@ -2271,7 +2318,8 @@ class AccessTests(unittest.TestCase):
         before = deepcopy(self.document)
         result, summary = plan(self.accounts, self.document["ownerMemberId"], registry)
         self.assertEqual(self.document, before)
-        self.assertEqual(summary["daily"], ["providerAdd", "oauth", "refresh", "issue"])
+        self.assertEqual(summary["daily"], ["issue"])
+        self.assertEqual(set(self.fixed), set(grants.POOL_DEFAULTS))
         self.assertEqual(summary["basic"], list(grants.BASIC))
         self.assertEqual(len(grants.LEGACY_DAILY), 13)
         self.assertEqual(
@@ -2297,7 +2345,12 @@ class AccessTests(unittest.TestCase):
         for email, row in result.items():
             self.assertEqual(grants.managed_roles(row), grants.managed_roles(self.accounts[email]))
             self.assertEqual(set(row["poolRoles"].values()), {"user"})
-            self.assertEqual(row["poolPolicy"]["actions"], [*grants.DAILY, *grants.BASIC])
+            previous = grants.current_policy(self.accounts[email])["actions"]
+            stored = row["poolPolicy"]["actions"]
+            self.assertEqual(set(grants.for_pool_admin(stored)), {*grants.DAILY, *grants.BASIC})
+            self.assertEqual(
+                set(stored) & set(grants.POOL_DEFAULTS), set(previous) & set(grants.POOL_DEFAULTS)
+            )
             self.assertNotIn("deckActions", row)
             for key in ("poolPermissions", "poolActions"):
                 self.assertNotIn(key, row)
@@ -2311,6 +2364,30 @@ class AccessTests(unittest.TestCase):
             plan({**self.accounts, **result}, self.document["ownerMemberId"], registry)[0], {}
         )
         self.assertEqual(set(grants.managed_roles(self.accounts["mixed"]).values()), {"user"})
+
+    def test_daily_tool_preserves_pre_upgrade_switches_and_ignores_order(self):
+        from cpa_deck import permissions as grants
+        from cpa_deck.managed.owner_grants import plan
+
+        registry = dict(pools=[registry_row("spruce", 8317)])
+        empty = dict(memberId="person", deckPools=["spruce"], deckActions=[])
+        empty["poolRoles"] = {"spruce": "user"}
+        changed, view = plan({"person": empty}, "owner", registry)
+        self.assertEqual(view["changes"][0]["before"], len(grants.POOL_DEFAULTS))
+        self.assertFalse(view["changes"][0]["readOnly"])
+        self.assertTrue(set(grants.pool_grants(changed["person"])).isdisjoint(grants.POOL_DEFAULTS))
+        old = ["issue", "testSaved", "test", "members", "models"]
+        for switches in ([], ["refresh"], list(grants.POOL_DEFAULTS)):
+            with self.subTest(switches=switches):
+                policy = dict(profile="daily", pools=["spruce"], actions=old + switches)
+                row = dict(memberId="person", poolRoles={"spruce": "user"}, poolPolicy=policy)
+                self.assertEqual(plan({"person": row}, "owner", registry)[0], {})
+                policy["actions"].append("limits")
+                changes, preview = plan({"person": row}, "owner", registry)
+                self.assertEqual(preview["changes"][0]["add"], [])
+                self.assertEqual(preview["changes"][0]["remove"], ["limits"])
+                self.assertEqual(set(grants.pool_grants(changes["person"])), set(old + switches))
+                self.assertEqual(plan(changes, "owner", registry)[0], {})
 
     def test_rollback_scope_marks_conflicting_roles_and_unknown_pools_incomplete(self):
         from cpa_deck.managed.owner_grants import plan
@@ -2364,7 +2441,8 @@ class AccessTests(unittest.TestCase):
         owner = self.headers("owner")
         email = "single@example.com"
         old = [k for k in permissions.PRESETS["advanced"] if k not in {"deleteMember", "template"}]
-        self.assertEqual(len(old), 10)
+        self.assertEqual(len(old), 7)
+        self.assertEqual(len([*old, *self.fixed]), 10)
         self.assertIn("limits", old)
         self.preset("single", "advanced", *old)
         original = deepcopy(self.document)
@@ -2377,7 +2455,7 @@ class AccessTests(unittest.TestCase):
             patch.object(roster, "apply_change", side_effect=roster.execute),
             patch.object(roster, "write_roster") as write,
         ):
-            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v3"):
+            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v4"):
                 previous = self.request(route, owner)[1]["version"]
             form = self.request(route, owner)[1]
             self.assertNotEqual(form["version"], previous)
@@ -2434,7 +2512,14 @@ class AccessTests(unittest.TestCase):
         daily = batch("daily")
         self.assertEqual(set(daily), {multi, single})
         for person, row in daily.items():
-            self.assertEqual(grants.current_policy(row), grants.edit_policy({}))
+            stored = grants.current_policy(row)
+            expected = grants.edit_policy(
+                {"profile": "daily"}, grants.current_policy(self.accounts[person])
+            )
+            self.assertEqual(stored, expected)
+            self.assertEqual(
+                set(grants.for_pool_admin(stored["actions"])), set(grants.DAILY + grants.BASIC)
+            )
             self.assertEqual(grants.managed_roles(row), grants.managed_roles(self.accounts[person]))
             self.assertEqual(
                 set(
@@ -2575,9 +2660,10 @@ class AccessTests(unittest.TestCase):
             (backup,) = copies.iterdir()
             self.assertEqual(backup.read_bytes(), original)
             saved = json.loads(file.read_bytes())["accounts"]
-            self.assertEqual(
-                saved["single@example.com"]["poolPolicy"]["actions"], [*grants.DAILY, *grants.BASIC]
-            )
+            for address in ("single@example.com", "multi@example.com"):
+                current = grants.current_policy(self.accounts[address])
+                expected = grants.edit_policy({"profile": "daily"}, current)
+                self.assertEqual(grants.current_policy(saved[address]), expected)
             self.assertEqual(saved["owner@example.com"], self.accounts["owner@example.com"])
             self.assertEqual(daily_grants.run(cfg, "preview", payload)["changes"], [])
 
@@ -2681,6 +2767,8 @@ class AccessTests(unittest.TestCase):
                 dict(add=["issue"]),
                 dict(add=["notAnAction"]),
                 dict(add=["oauth", "oauth"]),
+                dict(add=["oauth"]),
+                dict(remove=["refresh"]),
                 dict(add=[], remove=[]),
                 dict(pools=["ocean"]),
                 dict(alias="No"),
@@ -2743,6 +2831,8 @@ class AccessTests(unittest.TestCase):
         ):
             data = get()
             self.assertEqual(data["permissionOptions"], list(permissions.ACTIONS))
+            self.assertTrue(set(self.fixed).isdisjoint(data["permissionOptions"]))
+            self.assertTrue(set(self.fixed) <= set(data["basicPermissions"]))
             cmd = dict(
                 action="Set",
                 email="multi@example.com",
@@ -2770,14 +2860,16 @@ class AccessTests(unittest.TestCase):
             # Even assigning both current pools cannot grant global access.
             actor = self.accounts[cmd["email"]]
             self.assertEqual(actor["poolRoles"], {"spruce": "user", "ocean": "user"})
-            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], [])
+            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], self.fixed)
             self.assertEqual(
                 self.request("/ops-access", self.headers())[1]["permissions"],
-                list(permissions.DELEGATED),
+                [k for k in permissions.DELEGATED if k not in self.fixed] + self.fixed,
             )
             self.assertEqual(self.request("/ops-api/operations", session)[0], 403)
             for slug in ("spruce", "ocean"):
-                for action in permissions.ROUTES:
+                for action, required in permissions.ROUTES.items():
+                    if required in self.fixed:
+                        continue
                     with self.subTest(slug=slug, action=action):
                         code, _ = self.request(
                             f"/ops-pool-api/{slug}/{action}", session, "POST", {}
@@ -2785,12 +2877,13 @@ class AccessTests(unittest.TestCase):
                         self.assertEqual(code, 403)
             current = get()
             saved = next(item for item in current["accounts"] if item["email"] == cmd["email"])
-            self.assertEqual(saved["permissions"], [])
+            self.assertEqual(saved["permissions"], self.fixed)
+            self.assertEqual(actor["deckActions"], ["oauth", "refresh"])
             self.assertEqual(set(saved["pools"]), {"spruce", "ocean"})
             old = dict(cmd, pools=["ocean"], version=current["version"])
             del old["permissions"]
             self.assertEqual(self.request(path, headers, "POST", old)[0], 200)
-            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], [])
+            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], self.fixed)
             self.assertEqual(self.request("/ops-pool-api/spruce/status", session)[0], 403)
             self.assertEqual(
                 self.request("/ops-pool-api/ocean/quota/guard", session, "POST", {})[0], 403
@@ -2798,7 +2891,8 @@ class AccessTests(unittest.TestCase):
             cmd.update(permissions=["test", "models"], version=get()["version"])
             self.assertEqual(self.request(path, headers, "POST", cmd)[0], 200)
             self.assertEqual(
-                self.request("/ops-access", session)[1]["permissions"], ["models", "test"]
+                self.request("/ops-access", session)[1]["permissions"],
+                ["models", "test", *self.fixed],
             )
             self.assertEqual(
                 self.request(
@@ -2820,7 +2914,7 @@ class AccessTests(unittest.TestCase):
                 200,
             )
             latest = self.request("/ops-access", session)[1]
-            self.assertEqual(latest["permissions"], ["issue"])
+            self.assertEqual(latest["permissions"], ["issue", *self.fixed])
             self.assertEqual([p["slug"] for p in latest["pools"]], ["spruce"])
 
     def test_older_selections_cannot_grant_advanced_actions_or_merge_conflicting_lists(self):
@@ -2867,10 +2961,11 @@ class AccessTests(unittest.TestCase):
             patch.object(roster, "write_roster"),
         ):
             actual = self.request("/ops-access", scope)[1]["permissions"]
-            self.assertEqual(set(actual), set(old).intersection(permissions.DELEGATED))
+            stored = set(old).intersection(permissions.DELEGATED)
+            self.assertEqual(set(actual), stored | set(self.fixed))
             self.assertEqual(assign(), 200)
             self.assertNotIn("poolPermissions", self.accounts[email])
-            self.assertEqual(set(self.accounts[email]["deckActions"]), set(actual))
+            self.assertEqual(set(self.accounts[email]["deckActions"]), stored)
             self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
             # A different selection made in 0.7.0 after rollback must not combine
             # with the newer list. The owner can repair just this account.
@@ -2881,17 +2976,23 @@ class AccessTests(unittest.TestCase):
             self.assertFalse(account["pools"] or account["permissions"])
             self.assertEqual(assign(), 400)
             self.assertEqual(assign(permissions=["issue"]), 200)
-            self.assertEqual(self.request("/ops-access", scope)[1]["permissions"], ["issue"])
+            self.assertEqual(
+                self.request("/ops-access", scope)[1]["permissions"], ["issue", *self.fixed]
+            )
             self.assertNotIn("poolPermissions", self.accounts[email])
             self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
             self.assertEqual(self.request("/ops-pool-api/spruce/status", scope)[0], 403)
             self.accounts[email]["enabled"] = False
             self.assertEqual(assign(), 200)
-            self.assertEqual(self.request("/ops-access", scope)[1]["permissions"], [])
+            self.assertEqual(self.request("/ops-access", scope)[1]["permissions"], self.fixed)
             self.assertEqual(assign(permissions=list(permissions.MANAGED)), 400)
             self.assertEqual(assign(permissions=list(permissions.DELEGATED)), 200)
             self.assertNotIn("poolActions", self.accounts[email])
-            self.assertEqual(self.accounts[email]["deckActions"], list(permissions.DELEGATED))
+            historical = [k for k in permissions.DELEGATED if k not in self.fixed]
+            self.assertEqual(self.accounts[email]["deckActions"], historical)
+            self.assertEqual(
+                self.request("/ops-access", scope)[1]["permissions"], historical + self.fixed
+            )
             self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
         for field, value in (
             ("poolActions", None),
@@ -3195,7 +3296,7 @@ class AccessTests(unittest.TestCase):
                     ]
                 }
                 tools.generation += 1
-                for right in ("oauth", "providerReplace", "providerAdd"):
+                for right in ("issue", "providerReplace", "limits"):
                     self.preset("single", "daily", right)
                     code, data = self.deck_command(dict(action="providers"))
                     self.assertEqual(code, 200)
@@ -3203,11 +3304,8 @@ class AccessTests(unittest.TestCase):
                     row = result["providers"][0]
                     self.assertNotIn("modelGroups", result)
                     self.assertNotIn("group-route", str(data))
-                    if right != "providerAdd":
-                        self.assertNotIn("groupHasModels", row)
-                    else:
-                        self.assertIs(row["groupHasModels"], has_default)
-                        self.assertIs(row["ownModels"], True)
+                    self.assertIs(row["groupHasModels"], has_default)
+                    self.assertIs(row["ownModels"], True)
                 cmd = dict(action="providerAppend", ref=row["ref"], key="fixture-extra")
                 self.assertEqual(self.deck_command(cmd)[0], 200)
                 group = tools.groups["codex"][0]
@@ -3222,7 +3320,8 @@ class AccessTests(unittest.TestCase):
         with PoolTools().running(server) as tools:
             self.restrict("single", "models")
             stored = self.deck_command(dict(action="providers"))[1]["result"]["providers"][0]
-            self.assertNotIn("models", stored)
+            self.assertEqual(stored["models"], [tools.model])
+            self.assertNotIn(tools.provider, json.dumps(stored))
             for cmd in (
                 dict(action="models", type="deepseek", key="sample-unlisted"),
                 dict(action="savedModels", ref=stored["ref"]),
@@ -3525,10 +3624,16 @@ class AccessTests(unittest.TestCase):
                     self.assertNotIn("auth_index", json.dumps(result))
                 self.assertEqual(self.deck_command(dict(action=command), user="viewer")[0], 403)
             self.restrict("single")
+            status, data = self.deck_command(dict(action="providers"))
+            self.assertEqual(status, 200)
+            self.assertNotIn(tools.provider, json.dumps(data))
             prior = len(tools.native)
             for action in deck_upstream._ACTIONS:
+                if action == "providers":
+                    continue
                 status, result = self.deck_command(dict(action=action))
-                self.assertEqual(status, 403, (action, result))
+                expected = 400 if action in {"providerAdd", "providerAppend"} else 403
+                self.assertEqual(status, expected, (action, result))
                 self.assertNotIn("secret", json.dumps(result))
             self.assertEqual(len(tools.native), prior)
             self.restrict("single", "models")
@@ -3542,7 +3647,8 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(len(tools.native), prior)
             listed = self.deck_command(dict(action="providers"))[1]["result"]
             self.assertEqual(listed["skipped"], 1)
-            self.assertNotIn("suffix", listed["providers"][0])
+            self.assertEqual(listed["providers"][0]["suffix"], tools.provider[-4:])
+            self.assertNotIn(tools.provider, json.dumps(listed))
             self.assertNotIn("custom-example", json.dumps(listed))
             ref = listed["providers"][0]["ref"]
             self.assertEqual(self.deck_command(dict(action="providerReveal", ref=ref))[0], 403)
@@ -3551,7 +3657,7 @@ class AccessTests(unittest.TestCase):
             )
             self.assertEqual(tools.probes, [])
             self.assertNotIn(tools.private, json.dumps(self.deck_command(dict(action="accounts"))))
-            tools.after_read = lambda: self.restrict("single")
+            tools.after_read = lambda: self.accounts["single@example.com"].update(enabled=False)
             status, result = self.deck_command(dict(action="providers"))
             self.assertEqual(status, 403)
             self.assertNotIn("result", result)
@@ -3595,7 +3701,19 @@ class AccessTests(unittest.TestCase):
         with PoolTools().running(server) as tools:
             raw = dict(type="deepseek", key="sample-entered", model=tools.model)
             self.restrict("single", "test")
-            self.assertEqual(self.deck_command(dict(action="providers"))[0], 403)
+            status, listing = self.deck_command(dict(action="providers"))
+            self.assertEqual(status, 200)
+            entry = listing["result"]["providers"][0]
+            self.assertEqual(entry["suffix"], tools.provider[-4:])
+            self.assertNotIn(tools.provider, json.dumps(listing))
+            ref = entry["ref"]
+            for command in (
+                dict(action="providerReveal", ref=ref),
+                dict(action="providerDelete", ref=ref),
+                dict(action="providerEdit", ref=ref, key="other-sample", models=None),
+                dict(action="providerEdit", ref=ref, key="", models=["another-model"]),
+            ):
+                self.assertEqual(self.deck_command(command)[0], 403, command["action"])
             self.assertEqual(
                 self.deck_command(dict(action="models", type="deepseek", key=raw["key"]))[0], 403
             )
@@ -3619,8 +3737,9 @@ class AccessTests(unittest.TestCase):
                 self.assertEqual(len(tools.probes), before + 1)
             self.restrict("single", "testSaved")
             item = self.deck_command(dict(action="providers"))[1]["result"]["providers"][0]
-            self.assertNotIn("models", item)
-            self.assertNotIn("suffix", item)
+            self.assertEqual(item["models"], [tools.model])
+            self.assertEqual(item["suffix"], tools.provider[-4:])
+            self.assertNotIn(tools.provider, json.dumps(item))
             self.assertEqual(self.deck_command(dict(action="test", **raw))[0], 403)
             self.assertEqual(self.deck_command(dict(action="savedModels", ref=item["ref"]))[0], 403)
             args = dict(action="savedTest", ref=item["ref"], model=tools.model)
@@ -3667,7 +3786,7 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(len(tools.probes), before)
             self.assertFalse(tools.saved or [row for row in tools.native if row[0] != "GET"])
 
-    def test_same_named_provider_groups_are_distinct_for_testers_without_keys(self):
+    def test_same_named_provider_groups_are_distinct_without_exposing_keys(self):
         from tests.pool_tools import PoolTools
 
         with PoolTools().running(server) as tools:
@@ -3690,7 +3809,9 @@ class AccessTests(unittest.TestCase):
             one, two = result["providers"]
             self.assertEqual([one["groupNumber"], two["groupNumber"]], [1, 2])
             self.assertNotEqual(one["ref"], two["ref"])
-            for key in (tools.provider, other["keys"][0]["api-key"], "sample-paste", "suffix"):
+            self.assertEqual(one["suffix"], tools.provider[-4:])
+            self.assertEqual(two["suffix"], other["keys"][0]["api-key"][-4:])
+            for key in (tools.provider, other["keys"][0]["api-key"], "sample-paste"):
                 self.assertNotIn(key, json.dumps(result))
             preview = dict(action="savedTest", ref=two["ref"], model=tools.model)
             ticket = self.deck_command(preview)[1]["result"]["ticket"]
@@ -3739,10 +3860,15 @@ class AccessTests(unittest.TestCase):
             self.assertEqual([m for m, _ in tools.native if m != "GET"], ["PUT"])
             self.restrict("single", "testSaved")
             limited = self.deck_command(dict(action="providers"))[1]["result"]
-            self.assertNotIn("modelGroups", limited)
-            self.assertFalse(
-                any("modelGroup" in row or "models" in row for row in limited["providers"])
-            )
+            self.assertEqual(limited["modelGroups"], data["modelGroups"])
+            self.assertEqual({row["modelGroup"] for row in limited["providers"]}, {0})
+            self.assertEqual(json.dumps(limited).count("example-model-299"), 1)
+            self.assertNotIn("example-credential", json.dumps(limited))
+            item = limited["providers"][1]
+            self.assertEqual(item["suffix"], "aced")
+            denied = dict(change, ref=item["ref"], key="example-another")
+            self.assertEqual(self.deck_command(denied)[0], 403)
+            self.assertEqual([m for m, _ in tools.native if m != "GET"], ["PUT"])
 
     def test_deck_provider_preserves_custom_neighbors_and_rejects_stale_rows(self):
         from tests.pool_tools import PoolTools
@@ -5692,25 +5818,16 @@ class AccessTests(unittest.TestCase):
 
             return send
 
-        def change(on, *, batch=False):
+        def change(on):
             status, data = self.request(admins, owner)
             self.assertEqual(status, 200)
-            cmd = (
-                {
-                    "action": "Batch",
-                    "emails": ["single@example.com"],
-                    "add": [],
-                    "remove": ["oauth"],
-                }
-                if batch
-                else {
-                    "action": "Set",
-                    "email": "single@example.com",
-                    "global": False,
-                    "pools": ["spruce"],
-                    "permissions": ["oauth"] if on else [],
-                }
-            )
+            cmd = {
+                "action": "Set",
+                "email": "single@example.com",
+                "global": False,
+                "pools": ["spruce" if on else "ocean"],
+                "permissions": [],
+            }
             self.assertEqual(
                 self.request(admins, owner, "POST", cmd | dict(version=data["version"]))[0], 200
             )
@@ -5730,7 +5847,9 @@ class AccessTests(unittest.TestCase):
             def capabilities():
                 return self.request("/ops-access", person)[1]["capabilities"]
 
-            self.assertNotIn("loginProviders", capabilities())
+            change(False)
+            pools = self.request("/ops-access", person)[1]["pools"]
+            self.assertEqual([p["slug"] for p in pools], ["ocean"])
             self.assertEqual(self.request(path, person, "POST", start)[0], 403)
             self.assertFalse(calls)
             change(True)
@@ -5750,7 +5869,7 @@ class AccessTests(unittest.TestCase):
                     )[0],
                     200,
                 )
-                change(False, batch=True)
+                change(False)
                 change(True)
             finally:
                 resume.set()
@@ -6067,8 +6186,8 @@ class AccessTests(unittest.TestCase):
             patch.object(native, "_exchange", side_effect=upstream),
             patch.object(provider_checks, "_request", side_effect=probe) as send,
         ):
-            for right in ("providers", "models", "test"):
-                self.restrict("single", right)
+            for right in ("", "providers", "models", "test"):
+                self.restrict("single", *([right] if right else []))
                 for name, body in [("models", models), ("test", check)]:
                     code, doc = self.request(path, headers, "POST", body)
                     self.assertEqual(code, 200 if right == name else 403, (right, doc))
@@ -6086,9 +6205,9 @@ class AccessTests(unittest.TestCase):
                     fields, action="providerAdd", name="Example", version=token, models=["sample"]
                 )
                 code, reply = self.request(path, headers, "POST", command)
-                self.assertEqual(code, 200 if right == "providers" else 403, reply)
+                self.assertEqual(code, 200, reply)
                 cfg["api-keys"] = {}
-            self.assertEqual((send.call_count, len(saved)), (2, 1))
+            self.assertEqual((send.call_count, len(saved)), (2, 4))
             self.restrict("single", "models")
             for row in (
                 {"requests": {"proxy-url": "https://proxy.example.com"}},

@@ -1658,7 +1658,7 @@
     "号池负责人": "Pool lead",
     "启停上游账号": "Enable or disable accounts",
     "基础功能": "Basic actions",
-    "基础功能含用量查询、成员编辑、模型列表和短测。": "Includes usage, member edits, model lists and short tests.",
+    "基础功能含用量查询、成员编辑、模型列表、短测、新增供应商 Key、添加上游账号和刷新账号额度。": "Includes usage, member edits, model lists, short tests, adding provider keys and upstream accounts, and refreshing account quotas.",
     "将替换为{0}，包括基础功能。保留每人的分池，保存前请核对增减。": "Replace individual grants with {0}, including basic actions. Review the changes for each person. Pool assignments stay the same.",
     "手动启用或停用账号。立即恢复自动暂停的账号还需要 Credit 保护权限。": "Manually enable or disable accounts. Resuming a protected account immediately also requires credit protection access.",
     "按本池发放模板创建 Key，发放时显示一次。": "Issue a key using this pool's template. The new key is shown on delivery.",

@@ -201,7 +201,7 @@ New pools get independent random CPA and Keeper management secrets. Only the own
 
 ### Upstream sign-in
 
-Under **Pool overview → Add upstream account**, check the pool, choose a provider and continue. Enable `native` and `native_write` and their dependencies. The owner and assigned admins with **Add upstream account** can sign in. On standalone sites, enable `codex_login` for Codex. Also enable [`upstream`](CONFIGURATION_EN.md#pool-settings) in the same pool to select from all services below.
+Under **Pool overview → Add upstream account**, check the pool, choose a provider and continue. Enable `native` and `native_write` and their dependencies. Once enabled, the owner and every active admin assigned to the pool can add upstream accounts. On standalone sites, enable `codex_login` for Codex. Also enable [`upstream`](CONFIGURATION_EN.md#pool-settings) in the same pool to select from all services below.
 
 | Method | CPA providers | How to finish |
 | --- | --- | --- |
@@ -238,9 +238,9 @@ DeepSeek Chat Completions and Codex (Responses) are separate routes. Specify at 
 
 Deck matches the CPA family and official API address. A key replacement preserves the selected DeepSeek API, native connection pooling, model aliases and individual settings. For existing Gemini Interactions, Vertex AI, Meta and recognized GLM Coding or Kimi Code groups, you can manage keys as permitted. Direct model lookup and tests are unavailable for these groups. See below for custom addresses and special transports.
 
-All new presets allow fetching models and testing an entered key or a saved credential on supported APIs. Existing grants stay in effect. Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable request. You can save without testing. A successful save does not verify model availability.
+All new presets allow fetching models and testing an entered key or a saved credential on supported APIs. Previous model listing and testing grants stay in effect. Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable request. You can save without testing. A successful save does not verify model availability.
 
-- [Provider permissions](ACCESS_EN.md#4-assign-and-check-a-pool) cover adding, replacing, revealing, deleting and editing the routing models separately. Set initial models on creation or directly enter a replacement key. Changing existing models needs its own permission.
+- All active admins can add provider keys in assigned pools where enabled. Set initial models on creation or append a key to an existing group. Replacing, revealing, deleting and editing existing models each require a [separate permission](ACCESS_EN.md#4-assign-and-check-a-pool).
 - Deck uses fixed HTTPS destinations. Custom endpoints, proxies, special headers and shared routing may require the native console. The owner can open the pool's CPA provider page from the notice when connected. Otherwise check the pool's CPA configuration. Provider checks ignore environment proxies and never follow redirects or retry automatically.
 - In **Upstream settings**, view an account's models, run a test or manage its note, priority, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected.
 - Reload after a configuration conflict. Check the current state before repeating any unconfirmed save or test. These forms target CPA v8 and compatible plugins. Verification uses simulated upstreams and cannot establish live availability.

@@ -3273,10 +3273,10 @@ def revoked_logins(change, batch):
         if row.get("globalAdmin") or not row.get("memberId"):
             continue
         try:
-            roles, actions = permissions.managed_access(row)
+            roles = permissions.managed_roles(row) if row.get("enabled", True) else {}
         except ValueError:
-            roles, actions = {}, ()
-        grants[row["memberId"]] = roles if "oauth" in actions else {}
+            roles = {}
+        grants[row["memberId"]] = roles
     return CODEX_LOGINS.revoke(
         lambda slug, actor: actor not in grants or grants[actor].get(slug) == "admin"
     )
@@ -7964,6 +7964,8 @@ class Handler(RequestBoundary, LegacyHandler):
                 for email, account in sorted(state["accounts"].items()):
                     roles, allowed = permissions.managed_access(account)
                     review = account.get("enabled", True) and permissions.needs_review(account)
+                    if account.get("enabled", True) and "admin" in roles.values() and not review:
+                        allowed = permissions.for_pool_admin(allowed)
                     accounts.append(
                         {
                             "email": email,

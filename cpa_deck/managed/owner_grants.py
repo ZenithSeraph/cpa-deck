@@ -20,8 +20,6 @@ from .maintenance import encode, ensure, Rejected
 def plan(accounts, owner, registry):
     from .portal_admin_roster import with_policy
 
-    daily = permissions.edit_policy({"profile": "daily"})
-
     active = {p["slug"] for p in registry["pools"] if p["enabled"]}
     assigned = {p["slug"] for p in registry["pools"]}
     skipped = dict(owner=0, revoked=0, inactive=0, review=0, unassigned=0, unchanged=0)
@@ -38,7 +36,7 @@ def plan(accounts, owner, registry):
         if permissions.needs_review(row):
             skipped["review"] += 1
             continue
-        roles, before = permissions.managed_access(row)
+        roles, _ = permissions.managed_access(row)
         pools = {slug for slug, role in roles.items() if role == "admin"}
         if not pools:
             skipped["unassigned"] += 1
@@ -53,12 +51,14 @@ def plan(accounts, owner, registry):
             skipped["inactive"] += 1
             continue
         rollback["converted" if converted else "legacy"] += 1
-        before = permissions.expand(before)
-        after = with_policy(row, pools, daily)
-        if after == row:
+        current = permissions.current_policy(row)
+        daily = permissions.edit_policy({"profile": "daily"}, current)
+        if converted and current == daily:
             skipped["unchanged"] += 1
             continue
-        updated[address] = after
+        before = permissions.for_pool_admin(current["actions"])
+        after = permissions.for_pool_admin(daily["actions"])
+        updated[address] = with_policy(row, pools, daily)
         preview.append(
             {
                 "position": position,
@@ -66,8 +66,8 @@ def plan(accounts, owner, registry):
                 "readOnly": not before,
                 "active": len(pools & active),
                 "retained": len(pools - active),
-                "add": [k for k in daily["actions"] if k not in before],
-                "remove": [k for k in before if k not in daily["actions"]],
+                "add": [k for k in after if k not in before],
+                "remove": [k for k in before if k not in after],
                 "convert": not converted,
             }
         )

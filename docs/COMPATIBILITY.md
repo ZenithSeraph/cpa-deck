@@ -56,7 +56,7 @@ python3 tools/export_ui.py --output ./exported \
 
 应用版本、管理界面协议 `2.1.0-portal` 与公开页协议 `2.0.0-portal` 分开变化。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
-**Fast 兼容性**　0.12.0 新增 `fast`，共 19 项可调权限，在 CPA 8.1.38 上核对过 `PUT /v8/management/config/requests/payload/filter` 的强版本条件、冲突保护和写后读回。前端根据后端返回的能力和本池授权显示操作。
+**Fast 兼容性**　0.12.0 新增 `fast`，在 CPA 8.1.38 上核对过 `PUT /v8/management/config/requests/payload/filter` 的强版本条件、冲突保护和写后读回。前端根据后端返回的能力和本池授权显示操作。
 
 | 路由 | 用途 |
 | --- | --- |
@@ -87,12 +87,14 @@ python3 tools/export_ui.py --output ./exported \
 
 登录者的 `permissions` 适用于本人获分配的所有池。`GET /ops-api/admins` 仅向所有者提供 `profiles`、`basicPermissions`、`permissionOptions` 和当前名单。见[授权说明](ACCESS.md#4-分配和验收池权限)。
 
-0.14.0 的 `advanced` 预设保留含 `limits` 在内的原 10 项，增加 `deleteMember` 和 `template`。两种模式都将权限策略代次计入名单版本。遇到旧表单版本冲突（HTTP 409），请重读名单并重新核对。升级不会改写已有的显式权限。
+0.14.0 起，在任管理员的有效权限包含 `providerAdd`、`oauth` 和 `refresh`，即使旧记录为空也一样。实际操作还要核对本池分配、启用状态与功能设置。三项归入 `basicPermissions`，不要放入新版表单的可调列表。其余四项基础操作仍按档案授予。
+
+日常、高级、负责人预设的可调项分别为 1、9、16 项。高级保留 `limits` 并新增 `deleteMember` 和 `template`。两种模式都将权限策略代次计入名单版本。遇到旧表单版本冲突（HTTP 409），请重读名单并重新核对。升级不会改写名单。
 
 托管模式下，总管理员只有在收到 `canDeleteRevoked: true` 时才可清理已撤销的记录。向 `POST /ops-api/admins` 仅提交 `action: "Delete"`、`email` 和最新名单的 `version`。服务端再次核对总管理员身份、名单版本和明确的撤销状态。旧版未声明此能力时不显示「删除」。独立模式撤权已移除记录。两种模式都不会代改 Cloudflare。
 
-- 新客户端用当前名单版本提交 Add 或 Set。`profile` 取 `daily`、`advanced` 或 `lead`。`permissions` 只填 19 项可选操作中实际选择的标识，不能重复。省略时沿用所选预设，空数组仍有基础操作。新建省略两项时默认日常管理员。
-- 保留旧授权时使用本人原有的 `legacy` 档。旧格式可保留只读，不会自动获得基础操作。重新授权时要明确选择。编辑所有者或撤权时不传这两个字段。
+- 新客户端用当前名单版本提交 Add 或 Set。`profile` 取 `daily`、`advanced` 或 `lead`。`permissions` 只填 16 项可选操作中实际选择的标识，不能重复。省略时沿用所选预设，空数组仍有基础操作。新建省略两项时默认日常管理员。
+- 保留旧授权时使用本人原有的 `legacy` 档。旧版只读分配也会获得上述三项操作。旧格式 Set 在编辑已有的有效分配时保留单独存放的历史开关值，Batch 不接受单独增减这些开关。重新授权时要明确选择。编辑所有者或撤权时不传这两个字段。
 - `Batch` 用 `profile=adjust` 逐项调整，`add` 和 `remove` 至少一项非空，两者不能包含同一操作。要替换整个预设，指定 `profile` 为 `daily`、`advanced` 或 `lead`，并将两个数组都留空。版本或目标改变后须重新预览。
 
 ### 重复读取与模型排行

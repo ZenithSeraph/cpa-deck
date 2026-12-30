@@ -52,10 +52,17 @@ class StandaloneToolTests(TestCase):
         ):
             path = PREFIX + "quota/refresh"
             command = dict(pool=s.a.number)
-            s.grant(permissions=[])
+            s.grant([s.b.number], permissions=[])
             self.assertFalse(s.data("/ops-access", MEMBER)["pools"][0]["keeperRefresh"])
             self.assertEqual(s.request(path, MEMBER, body=command).status_code, 403)
-            edit(s, "daily", "Set")
+            self.assertEqual(
+                s.request(
+                    "/ops-pool-api/ocean/quota/refresh", MEMBER, body=dict(pool=s.b.number)
+                ).status_code,
+                404,
+            )
+            s.grant(permissions=[])
+            self.assertEqual(s.state.roster()["permissions"][MEMBER], [])
             self.assertTrue(s.data("/ops-access", MEMBER)["pools"][0]["keeperRefresh"])
             self.assertEqual(
                 s.request(path, MEMBER, body=dict(command, auth_indexes=["x"])).status_code, 400
@@ -70,6 +77,9 @@ class StandaloneToolTests(TestCase):
                 reply = s.request(path, MEMBER, body=command)
                 self.assertEqual(reply.status_code, 202 if confirmed else 502)
                 self.assertEqual(reply.json()["refreshStatus"], status)
+            self.assertEqual(send.call_count, 3)
+            s.grant([s.b.number], permissions=[])
+            self.assertEqual(s.request(path, MEMBER, body=command).status_code, 403)
             self.assertEqual(send.call_count, 3)
 
     def test_fixed_provider_routes_respect_person_and_pool_in_standalone(self):
@@ -136,8 +146,13 @@ class StandaloneToolTests(TestCase):
                 self.assertEqual(reply.status_code, 200)
                 return reply.json()["result"]
 
-            self.assertEqual(command("providers").status_code, 403)
-            self.assertNotIn("providerForms", s.data("/ops-access", MEMBER)["capabilities"])
+            self.assertEqual(
+                set(s.data("/ops-access", MEMBER)["permissions"]),
+                {"providerAdd", "oauth", "refresh"},
+            )
+            self.assertTrue(s.data("/ops-access", MEMBER)["capabilities"]["providerForms"])
+            self.assertEqual(command("providerReveal", ref="sample").status_code, 403)
+            self.assertEqual(s.state.roster()["permissions"][MEMBER], [])
             edit(s, "daily", "Set")
             self.assertTrue(s.data("/ops-access", MEMBER)["capabilities"]["providerForms"])
             self.assertEqual(s.request(route, MEMBER).status_code, 405)

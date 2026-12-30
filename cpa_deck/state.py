@@ -229,7 +229,7 @@ class State:
             allowed &= active
             if not allowed:
                 raise Problem("unassigned", 403)
-            return False, allowed, rights
+            return False, allowed, permissions.for_pool_admin(rights)
 
     def role(self, actor, permission=None):
         owner, allowed, rights = self.access(actor)
@@ -358,8 +358,10 @@ class State:
                         raise Problem("changed")
                     policy = previous
                 elif pools:
-                    rights = permissions.normalize(
-                        command.get("permissions", rights), permissions.STANDALONE
+                    rights = permissions.legacy_selection(
+                        command.get("permissions", rights),
+                        permissions.STANDALONE,
+                        previous["actions"] if previous else None,
                     )
                 self._store_grant(
                     db,

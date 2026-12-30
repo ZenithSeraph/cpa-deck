@@ -57,22 +57,24 @@ DELEGATED = (
     "deleteAccounts",
     "testSaved",
 )
-# Prior formats are immutable. In particular, do not infer any basic actions
-# from an old read-only role, or add future features to an old full grant.
+# Keep former bundles readable. Only POOL_DEFAULTS are derived from today's
+# assignment. Other historical exceptions still apply.
 LEGACY_DAILY = tuple(key for key in DELEGATED if key not in {"deleteAccounts", "guard"})
 
-BASIC = ("models", "test", "testSaved", "members")
+# Existing records keep their original grants so an older reader can still
+# enforce them. These three actions follow a valid assignment in this version.
+_PROFILE_BASIC = ("models", "test", "testSaved", "members")
+POOL_DEFAULTS = ("providerAdd", "oauth", "refresh")
+BASIC = (*_PROFILE_BASIC, *POOL_DEFAULTS)
 # A cached preset must never grant an action that wasn't on the reviewed form.
-POLICY_REVISION = "deck-policy-v4"
+POLICY_REVISION = "deck-policy-v5"
 PROVIDER = ("providerAdd", "providerReplace", "providerReveal", "providerDelete", "providerModels")
 ACCOUNT = ("accountEdit", "accountStatus")
 ACTIONS = (
-    *PROVIDER,
-    "oauth",
+    *(key for key in PROVIDER if key != "providerAdd"),
     *ACCOUNT,
     "deleteAccounts",
     "fast",
-    "refresh",
     "reset",
     "guard",
     "issue",
@@ -82,7 +84,7 @@ ACTIONS = (
     "limits",
     "template",
 )
-DAILY = ("providerAdd", "oauth", "refresh", "issue")
+DAILY = ("issue",)
 PRESETS = {
     "daily": DAILY,
     "advanced": (
@@ -112,6 +114,11 @@ def expand(previous):
     return [key for key in ALL if key in selected]
 
 
+def for_pool_admin(grants):
+    """Apply only after checking the current assignment, never to an ordinary user."""
+    return [key for key in grants if key not in POOL_DEFAULTS] + list(POOL_DEFAULTS)
+
+
 def catalogue():
     return {
         "permissionOptions": ACTIONS,
@@ -127,12 +134,17 @@ def profile_of(account):
     return policy["profile"] if isinstance(policy, dict) and not needs_review(account) else "legacy"
 
 
-def policy(profile, selection, previous=(), *, legacy=False):
+def policy(profile, selection, previous=None, *, legacy=False):
     """The profile is a label. Persist the exact selection, including any exceptions."""
     if not isinstance(profile, str) or not (profile in PRESETS or legacy and profile == "legacy"):
         raise ValueError("请重新选择管理员等级。")
     selected = normalize(selection, ACTIONS)
-    base = BASIC if profile != "legacy" else [key for key in BASIC if key in previous]
+    # Preserve the old three switches on disk, even when editing unrelated rights.
+    base = [
+        key
+        for key in BASIC
+        if previous is None or key in previous or (profile != "legacy" and key in _PROFILE_BASIC)
+    ]
     return {"profile": profile, "actions": [*selected, *base]}
 
 
@@ -145,7 +157,7 @@ def valid_policy(value):
         return False
     name = value["profile"]
     return name == "legacy" or (
-        isinstance(name, str) and name in PRESETS and set(BASIC) <= set(grants)
+        isinstance(name, str) and name in PRESETS and set(_PROFILE_BASIC) <= set(grants)
     )
 
 
@@ -163,7 +175,7 @@ def edit_policy(command, previous=None):
     return policy(
         profile,
         command.get("permissions", list(defaults) if defaults else None),
-        previous["actions"] if previous else (),
+        previous["actions"] if previous else None,
         legacy=bool(previous and previous["profile"] == "legacy"),
     )
 
@@ -175,8 +187,8 @@ def batch_policies(command, current):
     if selection != "adjust":
         if command.get("add") != [] or command.get("remove") != []:
             raise ValueError("请单独选择等级或调整权限。")
-        updated = edit_policy({"profile": selection})
-        return {e: updated for e in emails if updated != current[e]}
+        updated = {e: edit_policy({"profile": selection}, current[e]) for e in emails}
+        return {e: plan for e, plan in updated.items() if plan != current[e]}
     adjustments = batch_changes(command, {e: actions_of(current[e]) for e in emails}, ACTIONS)
     return {
         e: policy(current[e]["profile"], keys, current[e]["actions"], legacy=True)
@@ -211,6 +223,14 @@ def normalize(values, options=MANAGED):
     return [item for item in options if item in values]
 
 
+def legacy_selection(values, options, previous):
+    """Old Set requests cannot alter historical switches hidden in this editor."""
+    selected = normalize(values, options)
+    if previous is None:
+        return selected
+    return [key for key in options if key in (previous if key in POOL_DEFAULTS else selected)]
+
+
 BATCH_FIELDS = {"emails", "add", "remove"}
 
 
@@ -231,7 +251,7 @@ def batch_changes(command, current, options):
     emails = targets(command, current)
     add = set(normalize(command.get("add"), options))
     remove = set(normalize(command.get("remove"), options))
-    if not (add or remove) or add & remove:
+    if not (add or remove) or add & remove or (add | remove).intersection(POOL_DEFAULTS):
         raise ValueError("请核对要授予或收回的操作。")
     changes = {}
     for address in emails:

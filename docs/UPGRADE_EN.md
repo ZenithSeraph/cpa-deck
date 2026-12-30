@@ -23,17 +23,21 @@ From v0.14.0, pages follow the confirmed maintenance time zone. Without a bound 
 
 [Extra Codex reset notices](CONFIGURATION_EN.md#extra-codex-reset-notices) default to off. Upgrade to a version that supports them before opting in. Before reverting to v0.13.0 or earlier, remove the `tibosay` line from `[site]` even if set to `false`. Check the configuration with the target version, verify any installer-managed digests and keep the saved pool preferences. Refresh open admin and public pages after an upgrade or rollback.
 
-**Advanced admin in 0.14.0** now includes removing members without keys and managing pool issuance defaults, in addition to per-key limits. Existing admins retain their exact grants, including exclusions. Reload open permission forms after upgrading or rolling back and review changes again.
+**0.14.0 expands access for existing pool admins.** [Review assignments](ACCESS_EN.md#4-assign-and-check-a-pool) before upgrading. Every active admin can add provider keys (including to an existing group), connect upstream accounts and refresh account quotas in assigned active pools where these features are enabled. This includes former read-only admins and anyone who had these actions removed. There are no individual switches for these three actions. Remove assignments or revoke access before upgrading if needed.
 
-**[Allow Fast](MAINTENANCE_EN.md#allow-fast) is available from 0.12.0.** Upgrading preserves each pool’s CPA forwarding rules, Billing settings and admin grants. The owner and admins newly assigned the pool lead preset can change this setting. For an existing lead, select just **Manage Fast** in the individual adjustments. Reload open tabs after upgrading.
+Upgrading leaves the roster intact. Editing existing assignments in the new UI preserves the three old selections for rollback. The legacy API groups several actions under `providers`. Changing that group also changes who can add provider keys after rollback. On return to 0.13.0, check the stored grants for each person, including new, reauthorized and edited assignments. Keep the latest roster so subsequent revocations remain effective.
+
+**Advanced admin in 0.14.0** now includes removing members without keys and managing pool issuance defaults, in addition to per-key limits. Existing admins retain their optional grants and exclusions. Reload open permission forms after upgrading or rolling back and review changes again.
+
+**[Allow Fast](MAINTENANCE_EN.md#allow-fast) is available from 0.12.0.** Upgrading preserves each pool’s CPA forwarding rules, Billing settings and Fast grants. The owner and admins newly assigned the pool lead preset can change this setting. For an existing lead, select just **Manage Fast** in the individual adjustments. Reload open tabs after upgrading.
 
 **For both modes**, check [Deck's recommended sign-in setup](ACCESS_EN.md#2-protect-the-entire-admin-hostname). App Launcher and Deck share one email group. Each of the two application policies requires a particular method, either a passkey or an email PIN plus an authenticator code. Verify that administrators can reach their authenticators and passkeys and use the CPA Deck tile to return. **Sign-in security** uses your configured team domain. Upgrading leaves Cloudflare policies and device enrollments unchanged.
 
 **From 0.12.0 or 0.13.0**, keep current pool settings and assignments. Older installations should also review the changes below. A standard upgrade leaves the roster intact and does not automatically grant Fast.
 
-**Review provider permissions.** Since 0.11.1, Deck recognizes more existing configurations for official endpoints. Some keys previously managed in CPA are now accessible in Deck under existing grants. Check who can add, replace, reveal or delete keys and edit model lists. The upgrade leaves provider settings and member profiles intact.
+**Review provider permissions.** Since 0.11.1, Deck recognizes more existing configurations for official endpoints. Some keys previously managed in CPA are now accessible in Deck under the current policy. Check who can add, replace, reveal or delete keys and edit model lists. The upgrade leaves provider settings and member profiles intact.
 
-**From 0.8.0 or earlier**, skip the source-only 0.9.0 tag. Sites running the 0.9.0 source keep their assignments. **Existing OAuth grants now cover [additional sign-in services](MANAGED_EN.md#upstream-sign-in).** Review the roster before upgrading. Before any upgrade, finish sign-ins or confirm cancellation in CPA. Device codes can remain pending for up to 30 minutes. Closing a window does not confirm cancellation.
+**From 0.8.0 or earlier**, skip the source-only 0.9.0 tag. Sites running the 0.9.0 source keep their assignments. **Upstream sign-in covers [additional sign-in services](MANAGED_EN.md#upstream-sign-in).** Review the roster before upgrading. Before any upgrade, finish sign-ins or confirm cancellation in CPA. Device codes can remain pending for up to 30 minutes. Closing a window does not confirm cancellation.
 
 **Managed access.** Pool admins work in Deck. The three native panels and their management proxies remain restricted to the owner. Old admin pages return 404 without redirecting once the gateway is migrated. After the switch, start at `/` and [check allowed and denied operations](ACCESS_EN.md#4-assign-and-check-a-pool).
 
@@ -42,7 +46,7 @@ From v0.14.0, pages follow the confirmed maintenance time zone. Without a bound 
 **Check three settings before switching.**
 
 1. **Public rankings** group keys by member within each pool, including marked historical usage in the selected window. An enabled ranking can now show one member. Public aliases may appear in historical rows. Turn off rankings or public aliases first if necessary and review what visitors can see. Quota sample protection stays in place.
-2. **Administrators** retain existing grants, including read-only and paused assignments. Provider management splits into five actions and account management into two. Installation assigns no presets, key default management or member removal rights. For selected people use **Administrators → Batch permissions**. Replacing a preset grants the [basic actions](ACCESS_EN.md#4-assign-and-check-a-pool), including potentially billable tests.
+2. **Administrators** retain their assignments, including formerly read-only and paused ones. Adding a provider key is now a basic action. Other provider permissions split into four actions and account management into two. Installation assigns no presets, key default management or member removal rights. For selected people use **Administrators → Batch permissions**. Replacing a preset grants the [basic actions](ACCESS_EN.md#4-assign-and-check-a-pool), including potentially billable tests.
 3. **Key defaults** start unlimited and affect new and rotated keys only. Set limits in each pool before resuming issuance if needed. Billing still applies limits per key. Names and public aliases each have to be unique across the installation. The owner should disambiguate existing conflicts. Memberships without a verified active key are retained for 30 days after absence is confirmed. Cleanup preserves historical ledgers.
 
 <details>
@@ -86,7 +90,7 @@ If expanded access is unacceptable, limit the management entry to the owner befo
 <details>
 <summary>Optional local owner operation for all active managed pool admins</summary>
 
-Run separately after verifying the installation. This replaces permissions for every pool admin with at least one active pool, **including read-only admins**. The Daily admin preset grants the basic actions plus adding providers, adding OAuth accounts, refreshing quota and issuing keys. It removes other actions, including revealing existing keys, revocation and changing budgets. The owner, revoked users, unassigned people, conflicts and people with only paused pools are skipped. Identity, pool assignments and external Access policy stay intact. Skip this operation to keep existing grants.
+Run separately after verifying the installation. This replaces permissions for every pool admin with at least one active pool, **including former read-only admins**. The Daily admin preset grants all basic preset actions plus issuing client keys. It removes other actions, including revealing existing keys, revocation and changing budgets. The owner, revoked users, unassigned people, conflicts and people with only paused pools are skipped. Identity, pool assignments and external Access policy stay intact. Skip this operation to keep existing grants.
 
 Run as local root with the current managed interpreter and verified owner identifier. Supply JSON on standard input. Keep identities out of arguments and logs.
 
@@ -94,7 +98,7 @@ Run as local root with the current managed interpreter and verified owner identi
 "$VENV/bin/python" -I -m cpa_deck.managed --config "$CONFIG" pool-admin-daily preview
 ```
 
-Use `{"schema":1,"ownerMemberId":"owner-example"}`. Review each position in `changes`, including active and retained pool counts, prior read-only status and changes in permissions. Review `skipped` and `beforeRollback`. A format-only conversion is also listed. Within five minutes, change the command to `apply` and add the returned `issuedAt` and `digest` to the original input. Preview again after any roster, pool or configuration change. After applying, repeat the preview and review the roster. If the outcome is uncertain, read back without resubmitting. Startup, upgrades and scheduled jobs never run this operation.
+Use `{"schema":1,"ownerMemberId":"owner-example"}`. Review each position in `changes`, including active and retained pool counts, whether the old record was read-only and changes in permissions. Review `skipped` and `beforeRollback`. A format-only conversion is also listed. Within five minutes, change the command to `apply` and add the returned `issuedAt` and `digest` to the original input. Preview again after any roster, pool or configuration change. After applying, repeat the preview and review the roster. If the outcome is uncertain, read back without resubmitting. Startup, upgrades and scheduled jobs never run this operation.
 
 </details>
 
@@ -109,7 +113,7 @@ If the owner is missing, disabled or ambiguous, leave the working release in pla
 
 If you set `keeper_base_path` in standalone mode, use the original configuration for rollback to 0.6.3 or earlier. Older versions recognize only a root deployment and reject this field. Keep the latest state database and operation history.
 
-Upgrades from versions 0.6.2 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, 0.11.1, 0.12.0 and 0.13.0 preserve existing grants, schedules and daily claims. They leave external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
+Upgrades from versions 0.6.2 through 0.6.13, 0.7.1, 0.7.2, 0.8.0, 0.10.0 through 0.10.2, 0.11.0, 0.11.1, 0.12.0 and 0.13.0 preserve existing maintenance grants, schedules and daily claims. They leave external refresh jobs and manual Deck updates alone. A managed host owner can [preview and confirm a schedule](SCHEDULES_EN.md) using an existing binding. Custom installations must switch and restore the price service interpreter and config path with the release. Save the original units and config before enrollment. Withdraw a new local price grant before reverting to a version that cannot honor it. Keep task records and live ledgers intact.
 
 **Before using new features**, back up your registry, gateway configuration, authorizations and schedules. Standalone `codex_login` defaults to false. Pool edits require the [managed lifecycle](MANAGED_EN.md). Old releases cannot parse custom display names, public codes or retired codes. Reconcile the registry, gateway configuration and client endpoints before a downgrade. Preserve subsequent permission changes and live databases.
 

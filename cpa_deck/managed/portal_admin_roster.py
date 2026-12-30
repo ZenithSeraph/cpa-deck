@@ -115,17 +115,18 @@ def propose(request, email, accounts, pool_names, owner_id):
     if review and "permissions" not in request and "profile" not in request:
         raise ValueError("请重新选择可管理的号池和操作权限。")
     pools = [*assigned, *suspended]
+    previous = None
+    if (
+        not is_global
+        and current
+        and not review
+        and current.get("enabled", True)
+        and "admin" in permissions.managed_roles(current).values()
+    ):
+        previous = permissions.current_policy(current)
     if is_global:
         updated = {**account, "globalAdmin": True, "poolRoles": {}}
     elif "profile" in request or (not current and "permissions" not in request):
-        previous = None
-        if (
-            current
-            and not review
-            and current.get("enabled", True)
-            and "admin" in permissions.managed_roles(current).values()
-        ):
-            previous = permissions.current_policy(current)
         updated = with_policy(account, pools, permissions.edit_policy(request, previous))
     elif "poolPolicy" in account:
         # A cached legacy form must not reinterpret a fine-grained profile.
@@ -134,7 +135,10 @@ def propose(request, email, accounts, pool_names, owner_id):
         updated = with_policy(account, pools, permissions.current_policy(account))
     else:
         prior = permissions.pool_grants(account) if current else []
-        updated = with_grants(account, pools, request.get("permissions", prior))
+        actions = permissions.legacy_selection(
+            request.get("permissions", prior), permissions.DELEGATED, prior if previous else None
+        )
+        updated = with_grants(account, pools, actions)
         updated["globalAdmin"] = False
     if updated.get("enabled") is False:
         updated["enabled"] = True

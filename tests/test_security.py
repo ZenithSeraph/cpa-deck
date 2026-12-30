@@ -1252,6 +1252,8 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(s.request(path, MEMBER, body).status_code, 403)
             for invalid in (
                 dict(add=["providers"]),
+                dict(add=["oauth"]),
+                dict(remove=["oauth"]),
                 dict(remove=["issue"]),
                 dict(add=["issue", "issue"]),
                 dict(add=[], remove=[]),
@@ -1293,13 +1295,46 @@ class ScopeTests(unittest.TestCase):
             self.assertNotIn(other, s.state.roster()["admins"])
             self.assertNotIn("issue", s.state.access(MEMBER)[2])
 
+    def test_pool_defaults_survive_old_exclusions_without_becoming_stored_grants(self):
+        from tests.test_issuance import edit
+
+        fixed = {"providerAdd", "oauth", "refresh"}
+        with site() as s:
+            s.grant(permissions=[])
+            original = s.state.roster()
+            self.assertEqual(set(s.data("/ops-access", MEMBER)["permissions"]), fixed)
+            self.assertEqual(s.state.roster(), original)
+            path = "/ops-api/admins"
+            s.grant(permissions=["oauth", "revoke"])
+            self.assertEqual(s.state.roster()["permissions"][MEMBER], ["revoke"])
+            edit(s, "legacy", "Set", permissions=["issue"])
+            self.assertEqual(s.state.roster()["permissions"][MEMBER], ["issue"])
+            self.assertEqual(set(s.state.access(MEMBER)[2]), {"issue", *fixed})
+            batch = dict(
+                action="Batch",
+                emails=[MEMBER],
+                profile="adjust",
+                add=["limits"],
+                remove=[],
+                version=s.data(path)["version"],
+            )
+            for key in fixed:
+                self.assertEqual(s.request(path, body=dict(batch, remove=[key])).status_code, 400)
+            s.data(path, body=batch)
+            self.assertEqual(set(s.state.access(MEMBER)[2]), {"issue", "limits", *fixed})
+            self.assertEqual(s.state.roster()["permissions"][MEMBER], ["issue", "limits"])
+            edit(s, "advanced", "Set", permissions=[])
+            basic = {"models", "test", "testSaved", "members"}
+            self.assertEqual(set(s.state.roster()["permissions"][MEMBER]), basic)
+            self.assertEqual(set(s.state.access(MEMBER)[2]), fixed | basic)
+
     def test_advanced_upgrade_needs_an_explicit_choice(self):
         from cpa_deck import permissions
 
         extra = {"deleteMember", "limits", "template"}
         self.assertTrue(extra.isdisjoint(permissions.DAILY))
         self.assertTrue(extra <= set(permissions.PRESETS["advanced"]))
-        self.assertEqual(len(permissions.PRESETS["advanced"]), 12)
+        self.assertEqual(len(permissions.PRESETS["advanced"]), 9)
         self.assertEqual(permissions.PRESETS["lead"], permissions.ACTIONS)
         with site() as s:
             path = "/ops-api/admins"
@@ -1317,7 +1352,7 @@ class ScopeTests(unittest.TestCase):
             s.data(path, body=dict(cmd, action="Add", version=initial["version"]))
             expected = {*old, *permissions.BASIC}
             self.assertEqual(set(s.state.access(MEMBER)[2]), expected)
-            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v3"):
+            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v4"):
                 stale = s.data(path)["version"]
             preset = dict(
                 action="Batch",
@@ -1392,6 +1427,7 @@ class ScopeTests(unittest.TestCase):
             )
             for invalid in (
                 {"add": ["members"]},
+                *({"remove": [k]} for k in permissions.POOL_DEFAULTS),
                 {"remove": ["models"]},
                 {"profile": "daily"},
                 {"emails": [other, OWNER]},
@@ -1444,6 +1480,10 @@ class ScopeTests(unittest.TestCase):
             endpoint = "/ops-api/admins"
             roster = s.data(endpoint)
             self.assertEqual(roster["permissionOptions"], list(permissions.ACTIONS))
+            fixed = ["providerAdd", "oauth", "refresh"]
+            self.assertEqual(list(permissions.POOL_DEFAULTS), fixed)
+            self.assertFalse(set(fixed).intersection(roster["permissionOptions"]))
+            self.assertTrue(set(fixed) <= set(roster["basicPermissions"]))
             command = {
                 "action": "Add",
                 "email": MEMBER,
@@ -1461,9 +1501,10 @@ class ScopeTests(unittest.TestCase):
             s.data(endpoint, body=command)
             self.assertEqual(s.request(endpoint, body=command).status_code, 409)
             token = {"Cf-Access-Jwt-Assertion": s.issuer.assertion(MEMBER)}
-            self.assertEqual(s.data("/ops-access", None, headers=token)["permissions"], [])
+            self.assertEqual(s.data("/ops-access", None, headers=token)["permissions"], fixed)
             s.grant([s.a.number, s.b.number])  # previous clients omit the permission field
-            self.assertEqual(s.state.access(MEMBER), (False, {"spruce", "ocean"}, []))
+            self.assertEqual(s.state.access(MEMBER), (False, {"spruce", "ocean"}, fixed))
+            self.assertEqual(s.state.roster()["permissions"][MEMBER], [])
             for pool in (s.a, s.b):
                 for verb in ("keys/create", "keys/delete", "keys/limits", "members/update"):
                     response = s.request(
@@ -1473,7 +1514,7 @@ class ScopeTests(unittest.TestCase):
                         headers=token,
                     )
                     self.assertEqual(response.status_code, 403, (verb, pool.id))
-            for verb in ("quota/reset", "codex/connect"):
+            for verb in ("quota/reset", "keys/rotate"):
                 self.assertEqual(
                     s.request(
                         "/ops-pool-api/spruce/" + verb,
@@ -1486,7 +1527,9 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue(s.data("/ops-pool-api/spruce/keys?pool=" + s.a.number, MEMBER)["keys"])
             command.update(action="Set", permissions=["issue"], version=s.data(endpoint)["version"])
             s.data(endpoint, body=command)
-            self.assertEqual(s.data("/ops-access", None, headers=token)["permissions"], ["issue"])
+            self.assertEqual(
+                s.data("/ops-access", None, headers=token)["permissions"], ["issue", *fixed]
+            )
             self.assertEqual(s.request("/ops-pool-api/ocean/status", MEMBER).status_code, 403)
             issued = s.data("/ops-pool-api/spruce/keys/create", MEMBER, body=s.create("new"))
             self.assertTrue(issued["apiKey"])
@@ -1639,7 +1682,10 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(error.exception.status, 409)
                     self.assertFalse(s.state.roster()["admins"])
             s.data(endpoint, body=dict(body, version=s.data(endpoint)["version"]))
-            self.assertEqual(s.state.access(MEMBER), (False, {s.a.id}, ["issue"]))
+            self.assertEqual(
+                s.state.access(MEMBER),
+                (False, {s.a.id}, ["issue", "providerAdd", "oauth", "refresh"]),
+            )
 
     def test_admin_form_expires_when_pool_or_assignment_returns_to_original(self):
         with site() as s:

@@ -114,24 +114,28 @@ New admins start as **Daily admin**. Click anywhere on an action label to toggle
 
 If the site allows TiboSay queries, every current pool admin can toggle the notice in their assigned pools. The owner can manage all pools. Each setting applies to that pool's dashboard and any enabled public usage page. No separate action permission is needed.
 
-**Basic actions for all three presets** include viewing pool status, members, masked keys and recorded usage and costs by person and key. A masked key helps identify an entry but cannot authenticate requests. Admins can edit local names and aliases, list models and test a supplied key or saved credential. Listing models generates no content. A confirmed test sends one potentially billable request.
+**Every active admin** can add provider keys, connect upstream accounts and refresh account quotas for their assigned active pools, subject to site and pool settings. These actions have no individual switches. An admin can create a provider group or append a key to an existing group and see masked suffixes and model information. Refreshing quotas can trigger existing credit protection. Manually redeeming a reset still needs a separate grant.
+
+**Review assignments before upgrading.** Admins who were read-only or had any of these three actions removed gain them too. Remove the relevant assignments or revoke access before upgrading if this scope is inappropriate. An old empty grant does not acquire member editing, model retrieval, short tests or key issuance.
+
+**All three presets** also include viewing pool status, members, masked keys and recorded usage and costs by person and key. A masked key helps identify an entry but cannot authenticate requests. Admins can edit local names and aliases, list models and test a supplied key or saved credential. Listing models generates no content. A confirmed test sends one potentially billable request.
 
 **Shared members.** Only the owner can change their names or aliases. Edits apply to every linked pool, including paused pools. Each pool controls whether its aliases are public. Matching names appear together in the list. Profiles with different IDs remain independent.
 
 In standalone mode, a key can reappear after its pool membership expires. If the member still belongs to another pool, the owner must match the original name exactly. Alias matching ignores case and preserves the original spelling. This restores the link in the current pool only. Pool admins can reopen **Members & keys** to refresh edit access.
 
-**19 adjustable permissions** are cumulative across the columns. Each action can be changed individually.
+**16 adjustable permissions** are cumulative across the columns. Each action can be changed individually.
 
-| Area | Daily admin · 4 | Advanced admin · 8 more | Pool lead · 7 more |
+| Area | Daily admin · 1 | Advanced admin · 8 more | Pool lead · 7 more |
 | --- | --- | --- | --- |
-| [Provider keys](MANAGED_EN.md#provider-keys) | Add | Replace | Reveal, delete, edit models for clients |
-| [Upstream accounts](MANAGED_EN.md#upstream-sign-in) | Add via OAuth | Edit priority and note | Enable or disable, delete |
+| [Provider keys](MANAGED_EN.md#provider-keys) | — | Replace | Reveal, delete, edit models for clients |
+| [Upstream accounts](MANAGED_EN.md#upstream-sign-in) | — | Edit priority and note | Enable or disable, delete |
 | [Fast forwarding](MAINTENANCE_EN.md#allow-fast) | — | — | Manage Fast |
-| Quotas | Refresh | Redeem a reset, manage credit protection | — |
+| Quotas | — | Redeem a reset, manage credit protection | — |
 | Members and keys | Issue client keys | Revoke client keys, remove members with no active keys | Reveal existing client keys |
 | Budgets and concurrency | — | Manage per-key limits, edit pool issuance defaults | — |
 
-The **Advanced admin** preset now includes 12 optional actions. Upgrades preserve all existing grants and exceptions. Select the role again to apply the entire new preset or toggle only the required actions. **Manage Fast** affects all users in the pool and stays exclusive to the Pool lead preset unless granted individually.
+The **Advanced admin** preset now includes 9 optional actions. Upgrades preserve existing optional grants and exceptions. Select the role again to apply the entire new preset or toggle only the required actions. **Manage Fast** affects all users in the pool and stays exclusive to the Pool lead preset unless granted individually.
 
 <details>
 <summary>Which actions need more than one permission?</summary>
@@ -153,7 +157,7 @@ On managed sites, pool admins work entirely in Deck. Even a pool lead cannot ent
 2. **Set permissions.** Use **By action** for individual changes. Each row shows how many selected people already have the permission and starts at **Keep**. Choose **Allow** to add the action or **Remove** to take it away. Use **Replace all** to apply a full preset, including its basic actions. It replaces personal exceptions.
 3. **Review changes.** Check additions, removals and skipped people before saving. Reload if the roster or pools have changed. If the result is uncertain, check the current list before attempting another change.
 
-An upgrade preserves existing grants. Clearing all optional actions still leaves the role's basic actions. Select **Revoke access** to end someone's admin access.
+Clearing all optional actions still leaves the role's basic actions. Select **Revoke access** to end someone's admin access.
 
 ### First sign-in as a pool admin
 

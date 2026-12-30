@@ -217,7 +217,9 @@ class PortalAuth:
             "fullname": _display_name(account.get("fullname", identity)),
             "globalAdmin": global_admin,
             "poolRoles": dict(roles),
-            "permissions": list(permissions.MANAGED) if global_admin else actions,
+            "permissions": list(permissions.MANAGED)
+            if global_admin
+            else permissions.for_pool_admin(actions),
             "enabled": True,
             "accessMode": "https",
         }

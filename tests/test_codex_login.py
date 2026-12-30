@@ -136,7 +136,7 @@ class StandaloneLoginTests(unittest.TestCase):
             return dict(status="ok", cancelled=True), {}
 
         with site(codex_login=True, upstream=True) as s, patch.object(Native, "call", send):
-            s.grant(permissions=["oauth"])
+            s.grant(permissions=[])
             ids = s.data("/ops-access", MEMBER)["capabilities"]["loginProviders"]
             self.assertEqual(ids, list(codex_login.PROVIDERS))
             start = dict(phase="start", pool=s.a.number)

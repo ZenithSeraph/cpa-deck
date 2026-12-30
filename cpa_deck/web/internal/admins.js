@@ -20,21 +20,18 @@ let saving = false;
 function permissionGroups() {
   return [
     [deckT("供应商 Key"), {
-      providerAdd: [deckT("新增供应商 Key"), deckT("新增供应商时选择初始模型，或向已有组添加一把 Key。")],
       providerReplace: [deckT("更换供应商 Key"), deckT("输入新 Key 替换原值，原 Key 保持隐藏。")],
       providerReveal: [deckT("查看供应商 Key 明文"), deckT("可以复制上游密钥，可能在站外产生费用。")],
       providerDelete: [deckT("删除供应商 Key"), deckT("删除最后一把 Key 时同时移除该供应商组。")],
       providerModels: [deckT("修改供应商模型"), deckT("修改此供应商的下游可用模型。共享或特殊配置由总管理员在 CPA 中处理。")],
     }],
     [deckT("上游设置"), {
-      oauth: [deckT("添加上游账号"), deckT("通过 OAuth 添加账号。按服务选择浏览器回调或设备码，无需上传凭据文件。")],
       accountEdit: [deckT("编辑账号资料"), deckT("修改账号备注和优先级。")],
       accountStatus: [deckT("启停上游账号"), deckT("手动启用或停用账号。立即恢复自动暂停的账号还需要 Credit 保护权限。")],
       deleteAccounts: [deckT("删除已接入账号"), deckT("从当前池移除账号。仍受自动暂停保护的账号不能直接删除。")],
       fast: [deckT("管理 Fast"), deckT("允许或过滤本池所有用户的服务档位选择。不会改变 Billing 计费设置。")],
     }],
     [deckT("账号额度"), {
-      refresh: [deckT("刷新账号额度"), deckT("查询并更新账号额度。已有自动启停规则仍会生效，不消耗重置次数。")],
       reset: [deckT("手动重置账号额度"), deckT("为单个账号重置额度，可能消耗一次重置机会。")],
       guard: [deckT("设置 Credit 保护"), deckT("控制 Codex 额度用尽时自动暂停、额度恢复后自动启用。关闭后可能消耗 Credit。")],
     }],
@@ -49,6 +46,9 @@ function permissionGroups() {
       template: [deckT("设置发放模板"), deckT("设置本池以后发放的 Key 默认限制，不会改变已有 Key。")],
     }],
     [deckT("基础功能"), {
+      providerAdd: [deckT("新增供应商 Key"), deckT("新增供应商时选择初始模型，或向已有组添加一把 Key。")],
+      oauth: [deckT("添加上游账号"), deckT("通过 OAuth 添加账号。按服务选择浏览器回调或设备码，无需上传凭据文件。")],
+      refresh: [deckT("刷新账号额度"), deckT("查询并更新账号额度。已有自动启停规则仍会生效，不消耗重置次数。")],
       models: [deckT("获取模型列表"), deckT("查看所选上游账号或供应商 Key 的模型列表，不生成内容。")],
       test: [deckT("测试手填 Key"), deckT("用表单里填写的供应商 Key 发一次短请求，可能收费。")],
       testSaved: [deckT("测试已保存凭据"), deckT("用选定的上游账号或已保存的供应商 Key 发一次测试请求，可能收费。")],
@@ -320,7 +320,7 @@ function editPermissions(account) {
       const names = actions.filter(a => state.basicPermissions.includes(a.key) && before.includes(a.key));
       basicInfo.textContent = deckT("原有基础功能 · {0}。选择角色会启用全部基础功能。", names.map(a => a.text).join(deckT("、")) || deckT("无基础功能"));
     } else {
-      basicInfo.textContent = deckT("基础功能含用量查询、成员编辑、模型列表和短测。");
+      basicInfo.textContent = deckT("基础功能含用量查询、成员编辑、模型列表、短测、新增供应商 Key、添加上游账号和刷新账号额度。");
     }
     actionPicker(available, allowed, key => {
       allowed.set(key, !allowed.get(key));

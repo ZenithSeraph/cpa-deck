@@ -56,7 +56,7 @@ Deploy both complete directories together. Retain the previous pair. Protect adm
 
 The application version, admin UI revision `2.1.0-portal` and public UI revision `2.0.0-portal` change independently. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/metrics.py) and [synthetic fixtures](../cpa_deck/demo.py).
 
-**Fast compatibility** Version 0.12.0 adds the `fast` grant, bringing the total to 19 adjustable permissions. Tests with CPA 8.1.38 covered strong version checks, conflicts and readback for `PUT /v8/management/config/requests/payload/filter`. The UI checks the capabilities returned by the server and the pool assignment.
+**Fast compatibility** Version 0.12.0 added the `fast` grant. Tests with CPA 8.1.38 covered strong version checks, conflicts and readback for `PUT /v8/management/config/requests/payload/filter`. The UI checks the capabilities returned by the server and the pool assignment.
 
 | Route | Contract |
 | --- | --- |
@@ -87,12 +87,14 @@ Standalone reports `capabilities.standalone=true` and pool-level `links`, `billi
 
 The signed-in person's `permissions` apply to every assigned pool. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
 
-In 0.14.0 the Advanced admin preset adds `deleteMember` and `template` to the ten existing actions, including `limits`. Both modes include the policy revision in the roster version. Reload stale forms and review changes again after a version conflict (HTTP 409). Upgrading does not rewrite explicit permissions.
+From 0.14.0, effective permissions for active admins include `providerAdd`, `oauth` and `refresh` even for an old empty assignment. Pool scope, availability and feature checks still apply. These three actions belong to `basicPermissions`. Omit them from editable selections. The other four basic actions still depend on the profile or saved grant.
+
+Daily admin, Advanced admin and Pool lead have 1, 9 and 16 adjustable actions respectively. Advanced admin keeps `limits` and adds `deleteMember` and `template`. Both modes include the policy revision in the roster version. Reload stale forms and review changes again after a version conflict (HTTP 409). Upgrading leaves the stored roster intact.
 
 In managed mode the owner can clean up revoked entries only when the response includes `canDeleteRevoked: true`. Send only `action: "Delete"`, `email` and the current roster `version` to `POST /ops-api/admins`. The service rechecks ownership, roster version and explicit revocation. Older servers without this capability get no Delete button. Standalone revocation already removes the entry. Both modes leave Cloudflare unchanged.
 
-- Modern Add and Set clients supply the current roster version and a `profile` of `daily`, `advanced` or `lead`. List distinct selected IDs from the 19 switches in `permissions`. Omit the list for preset defaults or send an empty list for basic actions only. Omitting both fields on Add selects Daily admin.
-- Keep an existing `legacy` profile to retain earlier restrictions. A read-only assignment can stay read-only. Explicitly select a profile on reassignment. Omit both fields for owner edits and revocation.
+- Modern Add and Set clients supply the current roster version and a `profile` of `daily`, `advanced` or `lead`. List distinct selected IDs from the 16 switches in `permissions`. Omit the list for preset defaults or send an empty list for basic actions only. Omitting both fields on Add selects Daily admin.
+- Keep an existing `legacy` profile to retain earlier restrictions. Previously read-only admins also gain the three actions above. Legacy Set preserves separately stored historical switches when editing an existing valid assignment. Batch rejects individual changes to those switches. Explicitly select a profile on reassignment. Omit both fields for owner edits and revocation.
 - For `Batch` with `profile=adjust`, supply at least one action in `add` or `remove`. An action cannot appear in both arrays. To replace the full preset, set `profile` to `daily`, `advanced` or `lead` and supply two empty arrays. If the version or targets changed, preview the whole batch again.
 
 ### Repeat reads and model rankings

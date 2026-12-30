@@ -907,7 +907,9 @@ class Service:
                         alias=meta[0],
                         fullname=meta[1],
                         enabled=True,
-                        permissions=roster["permissions"].get(addr, list(permissions.STANDALONE)),
+                        permissions=permissions.for_pool_admin(
+                            roster["permissions"].get(addr, permissions.STANDALONE)
+                        ),
                         profile=roster["profiles"].get(addr, "legacy"),
                         pools=[self.config.pools[pid].number for pid in ids],
                     )
@@ -1031,10 +1033,7 @@ class Service:
         try:
             roster = self.state.roster()
             for address, ids in {**roster["admins"], roster["owner"]: roster["enabled"]}.items():
-                if address != roster["owner"] and "oauth" not in roster["permissions"].get(
-                    address, permissions.STANDALONE
-                ):
-                    continue
+                # OAuth follows the current pool assignment, including old restricted rows.
                 subject = version([self.salt, address])
                 authorized.update((pid, subject) for pid in ids if roster["enabled"][pid])
         except (KeyError, Problem, sqlite3.Error):
