@@ -4710,6 +4710,8 @@ def inspect_new_admin(browser, *, managed):
 
 def inspect_pool_entry(browser):
     """Use the chooser, delegate navigation and owner form with a synthetic Access identity."""
+    from copy import deepcopy
+
     from cpa_deck.permissions import BASIC, DAILY
     from tests.pool_portal import portal, roster
 
@@ -4790,6 +4792,8 @@ def inspect_pool_entry(browser):
             code, access = test.request("/ops-access", test.headers(name))
             assert code == 200 and set(access["permissions"]) == set(DAILY) | set(BASIC)
             assert len(access["pools"]) == (1 if name == "single" else 2)
+        # Older active entries may omit enabled. Verify the untouched entry and its access.
+        untouched = deepcopy(test.accounts["multi@example.com"])
         row = page.locator("#admin-list article").filter(has_text="single@example.com")
         other = page.locator("#admin-list article").filter(has_text="multi@example.com")
         expect(row).to_be_visible()
@@ -4811,7 +4815,15 @@ def inspect_pool_entry(browser):
         expect(other).to_be_visible()
         expect(row).to_have_count(0)
         assert writes == [1, 1, 1] and "single@example.com" not in test.accounts
-        assert test.accounts["multi@example.com"]["enabled"]
+        assert test.accounts["multi@example.com"] == untouched
+        assert test.request("/ops-access", test.headers("single"))[0] == 403
+        code, access = test.request("/ops-access", test.headers("multi"))
+        assert code == 200 and access["ok"] is True and access["role"] == "pool-admin"
+        assert access["sessionActor"] == untouched["memberId"]
+        assert set(access["permissions"]) == set(DAILY) | set(BASIC)
+        assert len(access["pools"]) == 2
+        assert {pool["slug"] for pool in access["pools"]} == {"spruce", "ocean"}
+        assert writes == [1, 1, 1]
         page.evaluate("workspaceNavigate('pools')")
         for name in ("nativeKeeper", "nativeConsole", "nativeBilling"):
             assert page.locator("#" + name).get_attribute("href")
