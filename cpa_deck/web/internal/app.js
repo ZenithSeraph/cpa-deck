@@ -2983,7 +2983,7 @@ function budgetCycleSummary(record, editable) {
   if (typeof record?.policy?.enabled !== 'boolean' || ['unmanaged', 'unavailable'].includes(record.state)) return deckT("预算周期未确认");
   if (!record.policy.enabled) return deckT("当前未启用预算周期");
   const {periodStart, periodEnd} = record.usage || {};
-  if (!periodStart && !periodEnd) return deckT("周期尚未开始 · 从首次请求起计时");
+  if (!periodStart && !periodEnd) return deckT("周期尚未开始 · 首次请求获准后计时");
   return deckT("周期起止：{0} → {1}", budgetCycleTime(periodStart), budgetCycleTime(periodEnd));
 }
 
@@ -3045,11 +3045,11 @@ function renderBudgetEditor(pool, keyId, message = '', tone = '', concurrency = 
           <label class="budget-enable"><input name="enabled" type="checkbox" ${policy.enabled === true ? 'checked' : ''} /><span>${deckT("启用美元预算")}</span></label>
           <div class="budget-fields" ${policy.enabled === true ? '' : 'hidden'}>
             <label><span>${deckT("金额（USD）")}</span><input name="amount" type="text" inputmode="decimal" autocomplete="off" maxlength="10" placeholder="${deckT("例如 10.00")}" value="${escapeHtml(policy.amount || '')}" /></label>
-            <label><span>${deckT("滚动周期")}</span><select name="period">${Object.entries(budgetPeriodLabels).map(([value, label]) => `<option value="${value}" ${policy.period === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+            <label><span>${deckT("预算周期")}</span><select name="period">${Object.entries(budgetPeriodLabels).map(([value, label]) => `<option value="${value}" ${policy.period === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
           </div>
           <p class="modal-note budget-rule" ${policy.enabled ? '' : 'hidden'}>${policy.enabled
-            ? deckT("调额保留已用金额，更换周期会重新计时。")
-            : deckT("周期从首次请求开始。")}</p>
+            ? deckT("到期一次性恢复全部额度。只改金额保留本期已用，换周期会重新计时。")
+            : deckT("首次请求获准后开始计时，到期一次性恢复全部额度。")}</p>
           <button class="btn btn-primary" type="submit" ${policy.enabled ? '' : 'hidden'}>${controlContent('save', deckT("保存预算"))}</button>
         </fieldset>
       </form>
@@ -3154,7 +3154,7 @@ ${deckT("美元预算和已用金额保持不变。")}`);
   let warning = !enabled && previous?.enabled === true
     ? deckT("确认解除这个 Key 的预算限制？\n重新启用时从新周期开始，不结转本期已用金额。历史账单保留。")
     : enabled && (previous?.enabled === false || record.state === 'syncing')
-      ? deckT("确认启用 {0} / {1} 的预算？\n新周期从首次请求开始计算，历史用量不转入新周期。", usd(amount), budgetPeriodLabels[period])
+      ? deckT("确认启用 {0} / {1} 的预算？\n首次请求获准后开始计时，历史用量不转入新周期。", usd(amount), budgetPeriodLabels[period])
       : enabled && previous?.period !== period
         ? deckT("确认将预算改为 {0} / {1}？\n这会开启新周期，不结转本期已用金额。历史账单保留。只想追加预算请保留原周期。", usd(amount), budgetPeriodLabels[period])
         : deckT("确认修改本周期预算？{0} → {1}\n本周期已用金额会保留。", usd(previous?.amount), usd(amount));

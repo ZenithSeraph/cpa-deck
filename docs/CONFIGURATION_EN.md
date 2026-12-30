@@ -131,4 +131,6 @@ Issuing or revoking keys and editing Billing limits require a strong CPA ETag, e
 
 If `probe` reports a readable Keeper database but an unverified cache login, there are no eligible accounts yet. Check cache access in the overview after adding the first account.
 
-To raise a budget while retaining usage in the current cycle, edit the amount directly. Disabling and re-enabling a budget starts a new rolling cycle on the first admitted request. Ledger history is preserved.
+Deck sets a separate budget for each key. The first allowed request starts a period of 24 hours, 7 days or 30 days. The full budget resets at the end. For example, if a 24-hour period starts at 10:00 today, even the amount spent at 16:00 becomes available again at 10:00 tomorrow. If the next allowed request arrives at 11:00 tomorrow, the next period starts at 11:00.
+
+Changing only the amount preserves current spending and the end time. Changing the period or disabling and re-enabling a budget starts a new period on the next allowed request. Ledger history is preserved.

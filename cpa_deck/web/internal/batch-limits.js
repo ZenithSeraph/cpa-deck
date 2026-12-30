@@ -166,7 +166,7 @@
         <div class="limit-edit">
           <label>${deckT("每把 Key 的预算")}<select name="budget">${modes}</select></label>
           <label hidden>${deckT("金额（USD）")}<input name="amount" inputmode="decimal" placeholder="0.01 – 1,000,000" autocomplete="off"></label>
-          <label hidden>${deckT("滚动周期")}<select name="period">${option('keep',deckT("保留各自周期"))}
+          <label hidden>${deckT("预算周期")}<select name="period">${option('keep',deckT("保留各自周期"))}
             ${Object.entries(budgetPeriodLabels).map(([id,label]) => option(id,label)).join('')}</select></label>
           <label>${deckT("每把 Key 的并发上限")}<select name="parallel">${modes}</select></label>
           <label hidden>${deckT("并发请求数")}<input name="count" inputmode="numeric" placeholder="1 – 10,000" autocomplete="off"></label>
@@ -320,7 +320,7 @@
       if (enabled !== hasBudget || (enabled && (period !== previous.period || Number(draft.amount) !== Number(previous.amount)))) {
         item.steps.push({policy,text:deckT("预算 {0} → {1}", budget(previous),budget(policy))});
         if (!enabled) item.note = deckT("解除预算后再启用将开启新周期。");
-        else if (!hasBudget) item.note = deckT("首次请求时开始计时。");
+        else if (!hasBudget) item.note = deckT("首次请求获准后开始计时，到期一次性恢复全部额度。");
         else if (period !== previous.period) {
           item.warn = true;
           item.note = deckT("变更周期，本期用量不结转。");
