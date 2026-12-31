@@ -516,7 +516,9 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   if (!scopedAdmin) {
     if (!alreadyVerified && canMaintain && location.hash === '#maintenance') window.workspaceNavigate('maintenance');
     if (!alreadyVerified && canManagePools && location.hash === '#registry') window.workspaceNavigate('registry');
-    if (window.isAdminView()) {
+    // Let the owner choose a pool while the first status read is pending.
+    // The member directory still requires a matching status snapshot.
+    if (window.isAdminView() || workspaceView === 'members') {
       workspaceSelectPool(workspacePool);
       window.workspaceRender();
       if (!alreadyVerified && workspaceView === 'admins' && httpsAccess) void loadAdmins();

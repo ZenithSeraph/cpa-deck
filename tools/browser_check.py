@@ -343,6 +343,8 @@ def inspect_directory_order(page):
       const profile = version => ({memberId, alias:'Reader'+version, fullname:'Example',
         version, canEditMember:true});
       const key = version => ({...profile(version), memberVersion:version, id:'c'.repeat(18)});
+      // The same member has a different active key in each pool.
+      const siblingKey = () => ({...key(1), id:'d'.repeat(18)});
       const requests = [];
       let unblock, slow, version=1, held=false, removed=false;
       const views = [];
@@ -354,7 +356,8 @@ def inspect_directory_order(page):
         views.push(params.get('view'));
         if (params.get('view') === 'members') return {ok:true,data:{ok:true,pool,members:[profile(version)]}};
         // Old managed servers returned a site-wide profile list for every pool.
-        const data = {ok:true, pool, members:removed ? [] : [profile(value)], keys:pool===a.id&&!removed?[key(value)]:[],
+        const data = {ok:true, pool, members:removed ? [] : [profile(value)],
+          keys:removed ? [] : [pool===a.id ? key(value) : siblingKey()],
           memberRevision:'v'+value, writePending:pool===a.id && held, configVersion:'d'.repeat(64),
           templateVersion:'a'.repeat(64)};
         if (slow === pool) {
@@ -367,8 +370,7 @@ def inspect_directory_order(page):
         deckOptions = {managed:true, features:{keys:true,members:true}};
         clearKeyDirectory();
         Object.assign(a, {keyDirectory:[key(1)],apiKeysAvailable:true,apiKeyCount:1});
-        Object.assign(b, {keyDirectory:[],apiKeysAvailable:true,apiKeyCount:0});
-        Object.assign(b,{keyDirectory:[key(1)],apiKeyCount:1});
+        Object.assign(b, {keyDirectory:[siblingKey()],apiKeysAvailable:true,apiKeyCount:1});
         slow=b.id;
         choose(b.publicSlug);
         const initial=loadKeyDirectory();
@@ -457,26 +459,36 @@ def inspect_directory_order(page):
         Object.assign(a,{keyDirectory:[key(version)],apiKeyCount:1});
 
         deckOptions={standalone:true};
+        // Count directory reads only. Limit requests have their own recovery checks.
+        deckPool(a.id).billing=deckPool(b.id).billing=false;
         deckPool(a.id).writable=true;
         Object.assign(a,{memberRevision:'v'+version,writePending:false});
         Object.assign(b,{memberRevision:'v1',writePending:false});
         const list=document.getElementById('peerMembers');
         const search=document.getElementById('peerSearch');
         const row = () => list.querySelector('details.member-person > summary');
+        const current = (stack, expected) => {
+          const rows=list.querySelectorAll('[data-member-row]');
+          const keys=list.querySelectorAll('[data-member-key]');
+          return rows.length===1 && rows[0].dataset.memberRow===memberGroupId(stack.publicSlug,memberId) &&
+            keys.length===1 && keys[0].dataset.memberKeyScope===stack.publicSlug &&
+            keys[0].dataset.memberKey===expected.id && row()?.innerText.includes(expected.alias.toUpperCase());
+        };
         choose(b.publicSlug);
         await loadKeyDirectory();
-        check(memberInventory().size===1 && row().innerText.includes('READER1') &&
+        check(memberInventory().size===1 && current(b,siblingKey()) &&
           !memberKeyDirectory.has(a.publicSlug),'same ID was joined across pools');
         search.value='Ｒｅａｄｅｒ１';
         renderMembers(false);
         check(row() && !memberInventory(a.publicSlug).size, 'filter exposed another pool');
         choose(a.publicSlug);
         await loadKeyDirectory();
-        check(!search.value && row().innerText.includes('READER'+version) &&
+        check(!search.value && current(a,key(version)) &&
           !list.innerText.includes('READER1'), 'search or selection persisted across pools');
         row().click();
         await new Promise(resolve=>setTimeout(resolve,30));
-        check([...list.querySelectorAll('[data-member-pool]')].every(btn=>btn.dataset.memberPool===String(a.id)),
+        const actions = [...list.querySelectorAll('[data-member-pool]')];
+        check(actions.length && actions.every(btn=>btn.dataset.memberPool===String(a.id)),
           'crossed action scope');
         row().click();
         await new Promise(resolve=>setTimeout(resolve,30));
@@ -5182,10 +5194,17 @@ def inspect_pool_rights(browser):
     with portal(browser) as (page, path, test, api, calls, errors):
         test.restrict("single", "members", "limits")
         pending = []
-        page.route("**/keys/limits?*", pending.append, times=1)
+
+        def hold_limits(route):
+            pending.append(route)
+            page.evaluate("window.limitsHeld = true")
+
+        page.route("**/keys/limits?*", hold_limits, times=1)
         page.goto(path + "#members")
         expect(page.locator("[data-member-edit]")).to_be_visible()
-        page.wait_for_function("() => keyLimitsRequests.has(String(workspacePool))")
+        page.wait_for_function(
+            "() => window.limitsHeld && keyLimitsRequests.has(String(workspacePool))"
+        )
         expect(page.locator("[data-member-overview-id]")).to_have_count(1)
         assert len(pending) == 1
         test.restrict("single")
@@ -5960,6 +5979,7 @@ def inspect_pool_tools(browser):
             expect(control("fetch-models")).to_have_count(0)
             expect(control("try-model")).to_have_count(0)
             close()
+        page.goto("about:blank")
         test.accounts["single@example.com"] = original_account
         api.groups = original_groups
         # Adding a key shows a masked suffix, but never grants access to the secret.
@@ -6583,6 +6603,16 @@ def inspect_roster_recovery(browser):
     print("Standalone disabled assignments and interrupted admin saves OK", flush=True)
 
 
+def select_workspace_pool(page, slug):
+    choice = page.locator("#workspacePool")
+    expect(choice).to_be_enabled()
+    if not choice.is_visible():
+        page.locator("#navToggle").click()
+    choice.select_option(slug)
+    expect(choice).to_have_value(slug)
+    expect(page.locator("#navToggle")).to_have_attribute("aria-expanded", "false")
+
+
 def inspect_edit_conflicts(browser):
     """Two actual tabs, one synthetic owner and independently versioned forms."""
     errors = []
@@ -6611,7 +6641,7 @@ def inspect_edit_conflicts(browser):
         assert server.state.role(MEMBER) == (False, {"spruce", "ocean"})
         for page in (first, second):
             page.goto(ORIGIN + "/admin/?lang=en#members")
-            page.select_option("#workspacePool", "spruce")
+            select_workspace_pool(page, "spruce")
             page.click("[data-member-edit]")
             expect(page.locator("#httpsMemberForm")).to_be_visible()
         other_reads = []
@@ -7015,7 +7045,11 @@ def inspect_existing(browser):
         page.route("**/ops-api/status?*", lambda route: delayed.append(route), times=1)
         with page.expect_request("**/ops-api/status?*"):
             page.goto(ORIGIN + "/admin/?lang=en#members")
-        page.select_option("#workspacePool", "spruce")
+        select_workspace_pool(page, "ocean")
+        select_workspace_pool(page, "spruce")
+        assert len(delayed) == 1 and not slow
+        expect(page.locator(".member-person")).to_have_count(0)
+        expect(page.locator("#createCpaKey")).to_be_disabled()
         delayed.pop().fallback()
         expect(page.locator("#peerStatus")).to_have_text("1 member · 1 key")
         expect(page.locator("#workspacePool")).to_have_value("spruce")
@@ -7038,7 +7072,7 @@ def inspect_existing(browser):
         # Switching is explicit. Do not read or mix the other pool's directory.
         assert not slow
         with page.expect_request(other):
-            page.select_option("#workspacePool", "ocean")
+            select_workspace_pool(page, "ocean")
         expect(page.locator(".member-person-note").filter(has_text="Demo User")).to_have_count(0)
         assert len(slow) == 1
         slow.pop().fallback()
@@ -7123,6 +7157,7 @@ def inspect_existing(browser):
         expect(page.locator("[data-total-usd]:visible")).to_contain_text("$2.50")
         expect(page.locator("[data-usage-user]:visible")).to_have_count(0)
         page.goto(url + "#members")
+        expect(page.locator(".member-recent")).to_contain_text("$1.25")
         page.click(".member-person summary")
         amounts = page.locator(".member-key-usage")
         expect(amounts.last).to_contain_text("$2.50")
@@ -7351,13 +7386,13 @@ def exercise(browser, english=False, save=False):
             member.locator("[data-member-key-budget]").click()
             page.locator('[data-limit-view="concurrency"]').click()
 
-        # A custom issue-only grant shows basic usage, never an unavailable admin action.
+        # Without a ledger there is no usage column, even for a daily administrator.
         member.wait_for()
         if member.get_attribute("open") is None:
             member.locator("summary").click()
         expect(member.locator("[data-key-limit-cell],[data-member-key-rotate]")).to_have_count(0)
         expect(member.locator("[data-member-overview-id]")).to_have_count(0)
-        expect(member.locator(".member-recent")).to_have_count(1)
+        expect(member.locator(".member-recent, .member-key-usage")).to_have_count(0)
         expect(member.locator("[data-member-key-budget],[data-member-key-delete]")).to_have_count(0)
         expect(page.locator("#keyConcurrencyForm")).to_have_count(0)
         owner = authenticated(browser, server, OWNER, 1100, errors)
@@ -7829,7 +7864,7 @@ def inspect_interrupted_batch(browser, errors):
 
             page.route("**/ops-api/keys/limits", save)
             page.goto(ORIGIN + "/admin/?lang=zh#members")
-            page.locator("#workspacePool").select_option("spruce")
+            select_workspace_pool(page, "spruce")
             expect(page.locator("#createCpaKey")).to_be_enabled()
             page.click("#batchLimits")
             batch = page.locator(".limit-batch")
