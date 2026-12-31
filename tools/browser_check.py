@@ -6703,23 +6703,49 @@ def inspect_edit_conflicts(browser):
     print("Conflicting administrator and member edits across two tabs OK", flush=True)
 
 
+def toggle_budget_member(page, opened):
+    # A summary can already have populated the detail before the browser
+    # dispatches toggle. Finish that user action before aging the cache.
+    page.locator(".member-person summary").click()
+    page.wait_for_function(
+        """opened => {
+          const row = document.querySelector('#peerMembers .member-person');
+          return row && row.open === opened &&
+            expandedMembers.has(row.dataset.memberRow) === opened && !directoryPromise &&
+            !directoryReads.size && !keyLimitsRequests.size;
+        }""",
+        arg=opened,
+    )
+
+
 def inspect_budget_recovery(browser):
     for writable in (True, False):
         with site(keys_write=writable, billing_write=writable) as server:
             server.grant()
-            errors, requests = [], []
+            errors, requests, directories = [], [], []
             page = authenticated(browser, server, MEMBER, 390, errors)
-            page.on(
-                "request", lambda r: requests.append(r.method) if "/keys/limits" in r.url else None
-            )
+
+            def observe(request):
+                path = urlsplit(request.url).path
+                if path.endswith("/keys/limits"):
+                    requests.append(request.method)
+                elif path.endswith("/keys"):
+                    directories.append(request.method)
+
+            page.on("request", observe)
             page.goto(ORIGIN + "/pools/spruce/?lang=en#members")
-            summary = page.locator(".member-person summary")
-            summary.click()
-            expect(page.locator("[data-key-limit-cell]")).to_contain_text("Unlimited concurrency")
+            overview = page.locator(".member-person summary .member-concurrency > span")
+            expect(overview).to_have_text("Unlimited concurrency")
+            assert requests == ["GET"], (writable, "summary", requests, directories)
+            toggle_budget_member(page, True)
+            cell = page.locator("[data-key-limit-cell]")
+            expect(cell).to_be_visible()
+            expect(cell).to_contain_text("Unlimited concurrency")
+            assert requests == ["GET"], (writable, "open", requests, directories)
 
             def expire():
                 page.evaluate(
-                    "() => { for (const c of keyLimitsByPool.values()) c.readAt -= 61000; }"
+                    "() => { keyLimitsByPool.get(String(workspacePool)).readAt -= 61000; }"
                 )
 
             def verify_limit():
@@ -6731,25 +6757,28 @@ def inspect_budget_recovery(browser):
             # an editor must not reuse an expired value from a different panel.
             server.cpa.active[scope(server.cpa.keys[0])]["concurrency_limit"] = 8
             expire()
-            page.evaluate("() => load(true)")
-            page.wait_for_function("() => !directoryPromise && !keyLimitsRequests.size")
-            assert requests == ["GET"]
+            for force in (False, True):
+                page.evaluate("force => load(force)", force)
+                page.wait_for_function(
+                    "() => !directoryPromise && !directoryReads.size && !keyLimitsRequests.size"
+                )
+                assert requests == ["GET"], (writable, "status", force, requests, directories)
+                assert directories == ["GET"], (writable, "directory", force, directories)
+                expect(cell).to_contain_text("Unlimited concurrency")
             if not writable:
                 # The read-only directory still reports limits. It has no editor.
                 expect(page.locator("[data-member-key-budget]")).to_have_count(0)
-                cell = page.locator("[data-key-limit-cell]")
                 for ready, expected in (
                     (True, "Concurrency cap 8"),
                     (False, "Limits unconfirmed"),
                     (True, "Concurrency cap 8"),
                 ):
-                    summary.click()
+                    toggle_budget_member(page, False)
                     server.cpa.billing_available = ready
-                    page.evaluate("keyLimitsByPool.clear()")
-                    summary.click()
+                    page.evaluate("keyLimitsByPool.delete(String(workspacePool))")
+                    toggle_budget_member(page, True)
                     expect(cell).to_contain_text(expected)
-                    page.wait_for_function("() => !keyLimitsRequests.size")
-                assert requests == ["GET"] * 4
+                assert requests == ["GET"] * 4, requests
                 assert [e for e in errors if e != "error"] == [
                     (503, "/ops-pool-api/spruce/keys/limits")
                 ]
@@ -6758,11 +6787,13 @@ def inspect_budget_recovery(browser):
             page.click("[data-member-key-budget]")
             page.click('[data-limit-view="concurrency"]')
             verify_limit()
+            assert requests == ["GET"] * 2, requests
             page.click("#modalClose")
-            summary.click()
+            toggle_budget_member(page, False)
             server.cpa.billing_available = False
             expire()
-            summary.click()
+            toggle_budget_member(page, True)
+            assert requests == ["GET"] * 3, requests
             page.click("[data-member-key-budget]")
             expect(page.locator("#budgetPanel")).to_contain_text("Billing is unavailable")
             page.click('[data-limit-view="concurrency"]')
@@ -6798,7 +6829,7 @@ def inspect_limits_on_return(browser):
             overview = summary.locator(".member-concurrency > span")
             expect(overview).to_have_text("Unlimited concurrency")
             assert calls == ["GET"]
-            summary.click()
+            toggle_budget_member(page, True)
             cell = page.locator("[data-key-limit-cell]")
             expect(cell).to_contain_text("Unlimited concurrency")
             if not writable:
@@ -6955,7 +6986,7 @@ def inspect_directory_recovery(browser):
         def tick(enabled, count):
             clock.monotonic.return_value += 30
             page.evaluate("() => load(true)")
-            page.wait_for_function("() => !directoryPromise")
+            page.wait_for_function("() => !directoryPromise && !keyLimitsRequests.size")
             assert create.is_enabled() == enabled
             assert reads == ["GET"] * count, reads
 
