@@ -3,6 +3,7 @@
 from hashlib import sha256
 
 from . import maintenance as m
+from . import restore_options
 
 
 def common(values, default=""):
@@ -141,10 +142,11 @@ def component(name, rows, pools):
         reason = "incomplete"
     available = []
     candidate = point = ""
+    history = any("restoreOptions" in item for item in items)
     if complete:
         available = [a for a in ("check", "backup") if all(a in r["actions"] for r in items)]
         candidate = destination(items, "upgrade") if healthy else ""
-        point = destination(items, "rollback")
+        point = "" if history else destination(items, "rollback")
         if candidate:
             available.append("upgrade")
         elif any("upgrade" in r["actions"] for r in items):
@@ -182,10 +184,13 @@ def component(name, rows, pools):
                 updatePause=r.get("daily", {}).get("updatePause"),
                 outcome=r.get("daily", {}).get("outcome", {}),
                 backupStale=r.get("daily", {}).get("backupStale", False),
+                **({"restoreOptions": r["restoreOptions"]} if "restoreOptions" in r else {}),
             )
             for r, stamp in zip(items, latest)
         ],
     )
+    if history:
+        row["restoreOptions"] = restore_options.common(items) if complete else []
     daily = policy(items, hidden, pools)
     if daily:
         row["daily"] = daily
@@ -202,13 +207,10 @@ def plan(cfg, pools, request, targets=None):
     targets = m.targets(cfg, pools) if targets is None else targets
     data = component(request["component"], [row for row, _, _ in targets.values()], pools)
     m.ensure(
-        data
-        and request["scope"] == "all"
-        and request["action"] in data["actions"]
-        and data["expected"] == request["expected"],
+        data and request["scope"] == "all" and data["expected"] == request["expected"],
         "changed",
     )
-    return data, targets
+    return restore_options.select(data, request), targets
 
 
 def execute(cfg, job):
@@ -218,9 +220,14 @@ def execute(cfg, job):
     pools = [p["slug"] for p in pool_registry.active_pools()]
     data, targets = plan(cfg, pools, job)
     name, action = job["component"], job["action"]
-    goal = {"upgrade": data["candidate"], "rollback": data["pointVersion"]}.get(action)
+    goal = {
+        "upgrade": data["candidate"],
+        "rollback": data["pointVersion"],
+        "verify": data["pointVersion"],
+    }.get(action)
     job.update(completed=[], skipped=[], total=len(pools))
     original = {s: targets[name, s][0]["expected"] for s in pools}
+    versions = {s: targets[name, s][0]["current"] for s in pools}
     for index, slug in enumerate(pools):
         job["atPool"] = slug
         m.ensure(m.allowed(job["actor"]), "forbidden")
@@ -253,4 +260,13 @@ def execute(cfg, job):
     if goal:
         for slug in pools:
             row = targets.get((name, slug), ({},))[0]
-            m.ensure(row.get("current") == goal and row.get("healthy"), "changed")
+            expected = versions[slug] if action == "verify" else goal
+            m.ensure(row.get("current") == expected and row.get("healthy"), "changed")
+            if action == "verify" and slug not in job["skipped"]:
+                point = restore_options.option(row, goal)
+                m.ensure(
+                    point
+                    and point["compatibility"] == "passed"
+                    and point["checkedAt"] >= job["created"],
+                    "review",
+                )

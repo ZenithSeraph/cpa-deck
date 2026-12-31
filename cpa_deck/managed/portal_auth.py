@@ -199,7 +199,11 @@ class PortalAuth:
             return None
         global_admin = account.get("globalAdmin", False)
         try:
-            roles, actions = permissions.managed_access(account)
+            roles = permissions.managed_roles(account)
+            by_pool = {
+                slug: permissions.for_pool_admin(row["actions"])
+                for slug, row in permissions.pool_policies(account).items()
+            }
         except ValueError:
             return None
         if type(global_admin) is not bool:
@@ -219,7 +223,8 @@ class PortalAuth:
             "poolRoles": dict(roles),
             "permissions": list(permissions.MANAGED)
             if global_admin
-            else permissions.for_pool_admin(actions),
+            else permissions.common(by_pool),
+            "poolPermissions": by_pool,
             "enabled": True,
             "accessMode": "https",
         }

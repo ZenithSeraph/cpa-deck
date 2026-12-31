@@ -9,7 +9,6 @@ let searchFrame;
 const memberKeyDirectory = new Map();
 let directoryScope = '';
 const directoryReads = new Map();
-let partialRender = 0;
 let directoryPromise = null;
 
 function clearSensitiveMemberData() {
@@ -22,11 +21,13 @@ function clearSensitiveMemberData() {
 function memberScope() {
   if (!httpsAccess || managementAccessBlocked || !lastPayload ||
       lastPayload.role !== (scopedAdmin ? 'pool-admin' : 'full-admin')) return null;
+  const slug = selectedMemberPool();
+  if (!slug) return null;
   const pools = (lastPayload.cliproxyStacks || []).filter(stack =>
     poolDefinitions[stack.publicSlug]?.id === String(stack.id) &&
-    (!scopedAdmin || stack.publicSlug === scopedPoolSlug));
-  if (!pools.length || (scopedAdmin && (pools.length !== 1 || lastPayload.scope?.pool !== scopedPoolId))) return null;
-  return {pools, context: `${managementAccessEpoch}:${apiBase}:${lastPayload.role}:${pools.map(stack => stack.id).sort().join(',')}`};
+    stack.publicSlug === slug);
+  if (pools.length !== 1 || (scopedAdmin && lastPayload.scope?.pool !== scopedPoolId)) return null;
+  return {pools, context: `${managementAccessEpoch}:${apiBase}:${lastPayload.role}:${slug}:${pools[0].id}`};
 }
 
 function availableKeyPools(scope = memberScope()) {
@@ -39,30 +40,29 @@ function availableKeyPools(scope = memberScope()) {
 }
 
 function selectedMemberPool() {
-  return scopedAdmin ? scopedPoolSlug : document.getElementById('peerPoolFilter').value;
+  return scopedAdmin ? scopedPoolSlug : poolSlugById[workspacePool] || '';
 }
 
 function updateCreateKeyControl(scope) {
   const slug = selectedMemberPool();
   const button = document.getElementById('createCpaKey');
-  const canCreate = !deckOptions.standalone || (slug ? poolDefinitions[slug]?.writable :
-    Object.values(poolDefinitions).some(pool => pool.writable));
-  const templates = typeof canSetTemplate === 'function' ? Object.values(poolDefinitions).filter(p =>
-    (!slug || poolSlugById[p.id] === slug) && canSetTemplate(p.id)) : [];
-  templateButton.hidden = templates.length !== 1;
-  templateButton.dataset.pool = templateButton.hidden ? '' : templates[0].id;
-  templateButton.disabled = templateButton.hidden ||
-    memberKeyDirectory.get(poolSlugById[templates[0].id])?.writePending === true;
+  const pool = poolDefinitions[slug];
+  const canCreate = pool && (!deckOptions.standalone || pool.writable);
+  templateButton.hidden = !pool || typeof canSetTemplate !== 'function' || !canSetTemplate(pool.id);
+  templateButton.dataset.pool = templateButton.hidden ? '' : pool.id;
+  templateButton.disabled = templateButton.hidden || memberKeyDirectory.get(slug)?.writePending === true;
   button.hidden = !deckAllows('issue') || !deckFeature('keys') || !!deckOptions.demo || !canCreate;
-  button.disabled = button.hidden || !availableKeyPools(scope).some(stack => !slug || stack.publicSlug === slug);
+  button.disabled = button.hidden || !availableKeyPools(scope).some(stack => stack.publicSlug === slug);
   if (typeof window !== 'undefined') window.updateBatchLimits?.(scope);
 }
 
 function clearKeyDirectory() {
   cancelAnimationFrame(searchFrame);
   directoryReads.clear();
-  clearTimeout(partialRender);
-  partialRender = 0;
+  for (const {pool} of memberKeyDirectory.values()) {
+    keyLimitsRequests.delete(pool);
+    keyLimitsByPool.delete(pool);
+  }
   memberKeyDirectory.clear();
   directoryScope = '';
   directoryPromise = null;
@@ -84,7 +84,7 @@ function safeMember(value) {
       (value.linkRequired !== undefined && typeof value.linkRequired !== 'boolean') ||
       (value.generatedName !== undefined && typeof value.generatedName !== 'boolean')) return null;
   return {memberId:value.memberId, alias:value.alias, fullname:value.fullname, generatedName:value.generatedName === true,
-    linkRequired:value.linkRequired === true,
+    linkRequired:value.linkRequired === true, unlinked:value.unlinked === true,
     inactiveSince:Number.isSafeInteger(value.inactiveSince) && value.inactiveSince > 0 ? value.inactiveSince : null,
     version:value.version, canEditMember:value.canEditMember === true};
 }
@@ -106,7 +106,8 @@ function safeMemberKey(value) {
       (value.generatedName !== undefined && typeof value.generatedName !== 'boolean')) return null;
   return {id:value.id, memberId:value.memberId || '',
     memberVersion:Number.isInteger(value.memberVersion) ? value.memberVersion : null,
-    generatedName:value.generatedName === true,
+    generatedName:value.generatedName === true, unlinked:value.unlinked === true || !value.memberId,
+    canLinkMember:value.canLinkMember === true,
     alias:typeof value.alias === 'string' ? value.alias : '',
     fullname:typeof value.fullname === 'string' ? value.fullname : '',
     label:typeof value.label === 'string' ? value.label : '',
@@ -184,12 +185,7 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
   const rechecks = new Set(), observations = new Map();
   const targets = scope.pools.filter(stack => {
     const data = memberKeyDirectory.get(stack.publicSlug);
-    if (onlyPool && String(stack.id) !== onlyPool) {
-      // Another pool can already show this profile or have an older read in
-      // flight. Equal names alone never link two profiles.
-      if (!editedMember || (!directoryReads.has(stack.publicSlug) &&
-          !data?.members.some(member => member.memberId === editedMember))) return false;
-    }
+    if (onlyPool && String(stack.id) !== onlyPool) return false;
     if (retry && (!data || directoryReads.has(stack.publicSlug) ||
         !(data.error || data.stale || directoryBlocked(stack,data)))) return false;
     if (force) return true;
@@ -251,18 +247,11 @@ async function loadKeyDirectory(force = false, passive = false, onlyPool = '', r
       // A status response can overtake this read. Reconcile just this pool
       // against the newest revision before making its controls available.
       if (value.revision !== statusRevision) void loadKeyDirectory(false, true, value.pool);
-      // Coalesce fast replies but don't wait for a slow sibling pool.
-      if (directoryReads.size && !partialRender) partialRender = setTimeout(() => {
-        partialRender = 0;
-        if (workspaceView === 'members' && scope.context === memberScope()?.context) renderMembers(false);
-      }, 80);
     });
     directoryReads.set(stack.publicSlug, request);
   }
   const promise = Promise.all(directoryReads.values()).finally(() => {
     if (directoryPromise === promise) {
-      clearTimeout(partialRender);
-      partialRender = 0;
       directoryPromise = null;
       renderMembers();
     }
@@ -298,7 +287,7 @@ window.activateMembers = function (entering = false) {
   resumeMemberLimits();
 };
 
-// Returning to expanded rows is a fresh read intent. Ordinary status ticks
+// Returning to a visible summary or detail is a fresh read intent. Status ticks
 // still leave an existing limits snapshot alone. A directory read replaces
 // its own cache when it finishes, and editors keep their original version.
 function resumeMemberLimits(reason = 'open') {
@@ -306,7 +295,7 @@ function resumeMemberLimits(reason = 'open') {
   if (statusPaused() || workspaceView !== 'members' || memberScope()?.context !== directoryScope) return;
   const waiting = new Set(deferredLimitChecks);
   deferredLimitChecks.clear();
-  if (expandedMembers.size) loadVisibleBudgets(document.getElementById('peerMembers'), reason, waiting);
+  loadVisibleBudgets(document.getElementById('peerMembers'), reason, waiting);
 }
 
 window.refreshMemberUsage = function () {
@@ -398,35 +387,19 @@ function memberInventory(pool = '', scope = memberScope()) {
     for (const key of data.keys) {
       const identifier = key.memberId ? memberGroupId(slug,key.memberId) : `legacy-key-${slug}-${key.id}`;
       const current = fresh ? key : currentUsage?.get(key.id) || idle;
-      obtain(identifier, key, slug).keys.push({id:key.id, maskedKey:key.maskedKey, slug, pool:data.pool,
-        usage24h:current?.usage24h, usage72h:current?.usage72h});
+      obtain(identifier, key, slug).keys.push({id:key.id, maskedKey:key.maskedKey, unlinked:key.unlinked, slug, pool:data.pool,
+        canLinkMember:key.canLinkMember, usage24h:current?.usage24h, usage72h:current?.usage72h});
     }
   }
   return groups;
 }
 
-// Only the directory folds equal names. Each action still addresses the original
-// pool profile, even when two independent profiles have the same name or ID.
+// Scope every row to the selected directory, including unassigned native keys.
 function memberRows(pool, scope = memberScope()) {
-  const rows = new Map(), byName = new Map();
+  const rows = new Map();
   for (const [identifier, member] of memberInventory(pool,scope)) {
     if (!member.keys.length && !(member.inactiveSince && member.selectable)) continue;
-    const name = !pool && member.selectable && !member.generatedName &&
-      member.fullname.normalize('NFKC').trim().replace(/\s+/gu,' ').toLowerCase();
-    const part = {identifier, member};
-    // Keep ambiguous legacy records in one pool individually addressable.
-    if (!name) rows.set(identifier,[part]);
-    else {
-      if (!byName.has(name)) byName.set(name,[]);
-      byName.get(name).push(part);
-    }
-  }
-  for (const parts of byName.values()) {
-    if (parts.length === 1 || new Set(parts.map(p=>p.member.sourcePool)).size !== parts.length) {
-      for (const part of parts) rows.set(part.identifier,[part]);
-    } else {
-      rows.set(parts.map(p=>p.identifier).sort().join('|'),parts);
-    }
+    rows.set(identifier,[{identifier,member}]);
   }
   return rows;
 }
@@ -437,33 +410,19 @@ function memberEditButton({identifier,member}) {
     title="${deckT("修改成员资料")}" aria-label="${deckT("修改成员资料")}">${controlIcon('pencil')}</button>`;
 }
 
-function memberHeading(parts) {
-  const first = parts[0].member;
-  const commonAlias = parts.every(({member})=>memberDisplayName(member) === memberDisplayName(first));
-  // Equal IDs in separate standalone directories do not imply a shared edit.
-  const shared = parts.length === 1 || (deckOptions.managed && parts.every(({member})=>
-    member.memberId === first.memberId && member.version === first.version && member.alias === first.alias));
-  return {commonAlias,shared};
+function memberDetails([{identifier,member}]) {
+  return member.keys.length ? memberKeyRows(member) : inactiveActions(identifier,member);
 }
 
-function memberDetails(parts, {commonAlias,shared} = memberHeading(parts)) {
-  return parts.map(part => {
-    const {identifier,member} = part;
-    const alias = commonAlias ? '' : `<span class="member-pool-alias">${escapeHtml(memberDisplayName(member))}</span>`;
-    const edit = shared ? '' : memberEditButton(part);
-    return member.keys.length ? memberKeyRows(member,alias,edit) : inactiveActions(identifier,member,alias,edit);
-  }).join('');
-}
-
-function inactiveActions(identifier, member, alias, edit) {
+function inactiveActions(identifier, member) {
   const slug = member.sourcePool, pool = poolDefinitions[slug];
   if (!pool || !member.inactiveSince) return '';
   const data = memberKeyDirectory.get(slug);
   const ready = data && !directoryReads.has(slug) && !data.error && !data.stale && !data.writePending &&
     (!deckOptions.standalone || keyWritesReady(data));
   return `<div class="inactive-member">
-    <span>${escapeHtml(pool.name)} · ${deckT("自 {0} 起无有效 Key，满 30 天后自动移除。", fmtShortTs(member.inactiveSince))}</span>${alias}${edit}
-    ${ready && !member.linkRequired && mayIssueKey(pool.id) ? `<button class="btn btn-sm" data-member-key-create="${escapeHtml(member.memberId)}" data-member-pool="${pool.id}">${deckT("重新发放")}</button>` : ''}
+    <span>${escapeHtml(pool.name)} · ${deckT("自 {0} 起无有效 Key，满 30 天后自动移除。", fmtShortTs(member.inactiveSince))}</span>
+    ${ready && !member.linkRequired && !member.generatedName && !member.unlinked && mayIssueKey(pool.id) && deckAllows('revoke') ? `<button class="btn btn-sm" data-member-key-create="${escapeHtml(member.memberId)}" data-member-pool="${pool.id}">${deckT("重新发放")}</button>` : ''}
     ${ready && deckFeature('members') && deckAllows('deleteMember') ? `<button class="btn btn-sm" data-member-remove="${escapeHtml(identifier)}">${deckT("移除成员")}</button>` : ''}
     </div>`;
 }
@@ -498,11 +457,11 @@ function confirmMemberRemoval(identifier) {
   };
 }
 
-function memberKeyRows(member, alias, edit) {
+function memberKeyRows(member) {
   const slug = member.sourcePool, values = member.keys;
   const pool = poolDefinitions[slug];
   const usage = !deckOptions.standalone || pool.ledger !== false;
-  const limits = deckAllows('limits') && (deckOptions.standalone ? pool.billing : deckFeature('billing'));
+  const limits = (deckAllows('limits') || deckAllows('concurrency')) && (deckOptions.standalone ? pool.billing : deckFeature('billing'));
   const directory = memberKeyDirectory.get(slug);
   const stale = directory?.stale || directoryReads.has(slug);
   const writable = !stale && !directory?.writePending && deckFeature('keys') &&
@@ -510,17 +469,20 @@ function memberKeyRows(member, alias, edit) {
   const lastKey = directory?.keys.length === 1;
   const deleteLabel = lastKey ? deckT("不能删除该池最后一个 API key；请先创建替代 Key。") : deckT("删除 CPA Key");
   const remove = writable && deckAllows('revoke');
-  const rotate = remove && mayIssueKey(pool.id) && member.selectable && !member.generatedName &&
+  const rotate = values.length === 1 && remove && mayIssueKey(pool.id) && member.selectable && !member.generatedName &&
     keyWritesReady(directory) && validKeyVersion(directory.templateVersion);
+  const reviewLinks = !stale && !deckOptions.demo && deckFeature('members') && deckAllows('linkMember') && keyWritesReady(directory);
+  const link = reviewLinks && values.some(key=>key.unlinked && key.canLinkMember);
   const editLimits = limits && (!deckOptions.standalone || pool.limits);
-  const actions = editLimits || remove;
+  const actions = editLimits || remove || link;
   const reveal = !stale && !directory?.writePending && mayOpenPoolTool(pool.id, 'key');
   const columns = ['API Key', ...(usage ? [deckT("近 24h 用量"), deckT("近 72h 用量")] : []),
     ...(limits ? [deckT("使用限制")] : []), ...(actions ? [deckT("操作")] : [])];
-  const create = writable && deckAllows('issue') && member.selectable && !member.linkRequired ? `<button class="icon-btn" type="button" data-member-key-create="${escapeHtml(member.memberId)}"
-    data-member-pool="${pool.id}" title="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}" aria-label="${deckT("新建 {0} CPA Key", escapeHtml(pool.name))}">${controlIcon('plus')}</button>` : '';
   return `<div class="member-key-pool" data-member-key-pool="${slug}">
-    <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong>${alias}<span>${deckT("{0} 把 Key", values.length)}</span>${edit}${create}</div>
+    <div class="member-key-pool-head"><strong>${escapeHtml(pool.name)}</strong><span>${deckT("{0} 把 Key", values.length)}</span></div>
+    ${values.length > 1 ? `<p class="form-feedback warn">${deckT("此成员已有多把 Key。请逐一核对后保留一把，系统不会自动撤销。")}</p>` : ''}
+    ${link ? `<p class="form-feedback">${deckT("此 Key 尚未绑定本池成员，可新建成员并保留原 Key 和账单。")}</p>` : ''}
+    ${reviewLinks && values.some(key=>key.unlinked && !key.canLinkMember) ? `<p class="form-feedback warn">${deckT("此 Key 的原有关联需要核对，请联系总管理员。")}</p>` : ''}
     <div class="member-key-rows${usage ? '' : ' no-usage'}${limits ? '' : ' no-limits'}${actions ? '' : ' no-actions'}" role="table" aria-label="${escapeHtml(pool.name)} CPA Key">
     <div class="member-key-column-head" role="row">${columns.map(title=>`<span role="columnheader">${title}</span>`).join('')}</div>
     ${values.map(key => `<div class="member-key-row" role="row" data-member-key="${escapeHtml(key.id)}" data-member-key-scope="${slug}">
@@ -529,22 +491,23 @@ function memberKeyRows(member, alias, edit) {
       ${usage ? `<div class="member-key-usage usage-24h" role="cell" data-field-label="${deckT("近 24h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage24h', 24)))}</div>
       <div class="member-key-usage usage-72h" role="cell" data-field-label="${deckT("近 72h 用量")}">${escapeHtml(usageWindowText(usageWindow(key, 'usage72h', 72)))}</div>` : ''}
       ${limits ? `<div class="member-key-budget" role="cell" data-field-label="${deckT("使用限制")}" data-key-limit-pool="${pool.id}" data-key-limit-cell="${escapeHtml(key.id)}">${renderKeyLimitCell(pool.id,key.id)}</div>` : ''}
-      ${actions ? `<div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}">
+      ${actions ? `<div class="member-key-actions" role="cell" data-field-label="${deckT("操作")}"><div class="member-key-controls">
+        ${link && key.unlinked && key.canLinkMember ? `<button class="btn btn-sm" type="button" data-member-key-link="${escapeHtml(key.id)}" data-member-pool="${pool.id}">${deckT("绑定成员")}</button>` : ''}
         ${editLimits ? `<button class="icon-btn" type="button" data-member-key-budget="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
           ${stale ? 'disabled' : ''} title="${deckT("使用限制")}" aria-label="${deckT("使用限制")}">${controlIcon('sliders-horizontal')}</button>` : ''}
         ${rotate ? `<button class="icon-btn" type="button" data-member-key-rotate="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
           title="${deckT("轮换 Key")}" aria-label="${deckT("轮换 Key")}">${controlIcon('refresh-cw')}</button>` : ''}
         ${remove ? `<button class="icon-btn" type="button" data-member-key-delete="${escapeHtml(key.id)}" data-member-pool="${pool.id}"
           ${lastKey ? 'disabled' : ''} title="${deleteLabel}" aria-label="${deleteLabel}">${controlIcon('trash-2')}</button>` : ''}
-      </div>` : ''}</div>`).join('')}</div></div>`;
+      </div></div>` : ''}</div>`).join('')}</div></div>`;
 }
 
 function loadVisibleBudgets(root, reason = 'render', waiting = null) {
-  if (workspaceView !== 'members' || document.hidden || managementAccessBlocked || !root.isConnected) return;
+  if (workspaceView !== 'members' || statusPaused() || managementAccessBlocked || !root.isConnected) return;
   const editing = els.modalBackdrop.classList.contains('open');
   if (editing && !waiting) return;
   const seen = new Set();
-  for (const cell of root.querySelectorAll('details[open] [data-key-limit-pool]')) {
+  for (const cell of root.querySelectorAll('details[open] [data-key-limit-pool], [data-member-overview-id]')) {
     const pool = cell.dataset.keyLimitPool;
     if (seen.has(pool)) continue;
     seen.add(pool);
@@ -563,6 +526,46 @@ function loadVisibleBudgets(root, reason = 'render', waiting = null) {
     void loadKeyLimits(pool);
   }
 }
+
+function memberLimitSummary(pool, keyId, field) {
+  const row = !memberKeyDirectory.get(poolSlugById[pool])?.stale && budgetRecord(pool,keyId);
+  if (!row) return '—';
+  if (field === 'concurrency') {
+    const value = row.concurrencyLimit;
+    return validConcurrency(value) ? (value ? fmtNumber(value) : deckT("并发不限")) : '—';
+  }
+  if (row.policy?.enabled === true) return `${usd(row.policy.amount)} / ${budgetPeriodLabels[row.policy.period] || '—'}`;
+  return budgetStateLabels[row.state] || '—';
+}
+
+function memberSummary(member, count, fields) {
+  const key = count === 1 ? member.keys[0] : null;
+  const cell = (type, title, content, data = '') =>
+    `<span class="member-stat member-${type}"${data}><small>${escapeHtml(title)}</small><span>${escapeHtml(content)}</span></span>`;
+  const mask = key?.maskedKey || (count ? deckT("{0} 把 Key",count) : '—');
+  let html = cell('mask','Key',mask);
+  if (fields.usage) {
+    const usage = key?.usage24h;
+    const label = usage?.available === false || usage?.requests == null ? '—'
+      : deckT("{0} 请求",fmtNumber(usage.requests)) + ' · ' + fmtUsageMoney(usage);
+    html += cell('recent',deckT("近 24h 用量"),label);
+  }
+  for (const [field, title] of [['limits',deckT("预算上限")],['concurrency',deckT("并发上限")]]) {
+    if (!fields[field]) continue;
+    const value = key ? memberLimitSummary(key.pool,key.id,field) : '—';
+    const attrs = key ? ` data-key-limit-pool="${escapeHtml(key.pool)}" data-member-overview-id="${escapeHtml(key.id)}" data-limit-type="${field}"` : '';
+    html += cell(field,title,value,attrs);
+  }
+  return html;
+}
+
+window.updateMemberSummaries = function (pool) {
+  for (const cell of document.querySelectorAll('#peerMembers [data-member-overview-id]')) {
+    if (cell.dataset.keyLimitPool !== String(pool)) continue;
+    const text = memberLimitSummary(pool,cell.dataset.memberOverviewId,cell.dataset.limitType);
+    if (cell.lastElementChild.textContent !== text) cell.lastElementChild.textContent = text;
+  }
+};
 
 function renderMembers(updateWorkspace = true) {
   const scope = memberScope();
@@ -612,30 +615,45 @@ function renderMembers(updateWorkspace = true) {
       return words.every(word=>text.includes(word));
     })) continue;
     keyCount += count;
-    const {commonAlias,shared} = memberHeading(parts);
-    const label = commonAlias ? memberDisplayName(member) : memberFullname(member);
-    shown.push({identifier,parts,member,count,hint,label,commonAlias,shared});
+    const label = memberDisplayName(member) || deckT("未绑定成员");
+    shown.push({identifier,parts,member,count,hint,label});
   }
   shown.sort((a,b) => labelOrder.compare(a.label,b.label));
   const deferDetails = !memberRange || Math.max(shown.length,keyCount) > directoryPageSize;
   const page = memberRange ? directoryPage(shown,memberRange) : {items:shown,controls:''};
-  const markup = page.items.map(({identifier,parts,member,count,hint,label,commonAlias,shared}) => {
+  const definition = poolDefinitions[pool];
+  const billing = deckOptions.standalone ? definition?.billing : deckFeature('billing');
+  const fields = {
+    usage: !deckOptions.standalone || definition?.ledger !== false,
+    limits: billing && deckAllows('limits'),
+    concurrency: billing && deckAllows('concurrency'),
+  };
+  const columns = 1 + Object.values(fields).filter(Boolean).length;
+  target.dataset.columns = String(columns);
+  for (const id of expandedMembers) {
+    if (!page.items.some(item => item.identifier === id)) expandedMembers.delete(id);
+  }
+  const markup = page.items.map(({identifier,parts,member,count,hint,label}) => {
     const open = expandedMembers.has(identifier);
-    const lazy = !open && (parts.length > 1 || (count && deferDetails));
-    const edit = shared && parts.find(p=>p.member.canEditMember);
-    const note = commonAlias && member.fullname ? memberFullname(member) : '';
-    const info = parts.length > 1 ? deckT("{0} 个号池 · {1} 把 Key",parts.length,count) : hint;
-    return `<details class="member-person" data-member-row="${escapeHtml(identifier)}"${open ? ' open' : ''}>
+    const lazy = !open && count && deferDetails;
+    const edit = parts[0];
+    const note = member.fullname ? memberFullname(member) : '';
+    const info = member.keys.some(key=>key.unlinked) && label !== deckT("未绑定成员") ? deckT("未绑定成员") : hint;
+    return `<details class="member-person" name="member-inspector" data-member-row="${escapeHtml(identifier)}"${open ? ' open' : ''}>
       <summary class="member-person-head">
         <span class="member-toggle-icon" aria-hidden="true">${controlIcon('chevron-down')}</span>
         <div class="member-person-identity"><strong>${escapeHtml(label)}${count ? '' : `<small class="history-key">${deckT("无有效 Key")}</small>`}${info ? ` <small class="member-disambiguator">${escapeHtml(info)}</small>` : ''}</strong>
           ${note ? `<span class="member-person-note">${escapeHtml(note)}</span>` : ''}
         </div>
+        ${memberSummary(member,count,fields)}
         <span class="member-head-actions">${edit ? memberEditButton(edit) : ''}</span>
       </summary>
       <div class="member-inventory">
-        <section class="member-cpa-section member-access-panel" aria-label="CPA Key"${lazy ? ' data-load-keys' : ''}>
-          ${lazy ? '' : memberDetails(parts,{commonAlias,shared})}
+        <section class="member-inspector" aria-label="${escapeHtml(label)}">
+          <header><strong>${escapeHtml(label)}</strong><button class="btn btn-sm" type="button" data-close-member>${deckT("关闭")}</button></header>
+          <div class="member-cpa-section member-access-panel"${lazy ? ' data-load-keys' : ''}>
+            ${lazy ? '' : memberDetails(parts)}
+          </div>
         </section>
       </div>
     </details>`;
@@ -659,9 +677,18 @@ function renderMembers(updateWorkspace = true) {
   const contents = warning + toggle + (markup || (!toggle && empty ? `<p class="operations-empty member-empty" role="status">${empty}</p>` : ''));
   const focused = document.activeElement;
   const restore = target.contains(focused) ? window.rememberFocus?.(focused) : null;
+  const opened = expandedMembers.size && target.querySelector('.member-person[open]');
+  const scroll = opened && [opened.scrollTop, opened.querySelector('.member-inspector')?.scrollTop];
   setMarkup(target, contents + page.controls);
+  if (opened && !opened.isConnected) {
+    const next = target.querySelector('.member-person[open]');
+    if (next && next.dataset.memberRow === opened.dataset.memberRow) {
+      next.scrollTop = scroll[0];
+      next.querySelector('.member-inspector').scrollTop = scroll[1] || 0;
+    }
+  }
   if (restore && document.activeElement === document.body) restore()?.focus({preventScroll:true});
-  if (expandedMembers.size) loadVisibleBudgets(target);
+  if (expandedMembers.size || fields.limits || fields.concurrency) loadVisibleBudgets(target);
   const status = loading ? deckT("加载中…")
     : failed.length && failed.length === visiblePools.length ? deckT("成员读取失败")
     : deckT("{0} 位成员 · {1} 把 Key", shown.length, keyCount);
@@ -777,13 +804,7 @@ async function updateHttpsMember(form) {
 function openMemberKeyCreate(slug, memberId = '') {
   if (modalMutationPending || directoryReads.has(slug)) return;
   const pools = availableKeyPools();
-  if (!slug && pools.length === 1 && memberScope()?.pools.length === 1) slug = pools[0].publicSlug;
-  if (!slug && !scopedAdmin && pools.length) {
-    keyRequestId += 1;
-    currentKeyPool = null;
-    renderKeyManager(null);
-    return;
-  }
+  if (!slug || slug !== selectedMemberPool()) return;
   const stack = pools.find(item => item.publicSlug === slug);
   if (stack) void openKeyManager(stack.id, {memberId});
 }
@@ -805,20 +826,16 @@ document.getElementById('peerSearch')?.addEventListener('input', () => {
     if (workspaceView === 'members' && !managementAccessBlocked) renderMembers(false);
   });
 });
-document.getElementById('peerPoolFilter')?.addEventListener('change', () => {
-  const slug = selectedMemberPool();
-  // Access can populate the selector before the first status arrives.
-  const available = !lastPayload ? httpsAccess && !managementAccessBlocked && Object.hasOwn(poolDefinitions, slug)
-    : memberScope()?.pools.some(stack => stack.publicSlug === slug);
-  if (!scopedAdmin && slug && available && poolDefinitions[slug]?.id !== workspacePool) {
-    workspaceSelectPool(slug);
-    window.workspaceUpdate?.();
-  } else if (workspaceView === 'members') {
-    refreshPoolLabel();
-  }
+window.changeMemberPool = () => {
+  if (!directoryScope || directoryScope === memberScope()?.context) return;
+  clearKeyDirectory();
+  const field = document.getElementById('peerSearch');
+  if (field) field.value = '';
+  setMarkup(document.getElementById('peerMembers'),'');
+  if (workspaceView === 'members') void loadKeyDirectory();
   renderPendingKeyOperations();
   renderMembers(false);
-});
+};
 updateControl(document.getElementById('createCpaKey'),'key-round',deckT("新建 CPA Key"));
 
 document.addEventListener('click', event => {
@@ -836,13 +853,13 @@ document.addEventListener('click', event => {
     void refreshSelectedDirectory(true);
     return;
   }
-  const keyAction = event.target.closest('[data-member-key-create],[data-member-key-budget],[data-member-key-delete],[data-member-key-rotate],[data-member-key-reveal]');
+  const keyAction = event.target.closest('[data-member-key-create],[data-member-key-link],[data-member-key-budget],[data-member-key-delete],[data-member-key-rotate],[data-member-key-reveal]');
   if (keyAction) {
     event.preventDefault();
     if (modalMutationPending || !memberScope()) return;
     const slug = poolSlugById[keyAction.dataset.memberPool];
     const pool = poolDefinitions[slug];
-    if (!pool || (scopedAdmin && slug !== scopedPoolSlug)) return;
+    if (!pool || slug !== selectedMemberPool()) return;
     const directory = memberKeyDirectory.get(slug);
     if (directory?.writePending && !keyAction.hasAttribute('data-member-key-budget')) return;
     if (keyAction.hasAttribute('data-member-key-create')) {
@@ -850,7 +867,7 @@ document.addEventListener('click', event => {
       if (member?.selectable) void openMemberKeyCreate(slug,member.memberId);
       return;
     }
-    const keyId = keyAction.dataset.memberKeyBudget || keyAction.dataset.memberKeyDelete || keyAction.dataset.memberKeyRotate || keyAction.dataset.memberKeyReveal;
+    const keyId = keyAction.dataset.memberKeyBudget || keyAction.dataset.memberKeyDelete || keyAction.dataset.memberKeyRotate || keyAction.dataset.memberKeyReveal || keyAction.dataset.memberKeyLink;
     const key = directory?.keys.find(value => value.id === keyId);
     if (!key || directory.pool !== String(pool.id) || directory.stale || directoryReads.has(slug)) return;
     if (keyAction.hasAttribute('data-member-key-reveal')) {
@@ -858,9 +875,15 @@ document.addEventListener('click', event => {
       return;
     }
     currentKeyPool = pool.id;
+    if (keyAction.hasAttribute('data-member-key-link')) return void openMemberLink(key,directory);
     if (keyAction.hasAttribute('data-member-key-budget')) void openBudgetEditor(pool.id,keyId);
     else if (keyAction.hasAttribute('data-member-key-rotate')) void rotateKey(key,directory);
     else void deleteKey(key, directory);
+    return;
+  }
+  const close = event.target.closest('[data-close-member]');
+  if (close) {
+    closeMemberDetails(close.closest('details'));
     return;
   }
   const editMember = event.target.closest('[data-member-edit]');
@@ -870,12 +893,46 @@ document.addEventListener('click', event => {
     if (deckAllows('members') && member?.memberId && member.canEditMember === true) void openHttpsMember(member);
   }
 });
+function closeMemberDetails(member) {
+  expandedMembers.delete(member.dataset.memberRow);
+  member.open = false;
+  const summary = member.querySelector('summary');
+  summary.focus({preventScroll:true});
+  summary.scrollIntoView({block:'nearest'});
+}
+// Handle the inspector before the modal's Escape handler removes its backdrop.
+// Closing a form must not also dismiss the underlying member.
+document.addEventListener('keydown', event => {
+  if (workspaceView !== 'members' || event.defaultPrevented || event.isComposing || renewalPending ||
+      els.modalBackdrop.classList.contains('open') || document.querySelector('dialog[open]')) return;
+  const member = document.querySelector('#peerMembers .member-person[open]');
+  if (!member) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeMemberDetails(member);
+  } else if (event.key === 'Tab' && window.matchMedia('(max-width: 900px)').matches) {
+    const nodes = Array.from(member.querySelectorAll('summary,button:enabled,a[href]')).filter(el => el.getClientRects().length);
+    const first = nodes[0], last = nodes.at(-1);
+    if (first && (!member.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last))) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+  }
+}, true);
 document.addEventListener('toggle', event => {
   const member = event.target;
-  if (!member.matches?.('#peerMembers details.member-person')) return;
+  if (!member.isConnected || !member.matches?.('#peerMembers details.member-person')) return;
   if (member.open) {
     const opened = !expandedMembers.has(member.dataset.memberRow);
+    for (const other of document.querySelectorAll('#peerMembers .member-person[open]')) {
+      if (other !== member) other.open = false;
+    }
+    expandedMembers.clear();
     expandedMembers.add(member.dataset.memberRow);
+    if (opened && window.matchMedia('(max-width: 900px)').matches &&
+        !member.contains(document.activeElement) && !els.modalBackdrop.classList.contains('open')) {
+      member.querySelector('summary').focus({preventScroll:true});
+    }
     const section = member.querySelector('[data-load-keys]');
     if (section && memberScope()?.context === directoryScope) {
       const parts = memberRows(selectedMemberPool()).get(member.dataset.memberRow);

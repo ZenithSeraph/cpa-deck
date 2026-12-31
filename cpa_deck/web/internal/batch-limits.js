@@ -12,8 +12,8 @@
   function targets(scope) {
     const selected = selectedMemberPool();
     if (!scope || directoryScope !== scope.context || deckOptions.batchLimits !== true ||
-        deckOptions.demo || !deckAllows('limits') || !deckFeature('billing')) return [];
-    return scope.pools.filter(stack => (!selected || selected === stack.publicSlug) &&
+        deckOptions.demo || !deckAllows('batchLimits') || !hasLimitGrant() || !deckFeature('billing')) return [];
+    return scope.pools.filter(stack => selected && selected === stack.publicSlug &&
       (!deckOptions.standalone || deckPool(stack.id)?.limits === true));
   }
 
@@ -34,12 +34,7 @@
   button.addEventListener('click', () => {
     const scope = memberScope(), pools = targets(scope);
     if (modalMutationPending || !pools.length) return;
-    if (pools.length === 1) return void begin(scope, pools[0]);
-    openModal(deckT("批量限制"), deckT("选择一个号池"), `<div class="limit-batch choices">${pools.map((stack,i) =>
-      `<button class="btn btn-ghost" type="button" data-choice="${i}">${escapeHtml(stack.name)}</button>`).join('')}</div>`);
-    for (const control of els.modalBody.querySelectorAll('[data-choice]')) {
-      control.onclick = () => void begin(scope, pools[Number(control.dataset.choice)]);
-    }
+    if (pools.length === 1) void begin(scope, pools[0]);
   });
 
   const back = (label = deckT("上一步")) => `<button type="button" class="btn btn-ghost" data-back>${label}</button>`;
@@ -49,9 +44,12 @@
   const identity = key => `<strong>${escapeHtml(key.alias || key.fullname || key.label || deckT("未命名"))}</strong>
     <code>${escapeHtml(key.maskedKey)}</code>`;
   const parallel = n => validConcurrency(n) ? n ? String(n) : deckT("不限") : '—';
-  const budget = policy => policy?.enabled ? `${usd(policy.amount)} / ${budgetPeriodLabels[policy.period]}` : deckT("预算不限");
+  const budget = policy => policy?.enabled
+    ? `${usd(policy.amount)} / ${budgetPeriodLabels[policy.period]} · ${deckBudgetCycle.summary(policy)}` : deckT("预算不限");
   const summary = row => ['active','exhausted','unlimited'].includes(row?.state)
     ? budget(row.policy) : budgetStateLabels[row?.state] || deckT("暂不可读");
+  const visibleSummary = row => [deckAllows('limits') && summary(row),
+    deckAllows('concurrency') && deckT("并发 {0}", parallel(row.concurrencyLimit))].filter(Boolean).join(' · ');
 
   async function begin(scope, stack) {
     const pool = String(stack.id), slug = stack.publicSlug;
@@ -84,15 +82,19 @@
         directory.keys.some(key => !records.has(key.id))) {
       return stop(deckT("无法核对当前 Key 和限制，请刷新成员列表后重试。"));
     }
-    const items = directory.keys.map(key => ({
+    const counts = new Map();
+    for (const key of directory.keys) counts.set(key.memberId,(counts.get(key.memberId) || 0)+1);
+    const items = directory.keys.filter(key => key.memberId && !key.unlinked && counts.get(key.memberId) === 1).map(key => ({
       key, row:records.get(key.id),
       search:[key.alias,key.fullname,key.label,key.maskedKey].join(' ').normalize('NFKC').toLocaleLowerCase(),
     }));
     const selected = new Set();
-    let query = '', draft = {budget:'keep',period:'keep',amount:'',parallel:'keep',count:''};
+    let query = '', draft = {budget:'keep',period:'keep',amount:'',parallel:'keep',count:'',
+      cycleMode:'keep',cycleDate:'',cycleTime:''};
 
     function choose() {
-      const body = show(deckT("1 · 选择 Key"), `
+      const body = show(deckT("1 · 选择成员"), `
+        ${items.length < directory.keys.length ? `<p>${deckT("未绑定成员或存在多把 Key 的记录已跳过，请在成员列表中逐一处理。")}</p>` : ''}
         <input type="search" aria-label="${deckT("查找 Key")}" placeholder="${deckT("姓名、简称或 Key 尾号")}" autocomplete="off">
         <div class="limit-tools">
           <button type="button" class="btn btn-ghost btn-sm" data-select>${deckT("全选筛选结果")}</button>
@@ -127,7 +129,7 @@
         list.querySelector('button')?.remove();
         list.insertAdjacentHTML('beforeend', matches.slice(first, rendered).map(({key,row}, i) => `
           <label><input type="checkbox" value="${i+first}">
-            <span>${identity(key)}<small>${escapeHtml(summary(row))} · ${deckT("并发 {0}", parallel(row.concurrencyLimit))}</small></span>
+            <span>${identity(key)}<small>${escapeHtml(visibleSummary(row))}</small></span>
           </label>`).join(''));
         if (matches.length > rendered) {
           list.insertAdjacentHTML('beforeend', `<button type="button" class="btn btn-ghost">${deckT("显示更多")}</button>`);
@@ -160,16 +162,21 @@
     }
 
     function configure() {
-      const modes = option('keep',deckT("保持不变"))+option('set',deckT("设为"))+option('clear',deckT("解除限制"));
+      const modes = right => option('keep',deckT("保持不变"))+option('set',deckT("设为"))+
+        (deckAllows(right) ? option('clear',deckT("解除限制")) : '');
+      const budgets = deckAllows('limits') && data.pluginHealth.usdBudgets === true;
+      const cycles = deckAllows('budgetCycle');
       const body = show(deckT("2 · 设置限制"), `
         <p>${deckT("以下设置分别应用于每把 Key。")}</p>
         <div class="limit-edit">
-          <label>${deckT("每把 Key 的预算")}<select name="budget">${modes}</select></label>
+          ${deckAllows('limits') ? `<label>${deckT("每把 Key 的预算")}<select name="budget" ${budgets ? '' : 'disabled'}>${modes('unlimitedBudget')}${cycles ? option('cycle',deckT("只改周期，保留金额")) : ''}</select></label>
+          ${budgets ? '' : `<small>${deckT("美元预算需要 Billing 1.4.13 或更高版本。")}</small>`}
           <label hidden>${deckT("金额（USD）")}<input name="amount" inputmode="decimal" placeholder="0.01 – 1,000,000" autocomplete="off"></label>
-          <label hidden>${deckT("预算周期")}<select name="period">${option('keep',deckT("保留各自周期"))}
+          <label hidden>${cycles ? deckT("预算周期") : deckT("首次预算周期（已有周期保持不变）")}<select name="period">${option('keep',deckT("保留各自周期"))}
             ${Object.entries(budgetPeriodLabels).map(([id,label]) => option(id,label)).join('')}</select></label>
-          <label>${deckT("每把 Key 的并发上限")}<select name="parallel">${modes}</select></label>
-          <label hidden>${deckT("并发请求数")}<input name="count" inputmode="numeric" placeholder="1 – 10,000" autocomplete="off"></label>
+          ${deckBudgetCycle.fields({},{batch:true})}` : ''}
+          ${deckAllows('concurrency') ? `<label>${deckT("每把 Key 的并发上限")}<select name="parallel">${modes('unlimitedConcurrency')}</select></label>
+          <label hidden>${deckT("并发请求数")}<input name="count" inputmode="numeric" placeholder="1 – 10,000" autocomplete="off"></label>` : ''}
         </div>
         <p role="alert"></p>
         ${actions(deckT("已选 {0} 把", selected.size),back(),next(deckT("核对变更")))}`);
@@ -181,9 +188,13 @@
       const alert = body.querySelector('[role=alert]');
       const preview = body.querySelector('[data-next]');
       function sync() {
-        draft = Object.fromEntries(Object.entries(controls).map(([k,v]) => [k,v.value]));
-        controls.amount.parentElement.hidden = controls.period.parentElement.hidden = draft.budget !== 'set';
-        controls.count.parentElement.hidden = draft.parallel !== 'set';
+        if (!budgets && controls.budget) controls.budget.value = 'keep';
+        const timed = ['set','cycle'].includes(controls.budget?.value);
+        if (controls.period) deckBudgetCycle.sync(body,timed,controls.period.value);
+        draft = {budget:'keep',parallel:'keep',cycleMode:'keep',...Object.fromEntries(Object.entries(controls).map(([k,v]) => [k,v.value]))};
+        if (controls.amount) controls.amount.parentElement.hidden = draft.budget !== 'set';
+        if (controls.period) controls.period.parentElement.hidden = !timed || (!cycles && [...selected].every(item=>item.row.policy?.enabled));
+        if (controls.count) controls.count.parentElement.hidden = draft.parallel !== 'set';
         preview.disabled = draft.budget === 'keep' && draft.parallel === 'keep';
         alert.textContent = '';
       }
@@ -205,9 +216,24 @@
           alert.textContent = deckT("并发上限请输入 1 到 10000 的整数。");
           return controls.count.focus();
         }
-        const plan = [...selected].map(entry => planKey(entry, draft));
+        if (['set','cycle'].includes(draft.budget) && draft.cycleMode === 'unified') {
+          const cycle = deckBudgetCycle.read(body,draft.period);
+          if (!cycle) return;
+          draft.cycleAnchor = cycle.cycleAnchor;
+          draft.zone = pageTime.timeZone;
+        }
+        const plan = [...selected].map(entry => planKey(entry,draft));
+        const firstError = plan.find(row => row.problem);
+        if (firstError) {
+          alert.textContent = firstError.problem;
+          return (controls.cycleMode || controls.period)?.focus();
+        }
         if (plan.some(row => row.missingPeriod)) {
           alert.textContent = deckT("有 Key 尚未设置预算，请选择周期或返回调整选择。");
+          return controls.period.focus();
+        }
+        if (draft.cycleAnchor && new Set(plan.map(row=>row.alignedPeriod).filter(Boolean)).size > 1) {
+          alert.textContent = deckT("所选预算的周期长度不同。请选择同一周期以持续同步重置。");
           return controls.period.focus();
         }
         confirmPlan(plan);
@@ -217,8 +243,10 @@
     function confirmPlan(plan) {
       const changes = plan.filter(row => row.steps.length);
       const text = deckT("变更 {0} 把，跳过 {1} 把", changes.length, plan.length - changes.length);
+      const resets = changes.filter(item => item.reset).length;
       const body = show(deckT("3 · 核对变更"), `
         <p>${deckT("逐项保存，遇到问题即停止，已保存的设置保留。")}</p>
+        ${resets ? `<p class="limit-warning">${deckT("其中 {0} 把将清零本期已用金额，历史账单保留。",resets)}</p>` : ''}
         <div class="limit-rows">${plan.map(item => `<div>
           ${identity(item.key)}
           ${item.steps.map(step=>`<div>${escapeHtml(step.text)}</div>`).join('')}
@@ -231,6 +259,7 @@
       save.onclick = () => {
         if (save.disabled || !save.isConnected || modalMutationPending || !changes.length) return;
         if (!fresh() || blocked(stack)) return stop(deckT("列表已变，请刷新后重新核对。"));
+        if (changes.some(item => expired(item))) return stop(deckT("重置时间或时区已变化，请重新核对。"));
         save.disabled = true;
         void run(plan);
       };
@@ -297,12 +326,16 @@
     const known = hasBudget && previous?.enabled === true && Object.hasOwn(budgetPeriodLabels,previous.period) &&
       typeof previous.amount === 'string' && Number(previous.amount)>0 &&
       typeof row.usage?.used === 'string' && Number(row.usage.used)>=0;
-    if (!validKeyVersion(row.version) || !validConcurrency(row.concurrencyLimit) || row.state === 'syncing') {
+    if (!validKeyVersion(row.version) || (draft.parallel !== 'keep' && !validConcurrency(row.concurrencyLimit)) || row.state === 'syncing') {
       item.note = deckT("跳过 · 请先核对 Billing 同步状态");
       return item;
     }
     if (draft.budget !== 'keep' && !known && !(row.state === 'unlimited' && previous?.enabled === false)) {
       item.note = row.state === 'unmanaged' ? deckT("跳过 · 预算由外部管理") : deckT("跳过 · 预算暂不可核对");
+      return item;
+    }
+    if (draft.budget === 'cycle' && !hasBudget) {
+      item.note = deckT("跳过 · 尚未设置预算");
       return item;
     }
     if (draft.parallel !== 'keep') {
@@ -313,19 +346,36 @@
       });
     }
     if (draft.budget !== 'keep') {
-      const enabled = draft.budget === 'set';
-      const period = enabled ? (draft.period === 'keep' ? previous.period : draft.period) : null;
+      const enabled = draft.budget === 'set' || draft.budget === 'cycle';
+      const retainPeriod = draft.period === 'keep' || (hasBudget && !deckAllows('budgetCycle'));
+      const period = enabled ? (retainPeriod ? previous.period : draft.period) : null;
       if (enabled && !Object.hasOwn(budgetPeriodLabels,period)) return {...item,missingPeriod:true};
-      const policy = {enabled,amount:enabled ? draft.amount : null,period};
-      if (enabled !== hasBudget || (enabled && (period !== previous.period || Number(draft.amount) !== Number(previous.amount)))) {
+      const amount = draft.budget === 'cycle' ? previous.amount : draft.amount;
+      const policy = {enabled,amount:enabled ? amount : null,period};
+      if (enabled && draft.cycleMode === 'unified') {
+        if (!deckBudgetCycle.valid(draft.cycleAnchor) ||
+            draft.cycleAnchor > Date.now()/1000+deckBudgetCycle.seconds[period]) {
+          return {...item,problem:deckT("下次重置必须晚于现在，且在一个预算周期内。")};
+        }
+        policy.cycleAnchor = draft.cycleAnchor;
+        item.alignedPeriod = period;
+        item.zone = draft.zone;
+      } else if (enabled && previous.cycleAnchor) {
+        if (draft.cycleMode === 'independent') policy.cycleAnchor = null;
+        else if (period === previous.period) policy.cycleAnchor = previous.cycleAnchor;
+        else return {...item,problem:deckT("已有统一周期的 Key 将更换周期长度，请明确选择重置方式。")};
+      }
+      const same = enabled && hasBudget && deckBudgetCycle.same(policy,previous);
+      if (enabled !== hasBudget || (enabled && (!same || Number(amount) !== Number(previous.amount)))) {
         item.steps.push({policy,text:deckT("预算 {0} → {1}", budget(previous),budget(policy))});
         if (!enabled) item.note = deckT("解除预算后再启用将开启新周期。");
-        else if (!hasBudget) item.note = deckT("首次请求获准后开始计时，到期一次性恢复全部额度。");
-        else if (period !== previous.period) {
-          item.warn = true;
+        else if (!hasBudget) item.note = policy.cycleAnchor ? deckT("首期从设置生效到下次重置。")
+          : deckT("每把 Key 从首次请求获准时起算，到期一次性恢复全部额度。");
+        else if (!same) {
+          item.reset = item.warn = true;
           item.note = deckT("变更周期，本期用量不结转。");
         } else {
-          item.warn = Number(row.usage.used) >= Number(draft.amount);
+          item.warn = Number(row.usage.used) >= Number(amount);
           item.note = item.warn ? deckT("本期已用 {0}，调额后可能立即用尽。", usd(row.usage.used))
             : deckT("保留当前周期，预览时已用 {0}。",usd(row.usage.used));
         }
@@ -335,13 +385,23 @@
     return item;
   }
 
+  function expired(item) {
+    return item.alignedPeriod && (item.zone !== pageTime.timeZone ||
+      item.steps.some(step => step.policy.cycleAnchor <= Date.now()/1000));
+  }
+
   async function execute(plan, pool, batchVersion, ready, progress) {
     // A request id belongs to one native change. Keep an uncertain receipt,
     // never replay a write or replace a reviewed version with a fresh one.
-    for (const {key,version,steps} of plan) {
+    for (const item of plan) {
+      const {key,version,steps} = item;
       let expectedVersion = version;
       for (const step of steps) {
         if (!ready(step)) return;
+        if (expired(item)) {
+          step.status = deckT("重置时间或时区已变化，请重新核对。");
+          return;
+        }
         if (!validKeyVersion(expectedVersion)) {
           step.status = deckT("未提交，限制已变化，请重新核对。");
           return;
@@ -381,7 +441,7 @@
         if (data.operationStatus === 'reconcile_required' || data.code === 'pool-held') window.holdKeyDirectory?.(pool);
         if (matched && !result.ok && result.status === 409 && data.ok === false &&
             data.operationStatus === 'conflict' && data.unconfirmed === undefined &&
-            (data.code === undefined || data.code === 'changed' || data.code === 'external-plan') &&
+            (data.code === undefined || data.code === 'changed' || data.code === 'external-plan' || data.code === 'billing-cycle') &&
             data.replayed === undefined && data.nextVersion === undefined &&
             typeof data.error === 'string' && data.error) {
           forgetBudgetOperation(op.requestId);

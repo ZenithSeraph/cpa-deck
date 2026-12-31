@@ -53,7 +53,7 @@ In the terminal, enter the admin hostname, team slug, application AUD and sole o
 
 **Optional Codex notices**
 
-Check **Deck time zone** on either setup path, even if updates are off. It applies to the dashboard, public usage, reset notices and scheduled tasks. See [changing your time zone](CONFIGURATION_EN.md#deck-time-zone) for existing sites.
+Check **Deck time zone** on either setup path, even if updates are off. It applies to the dashboard, public pages, reset notices and scheduled tasks. See [changing your time zone](CONFIGURATION_EN.md#deck-time-zone) for existing sites.
 
 **Allow TiboSay lookups** is unchecked for both new installations and connections to existing CPA instances. If selected, the server looks up public announcements on demand. TiboSay sees its outbound IP. Each pool starts with notices on and its admins can turn them off. Go back to revise your choice before confirming. See [frequency and privacy](CONFIGURATION_EN.md#extra-codex-reset-notices).
 
@@ -72,7 +72,7 @@ Check **Deck time zone** on either setup path, even if updates are off. It appli
 | --- | --- |
 | Per-key budgets and concurrency limits | Key Billing. Editing requires `billing_write` |
 | 24/72-hour request counts, tokens, costs and usage by member and model, optional public rankings | Read-only Billing `ledger`. Plugin writes are optional. Public rankings require separate authorization and can show one member |
-| Bulk account quotas, breakdowns by plan and optional public weekly quotas | Usage Keeper quota cache. Set `keeper_port`, `keeper_file` and `keeper_db` |
+| Bulk account quotas, a weighted weekly estimate and optional sharing | Usage Keeper quota cache. Set `keeper_port`, `keeper_file` and `keeper_db` |
 
 ## 2B. New host
 
@@ -96,9 +96,11 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 
    If the callback page fails to load during sign-in, paste the full local callback URL into the original dialog. Enter a device code only on the provider’s site.
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
-4. Verify [maintenance schedules](DAILY_EN.md) and [public usage](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
+4. Verify [maintenance schedules](DAILY_EN.md) and [public pages](ACCESS_EN.md#6-decide-whether-to-share-usage) if enabled.
 
-**Members & keys.** In the all-pools view, expand a matching name to see each pool’s keys. Check the pool name before acting. Grouping leaves assignments, profiles and per-key budgets and concurrency limits unchanged.
+**Appearance.** Choose Light, Dark or System in the admin sidebar, pool chooser or public page. Deck initially follows the system. The browser remembers your selection for each site.
+
+**Members & keys.** Choose a pool before issuing a key or linking an existing native key. Each member can have one key in that pool. Matching names in other pools remain separate. Before daily admins issue new keys, have an authorized admin set both a budget and a concurrency cap in the pool defaults.
 
 **What counts.** Deck reads requests with a client key identifier from the Billing ledger. Internal checks without one do not count toward usage, timing or rankings. Rankings combine a member’s keys within each pool. After revocation, attributable usage in the selected window stays marked as historical. Unmatched records count toward totals only. An enabled public ranking can show one member. Published aliases also apply to historical rows.
 

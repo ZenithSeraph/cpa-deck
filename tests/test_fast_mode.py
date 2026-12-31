@@ -540,12 +540,16 @@ class StandaloneFastTests(TestCase):
             edit(s, "daily", "Set", permissions=["fast"])
             self.assertTrue(s.data(path, MEMBER, body=read)["result"]["enabled"])
             with s.state.db() as db:
-                self.assertFalse(db.execute("SELECT 1 FROM pool_policies").fetchone())
-                self.assertTrue(db.execute("SELECT 1 FROM pool_policies_v2").fetchone())
+                self.assertFalse(
+                    db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='pool_policies_v2'"
+                    ).fetchone()
+                )
+                self.assertTrue(db.execute("SELECT 1 FROM pool_policies_v3").fetchone())
                 # A roll-back reader ignores unknown policy tables. Its grant
                 # and revoke flows remove the matching name in the same transaction.
                 db.execute("DELETE FROM admin_names WHERE email=?", (MEMBER,))
-                self.assertFalse(db.execute("SELECT 1 FROM pool_policies_v2").fetchone())
+                self.assertFalse(db.execute("SELECT 1 FROM pool_policies_v3").fetchone())
             s.state.validate()
             self.assertEqual(s.request(path, MEMBER, body=read).status_code, 403)
             self.assertEqual(tools.generation, 1)

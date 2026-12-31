@@ -17,6 +17,7 @@ from functools import partial
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ..cpa_api import API_CALL, BILLING, BILLING_CONFIG, PLUGINS, read_reply, response_etag
+from ..billing_compat import SCOPED_BILLING
 from .. import permissions
 from . import provider_checks
 from . import native_panel_config as panel_config
@@ -1485,6 +1486,22 @@ def _send_local_request(
         }
         if headers.get("If-Match"):
             outgoing["If-Match"] = headers["If-Match"]
+        # Only internal Deck commands construct these scoped routes.
+        # Native browser requests must never supply a generation or digest.
+        if (method, urlsplit(target).path) in {
+            ("GET", SCOPED_BILLING + "/credentials/test-model"),
+            ("POST", SCOPED_BILLING + "/credentials/test"),
+            ("GET", SCOPED_BILLING + "/events"),
+        }:
+            generation = headers.get("X-CPA-Plugin-Generation", "")
+            digest = headers.get("X-CPA-Plugin-SHA256", "")
+            if not re.fullmatch(r"[1-9][0-9]{0,19}", generation) or int(generation) >= 2**64:
+                raise NativeError(409, "Missing plugin generation")
+            outgoing["X-CPA-Plugin-Generation"] = generation
+            if digest:
+                if not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+                    raise NativeError(409, "Invalid plugin digest")
+                outgoing["X-CPA-Plugin-SHA256"] = digest
         if method == "POST" and urlsplit(target).path.endswith(
             BILLING_BASE + "/auth-files/quota/reset"
         ):

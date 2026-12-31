@@ -1,0 +1,97 @@
+/* Shared by all three pages. The OS preference is the default on first visit. */
+:root {
+  --rail:#000;
+  --tool-border:#38383a;
+  --tool-text:#dedee0;
+  --bar:#d6d6da;
+  --button-hover:#ddd;
+  --button-pressed:#bbb;
+}
+:root[data-theme=light] {
+  color-scheme:light;
+  --bg:#f7f8fa;
+  --rail:#fff;
+  --panel:#fff;
+  --panel-soft:#f1f4f8;
+  --text:#18212f;
+  --accent:#1e3658;
+  --on-accent:#fff;
+  --muted:#515f71;
+  --faint:#5e697a;
+  --line:#dae0e8;
+  --line-strong:#9faaba;
+  --tool-border:#c6cfdc;
+  --tool-text:#2c415f;
+  --bar:#416793;
+  --selection:#e5edf8;
+  --control-hover:#e8edf4;
+  --control-pressed:#d6e1ef;
+  --button-hover:#294766;
+  --button-pressed:#172c48;
+  --online:#12644d;
+  --caution:#865000;
+  --error:#ac2828;
+}
+:root[data-theme=dark] { color-scheme:dark; }
+.theme-choice {
+  display:flex;
+  position:relative;
+  min-width:40px;
+  min-height:40px;
+  align-items:center;
+  justify-content:center;
+  border:1px solid var(--tool-border);
+  border-radius:9px;
+  color:var(--tool-text);
+}
+.theme-choice svg { flex:none; pointer-events:none; }
+.theme-choice [data-scheme] { display:none; }
+.theme-choice:is([data-choice=system],:not([data-choice])) [data-scheme=system],
+.theme-choice[data-choice=light] [data-scheme=light],
+.theme-choice[data-choice=dark] [data-scheme=dark] { display:block; }
+.theme-choice select {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  min-width:0;
+  opacity:0;
+  cursor:pointer;
+  font:inherit;
+  font-size:16px;
+}
+.theme-choice:focus-within { outline:2px solid var(--text); outline-offset:3px; }
+.workspace-account .theme-choice {
+  grid-column:1/-1;
+  justify-content:flex-start;
+  gap:10px;
+  padding-inline-start:12px;
+  margin-bottom:4px;
+  border:0;
+}
+.workspace-account .theme-choice select {
+  position:static;
+  width:100%;
+  max-width:100%;
+  font:inherit;
+  opacity:1;
+  background:transparent;
+  color:var(--muted);
+  border:0;
+  border-radius:6px;
+  padding:8px 4px 8px 0;
+}
+.workspace-account .theme-choice option { color:var(--text); background:var(--panel); }
+.workspace-account .theme-choice select:focus { outline:0; }
+@media (hover:hover) {
+  .theme-choice:hover { background:var(--control-hover); color:var(--text); }
+}
+@media (pointer:coarse) {
+  .theme-choice { min-width:44px; min-height:44px; }
+  .workspace-account .theme-choice select { font-size:16px; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .theme-choice, .notice-switch, .workspace-account a {
+    transition:color .14s ease, background-color .14s ease;
+  }
+}

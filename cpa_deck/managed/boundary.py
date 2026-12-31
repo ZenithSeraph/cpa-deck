@@ -35,6 +35,7 @@ def landing_page(path, query, owner, slugs):
 WRITES = {
     "members/update": "members",
     "members/delete": "members",
+    "members/link": "members",
     "keys/rotate": "keys",
     "keys/template": "billing",
     "admins": "administrators",
@@ -50,6 +51,7 @@ WRITES = {
     "maintenance": "maintenance",
     "diagnostics": "diagnostics",
     "pools": "lifecycle",
+    "profile": "lifecycle",
     "action": "actions",
 }
 
@@ -246,7 +248,7 @@ class RequestBoundary:
                 # Exact receipt read without exposing an identifier in URLs.
                 return True
             if self.command == "POST" and re.fullmatch(
-                r"/ops-pool-api/[a-z][a-z0-9]{1,19}/quota/(?:notice|weekly)", self.path
+                r"/ops-pool-api/[a-z][a-z0-9]{1,19}/quota/(?:notice|weekly|display)", self.path
             ):
                 # Every administrator of this pool can set its display preference.
                 return True

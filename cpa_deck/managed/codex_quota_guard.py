@@ -438,19 +438,22 @@ def tracked(cfg, rows):
     return result
 
 
-def verified_pauses(cfg, rows):
+def confirmed_pause(cfg, row, marker):
     """Only finalized, unchanged pause records permit explicit recovery or a banked reset."""
+    return bool(
+        row["disabled"]
+        and marker
+        and credential_revision(marker["version"])
+        and marker["version"] != _PENDING
+        and marker["version"] == row["revision"]
+        and marker["binding"] == _binding(cfg, row)
+    )
+
+
+def verified_pauses(cfg, rows):
     owned = pauses(cfg)
     for row in rows:
-        marker = owned.get(row["identity"])
-        row["autoPaused"] = bool(
-            row["disabled"]
-            and marker
-            and credential_revision(marker["version"])
-            and marker["version"] != _PENDING
-            and marker["version"] == row["revision"]
-            and marker["binding"] == _binding(cfg, row)
-        )
+        row["autoPaused"] = confirmed_pause(cfg, row, owned.get(row["identity"]))
     return rows
 
 

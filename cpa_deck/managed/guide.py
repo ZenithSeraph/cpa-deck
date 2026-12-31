@@ -267,7 +267,7 @@ class Guide(setup.Setup):
             <details class="prep"><summary>{t("域名与 Cloudflare Access 怎么接？", "Domains and Cloudflare Access")}</summary>
             <p>{t("Deck 推荐让团队门户（App Launcher）和管理应用共用一个邮箱组。先只加总管理员，保护整个管理域。团队短名和应用 AUD 在终端填写。", "Deck recommends one email group for the App Launcher and the admin app. Start with the owner only and protect the entire admin hostname. Enter the team name and application AUD in the terminal.")}</p>
             <p>{t("已有通行密钥可直接登录。用邮箱时，先用邮箱验证码进入团队门户，在 Account → Account 登记验证器，再用邮箱验证码和动态码登录 Deck。", "Sign in with an existing passkey. For email sign-in, enter the team portal with an email PIN, enroll an authenticator under Account → Account, then sign in to Deck with your PIN and authenticator code.")}</p>
-            <p>{t("向导临时使用本机 18742 端口。安装后按完成页切换 Tunnel。模型 API 用独立域名，公开用量页可选且默认关闭。", "This wizard uses local port 18742. Change the Tunnel destination after installation. Use a separate API hostname. The optional public usage page starts off.")}</p>
+            <p>{t("向导临时使用本机 18742 端口。安装后按完成页切换 Tunnel。模型 API 用独立域名，公开页可选且默认关闭。", "This wizard uses local port 18742. Change the Tunnel destination after installation. Use a separate API hostname. The optional public page starts off.")}</p>
             {instructions(english)}</details>"""
         elif state in ("new", "existing"):
             fresh = state == "new"
@@ -373,11 +373,11 @@ class Guide(setup.Setup):
                 for key, label in modes.items()
             )
             extra += f"""{zone_field}
-            <small>{t("管理端、公开用量页和自动维护共用此时区。", "The dashboard, public usage pages and maintenance share this time zone.")}</small>
+            <small>{t("管理端、公开页和自动维护共用此时区。", "The dashboard, public pages and maintenance share this time zone.")}</small>
             <fieldset><legend>{t("Codex 额外重置预告", "Extra Codex reset notices")}</legend>
             <label><input type="checkbox" name="tibosay" value="yes" {checked("tibosay")}><span>{t("允许查询 TiboSay", "Allow TiboSay lookups")}
             <small>{t("各池共用查询，最多每 10 分钟一次。TiboSay 会看到服务器出口 IP，不会收到账号或 Key。", "Pools share one lookup at most every 10 minutes. TiboSay sees the server’s outgoing IP address but receives no accounts or keys.")}</small>
-            <small>{t("开启后默认在管理端和已启用的公开用量页显示。管理员可按池关闭。", "Show notices by default in the dashboard and on existing public usage pages. Admins can turn them off per pool.")}</small></span></label></fieldset>
+            <small>{t("开启后默认在管理端和已启用的公开页显示。管理员可按池关闭。", "Show notices by default in the dashboard and on existing public pages. Admins can turn them off per pool.")}</small></span></label></fieldset>
             <fieldset class="deck-plan"><legend>{t("Deck 自身更新", "Deck updates")}</legend>
             <label class="field">{t("更新方式", "Update mode")}<select name="deck_mode">{options}</select></label>
             <small>{t("仅总管理员可用。只检查时由你决定何时安装。自动更新从 GitHub 获取稳定版，安装会短暂重启 Deck。", "Owner only. Daily checks leave installation to you. Auto-update installs stable releases from GitHub and briefly restarts Deck.")}</small>
@@ -588,7 +588,7 @@ class Guide(setup.Setup):
                 if not fresh and connections:
                     body += f"<p><strong>{connections}</strong></p>"
                 body += f'<details class="prep"><summary>{t("接下来怎么用？", "What comes next?")}</summary>'
-                body += f"<p>{t('在管理内页分配号池和核对权限。把已验证的 API 地址、可用模型名和单独发放的 Key 交给使用者。公开页只用于展示选定汇总。', 'Assign pools and review permissions in the private console. Give each user a verified API address, an available model ID and their own key. The optional public page shows selected totals.')}</p>{instructions(english)}</details>"
+                body += f"<p>{t('在管理内页分配号池和核对权限。把已验证的 API 地址、可用模型名和单独发放的 Key 交给使用者。公开页按池设置，可包含成员用量或限额。分享前请核对展示范围。', 'Assign pools and review permissions in the private console. Give each user a verified API address, an available model ID and their own key. Each pool chooses what to publish. Check for individual usage and limits before sharing.')}</p>{instructions(english)}</details>"
             elif state == "failed":
                 body = (
                     f"""<p>{t("停止阶段", "Stopped during")} · {t(*STATES[self.failed_at])}</p>"""

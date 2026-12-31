@@ -6,21 +6,28 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+from ..cpa_api import BILLING
 from . import server
 
 
-def native_get(cfg, target):
+def native_get(cfg, target, *, billing=None):
     api = server.native_management
     version, path, query = api._parse_target(target)
     kind, allowed = api._route(version, path, "GET")
     api._query_guard(query, allowed, kind)
+    headers = {}
+    if kind == "billing":
+        if billing is None or path != api.BILLING_BASE + "/events":
+            raise ValueError("unverified billing probe")
+        path, headers = billing.request("GET", "/events")
+        target = path + "?" + target.partition("?")[2]
     secret = server.read_env_value(
         str(Path(cfg["keeperDataDir"]).parent / ".env"), "CPA_MANAGEMENT_KEY"
     )
     if not secret:
         raise RuntimeError("missing management credential")
     status, _, raw = api._forward(
-        "GET", target, b"", "application/json", secret, {}, upstream_port=cfg["port"]
+        "GET", target, b"", "application/json", secret, headers, upstream_port=cfg["port"]
     )
     if status != 200:
         raise RuntimeError("management GET failed")
@@ -58,7 +65,7 @@ def verify(cfg, component):
 
     # CPA also hosts the Billing API. A working model endpoint cannot validate this mount.
     yield "billing-keys-plans"
-    server.billing_snapshot(cfg)
+    billing = server.billing_snapshot(cfg)["_api"]
     yield "billing-events"
     now = datetime.now(timezone.utc).replace(microsecond=0)
     params = urlencode(
@@ -68,7 +75,7 @@ def verify(cfg, component):
             "limit": 1,
         }
     )
-    result = native_get(cfg, server.KEY_BILLING_BASE + "/events?" + params)
+    result = native_get(cfg, BILLING + "/events?" + params, billing=billing)
     if not isinstance(result.get("entries"), list):
         raise ValueError
 

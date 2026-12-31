@@ -27,6 +27,63 @@ PLANS = {
     "unknown": "类型未知",
 }
 
+# Relative capacity estimates. No nominal token or dollar quota is inferred.
+WEEKLY_WEIGHTS = {"plus": 1, "pro-100": 10, "pro-200": 20, "pro-500": 50}
+
+
+def weekly_estimate(quota, minimum=1):
+    """Combine already validated, de-duplicated primary account windows only."""
+    if not isinstance(quota, dict) or quota.get("sourceAvailable") is not True:
+        return {"available": False}
+    counts = {}
+    for row in quota.get("plans") or ():
+        if not isinstance(row, dict):
+            continue
+        code, count = plan_code(row.get("plan")), row.get("count")
+        if type(count) is int and count > 0:
+            counts[code] = counts.get(code, 0) + count
+    groups = {}
+    for row in quota.get("windows") or ():
+        if (
+            not isinstance(row, dict)
+            or row.get("windowSeconds") != 604800
+            or row.get("key") not in SHARED_KEYS
+        ):
+            continue
+        code = plan_code(row.get("plan"))
+        n, pct = row.get("sampleCount"), row.get("remainingPct")
+        if code in groups:
+            groups[code] = None
+        elif (
+            code in WEEKLY_WEIGHTS
+            and type(n) is int
+            and minimum <= n <= counts.get(code, n)
+            and type(pct) in (int, float)
+            and 0 <= pct <= 100
+        ):
+            groups[code] = (n, pct)
+    weight = samples = 0
+    numerator = 0.0
+    for code, pair in groups.items():
+        if pair is not None:
+            n, pct = pair
+            samples += n
+            weight += n * WEEKLY_WEIGHTS[code]
+            numerator += n * WEEKLY_WEIGHTS[code] * pct
+    total = quota.get("codexAccounts")
+    if type(total) is not int or total < 0:
+        total = sum(counts.values()) or samples
+    valid = 0 < samples <= total
+    return {
+        "available": valid,
+        "remainingPct": round(numerator / weight, 1) if valid else None,
+        "partial": samples != total,
+        "sampleCount": samples,
+        "accountCount": total,
+        "plans": [{"plan": code, "count": n} for code, n in sorted(counts.items())],
+    }
+
+
 _ALIASES = {
     "pro-5x": "pro-100",
     "pro-10x": "pro-100",

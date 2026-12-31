@@ -221,8 +221,8 @@ class ExportTests(TestCase):
             page = (folder / "internal/index.html").read_text(encoding="utf8")
             self.assertIn('name="deck-public" content="https://usage.example.com"', page)
             self.assertNotIn("?v=0.3.0", page)
-            self.assertIn("2.1.0-portal", (folder / "internal/app.js").read_text(encoding="utf8"))
-            self.assertIn("2.0.0-portal", (folder / "public/app.js").read_text(encoding="utf8"))
+            self.assertIn("3.0.0-portal", (folder / "internal/app.js").read_text(encoding="utf8"))
+            self.assertIn("3.0.0-portal", (folder / "public/app.js").read_text(encoding="utf8"))
             with self.assertRaises(ValueError):
                 export(folder)
             export(folder / "other")

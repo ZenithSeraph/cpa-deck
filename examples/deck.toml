@@ -6,7 +6,7 @@ team = "your-team"
 audience = "REPLACE_WITH_YOUR_64_HEX_APPLICATION_AUD"
 state = "/var/lib/cpa-deck"
 port = 8740
-# Dashboard and public usage. If bound, the maintenance schedule sets this zone.
+# Dashboard and public pages. If bound, the maintenance schedule sets this zone.
 # timezone = "Etc/UTC"
 # Optional Codex reset notices on both pages. Deck contacts tibosay.com when enabled.
 # tibosay = true

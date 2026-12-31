@@ -95,6 +95,19 @@ class BankedTests(unittest.TestCase):
             self.assertNotIn(field, json.dumps(preview))
         return dict(phase="apply", ref=self.ref, ticket=preview["resetChoices"][index]["ticket"])
 
+    def test_balance_query_has_no_ticket_and_does_not_consume(self):
+        cmd = {"phase": "check", "ref": self.ref}
+        for count in (0, 2):
+            with patch.dict(self.credits, available_count=count, applicable_available_count=0):
+                self.assertEqual(
+                    self.request(cmd), dict(resetStatus="checked", resetAvailable=count)
+                )
+        with patch.dict(self.credits, available_count=False), self.assertRaises(banked.Refused):
+            self.request(cmd)
+        with self.assertRaisesRegex(banked.Refused, "invalid"):
+            self.request(dict(cmd, ticket="fake"))
+        self.assertFalse(self.sent or self.cool)
+
     def test_select_one_and_prevent_replay_across_workers(self):
         cmd = self.confirm(1)
         self.assertEqual(self.request(cmd), {"resetStatus": "reset"})
@@ -206,6 +219,7 @@ class BankedTests(unittest.TestCase):
     def test_standalone_cpa_only_http_authorization(self):
         from cpa_deck.native import Native
         from tests.support import site, MEMBER, OWNER
+        from tests.test_issuance import edit
 
         original = Native.call
 
@@ -220,13 +234,18 @@ class BankedTests(unittest.TestCase):
             site(banked_reset=True, billing=False, billing_write=False) as s,
             patch.object(Native, "call", send),
         ):
-            s.grant()
+            edit(s, "daily")
             who = s.data("/ops-access", MEMBER)
             self.assertEqual([p["slug"] for p in who["pools"]], ["spruce"])
             self.assertTrue(who["pools"][0]["bankedReset"])
             stack = s.data(root + "status", MEMBER)["cliproxyStacks"][0]
             row = stack["quotaSummary"]["accounts"][0]
             preview = {"phase": "preview", "ref": row["resetRef"]}
+            checked = s.data(path, MEMBER, body=dict(preview, phase="check"))
+            self.assertEqual(checked["resetAvailable"], 2)
+            self.assertNotIn("resetTicket", checked)
+            self.assertEqual(s.request(path, MEMBER, body=preview).status_code, 403)
+            edit(s, "advanced", "Set")
             for addr in (
                 path.replace("spruce", "ocean"),
                 "/ops-api/quota/reset",
@@ -243,7 +262,7 @@ class BankedTests(unittest.TestCase):
             ticket = s.data(path, MEMBER, body=preview)["resetTicket"]
             cmd = dict(preview, phase="apply", ticket=ticket)
             self.assertEqual(s.request(path, OWNER, body=cmd).status_code, 409)
-            s.grant([s.b.number])
+            edit(s, "advanced", "Set", pools=[s.b.number])
             self.assertEqual(s.request(path, MEMBER, body=cmd).status_code, 403)
             self.assertEqual(self.sent, [])
             cmd["ticket"] = s.data(path, OWNER, body=preview)["resetTicket"]
@@ -379,6 +398,211 @@ class MaintenanceTests(unittest.TestCase):
             self.adapter.return_value = dict(items=[dict(self.item, **update)])
             with self.assertRaises(m.Rejected):
                 self.call()
+
+    def restore_options(self):
+        point = dict(
+            version="0.8",
+            point="d" * 32,
+            created=100,
+            verifiedAt=110,
+            sourceVerified=True,
+            actions=["verify"],
+            compatibility="unverified",
+        )
+        passed = dict(
+            point,
+            version="0.9",
+            point="e" * 32,
+            created=112,
+            verifiedAt=115,
+            checkedAt=120,
+            preserves="configuration",
+            compatibility="passed",
+            evidence="f" * 64,
+            actions=["verify", "rollback"],
+        )
+        self.item.update(actions=["check", "backup"], restorePoints=[point, passed])
+        return point, passed
+
+    def test_manual_history_needs_an_explicit_action_and_bound_verification(self):
+        point, passed = self.restore_options()
+        row = self.call()["items"][0]
+        self.assertEqual([p["version"] for p in row["restoreOptions"]], ["0.9", "0.8"])
+        self.assertFalse({"evidence", "point", "sourceVerified"} & row["restoreOptions"][0].keys())
+        self.assertNotIn("rollback", row["actions"])
+        draft = dict(
+            phase="preview",
+            component="cpa",
+            scope="all",
+            action="rollback",
+            expected=row["expected"],
+        )
+        with self.assertRaises(m.Rejected):
+            self.call(draft)
+        with self.assertRaises(m.Rejected):
+            self.call(dict(draft, restoreVersion=point["version"]))
+        selected = dict(draft, restoreVersion=passed["version"])
+        preview = self.call(selected)
+        self.assertEqual(preview["item"]["pointVersion"], "0.9")
+        apply = dict(selected, phase="apply", ticket=preview["ticket"])
+        with patch.object(m, "submit") as submit:
+            for changed in (dict(action="verify"), dict(restoreVersion="0.8")):
+                with self.assertRaises(m.Rejected):
+                    self.call(dict(apply, **changed))
+            passed["evidence"] = "3" * 64
+            with self.assertRaises(m.Rejected):
+                self.call(apply)
+            submit.assert_not_called()
+
+    def test_verify_only_checks_the_selected_point_and_requires_a_fresh_receipt(self):
+        point, _ = self.restore_options()
+        data = dict(
+            phase="preview",
+            component="cpa",
+            scope="all",
+            action="verify",
+            expected=self.call()["items"][0]["expected"],
+            restoreVersion=point["version"],
+        )
+        preview = self.call(data)
+        with patch.object(m, "submit") as submit:
+            self.call(dict(data, phase="apply", ticket=preview["ticket"]))
+        job = submit.call_args.args[1]
+        before = m.targets(self.cfg, self.pools)
+        runs = []
+
+        def adapter(cfg, request):
+            if request["op"] == "status":
+                return dict(items=[self.item])
+            runs.append(request)
+            point.update(
+                compatibility="passed",
+                checkedAt=job["created"],
+                evidence="9" * 64,
+                preserves="configuration",
+            )
+            return dict(
+                ok=True, reason="", id=job["id"], point=point["point"], compatibility="passed"
+            )
+
+        self.adapter.side_effect = adapter
+        with patch.object(m, "allowed", return_value=True):
+            with self.assertRaises(m.Rejected):
+                m.execute_one(self.cfg, dict(job, scheduled=True), self.pools, before)
+            after, _ = m.execute_one(self.cfg, job, self.pools, before)
+            self.assertEqual(len(runs), 1)
+            self.assertEqual((runs[0]["action"], runs[0]["point"]), ("verify", point["point"]))
+            self.assertEqual(after["current"], "1.0")
+            self.assertNotIn("rollback", after["restoreOptions"][1]["actions"])
+            changed = m.targets(self.cfg, self.pools)
+            job["expected"] = after["expected"]
+            point["point"] = "5" * 32
+            with self.assertRaisesRegex(m.Rejected, "review"):
+                m.execute_one(self.cfg, job, self.pools, changed)
+
+    def test_history_rejects_conflicts_and_missing_evidence(self):
+        point, passed = self.restore_options()
+        for change in (
+            dict(sourceVerified=1),
+            dict(actions=["upgrade"]),
+            dict(actions=[{}]),
+            dict(point=point["point"]),
+            dict(version="v0.8.0"),
+            dict(version="1.0"),
+            dict(version="2.0"),
+            dict(preserves="ledger"),
+            dict(checkedAt=True),
+            dict(compatibility="unverified"),
+            dict(evidence=""),
+        ):
+            with patch.dict(passed, change), self.assertRaises(m.Rejected):
+                self.call()
+        with patch.dict(self.item, rollbackReason="unverified"), self.assertRaises(m.Rejected):
+            self.call()
+        self.item["actions"].append("rollback")
+        with self.assertRaises(m.Rejected):
+            self.call()
+
+    def test_selected_rollback_requires_a_matching_receipt_even_after_a_version_change(self):
+        _, passed = self.restore_options()
+        rows = m.targets(self.cfg, self.pools)
+        job = dict(
+            component="cpa",
+            scope="all",
+            actor="owner",
+            action="rollback",
+            id="2" * 32,
+            expected=rows["cpa", "all"][0]["expected"],
+            restoreVersion=passed["version"],
+        )
+        current = dict(self.item, current=passed["version"], restorePoints=[])
+        receipt = dict(ok=True, reason="", id=job["id"], point=passed["point"])
+        with patch.object(m, "allowed", return_value=True):
+            for reply in (
+                dict(receipt, point="9" * 32),
+                dict(receipt, id="3" * 32),
+                dict(ok=True, reason=""),
+            ):
+                self.adapter.side_effect = [reply, dict(items=[current])]
+                with self.assertRaisesRegex(m.Rejected, "review"):
+                    m.execute_one(self.cfg, job, self.pools, rows)
+            self.adapter.side_effect = [receipt, dict(items=[current])]
+            result, _ = m.execute_one(self.cfg, job, self.pools, rows)
+            self.assertEqual(result["current"], passed["version"])
+
+    def test_common_target_requires_current_usage_or_ledger_in_every_pool(self):
+        point, passed = self.restore_options()
+        for component, preserved in (("keeper", "usage"), ("billing", "ledger")):
+            passed["preserves"] = preserved
+            entries = [dict(self.item, component=component, scope=slug) for slug in self.pools]
+            self.adapter.return_value = dict(items=entries)
+            entries[1]["restorePoints"] = [dict(passed, point="8" * 32)]
+            row = self.call()["items"][0]
+            self.assertEqual(len(row["restoreOptions"]), 1)
+            self.assertEqual(row["restoreOptions"][0]["actions"], ["verify", "rollback"])
+            entries[1]["restorePoints"] = [point]
+            row = self.call()["items"][0]
+            self.assertEqual(row["restoreOptions"][0]["actions"], ["verify"])
+            entries[1]["restorePoints"] = []
+            self.assertEqual(self.call()["items"][0]["restoreOptions"], [])
+            with patch.dict(entries[1], rollbackReason="schema", rollbackCheckedAt=130):
+                row = self.call()["items"][0]
+                self.assertEqual(row["restoreOptions"], [])
+                self.assertNotIn("rollback", row["actions"])
+                first, second = row["members"]
+                self.assertEqual(first["restoreOptions"][0]["version"], "0.9")
+                self.assertEqual(second["rollbackDetail"], "schema")
+                self.assertEqual(second["rollbackCheckedAt"], 130)
+            entries[1].update(current="0.9")
+            self.assertEqual(self.call()["items"][0]["restoreOptions"][0]["version"], "0.9")
+            with patch.dict(passed, preserves="configuration"), self.assertRaises(m.Rejected):
+                self.call()
+
+    def test_records_read_is_bounded_scoped_and_never_runs_the_adapter(self):
+        data = {"read": "records"}
+        self.assertEqual(self.call(data)["records"], [])
+        self.assertFalse(m.journal(self.cfg).exists())
+        for index in range(52):
+            job = dict(
+                id=str(index),
+                actor="owner",
+                proof="private",
+                component="billing",
+                scope="spruce" if index != 51 else "inactive",
+                action="check",
+                created=int(time.time()),
+                scheduled=True,
+            )
+            m.record(self.cfg, job, "succeeded")
+        rows = self.call(data)["records"]
+        self.assertEqual(len(rows), 49)
+        for row in rows:
+            self.assertFalse({"id", "proof", "actor"} & row.keys())
+            self.assertTrue(row["scheduled"])
+            self.assertEqual(row["scope"], "spruce")
+        with self.assertRaisesRegex(m.Rejected, "forbidden"):
+            self.call(data, authorize=Mock(side_effect=[True, False]))
+        self.adapter.assert_not_called()
 
     def test_pool_list_and_expiration(self):
         data = self.draft()

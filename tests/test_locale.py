@@ -90,7 +90,14 @@ class LanguageTests(TestCase):
             (
                 "internal",
                 "app.js",
-                ["index.html", "app.js", "members.js", "batch-limits.js", "workspace.js"],
+                [
+                    "index.html",
+                    "app.js",
+                    "budget-cycle.js",
+                    "members.js",
+                    "batch-limits.js",
+                    "workspace.js",
+                ],
             ),
             ("internal", "admins.js", ["admins.js"]),
             ("internal", "upstream.js", ["upstream.js"]),

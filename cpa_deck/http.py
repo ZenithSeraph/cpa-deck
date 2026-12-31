@@ -40,6 +40,9 @@ POOL_PAGE = re.compile(r"/pools/(?P<slug>" + NAME + r")(?P<file>/[a-z.-]*)?")
 MESSAGES = {
     "changed": "内容已变化，请刷新后再操作。",
     "last-key": "请保留至少一把有效 Key。",
+    "member-key": "该成员在本池已有 Key，请先核对现有分配。",
+    "continuity": "无法确认换发后保留已用额度及并发限制，本次未写入。需要停用时可单独撤销。",
+    "template-required": "请先由有权管理员保存同时限制预算和并发的发放模板。",
     "alias-in-use": "姓名或公开简称已占用，请加上区分标识或选择已有成员。",
     "placeholder-name": "已填写的姓名不能改为“未命名”。请换一个姓名。",
     "confirm-link": "请核对并填写与原成员一致的姓名和简称。",
@@ -48,6 +51,7 @@ MESSAGES = {
     "duplicate": "请求已登记，请先查阅操作记录。新密钥仅在首次成功时返回。",
     "upstream-auth": "上游拒绝认证，已暂停访问。请检查凭据及访问策略。",
     "billing-unavailable": "Billing 暂不可用，请确认插件已启用并就绪后重试。",
+    "billing-cycle": "美元预算需要 Billing 1.4.13 或更高版本。",
     "keys-unavailable": "暂时无法读取 CPA 的 Key 列表，请稍后重试。",
     "limited": "上游限流，请稍后重试。",
     "external-plan": "此预算由外部管理或尚未同步。",
@@ -167,7 +171,8 @@ def public_page(path, service):
         return service.public(stats[1], encode=lambda data: answer(data, revision=PUBLIC_UI))
     home = re.fullmatch(r"/(" + NAME + r")/(?:index\.html)?", path)
     if home and any(
-        p.public_slug == home[1] and service.state.enabled(p) for p in service.config.pools.values()
+        p.public_slug == home[1] and service.state.enabled(p) and service.public_enabled(p)
+        for p in service.config.pools.values()
     ):
         return page("public", "index.html")
     raise Problem("missing", 404)
@@ -225,6 +230,7 @@ def admin_read(path, service, actor, params, *, defer_status=False):
             "quota/guard",
             "quota/notice",
             "quota/weekly",
+            "quota/display",
         ):
             raise Problem("method", 405)
         allowed_params = {
@@ -248,7 +254,7 @@ def api_route(path):
     m = re.fullmatch(
         r"/(?:ops-api|ops-pool-api/("
         + NAME
-        + r"))/(status|latency|keys(?:/limits|/create|/delete|/rotate|/template|/reveal)?|upstream|members/(?:update|delete)|operations|admins|pools|quota/(?:reset|refresh|guard|notice|weekly)|codex/connect)",
+        + r"))/(status|latency|keys(?:/limits|/create|/delete|/rotate|/template|/reveal)?|upstream|members/(?:update|delete|link)|operations|admins|pools|quota/(?:reset|refresh|guard|notice|weekly|display)|codex/connect)",
         path,
     )
     if not m:
@@ -262,6 +268,8 @@ def application(config):
 
     @asynccontextmanager
     async def lifecycle(app):
+        service.initialize_publications()
+        service.state.migrate_grants()
         service.enable_protection()
         task = Thread(target=service.scheduler, daemon=True)
         task.start()
@@ -345,6 +353,7 @@ def application(config):
             "quota/guard",
             "quota/notice",
             "quota/weekly",
+            "quota/display",
             "codex/connect",
         ):
             handle_action = {
@@ -352,6 +361,7 @@ def application(config):
                 "quota/guard": service.configure_protection,
                 "quota/notice": service.configure_notice,
                 "quota/weekly": service.configure_weekly,
+                "quota/display": service.configure_publication,
                 "quota/refresh": service.refresh_quota,
                 "codex/connect": service.connect_codex,
             }[route]
@@ -372,7 +382,7 @@ def application(config):
             if (
                 route == "keys/limits"
                 and "batchVersion" in command
-                and exc.code in ("changed", "external-plan")
+                and exc.code in ("changed", "external-plan", "billing-cycle")
                 and exc.status == 409
                 and re.fullmatch(r"[0-9a-f]{18}", str(command.get("keyId", "")))
             ):

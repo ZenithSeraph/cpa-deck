@@ -1,4 +1,4 @@
-"""Ops pool lifecycle. Only the authenticated global Ops endpoint can submit a job."""
+"""Ops pool lifecycle. Scoped profiles can only edit an active pool's name and summary."""
 
 import http.client
 import json
@@ -156,7 +156,7 @@ def refresh_catalog(pool):
     raise Conflict("首次价格目录校验未通过")
 
 
-def publish(old, new, init=None, *, summary=None):
+def publish(old, new, init=None, *, summary=None, pool_grant=None):
     before = current(old)
     after = {
         path: web.installed_layout(path, content, before[path], new)
@@ -170,6 +170,13 @@ def publish(old, new, init=None, *, summary=None):
     if summary and before == after:
         pending = summary_receipts.prepare(
             STATE / "summary-receipts.json", original, candidate, **summary
+        )
+    if pool_grant is not None:
+        from .portal_admin_roster import edit_grant
+
+        check(
+            before == after and pool_grant == edit_grant(summary["actor"], summary["slug"]),
+            "号池目录已变更，请刷新",
         )
     written = []
     ops_attempted = nginx_attempted = False
@@ -219,8 +226,27 @@ def plan(data):
     new, pool = registry.plan_request(old, data)
     from .maintenance import allowed
 
-    # The worker runs separately and may start after ownership changed.
-    check(data.get("actor") and allowed(data["actor"]), "需要全局管理员权限")
+    # The worker runs separately and may start after ownership or grants changed.
+    if "poolGrant" in data:
+        from .portal_admin_roster import edit_grant
+
+        check(
+            action == "edit"
+            and pool["enabled"]
+            and data.get("actor")
+            and data["poolGrant"]
+            and data["poolGrant"] == edit_grant(data["actor"], pool["slug"]),
+            "请核对可管理的号池。",
+        )
+        permitted = {"displayName", "summary"}
+        previous = next(item for item in old["pools"] if item["slug"] == pool["slug"])
+        check(
+            {k: v for k, v in previous.items() if k not in permitted}
+            == {k: v for k, v in pool.items() if k not in permitted},
+            "请核对号池操作和目录版本",
+        )
+    else:
+        check(data.get("actor") and allowed(data["actor"]), "需要全局管理员权限")
     if action == "edit":
         current(old)
         idle()
@@ -247,7 +273,10 @@ def change(data, *, request_id=None):
     action = data["action"]
     if action == "edit":
         summary = dict(request_id=request_id, actor=data["actor"], slug=pool["slug"])
-        publish(old, new, summary=summary)
+        if "poolGrant" in data:
+            publish(old, new, summary=summary, pool_grant=data["poolGrant"])
+        else:
+            publish(old, new, summary=summary)
         return
     if action == "enable":
         from .ledger_probe import NAME, probe

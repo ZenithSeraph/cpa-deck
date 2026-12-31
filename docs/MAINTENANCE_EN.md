@@ -15,30 +15,42 @@ maintenance_adapter = "/usr/local/libexec/deck-components"
 
 ## Use a banked reset for one account
 
-Enable `banked_reset`. The owner can select any active pool. Pool admins need **Reset account quota** and can select only assigned pools. Deck hides the reset balance from admins without this permission. Expand the account list on the overview, then select **Check resets** or **Use reset** beside one account. Review the pool, account, balance and expiry. Confirming spends at most one reset. A successful redemption cannot be undone. There is no bulk operation.
+Enable `banked_reset`. The owner can select any active pool. Pool admins can select only assigned pools. Expand the account list on the overview. Checking a balance requires the check permission and spends nothing. Redeeming a reset requires separate permission. Review the pool, account, balance and expiry. Confirming spends at most one reset. A successful redemption cannot be undone. There is no bulk operation.
 
 Use a uniquely identifiable file-backed Codex OAuth account in CPA v8. Deck reads the CPA directory and uses `/v8/management/requests/api-call` for fixed Codex balance and consumption requests. Only a confirmed reset leads to `/v8/management/routing/cooldown/reset`, which clears local routing cooldown. Neither Keeper nor Billing is needed. Choose among live, available credits sorted by expiry. See [Codex reset rules](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex).
 
-`POST /ops-pool-api/<slug>/quota/reset` accepts preview and confirmation only. A confirmation lasts 120 seconds and binds the admin, pool, credential revision, available credits and selection. The server checks authorization and identity again before submitting. Tokens, credential indices and credit IDs stay server-side. Manually disabled accounts are excluded. Automatically paused accounts must match their pause records. A redemption never enables an account directly.
+`POST /ops-pool-api/<slug>/quota/reset` accepts `check`, `preview` and `apply`. A balance check never returns a redemption ticket. A confirmation lasts 120 seconds and binds the admin, pool, credential revision, available credits and selection. The server checks authorization and identity again before submitting. Tokens, credential indices and credit IDs stay server-side. Manually disabled accounts are excluded. Automatically paused accounts must match their pause records. A redemption never enables an account directly.
 
 Before submitting, Deck records a unique digest, operator identifier and outcome in `deck_resets` in the operations database. For timeouts, uncertain outcomes or local recovery failures, check Codex usage history first. Never retry automatically or delete the deduplication record. This switch controls the Deck action and its API. Native tools have separate policies.
 
+## Upstreams and request routing
+
+Open **Pool overview → Manage upstreams** to work with accounts, provider keys, request routing or protection and forwarding. The pool’s features and your permissions determine which sections appear. Check the pool before confirming. An upstream test may incur charges. Reading a model list is a separate operation. Revealing a provider key requires separate permission and confirmation. Replacing it keeps the previous value hidden.
+
+Deck uses the [CPA v8 management API](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/docs/management-api-v8.md) and [native routing configuration](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/config.example.yaml). Opening routing reads the configuration and credential list. CPA manages request selection and session bindings. Editing requires a recognized stable v8 release at least as recent as v8.1.31, a valid configuration revision and a supported strategy. Deck restricts writes on shared instances.
+
+- **Strategy**. Round robin and weighted round robin distribute requests among eligible peers at the same priority. Fill first uses the first available upstream in CPA's order. A strategy change affects services on this instance. Model availability, cooldown and session affinity can change the actual distribution.
+- **Upstreams**. Larger priorities usually take precedence. Nonpositive weights exclude upstreams in weighted mode. Excluding or restoring an upstream, including by changing the strategy, requires additional permission. Use CPA for groups that share one priority across several keys. When Deck cannot confirm another available route, disabling, deleting or excluding a route requires permission to interrupt the last upstream and a separate confirmation.
+- **Session affinity**. Configure how long CPA keeps a binding, how same-model subtasks follow it and when failures cause a switch. Enter a positive integer followed by `s`, `m` or `h`. Deck preserves strict bindings and per-model exceptions. The client’s session information and CPA’s availability checks affect whether a binding can be reused.
+
+Deck checks native state before and after the change. If a revision conflicts or the result is uncertain, reopen the pool and verify its state before trying again.
+
 ## Auto-pause & resume
 
-Find **Auto-pause & resume** under **Pool overview → Upstream settings**.
+Find **Auto-pause & resume** under **Pool overview → Manage upstreams → Protection & forwarding**.
 
 - **Standalone**. Connect Keeper, enable `upstream`, `keeper_refresh` and `quota_guard` in the [pool configuration](CONFIGURATION_EN.md), then restart Deck. The switch starts off. After you turn it on, the existing scheduler checks Codex quota through Keeper about every 15 minutes. When you turn it off, checks continue while a recovery is pending. Before removing the options, switch off the policy and resolve all pending pauses.
 - **Managed**. Enable `quota_refresh` and `quota_guard`. Pools without a saved choice start with protection on. Saved choices persist.
 
-The owner and pool admins with **Manage credit protection** can change the switch. Deck pauses a Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning this off, wait for recovery or use **Enable or disable accounts** to confirm immediate restoration. Continued requests can consume credits. Refresh and confirm again if the policy or paused set has changed.
+Enabling and disabling credit protection require separate permissions. Deck pauses a Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning this off, you can wait for recovery. Immediate restoration is available to the owner and to pool leads authorized to disable protection, enable accounts and resume paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set has changed.
 
 Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts. Automatic recovery requires a confirmed disable, a credential version recorded on readback and a matching version at recovery. After an interrupted write, check **Upstream settings**. A nearby timestamp alone cannot establish that Deck disabled the account.
 
-Manual CPA status changes take precedence. In Deck’s **Upstream settings**, pool admins need **Enable or disable accounts**, plus **Manage credit protection** for accounts paused by Deck. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
+Manual CPA status changes take precedence. Manually disabling and enabling accounts require separate permissions. Resuming an individual automatically paused account also requires the immediate restoration permissions. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
 
 ## Allow Fast
 
-Open **Pool overview → Upstream settings → Allow Fast**. Check the pool name and billing note, then confirm. The owner and anyone with **Manage Fast** can use it. Enable `upstream` on standalone or `native` and `native_write` on managed. This control is independent of automatic account pausing.
+Open **Pool overview → Manage upstreams → Protection & forwarding → Allow Fast**. Check the pool name and billing note, then confirm. The owner and anyone with **Manage Fast** can use it. Enable `upstream` on standalone or `native` and `native_write` on managed. This control is independent of automatic account pausing.
 
 - **On** lets clients request a service tier. It does not force Fast or guarantee faster responses.
 - **Off** uses CPA's all-model filter to strip `service_tier`, including tiers other than Fast. Targeted tier rules or conflicting overrides appear as **Custom rules**. Ask the owner to review them in CPA.
@@ -48,6 +60,8 @@ Open **Pool overview → Upstream settings → Allow Fast**. Check the pool name
 A success confirms CPA's saved configuration. Deck does not send a test request. Review the change again if the configuration, permissions or pool directory changed after preview. If confirmation is missing, reopen the same pool and check its current state before making any further change.
 
 ## Global administrator maintenance
+
+Use **Updates** to check releases, upgrade and refresh reference prices. **Scheduled tasks** separates Deck’s manual, daily check and auto-update modes. The other components can have independent automatic updates and daily backups where supported. Use **Backup & rollback** to back up a component and review recovery points. Restoring Deck after a successful upgrade requires the [server-side procedure](UPGRADE_EN.md). First review the older release’s handling of public visibility and permissions. **Task history** reads up to 50 local component jobs and available recent Deck receipts on demand. Filter by component, pool, result, time and source. Older integrations show only the latest available records.
 
 The owner uses **Updates & maintenance**. A component action covers all active pools. CPA uses one shared program. Keeper and Billing validate the batch, then process and verify one pool at a time. Pools on the target release are skipped. Closing the browser does not cancel an accepted job. Stop at the first failed switch and retain completed work. Review live versions, health and recovery points before proceeding. Program rollback preserves current data. See [batch approval, scheduling and Deck updates](UPDATES_EN.md).
 
@@ -65,7 +79,7 @@ The executable takes no arguments, reads one JSON request from stdin, writes one
 {"schema":1,"ok":true,"reason":""}
 ```
 
-Use `all` for `cpa` and one pool slug for `keeper` or `billing`. Cover all action-relevant state in `revision`. Use 32 lowercase hex digits for point IDs, Unix seconds for backup times and the empty values shown above if absent. Only rollback passes a point ID. Revalidate scope, revision, hashes, request ID, backups and compatibility before mutation. Return `ok=false` with one of `busy changed unavailable no_backup incompatible new_data unhealthy failed` on failure. Remove unsafe actions from `actions`. Never return logs, paths, credentials or archives.
+Use `all` for `cpa` and one pool slug for `keeper` or `billing`. Cover all action-relevant state in `revision`. Use 32 lowercase hex digits for point IDs, Unix seconds for backup times and the empty values shown above if absent. Only rollback and manual verification pass a point ID. Revalidate scope, revision, hashes, request ID, backups and compatibility before mutation. Return `ok=false` with one of `busy changed unavailable no_backup incompatible new_data unhealthy failed` on failure. Remove unsafe actions from `actions`. Never return logs, paths, credentials or archives.
 
 The portal accepts only `scope: "all"` for component decisions. Adapters retain their original single-target protocol. One confirmation binds the active pools, destination and each original revision. If provided, `candidateDigest` must be a 64-character lowercase hexadecimal identifier of the verified release, consistent across all pending upgrades. Legacy adapters can match versions only. Identical tags do not establish identical content. Adapters must verify their own sources and digests immediately before use.
 
@@ -95,6 +109,18 @@ The admin API uses `rollbackDetail` for these codes. It reserves `rollbackReason
 3. Bind the result to program identities, pool, recovery point and relevant state. Under the maintenance lock verify the mapping, compatibility and current recovery point again. Preserve new records and recheck any change that affects the result. Switch only the program or image and retain current data, grants, settings and credentials. If activation fails, verify the previous program can safely take over before restoring it. Check the original job before acting on an uncertain outcome.
 
 The adapter owns this verification. Opening the maintenance page does not launch an older program or copy a database. Built-in component checks remain conservative. Identical schema signatures alone cannot establish read/write compatibility.
+
+### Optional historical recovery points
+
+Trusted adapters that support isolated verification may include `restorePoints` on a schema 1 `status` item. The built-in adapter does not offer this extension. Omit `rollback` from that item's top-level `actions` and authorize each destination individually. Limit each target to 128 entries and keep the entire response within 64 KiB. List only complete, source-verified older numeric releases, one point per release. Both versions and point IDs must be unique. `created` and `verifiedAt` are Unix seconds for material creation and verification.
+
+```json
+{"restorePoints":[{"version":"1.2.0","point":"11111111111111111111111111111111","created":1700000000,"verifiedAt":1700000010,"sourceVerified":true,"compatibility":"unverified","actions":["verify"]}]}
+```
+
+Set `compatibility` to a reason code from the table above or `passed`. Include `checkedAt` only for a real compatibility check. `passed` also requires `evidence` (a 64-character lowercase hex digest of independent evidence) and `preserves` (`configuration` for CPA, `usage` for Keeper, `ledger` for Billing). The adapter must independently retain, validate and expire evidence. Deck checks declarations, authorization and receipts. List `rollback` explicitly only after a pass and where native software permits retaining current data. Withhold it if the target requires restoring an old state file.
+
+After confirmation the portal submits a separate `verify` or `rollback` for the selected release. Deck maps it to the private point ID for each pool, skipping healthy pools already on that release. Both actions must return the same `id` and `point` alongside `ok=true` and `reason=""` on success. A `verify` run must also return the actual `compatibility` and use isolated copies with no live upstream access or production changes. Deck reads back the same point, fresh `checkedAt` and unchanged active program. A verification never starts rollback. Distinguish failed read/write tests from missing evidence. Selection, page refresh, ordinary backups and scheduled tasks never trigger this extra test.
 
 ### Local symlink adapter
 

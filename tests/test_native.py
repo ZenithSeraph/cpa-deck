@@ -421,27 +421,23 @@ class ClientTests(TestCase):
         with site() as s:
             s.grant()
             key = s.directory()["keys"][0]
-            cmd = s.create(key["alias"])
-            cmd.update(memberId=key["memberId"], memberMode="existing", fullname=key["fullname"])
-            s.data("/ops-pool-api/spruce/keys/create", MEMBER, body=cmd)
+            self.assertTrue(key["unlinked"])
+            link = dict(s.create("first"), keyId=key["id"])
+            linked = s.data("/ops-pool-api/spruce/members/link", MEMBER, link)
             directory = s.directory()
             self.assertEqual(len(directory["members"]), 1)
-            self.assertEqual(len(directory["keys"]), 2)
-            self.assertTrue(all(k.get("generatedName") for k in directory["keys"]))
-            cmd = s.create()
-            cmd.update(memberId="member-" + rid(), memberMode="existing")
+            self.assertEqual(len(directory["keys"]), 1)
+            self.assertEqual(directory["keys"][0]["memberId"], linked["memberId"])
+            self.assertFalse(directory["keys"][0].get("generatedName"))
+            self.assertEqual(s.request("/ops-api/members/link", body=link).status_code, 409)
+            cmd = dict(s.create("first"), memberId=linked["memberId"], memberMode="existing")
+            for path, actor in (("/ops-api/", OWNER), ("/ops-pool-api/spruce/", MEMBER)):
+                reply = s.request(path + "keys/create", actor, cmd)
+                self.assertEqual((reply.status_code, reply.json()["code"]), (409, "member-key"))
+            cmd.update(memberId="member-" + rid())
             self.assertEqual(s.request("/ops-api/keys/create", body=cmd).status_code, 409)
-            self.assertEqual(len(s.cpa.keys), 2)
-            s.data(
-                "/ops-api/keys/delete",
-                body=dict(
-                    pool=s.a.number,
-                    keyId=key["id"],
-                    requestId=rid(),
-                    configVersion=directory["configVersion"],
-                ),
-            )
-            self.assertTrue(s.directory()["members"][0]["generatedName"])
+            self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
+            self.assertEqual(len(s.cpa.keys), 1)
 
     def test_expiration_uses_pool_links_and_preserves_rejoined_and_recent_members(self):
         from cpa_deck.state import RETENTION
@@ -490,7 +486,7 @@ class ClientTests(TestCase):
         from cpa_deck.ledger import history_id
 
         with site() as s:
-            s.grant()
+            s.grant(permissions=[])
             s.data("/ops-api/keys/create", body=s.create())
             active = s.directory()
             original = next(r for r in active["keys"] if r["alias"] == "sample")
@@ -528,9 +524,11 @@ class ClientTests(TestCase):
                 ).status_code,
                 409,
             )
-            s.data(
-                "/ops-api/keys/create", body=dict(s.create(), memberMode="existing", memberId=mid)
-            )
+            reissue = dict(s.create(), memberMode="existing", memberId=mid)
+            denied = s.request("/ops-api/keys/create", body=reissue)
+            self.assertEqual((denied.status_code, denied.json()["code"]), (409, "continuity"))
+            s.cpa.active[scope(key)] = dict(scope=scope(key), in_config=False, concurrency_limit=0)
+            s.data("/ops-api/keys/create", body=dict(reissue, requestId=rid()))
             live = s.directory()
             self.assertNotIn(
                 "inactiveSince", next(m for m in live["members"] if m["memberId"] == mid)
@@ -542,34 +540,27 @@ class ClientTests(TestCase):
             s.data("/ops-api/members/delete", body=remove)
             self.assertEqual(s.request("/ops-api/members/delete", body=remove).status_code, 409)
             self.assertFalse(any(r["memberId"] == mid for r in s.directory()["members"]))
-            s.data("/ops-api/keys/create", body=s.create())
+            held = s.request("/ops-api/keys/create", body=s.create())
+            self.assertEqual((held.status_code, held.json()["code"]), (409, "alias-in-use"))
             self.assertNotIn(mid, str(s.directory()))
             self.assertNotIn(key.encode(), s.state.path.read_bytes())
 
-    def test_inactive_import_keeps_its_placeholder_without_creating_a_key_link(self):
+    def test_inactive_import_cannot_be_linked_by_an_outdated_edit(self):
         with site() as s:
             original = s.directory()["keys"][0]
-            mid = original["memberId"]
-
-            def rename(alias, version):
-                current = next(row for row in s.directory()["members"] if row["memberId"] == mid)
-                return s.request(
-                    "/ops-api/members/update",
-                    body=dict(
-                        pool=s.a.number,
-                        requestId=rid(),
-                        memberId=mid,
-                        expectedVersion=version,
-                        expectedProfile=edit_snapshot(current),
-                        alias=alias,
-                        fullname="未命名",
-                    ),
-                )
-
-            self.assertEqual(rename("from-import", 1).status_code, 200)
-            # This is an operator-chosen name. It stays distinct from the
-            # imported placeholder even while the import has no live key.
+            command = dict(s.create("imported"), keyId=original["id"], fullname="Imported")
+            update = dict(
+                pool=s.a.number,
+                requestId=rid(),
+                memberId=original["memberId"],
+                expectedVersion=1,
+                expectedProfile=edit_snapshot(original),
+                alias="from-import",
+                fullname="Imported",
+            )
+            self.assertEqual(s.request("/ops-api/members/update", body=update).status_code, 403)
             s.data("/ops-api/keys/create", body=dict(s.create(), fullname="未命名"))
+            self.assertEqual(s.request("/ops-api/members/link", body=command).status_code, 409)
             before = s.directory()
             request = dict(
                 pool=s.a.number,
@@ -584,26 +575,10 @@ class ClientTests(TestCase):
             self.assertEqual(response.status_code, 409)
             self.assertEqual(len(s.cpa.keys), 2)
             s.data("/ops-api/keys/delete", body=dict(request, requestId=rid()))
-            directory = s.directory()
-            members = {row["memberId"]: row for row in directory["members"]}
-            self.assertTrue(members[mid]["generatedName"])
-            self.assertGreater(members[mid]["inactiveSince"], 0)
-            self.assertFalse(directory["keys"][0].get("generatedName"))
-            self.assertEqual(rename("ＳＡＭＰＬＥ", 2).status_code, 409)
-            self.assertEqual(rename("idle-import", 2).status_code, 200)
-            with s.state.db() as db:
-                links = db.execute(
-                    "SELECT kid FROM members WHERE pool=? AND label=?", (s.a.id, mid)
-                ).fetchall()
-            self.assertEqual([row[0] for row in links], [original["id"]])
-            cmd = dict(
-                s.create("idle-import"), memberId=mid, memberMode="existing", fullname="未命名"
-            )
-            s.data("/ops-api/keys/create", body=cmd)
-            live = next(m for m in s.directory()["members"] if m["memberId"] == mid)
-            self.assertTrue(live["generatedName"])
-            self.assertNotIn("inactiveSince", live)
-            self.assertEqual(live["version"], 3)
+            self.assertEqual(s.request("/ops-api/members/link", body=command).status_code, 409)
+            self.assertEqual(s.request("/ops-api/members/update", body=update).status_code, 409)
+            self.assertFalse(s.directory()["members"][0].get("generatedName"))
+            self.assertNotIn(original["memberId"], str(s.directory()))
 
     def test_status_skips_edit_grants_but_preserves_identity_and_directory_version(self):
         with site() as s:
@@ -627,19 +602,18 @@ class ClientTests(TestCase):
             self.assertEqual(list(sampled), list(map(key_id, keys)))
             self.assertFalse(any(row["canEditMember"] for row in sampled.values()))
             self.assertFalse(scoped[named["id"]]["canEditMember"])
-            self.assertTrue(owner[named["id"]]["canEditMember"])
+            self.assertFalse(owner[named["id"]]["canEditMember"])
             for items in (scoped, owner):
                 self.assertEqual(
                     state.directory_version(s.a.id, "test", sampled),
                     state.directory_version(s.a.id, "test", items),
                 )
 
-    def test_existing_member_picker_and_issue_use_the_same_enabled_sources(self):
+    def test_existing_member_picker_and_issue_use_only_local_profiles(self):
         with site() as s:
             mid = "member-" + "c" * 32
             cmd = dict(pool="third", member=mid, alias="shared", fullname="Shared name")
             expected = (mid, cmd["alias"], cmd["fullname"], None)
-            # Insertion order and pool sort order differ. Either pool can be paused.
             for primary, other in ((s.a, s.b), (s.b, s.a)):
                 with s.state.db() as db:
                     db.executemany(
@@ -651,79 +625,58 @@ class ClientTests(TestCase):
                     )
                     db.execute("INSERT OR REPLACE INTO pools VALUES(?,1)", (primary.id,))
                     db.execute("INSERT OR REPLACE INTO pools VALUES(?,0)", (other.id,))
-                choices = s.state.owner_choices(OWNER, [])
-                self.assertEqual([row["alias"] for row in choices], [cmd["alias"]])
-                self.assertEqual(s.state.proposal({}, cmd, owner=True), expected)
-                with self.assertRaisesRegex(Problem, "changed"):
-                    s.state.proposal({}, cmd)
-                # Local retained membership has precedence over a different remote name.
-                local = dict(cmd, pool=primary.id)
                 for enabled in (0, 1):
                     with s.state.db() as db:
                         db.execute("UPDATE pools SET enabled=?", (enabled,))
-                    self.assertEqual(s.state.owner_choices(OWNER, []), [])
                     with self.assertRaisesRegex(Problem, "changed"):
-                        s.state.proposal({}, cmd, owner=True)
-                self.assertEqual(s.state.proposal({}, local, owner=True), expected)
-            with s.state.db() as db:
-                db.execute("UPDATE profiles SET alias=?,fullname=?", expected[1:3])
-            self.assertEqual(len(s.state.owner_choices(OWNER, [])), 1)
-            self.assertEqual(s.state.proposal({}, cmd, owner=True), expected)
+                        s.state.proposal({}, cmd)
+                    self.assertEqual(s.state.proposal({}, dict(cmd, pool=primary.id)), expected)
 
-    def test_shared_import_never_reverts_to_a_placeholder_in_just_one_pool(self):
+    def test_same_names_in_different_pools_never_link_or_rename_each_other(self):
         with site() as s:
             source = "/ops-api/keys?pool=" + s.b.number
-            mid = s.data(source)["members"][0]["memberId"]
-            update = "/ops-api/members/update"
-
-            def change(pool, revision, name):
-                rows = s.data("/ops-api/keys?pool=" + pool.number)["members"]
-                return dict(
-                    pool=pool.number,
-                    memberId=mid,
-                    expectedVersion=revision,
-                    expectedProfile=edit_snapshot(next(m for m in rows if m["memberId"] == mid)),
-                    requestId=rid(),
-                    alias="linked",
-                    fullname=name,
-                )
-
-            s.data(update, body=change(s.b, 1, "Original"))
-            issue = dict(
-                s.create("linked"), memberMode="existing", memberId=mid, fullname="Original"
+            mid = s.data(source)["keys"][0]["id"]
+            other = s.data(
+                "/ops-api/members/link",
+                body=dict(
+                    s.create("linked"),
+                    pool=s.b.number,
+                    keyId=mid,
+                    configVersion=s.data(source)["configVersion"],
+                ),
             )
-            s.data("/ops-api/keys/create", body=issue)
-            s.grant()
-            denied = s.request(
-                "/ops-pool-api/spruce/members/update", MEMBER, change(s.a, 1, "Other")
+            issue = dict(s.create("linked"), memberMode="existing", memberId=other["memberId"])
+            self.assertEqual(s.request("/ops-api/keys/create", body=issue).status_code, 409)
+            s.data("/ops-api/keys/create", body=s.create("linked"))
+            local = s.directory()["keys"][-1]
+            self.assertNotEqual(local["memberId"], other["memberId"])
+            before = s.data(source)
+            self.assertNotIn(other["memberId"], str(s.directory()))
+            edit = dict(
+                pool=s.a.number,
+                memberId=local["memberId"],
+                expectedVersion=1,
+                expectedProfile=edit_snapshot(local),
+                requestId=rid(),
+                alias="linked",
+                fullname="未命名",
             )
-            self.assertEqual(denied.status_code, 403)
-            before = (list(s.cpa.keys), list(s.other.keys))
-            for pool, revision in ((s.a, 1), (s.b, 2)):
-                result = s.request(update, body=change(pool, revision, "未命名"))
-                self.assertEqual(result.status_code, 400)
-                self.assertEqual(result.json()["code"], "placeholder-name")
-            with s.state.db() as db:
-                db.execute("INSERT OR REPLACE INTO pools VALUES(?,0)", (s.b.id,))
-            s.data(update, body=change(s.a, 1, "Renamed"))
-            for pool, keys, version in ((s.a, s.cpa.keys, 2), (s.b, s.other.keys, 3)):
-                profiles = s.state.directory(pool.id, keys)
-                current = profiles[key_id(keys[-1])]
-                self.assertEqual(current["memberId"], mid)
-                self.assertEqual(current["fullname"], "Renamed")
-                self.assertEqual(current["version"], version)
-                self.assertFalse(current.get("generatedName"))
-            self.assertEqual((s.cpa.keys, s.other.keys), before)
+            self.assertEqual(s.request("/ops-api/members/update", body=edit).status_code, 400)
+            s.data("/ops-api/members/update", body=dict(edit, fullname="Renamed"))
+            self.assertEqual(s.data(source)["members"], before["members"])
+            self.assertEqual(s.directory()["keys"][-1]["fullname"], "Renamed")
 
     def test_retired_import_origin_is_not_required_to_protect_a_confirmed_name(self):
         for action in ("delete", "rotate"):
             with self.subTest(action=action), site() as s:
                 original = s.directory()["keys"][0]
-                mid = original["memberId"]
+                linked = s.data(
+                    "/ops-api/members/link",
+                    body=dict(s.create("first"), keyId=original["id"], fullname="First"),
+                )
+                mid = linked["memberId"]
                 update = "/ops-api/members/update"
                 body = dict(memberId=mid, alias="first", fullname="First", expectedVersion=1)
-                body["expectedProfile"] = edit_snapshot(original)
-                s.data(update, body=dict(body, pool=s.a.number, requestId=rid()))
                 s.data("/ops-api/keys/create", body=s.create("second"))
                 with s.state.db() as db:
                     db.execute(
@@ -748,7 +701,7 @@ class ClientTests(TestCase):
                     self.assertIsNone(old.fetchone())
                     db.execute("UPDATE former_keys SET at=1")
                 s.directory()
-                for pool, revision in ((s.a, 2), (s.b, 1)):
+                for pool, revision in ((s.a, 1), (s.b, 1)):
                     rows = s.data("/ops-api/keys?pool=" + pool.number)["members"]
                     current = next(m for m in rows if m["memberId"] == mid)
                     attempt = dict(
@@ -760,12 +713,31 @@ class ClientTests(TestCase):
                         expectedProfile=edit_snapshot(current),
                     )
                     reply = s.request(update, body=attempt)
-                    self.assertEqual(reply.json()["code"], "placeholder-name")
-                    self.assertEqual(reply.status_code, 400)
+                    self.assertEqual(reply.status_code, 403)
                 with s.state.db() as db:
                     self.assertFalse(db.execute("SELECT 1 FROM former_keys").fetchone())
                     names = db.execute("SELECT fullname FROM profiles WHERE mid=?", (mid,))
                     self.assertEqual([row[0] for row in names], ["First", "First"])
+
+    def test_native_link_permission_is_independent_of_writing_keys_and_billing(self):
+        with site(keys_write=False, billing_write=False) as s:
+            s.grant(permissions=[])
+            read = "/ops-pool-api/spruce/keys?pool=" + s.a.number
+            write = "/ops-pool-api/spruce/members/link"
+            row = s.data(read, MEMBER)["keys"][0]
+            self.assertTrue(row["unlinked"])
+            self.assertNotIn("canLinkMember", row)
+            body = dict(s.create("birch"), keyId=row["id"])
+            self.assertEqual(s.request(write, MEMBER, body).status_code, 403)
+            s.grant()
+            s.grant(permissions=["linkMember"])
+            self.assertTrue(s.data(read, MEMBER)["keys"][0]["canLinkMember"])
+            saved = s.data(write, MEMBER, body)
+            current = s.data(read, MEMBER)["keys"][0]
+            self.assertEqual(current["memberId"], saved["memberId"])
+            self.assertNotIn("canLinkMember", current)
+            self.assertIn(("GET", KEYS), s.cpa.trace)
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
 
     def test_expired_membership_reimport_needs_owner_and_matching_profile(self):
         with site() as s:
@@ -784,9 +756,11 @@ class ClientTests(TestCase):
             self.assertNotIn("Other name", str(scoped))
             self.assertFalse(scoped["members"][0]["canEditMember"])
             self.assertTrue(scoped["members"][0]["linkRequired"])
+            self.assertTrue(scoped["keys"][0]["canLinkMember"])
             view = s.directory()
+            self.assertTrue(view["keys"][0]["canLinkMember"])
             imported = view["members"][0]
-            self.assertTrue(imported["canEditMember"])
+            self.assertFalse(imported["canEditMember"])
             self.assertTrue(imported["linkRequired"])
             self.assertEqual(view["configVersion"], scoped["configVersion"])
             issue = dict(
@@ -800,11 +774,12 @@ class ClientTests(TestCase):
                 response = s.request(
                     "/ops-api/members/update", body=dict(body, requestId=rid(), fullname=name)
                 )
-                self.assertEqual(response.status_code, 400)
-                self.assertEqual(response.json()["code"], "confirm-link")
-            matched = dict(body, requestId=rid(), alias="SECOND", fullname="Other name")
-            s.data("/ops-api/members/update", body=matched)
+                self.assertEqual(response.status_code, 403)
+            matched = dict(s.create("second"), keyId=kid, fullname="Other name")
+            s.data("/ops-api/members/link", body=matched)
+            self.assertNotIn("canLinkMember", s.directory()["keys"][0])
             linked = s.directory()["members"][0]
+            self.assertNotEqual(linked["memberId"], mid)
             self.assertEqual(linked["fullname"], "Other name")
             self.assertEqual(linked["alias"], "second")
             self.assertNotIn("linkRequired", linked)
@@ -882,13 +857,14 @@ class ClientTests(TestCase):
     def test_old_edit_cannot_rename_a_recreated_membership_at_the_same_revision(self):
         with site() as s:
             endpoint = "/ops-api/members/update"
-            source = "/ops-api/keys?pool=" + s.b.number
-            original = s.data(source)["members"][0]
-            mid = original["memberId"]
+            s.data("/ops-api/keys/create", body=s.create())
+            before = s.directory()
+            key = before["keys"][-1]
+            mid = key["memberId"]
 
-            def edit(pool, who, name):
+            def edit(who, name):
                 return dict(
-                    pool=pool.number,
+                    pool=s.a.number,
                     memberId=mid,
                     expectedVersion=who["version"],
                     expectedProfile=edit_snapshot(who),
@@ -897,19 +873,7 @@ class ClientTests(TestCase):
                     fullname=name,
                 )
 
-            def issue(name):
-                cmd = dict(s.create(name.lower()), memberMode="existing", memberId=mid)
-                s.data("/ops-api/keys/create", body=dict(cmd, fullname=name))
-
-            def local():
-                return next(m for m in s.directory()["members"] if m["memberId"] == mid)
-
-            first = edit(s.b, original, "First")
-            s.data(endpoint, body=first)
-            issue("First")
-            before = s.directory()
-            key = next(k for k in before["keys"] if k["memberId"] == mid)
-            active_form = edit(s.a, local(), "Old")
+            active_form = edit(key, "Old")
             s.data(
                 "/ops-api/keys/delete",
                 body=dict(
@@ -919,8 +883,8 @@ class ClientTests(TestCase):
                     configVersion=before["configVersion"],
                 ),
             )
-            idle = local()
-            idle_form = edit(s.a, idle, "Late")
+            idle = next(m for m in s.directory()["members"] if m["memberId"] == mid)
+            idle_form = edit(idle, "Late")
             self.assertEqual(s.request(endpoint, body=active_form).status_code, 409)
             s.data(
                 "/ops-api/members/delete",
@@ -932,21 +896,24 @@ class ClientTests(TestCase):
                     inactiveSince=idle["inactiveSince"],
                 ),
             )
-            s.data(endpoint, body=edit(s.b, s.data(source)["members"][0], "Second"))
-            issue("Second")
-            fresh = local()
+            # Simulate a legacy import reusing the same ID and revision.
+            with s.state.db() as db:
+                db.execute("INSERT INTO profiles VALUES(?,?,?,?,1)", (s.a.id, mid, "two", "Two"))
+                db.execute(
+                    "INSERT INTO members VALUES(?,?,?)", (s.a.id, key_id(s.cpa.keys[0]), mid)
+                )
+            fresh = s.directory()["members"][0]
             self.assertEqual(fresh["version"], 1)
-            legacy = edit(s.a, fresh, "Legacy")
+            legacy = edit(fresh, "Legacy")
             del legacy["expectedProfile"]
             for body in (idle_form, active_form, legacy):
                 response = s.request(endpoint, body=dict(body, requestId=rid()))
                 self.assertEqual(response.status_code, 409)
-            # A committed receipt remains valid even though its precondition changed.
-            s.data(endpoint, body=first)
-            self.assertEqual(local(), fresh)
-            self.assertEqual(s.data(source)["members"][0]["fullname"], "Second")
-            s.data(endpoint, body=edit(s.a, fresh, "Final"))
-            self.assertEqual(s.data(source)["members"][0]["fullname"], "Final")
+            self.assertEqual(s.directory()["members"][0], fresh)
+            final = edit(fresh, "Final")
+            s.data(endpoint, body=final)
+            s.data(endpoint, body=final)
+            self.assertEqual(s.directory()["members"][0]["version"], 2)
 
     def test_saved_import_placeholder_requires_matching_relink_even_while_idle(self):
         for inactive in (False, True):
@@ -970,8 +937,13 @@ class ClientTests(TestCase):
                 self.assertEqual("inactiveSince" in local, inactive)
                 self.assertTrue(local["linkRequired"])
                 self.assertFalse(local["canEditMember"])
+                if not inactive:
+                    self.assertNotIn("canLinkMember", scoped["keys"][0])
+                    body = dict(s.create("other"), keyId=original["id"])
+                    reply = s.request("/ops-api/members/link", body=body)
+                    self.assertEqual(reply.status_code, 409)
                 owner = s.directory()["members"][0]
-                self.assertTrue(owner["canEditMember"])
+                self.assertFalse(owner["canEditMember"])
                 self.assertTrue(owner["linkRequired"])
                 cmd = dict(
                     memberId=mid,
@@ -982,11 +954,11 @@ class ClientTests(TestCase):
                     request=rid(),
                 )
                 update = s.state.update_member
-                self.assertEqual(update(OWNER, s.a.id, lambda: s.cpa.keys, cmd), (s.a.id,))
-                self.assertEqual(update(OWNER, s.a.id, lambda: s.cpa.keys, cmd), ())
+                with self.assertRaisesRegex(Problem, "forbidden"):
+                    update(OWNER, s.a.id, lambda: s.cpa.keys, cmd)
                 linked = s.directory()["members"][0]
-                self.assertEqual(linked["alias"], "prior")
-                self.assertNotIn("linkRequired", linked)
+                self.assertEqual(linked["alias"], "local")
+                self.assertTrue(linked["linkRequired"])
                 self.assertEqual("inactiveSince" in linked, inactive)
 
     def test_old_relink_form_cannot_turn_into_a_local_rename(self):
@@ -1009,27 +981,16 @@ class ClientTests(TestCase):
                 alias="origin",
                 fullname="Original",
             )
-            self.assertEqual(s.request("/ops-api/members/update", body=body).status_code, 409)
+            self.assertEqual(s.request("/ops-api/members/update", body=body).status_code, 403)
             self.assertTrue(s.directory()["members"][0]["generatedName"])
 
     def test_placeholder_text_is_unique_only_for_operator_named_members(self):
         with site() as s:
             first = s.directory()["members"][0]
-            s.data(
-                "/ops-api/members/update",
-                body=dict(
-                    pool=s.a.number,
-                    requestId=rid(),
-                    memberId=first["memberId"],
-                    expectedVersion=1,
-                    expectedProfile=edit_snapshot(first),
-                    alias="imported",
-                    fullname="未命名",
-                ),
-            )
+            self.assertTrue(first["generatedName"])
             s.data("/ops-api/keys/create", body=dict(s.create(), fullname="未命名"))
             other = s.data("/ops-api/keys?pool=" + s.b.number + "&view=members")
-            self.assertIn("sample", [row["alias"] for row in other["members"]])
+            self.assertNotIn("sample", [row["alias"] for row in other["members"]])
             self.assertNotIn("imported", [row["alias"] for row in other["members"]])
             count = len(s.cpa.keys)
             for full, short in (("未命名", "Second"), ("Example", "ＳＡＭＰＬＥ")):
@@ -1041,22 +1002,12 @@ class ClientTests(TestCase):
 
     def test_imported_member_placeholder_is_distinct_from_an_explicit_display_name(self):
         with site() as s:
-            first = s.directory()["members"][0]
-            for name, generated in ((first["fullname"], True), ("Actual name", False)):
-                s.data(
-                    "/ops-api/members/update",
-                    body=dict(
-                        pool=s.a.number,
-                        requestId=rid(),
-                        memberId=first["memberId"],
-                        expectedVersion=first["version"],
-                        expectedProfile=edit_snapshot(first),
-                        alias="updated",
-                        fullname=name,
-                    ),
-                )
-                first = s.directory()["members"][0]
-                self.assertEqual(first.get("generatedName", False), generated)
+            first = s.directory()["keys"][0]
+            self.assertTrue(first["generatedName"])
+            self.assertFalse(first["canEditMember"])
+            body = dict(s.create("updated"), keyId=first["id"], fullname="Actual name")
+            linked = s.data("/ops-api/members/link", body=body)
+            self.assertNotEqual(linked["memberId"], first["memberId"])
             s.data("/ops-api/keys/create", body=dict(s.create(), fullname="未命名"))
             explicit = s.directory()["members"][-1]
             self.assertEqual(explicit["fullname"], "未命名")
@@ -1064,9 +1015,21 @@ class ClientTests(TestCase):
 
 
 class BillingTests(TestCase):
+    @staticmethod
+    def bind_first(s):
+        row = s.directory()["keys"][0]
+        body = dict(s.create("first"), keyId=row["id"], fullname="First member")
+        s.data("/ops-api/members/link", body=body)
+
     def test_batch_limits_chain_only_verified_versions_for_each_key(self):
         with site() as s:
             path = "/ops-api/keys/limits"
+            unlinked = s.data(path + "?pool=" + s.a.number)
+            denied = s.policy(unlinked["keys"][0]["keyId"], concurrency=2)
+            denied["batchVersion"] = unlinked["batchVersion"]
+            self.assertEqual(s.request(path, body=denied).status_code, 409)
+            self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
+            self.bind_first(s)
             s.data("/ops-api/keys/create", body=s.create())
             preview = s.data(path + "?pool=" + s.a.number)
             self.assertTrue(s.data("/ops-access")["capabilities"]["batchLimits"])
@@ -1104,7 +1067,8 @@ class BillingTests(TestCase):
 
     def test_batch_limits_bind_actor_and_grant_even_after_reinstatement(self):
         with site() as s:
-            s.grant(permissions=["limits"])
+            s.grant()
+            self.bind_first(s)
             path = "/ops-pool-api/spruce/keys/limits"
             preview = s.data(path + "?pool=" + s.a.number, MEMBER)
             cmd = s.policy(key_id(s.cpa.keys[0]), concurrency=3)
@@ -1113,7 +1077,7 @@ class BillingTests(TestCase):
             self.assertEqual(s.request(owner, body=cmd).status_code, 409)
             s.grant(permissions=[])
             self.assertEqual(s.request(path, MEMBER, cmd).status_code, 403)
-            s.grant(permissions=["limits"])
+            s.grant()
             self.assertEqual(s.request(path, MEMBER, cmd).status_code, 409)
             self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
             cmd["batchVersion"] = s.data(path + "?pool=" + s.a.number, MEMBER)["batchVersion"]
@@ -1139,6 +1103,28 @@ class BillingTests(TestCase):
             self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
             s.data(path, body=s.policy(rows[1]["keyId"], concurrency=4))
             self.assertEqual(s.cpa.active[scope(s.cpa.keys[1])]["concurrency_limit"], 4)
+
+    def test_generation_changes_and_missing_routes_stop_before_any_write(self):
+        with site() as s:
+            path = "/ops-api/keys/limits"
+            policy = dict(enabled=True, amount="8.00", period="daily")
+            kid = key_id(s.cpa.keys[0])
+            old = s.policy(kid, **policy)
+            s.cpa.generation += 1
+            self.assertEqual(s.request(path, body=old).status_code, 409)
+            current = s.policy(kid, **policy)
+            routes = s.cpa.routes
+            s.cpa.routes = [r for r in routes if r["method"] == "GET"]
+            for url, data in ((path, current), ("/ops-api/keys/create", s.create())):
+                denied = s.request(url, body=data)
+                self.assertEqual(denied.status_code, 503)
+                self.assertEqual(denied.json()["code"], "billing-unavailable")
+            for bad in (None, routes + [routes[0]], []):
+                s.cpa.routes = bad
+                self.assertEqual(s.request(path + "?pool=" + s.a.number).status_code, 503)
+            self.assertFalse(s.state.pending(s.a.id))
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+            self.assertFalse(any(url.startswith("/v0/") for _, url in s.cpa.trace))
 
     def test_billing_not_ready_is_not_bad_input_or_a_pending_write(self):
         with site() as s:
@@ -1218,6 +1204,9 @@ class BillingTests(TestCase):
             save(enabled=True, amount="10.00", period="weekly")
             plan = "ops-key-8317-" + sid
             first = s.cpa.plans[plan]["windows"][0]
+            self.assertNotIn("cycle_anchor_at", first)
+            # An older client adjusts an existing anchored plan without a cycle field.
+            first["cycle_anchor_at"] = "2026-01-01T00:00:00Z"
             save(enabled=True, amount="25.00", period="weekly")
             latest = s.cpa.plans[plan]["windows"][0]
             self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], first["cycle_anchor_at"])
@@ -1243,7 +1232,6 @@ class BillingTests(TestCase):
             def new_cycle(req):
                 result = answer(req)
                 if req.command == "PATCH":
-                    s.cpa.plans[plan]["windows"][0].pop("cycle_anchor_at")
                     view = s.cpa.active[sid]["windows"][0]
                     view.pop("start_at")
                     view.pop("end_at")
@@ -1256,6 +1244,113 @@ class BillingTests(TestCase):
             self.assertEqual(s.cpa.submitted_window["id"], first["id"])
             self.assertFalse(s.state.pending(s.a.id))
             self.assertEqual(s.cpa.active[sid]["concurrency_limit"], 3)
+
+    def test_unified_budget_preserves_phase_until_explicitly_cleared(self):
+        with site() as s, patch("cpa_deck.budget_cycle.time") as clock:
+            clock.time.return_value = 1767312000  # 2026-01-02 UTC
+            anchor = 1767830400  # 2026-01-08 UTC
+            path = "/ops-api/keys/limits"
+            kid = key_id(s.cpa.keys[0])
+            policy = dict(enabled=True, amount="10.00", period="weekly", cycleAnchor=anchor)
+
+            def save(**changes):
+                cmd = s.policy(kid, **(policy | changes))
+                self.assertEqual(s.data(path, body=cmd)["operationStatus"], "succeeded")
+                return s.data(path + "?pool=" + s.a.number)["keys"][0]
+
+            row = save()
+            self.assertEqual(row["policy"], policy)
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], "2026-01-08T00:00:00Z")
+            stale = s.policy(kid, **policy)
+            # Billing can retain an older UTC spelling of the same weekly phase.
+            window = next(iter(s.cpa.plans.values()))["windows"][0]
+            window["cycle_anchor_at"] = "2026-01-01T00:00:00.000Z"
+            self.assertEqual(s.request(path, body=stale).status_code, 409)
+            self.assertNotIn(("PATCH", BILLING + "/plans"), s.cpa.trace)
+            updated = save(amount="14.00")
+            self.assertEqual(s.cpa.submitted_window["id"], window["id"])
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], window["cycle_anchor_at"])
+            self.assertEqual(updated["policy"]["cycleAnchor"], anchor - 604800)
+            self.assertEqual(updated["usage"], dict(row["usage"], remaining="12.0000"))
+            shifted = save(cycleAnchor=anchor - 3600)
+            self.assertEqual(shifted["policy"]["cycleAnchor"], anchor - 3600)
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], "2026-01-07T23:00:00Z")
+            independent = save(cycleAnchor=None)
+            self.assertNotIn("cycle_anchor_at", s.cpa.submitted_window)
+            self.assertEqual(
+                independent["policy"], dict(enabled=True, amount="10.00", period="weekly")
+            )
+            self.assertFalse(s.state.pending(s.a.id))
+
+    def test_unified_budget_preflight_and_batch_conflicts_do_not_write(self):
+        with site() as s, patch("cpa_deck.budget_cycle.time") as clock:
+            now = clock.time.return_value = 1767312000
+            self.bind_first(s)
+            path = "/ops-api/keys/limits"
+            query = path + "?pool=" + s.a.number
+            preview = s.data(query)
+            self.assertTrue(preview["pluginHealth"]["usdBudgets"])
+            kid = preview["keys"][0]["keyId"]
+            policy = dict(enabled=True, amount="8.00", period="daily")
+
+            def conflict(anchor, code):
+                cmd = s.policy(kid, **policy, cycleAnchor=anchor)
+                cmd["batchVersion"] = preview["batchVersion"]
+                reply = s.request(path, body=cmd)
+                self.assertEqual(reply.status_code, 409)
+                self.assertEqual(reply.json()["code"], code)
+                self.assertEqual(reply.json()["operationStatus"], "conflict")
+                for field in ("requestId", "pool", "keyId"):
+                    self.assertEqual(reply.json()[field], cmd[field])
+
+            for anchor in (now - 1, now, now + 86401):
+                with self.subTest(anchor=anchor):
+                    conflict(anchor, "changed")
+            for version in (None, "unknown", "1.3.9", "1.4.12"):
+                with self.subTest(version=version):
+                    s.cpa.billing_version = version
+                    health = s.data(query)["pluginHealth"]
+                    self.assertEqual(health, dict(available=True, usdBudgets=False))
+                    conflict(now + 86400, "billing-cycle")
+            conflict(None, "billing-cycle")
+            self.assertFalse(s.state.pending(s.a.id))
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+            s.cpa.billing_version = "v1.4.13"
+            s.data(path, body=s.policy(kid, **policy))
+            self.assertNotIn("cycle_anchor_at", s.cpa.submitted_window)
+            self.assertEqual(s.cpa.submitted_window["amount"], 8)
+            s.data(path, body=s.policy(kid, **policy, cycleAnchor=now + 86400))
+            self.assertEqual(s.cpa.submitted_window["amount"], 8)
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], "2026-01-03T00:00:00Z")
+
+    def test_unconfirmed_cycle_anchor_holds_the_original_request_without_retry(self):
+        with site() as s, patch("cpa_deck.budget_cycle.time") as clock:
+            clock.time.return_value = 1767312000
+            path = "/ops-api/keys/limits"
+            policy = dict(enabled=True, amount="8.00", period="weekly", cycleAnchor=1767830400)
+            cmd = s.policy(key_id(s.cpa.keys[0]), **policy)
+            answer = s.cpa.answer
+
+            def ignore_anchor(req):
+                result = answer(req)
+                if req.command == "POST" and req.path == BILLING + "/plans":
+                    next(iter(s.cpa.plans.values()))["windows"][0].pop("cycle_anchor_at", None)
+                return result
+
+            s.cpa.answer = ignore_anchor
+            for _ in range(2):
+                reply = s.request(path, body=cmd)
+                self.assertEqual(reply.status_code, 409)
+                self.assertEqual(reply.json()["operationStatus"], "reconcile_required")
+                self.assertEqual(s.state.pending(s.a.id), cmd["requestId"])
+            receipt = s.data(
+                "/ops-api/operations",
+                body=dict(pool=s.a.number, requestId=cmd["requestId"], action="budget"),
+            )
+            self.assertEqual(receipt["operationStatus"], "reconcile_required")
+            self.assertEqual(receipt["keyId"], cmd["keyId"])
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], "2026-01-08T00:00:00Z")
+            self.assertEqual(s.cpa.trace.count(("POST", BILLING + "/plans")), 1)
 
     def test_live_cycle_must_not_lose_usage_when_only_amount_changes(self):
         with site() as s:
@@ -1309,6 +1404,12 @@ class BillingTests(TestCase):
                 dict(enabled=True, amount="nan", period="weekly"),
                 dict(enabled=True, amount="9", period="hourly"),
                 dict(concurrency=4, amount="500"),
+                dict(concurrency=4, cycleAnchor=None),
+                dict(enabled=False, amount=None, period=None, cycleAnchor=None),
+                *(
+                    dict(enabled=True, amount="9", period="daily", cycleAnchor=value)
+                    for value in (True, 0, 1.5, "1", 253402300800)
+                ),
             ]:
                 body = s.policy(kid, **policy)
                 self.assertEqual(s.request("/ops-api/keys/limits", body=body).status_code, 400)

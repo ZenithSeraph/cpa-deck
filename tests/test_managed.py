@@ -2066,8 +2066,11 @@ class AccessTests(unittest.TestCase):
             )
             self.assertEqual(submit({**add, "global": False}), 200)
             self.assertNotEqual(self.accounts[email]["memberId"], member_id)
-            self.assertEqual(self.accounts[email]["deckActions"], ["issue"])
-            self.assertEqual(self.accounts[email]["deckPools"], ["spruce"])
+            self.assertEqual(
+                self.accounts[email]["poolPolicy"]["assignments"],
+                {"spruce": dict(profile="legacy", actions=["issue"])},
+            )
+            self.assertEqual(self.accounts[email]["poolPolicy"]["pools"], ["spruce"])
             self.assertEqual(submit(cmd), 409)
             self.assertEqual(write.call_count, 2)
 
@@ -2136,6 +2139,7 @@ class AccessTests(unittest.TestCase):
                 "pools": ["spruce"],
                 "fullname": "New name",
                 "permissions": ["issue"],
+                "profile": "daily",
             }
             return self.request(path, headers, "POST", {**body, **changes})[0]
 
@@ -2183,7 +2187,10 @@ class AccessTests(unittest.TestCase):
             directory(paused)
             self.assertEqual(save(form()), 200)
             self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user", "ocean": "user"})
-            self.assertEqual(self.accounts[email]["deckActions"], ["oauth", "refresh", "issue"])
+            assignments = self.accounts[email]["poolPolicy"]["assignments"]
+            self.assertEqual(set(assignments), {"spruce", "ocean"})
+            self.assertIn("resetCheck", assignments["ocean"]["actions"])
+            self.assertNotIn("resetCheck", assignments["spruce"]["actions"])
             directory(active)
             self.assertEqual(save(form()), 200)
             self.assertEqual(self.accounts[email]["poolRoles"], {"spruce": "user"})
@@ -2217,6 +2224,7 @@ class AccessTests(unittest.TestCase):
             execute.assert_called_once()
 
     def test_paused_pool_keeps_saved_actions_but_revocation_removes_access(self):
+        from cpa_deck import permissions
         from cpa_deck.managed import peer_policy, portal_admin_roster as roster
 
         email = "multi@example.com"
@@ -2228,7 +2236,8 @@ class AccessTests(unittest.TestCase):
             patch.object(peer_policy, "REGISTRY", {"pools": [paused]}),
             patch.object(peer_policy, "POOLS", active),
         ):
-            change = {"action": "Set", "global": False, "pools": [], "permissions": ["issue"]}
+            self.restrict("multi", "issue")
+            change = {"action": "Set", "global": False, "pools": [], "poolPolicies": {}}
             saved = roster.propose(change, email, self.accounts, active, owner)
             self.assertEqual(roster.suspended_pools(saved), ["ocean"])
             peer = server.PORTAL_AUTH._account_principal(saved, "sample")
@@ -2248,9 +2257,11 @@ class AccessTests(unittest.TestCase):
             self.assertIsNone(server.PORTAL_AUTH._account_principal(revoked, "sample"))
             self.accounts[email] = revoked
             change["pools"] = ["spruce"]
-            del change["permissions"]
+            del change["poolPolicies"]
             again = roster.propose(change, email, self.accounts, active, owner)
-            self.assertEqual(again["deckActions"], [])
+            self.assertEqual(
+                permissions.pool_policies(again), permissions.daily_assignments(active)
+            )
             self.assertEqual(again["poolRoles"], {"spruce": "user"})
 
     def test_repeated_checks_reread_the_roster_and_only_reuse_an_unchanged_row(self):
@@ -2271,6 +2282,7 @@ class AccessTests(unittest.TestCase):
             first = auth.principal(token, roster=reader)
             first["poolRoles"].clear()
             first["permissions"].clear()
+            first["poolPermissions"]["spruce"].clear()
             again = auth.principal(token, roster=reader)
             self.assertEqual(again["poolRoles"], {"spruce": "admin"})
             self.assertIn("issue", again["permissions"])
@@ -2281,13 +2293,11 @@ class AccessTests(unittest.TestCase):
             other = auth.principal(second, roster=reader)
             self.assertNotEqual(other["memberId"], again["memberId"])
             self.assertEqual(set(other["poolRoles"]), {"spruce", "ocean"})
-            principal.update(
-                poolRoles={"spruce": "user"}, deckPools=["spruce"], deckActions=["issue"]
-            )
+            self.restrict("single", "issue")
             self.assertEqual(
                 auth.principal(token, roster=reader)["permissions"], ["issue", *self.fixed]
             )
-            principal["deckActions"] = ["guard"]  # Same length, different grant.
+            self.restrict("single", "guard")  # Same length, different grant.
             self.assertEqual(
                 auth.principal(token, roster=reader)["permissions"], ["guard", *self.fixed]
             )
@@ -2425,22 +2435,38 @@ class AccessTests(unittest.TestCase):
             self.assertNotIn("future", changed["poolRoles"])
 
     def restrict(self, name, *rights):
+        from cpa_deck import permissions
+        from cpa_deck.managed.portal_admin_roster import with_policy
+
+        row = self.accounts[name + "@example.com"]
+        roles = permissions.managed_roles(row)
+        assigned = [slug for slug, role in roles.items() if role == "admin"]
+        policy = dict(profile="legacy", actions=permissions.expand(rights))
+        if not permissions.profile_allows("legacy", rights):
+            policy = permissions.edit_policy(
+                dict(profile="lead", permissions=permissions.actions_of(policy))
+            )
+        row.update(with_policy(row, assigned, policy))
+        for key in permissions.LEGACY_FIELDS:
+            row.pop(key, None)
+
+    def historical(self, name, *rights):
         row = self.accounts[name + "@example.com"]
         row.update(poolRoles=dict.fromkeys(row["poolRoles"], "user"), poolActions=list(rights))
 
-    def test_pool_defaults_apply_only_to_valid_assignments_and_preserve_older_bits(self):
+    def test_pool_defaults_apply_only_to_valid_assignments_after_first_upgrade(self):
         from cpa_deck import permissions as grants
 
         options = grants.catalogue()
-        self.assertEqual(len(options["permissionOptions"]), 16)
-        self.assertEqual(list(map(len, options["profiles"].values())), [1, 9, 16])
+        self.assertEqual(len(options["permissionOptions"]), 37)
+        self.assertEqual(list(map(len, options["profiles"].values())), [2, 19, 37])
         self.assertEqual(len(grants.BASIC), 7)
         for profile in ("daily", "advanced", "lead", "legacy"):
             for saved in ([], ["oauth"], self.fixed):
                 with self.subTest(profile=profile, saved=saved):
                     old = [] if profile == "legacy" else ["models", "test", "testSaved", "members"]
                     policy = dict(profile=profile, actions=[*saved, *old])
-                    self.assertTrue(grants.valid_policy(policy))
+                    self.assertTrue(grants.valid_policy(policy, historical=True))
                     row = deepcopy(self.accounts["single@example.com"])
                     row.update(
                         poolRoles={"spruce": "user"}, poolPolicy=dict(policy, pools=["spruce"])
@@ -2449,20 +2475,19 @@ class AccessTests(unittest.TestCase):
                     auth = server.PORTAL_AUTH._account_principal
                     peer = auth(row, "sample")
                     self.assertEqual(peer["poolRoles"], {"spruce": "admin"})
-                    self.assertEqual(set(peer["permissions"]), {*self.fixed, *old})
+                    self.assertEqual(set(peer["permissions"]), {*grants.BASIC, *grants.DAILY})
                     self.assertEqual(row, original)
                     self.assertIsNone(auth(dict(row, enabled=False), "sample"))
                     self.assertIsNone(auth(dict(row, deckActions=[]), "sample"))
                     for key in self.fixed:
                         with self.assertRaises(ValueError):
                             grants.edit_policy(dict(profile=profile, permissions=[key]), policy)
-                    edited = grants.edit_policy(
-                        dict(profile=profile, permissions=["limits"]), policy
-                    )
-                    self.assertEqual(set(edited["actions"]), {*saved, *old, "limits"})
+                    migrated = grants.current_policy(row, "spruce")
+                    edited = grants.edit_policy(dict(permissions=["limits"]), migrated)
+                    self.assertEqual(set(edited["actions"]), {*grants.BASIC, "limits"})
                     batch = dict(emails=["a"], profile="adjust", add=["issue"], remove=[])
-                    plan = grants.batch_policies(batch, {"a": policy})["a"]
-                    self.assertEqual(set(plan["actions"]), {*saved, *old, "issue"})
+                    plan = grants.batch_policies(batch, {"a": edited})["a"]
+                    self.assertEqual(set(plan["actions"]), {*grants.BASIC, "limits", "issue"})
                     for key in self.fixed:
                         with self.assertRaises(ValueError):
                             grants.batch_policies(dict(batch, remove=[key]), {"a": policy})
@@ -2474,8 +2499,8 @@ class AccessTests(unittest.TestCase):
         active = registry_row("spruce", 8317)
         paused = dict(registry_row("ocean", 8402), enabled=False)
         registry = dict(pools=[active, paused])
-        self.restrict("multi", "guard", "deleteAccounts", "keyView")
-        self.restrict("single")
+        self.historical("multi", "guard", "deleteAccounts", "keyView")
+        self.historical("single")
         self.accounts.update(
             old=dict(memberId="old", poolRoles={"spruce": "user"}, poolPermissions=["oauth"]),
             gone=dict(memberId="gone", poolRoles={"spruce": "admin"}, enabled=False),
@@ -2484,7 +2509,10 @@ class AccessTests(unittest.TestCase):
                 memberId="new",
                 poolRoles={"spruce": "user"},
                 globalAdmin=False,
-                poolPolicy=dict(pools=["spruce"], **grants.edit_policy({})),
+                poolPolicy=dict(
+                    pools=["spruce"],
+                    assignments={"spruce": grants.edit_policy({"profile": "lead"})},
+                ),
             ),
             full=dict(memberId="full", poolRoles={"spruce": "admin"}),
             legacy=dict(
@@ -2503,7 +2531,7 @@ class AccessTests(unittest.TestCase):
         before = deepcopy(self.document)
         result, summary = plan(self.accounts, self.document["ownerMemberId"], registry)
         self.assertEqual(self.document, before)
-        self.assertEqual(summary["daily"], ["issue"])
+        self.assertEqual(summary["daily"], ["issue", "resetCheck"])
         self.assertEqual(set(self.fixed), set(grants.POOL_DEFAULTS))
         self.assertEqual(summary["basic"], list(grants.BASIC))
         self.assertEqual(len(grants.LEGACY_DAILY), 13)
@@ -2530,12 +2558,8 @@ class AccessTests(unittest.TestCase):
         for email, row in result.items():
             self.assertEqual(grants.managed_roles(row), grants.managed_roles(self.accounts[email]))
             self.assertEqual(set(row["poolRoles"].values()), {"user"})
-            previous = grants.current_policy(self.accounts[email])["actions"]
-            stored = row["poolPolicy"]["actions"]
-            self.assertEqual(set(grants.for_pool_admin(stored)), {*grants.DAILY, *grants.BASIC})
-            self.assertEqual(
-                set(stored) & set(grants.POOL_DEFAULTS), set(previous) & set(grants.POOL_DEFAULTS)
-            )
+            stored = grants.current_policy(row)["actions"]
+            self.assertEqual(set(stored), {*grants.DAILY, *grants.BASIC})
             self.assertNotIn("deckActions", row)
             for key in ("poolPermissions", "poolActions"):
                 self.assertNotIn(key, row)
@@ -2550,7 +2574,7 @@ class AccessTests(unittest.TestCase):
         )
         self.assertEqual(set(grants.managed_roles(self.accounts["mixed"]).values()), {"user"})
 
-    def test_daily_tool_preserves_pre_upgrade_switches_and_ignores_order(self):
+    def test_daily_tool_replaces_pre_upgrade_switches_once_even_without_visible_changes(self):
         from cpa_deck import permissions as grants
         from cpa_deck.managed.owner_grants import plan
 
@@ -2560,18 +2584,20 @@ class AccessTests(unittest.TestCase):
         changed, view = plan({"person": empty}, "owner", registry)
         self.assertEqual(view["changes"][0]["before"], len(grants.POOL_DEFAULTS))
         self.assertFalse(view["changes"][0]["readOnly"])
-        self.assertTrue(set(grants.pool_grants(changed["person"])).isdisjoint(grants.POOL_DEFAULTS))
+        self.assertEqual(
+            set(grants.pool_grants(changed["person"])), set(grants.BASIC + grants.DAILY)
+        )
         old = ["issue", "testSaved", "test", "members", "models"]
         for switches in ([], ["refresh"], list(grants.POOL_DEFAULTS)):
             with self.subTest(switches=switches):
                 policy = dict(profile="daily", pools=["spruce"], actions=old + switches)
                 row = dict(memberId="person", poolRoles={"spruce": "user"}, poolPolicy=policy)
-                self.assertEqual(plan({"person": row}, "owner", registry)[0], {})
+                self.assertIn("person", plan({"person": row}, "owner", registry)[0])
                 policy["actions"].append("limits")
                 changes, preview = plan({"person": row}, "owner", registry)
-                self.assertEqual(preview["changes"][0]["add"], [])
+                self.assertEqual(preview["changes"][0]["add"], ["resetCheck"])
                 self.assertEqual(preview["changes"][0]["remove"], ["limits"])
-                self.assertEqual(set(grants.pool_grants(changes["person"])), set(old + switches))
+                self.assertEqual(grants.current_policy(changes["person"]), grants.edit_policy({}))
                 self.assertEqual(plan(changes, "owner", registry)[0], {})
 
     def test_rollback_scope_marks_conflicting_roles_and_unknown_pools_incomplete(self):
@@ -2626,8 +2652,8 @@ class AccessTests(unittest.TestCase):
         owner = self.headers("owner")
         email = "single@example.com"
         old = [k for k in permissions.PRESETS["advanced"] if k not in {"deleteMember", "template"}]
-        self.assertEqual(len(old), 7)
-        self.assertEqual(len([*old, *self.fixed]), 10)
+        self.assertEqual(len(old), 17)
+        self.assertEqual(len([*old, *self.fixed]), 20)
         self.assertIn("limits", old)
         self.preset("single", "advanced", *old)
         original = deepcopy(self.document)
@@ -2640,7 +2666,7 @@ class AccessTests(unittest.TestCase):
             patch.object(roster, "apply_change", side_effect=roster.execute),
             patch.object(roster, "write_roster") as write,
         ):
-            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v4"):
+            with patch.object(permissions, "POLICY_REVISION", "deck-policy-v5"):
                 previous = self.request(route, owner)[1]["version"]
             form = self.request(route, owner)[1]
             self.assertNotEqual(form["version"], previous)
@@ -2650,6 +2676,7 @@ class AccessTests(unittest.TestCase):
             cmd = dict(
                 action="Batch",
                 emails=[email],
+                poolTargets={email: ["spruce"]},
                 profile="advanced",
                 add=[],
                 remove=[],
@@ -2675,7 +2702,11 @@ class AccessTests(unittest.TestCase):
         def batch(profile, extra=(), removed=()):
             return roster._batch(
                 dict(
-                    profile=profile, emails=[single, multi], add=list(extra), remove=list(removed)
+                    profile=profile,
+                    emails=[single, multi],
+                    poolTargets={single: ["spruce"], multi: ["spruce"]},
+                    add=list(extra),
+                    remove=list(removed),
                 ),
                 self.accounts,
                 ["spruce"],
@@ -2685,8 +2716,10 @@ class AccessTests(unittest.TestCase):
 
         changes = batch("adjust", ["deleteMember"], ["issue"])
         self.assertEqual(
-            grants.current_policy(changes[multi]), dict(profile="legacy", actions=["deleteMember"])
+            grants.current_policy(changes[multi], "spruce"),
+            dict(profile="legacy", actions=["deleteMember"]),
         )
+        self.assertEqual(grants.current_policy(changes[multi], "ocean")["actions"], [])
         self.assertEqual(set(changes[multi]["poolPolicy"]["pools"]), {"ocean", "spruce"})
         advanced = grants.current_policy(changes[single])
         self.assertEqual(advanced["profile"], "advanced")
@@ -2697,9 +2730,9 @@ class AccessTests(unittest.TestCase):
         daily = batch("daily")
         self.assertEqual(set(daily), {multi, single})
         for person, row in daily.items():
-            stored = grants.current_policy(row)
+            stored = grants.current_policy(row, "spruce")
             expected = grants.edit_policy(
-                {"profile": "daily"}, grants.current_policy(self.accounts[person])
+                {"profile": "daily"}, grants.current_policy(self.accounts[person], "spruce")
             )
             self.assertEqual(stored, expected)
             self.assertEqual(
@@ -2715,8 +2748,8 @@ class AccessTests(unittest.TestCase):
                 {"user"},
             )
         stale = dict(action="Set", pools=["spruce"], permissions=[], **{"global": False})
-        with self.assertRaises(roster.RosterConflict):
-            roster.propose(stale, multi, self.accounts, ["spruce"], actor)
+        with self.assertRaises(ValueError):
+            roster.propose(stale, single, self.accounts, ["spruce"], actor)
         for extras in (
             {"poolPermissions": []},
             {"deckPools": ["spruce"]},
@@ -2759,7 +2792,7 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(grants.pool_grants(conflict), [])
         with self.assertRaises(roster.RosterConflict):
             roster.with_grants(converted, ["spruce"], [])
-        for missing in ("pools", "actions", "profile"):
+        for missing in ("pools", "assignments"):
             conflict = dict(
                 converted,
                 poolPolicy={k: v for k, v in converted["poolPolicy"].items() if k != missing},
@@ -2878,12 +2911,14 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(rows[viewer]["permissions"], [])
             self.assertEqual(rows["multi@example.com"]["permissions"], [])
             self.assertEqual(
-                rows["single@example.com"]["permissions"], grants.expand(grants.DELEGATED)
+                set(rows["single@example.com"]["permissions"]), set(grants.BASIC + grants.DAILY)
             )
             cmd = {
                 "action": "Batch",
                 "version": body["version"],
                 "emails": [viewer],
+                "profile": "adjust",
+                "poolTargets": {viewer: ["spruce"]},
                 "add": ["issue"],
                 "remove": [],
             }
@@ -2900,11 +2935,12 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(self.request(path, headers, "POST", cmd)[0], 503)
             write.assert_called_once()
             intended = write.call_args.args[1][viewer]
-            self.assertEqual(intended["deckActions"], [])
+            self.assertEqual(grants.current_policy(intended), grants.edit_policy({}))
             self.assertEqual(grants.managed_roles(intended), {"spruce": "user", "ocean": "admin"})
             self.assertEqual(self.document, original)
 
     def test_batch_preserves_each_profile_and_grants_without_partial_writes(self):
+        from cpa_deck import permissions
         from cpa_deck.managed import portal_admin_roster as roster
 
         path = "/ops-api/admins"
@@ -2915,6 +2951,9 @@ class AccessTests(unittest.TestCase):
         self.restrict("multi", "oauth", "issue")
         self.restrict("single", "refresh")
         before = deepcopy(self.document)
+        assigned = before["accounts"][first]["poolPolicy"]["assignments"]
+        self.assertIsNot(assigned["spruce"], assigned["ocean"])
+        self.assertIsNot(assigned["spruce"]["actions"], assigned["ocean"]["actions"])
 
         def read():
             return json.dumps(self.document).encode(), self.accounts
@@ -2936,7 +2975,9 @@ class AccessTests(unittest.TestCase):
             cmd = dict(
                 action="Batch",
                 emails=[first, second],
-                add=["limits", "members"],
+                profile="adjust",
+                poolTargets={first: ["spruce"], second: ["spruce"]},
+                add=["limits", "concurrency"],
                 remove=["issue"],
                 version=form(),
             )
@@ -2954,6 +2995,11 @@ class AccessTests(unittest.TestCase):
                 dict(add=["oauth", "oauth"]),
                 dict(add=["oauth"]),
                 dict(remove=["refresh"]),
+                dict(poolTargets={first: ["spruce"], second: ["ocean"]}),
+                dict(poolTargets={first: ["spruce", "spruce"], second: ["spruce"]}),
+                dict(poolTargets={first: ["ocean"]}),
+                dict(add=["members"]),
+                dict(add=["resumePaused"]),
                 dict(add=[], remove=[]),
                 dict(pools=["ocean"]),
                 dict(alias="No"),
@@ -2965,33 +3011,125 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(submit(), 200)
             write.assert_called_once()
             self.assertEqual(submit(), 409)
-            for address, rights in (
-                (first, ["oauth", "limits", "members"]),
-                (second, ["refresh", "limits", "members"]),
-            ):
+            for address, retained in ((first, "oauth"), (second, "refresh")):
+                expected = deepcopy(before["accounts"][address])
+                expected["poolPolicy"]["assignments"]["spruce"]["actions"] = [
+                    "limits",
+                    "concurrency",
+                    retained,
+                ]
+                self.assertEqual(self.accounts[address], expected)
                 self.assertEqual(
-                    self.accounts[address],
-                    {
-                        **{
-                            k: v
-                            for k, v in before["accounts"][address].items()
-                            if k != "poolActions"
-                        },
-                        "deckActions": rights,
-                        "deckPools": sorted(before["accounts"][address]["poolRoles"]),
-                    },
+                    permissions.current_policy(self.accounts[address], "spruce")["profile"],
+                    "legacy",
                 )
+            self.assertEqual(
+                permissions.current_policy(self.accounts[first], "ocean")["actions"],
+                ["issue", "oauth"],
+            )
             # An idempotent selection must not rewrite anyone.
             self.assertEqual(submit(version=form()), 200)
             write.assert_called_once()
             self.accounts[second]["enabled"] = False
-            self.assertEqual(submit(version=form(), add=["test"]), 400)
+            self.assertEqual(submit(version=form(), add=["revoke"]), 400)
             self.accounts[second].update(enabled=True, poolPermissions=["issue"])
-            self.assertEqual(submit(version=form(), add=["test"]), 400)
-            self.assertNotIn("test", self.accounts[first]["deckActions"])
+            self.assertEqual(submit(version=form(), add=["revoke"]), 400)
+            self.assertNotIn(
+                "revoke", permissions.current_policy(self.accounts[first], "spruce")["actions"]
+            )
             write.assert_called_once()
 
-    def test_operation_grants_belong_to_a_person_not_a_pool(self):
+    def test_profile_editor_binds_the_pool_actor_and_authorization_through_apply(self):
+        from dataclasses import replace
+        from cpa_deck import permissions
+        from cpa_deck.managed import lifecycle, portal_admin_roster as roster
+
+        slug = "spruce"
+        path = "/ops-pool-api/spruce/profile"
+        headers = self.headers("multi")
+        features = replace(server.F, lifecycle=True)
+        email = "multi@example.com"
+        row = self.accounts[email]
+        row.update(
+            roster.with_policies(
+                row,
+                {
+                    "ocean": permissions.edit_policy({"profile": "daily"}),
+                    slug: permissions.edit_policy({"profile": "lead"}),
+                },
+            )
+        )
+        read = dict(pool="8317", phase="read")
+        job = dict(
+            id=secrets.token_hex(12),
+            slug=slug,
+            action="edit",
+            status="queued",
+            message="accepted",
+        )
+
+        def post(body):
+            return self.request(path, headers, "POST", body)
+
+        with (
+            patch.object(settings, "_active", replace(cfg, features=features)),
+            patch.object(server, "F", features),
+            patch.object(
+                roster,
+                "read_roster",
+                side_effect=lambda: (json.dumps(self.document).encode(), self.accounts),
+            ),
+            patch.object(server.subprocess, "run") as worker,
+            patch.object(lifecycle, "current"),
+            patch.object(lifecycle, "idle"),
+        ):
+            self.assertTrue(self.request("/ops-access", headers)[1]["capabilities"]["poolEdit"])
+            self.assertEqual(self.request(path, self.headers(), "POST", read)[0], 403)
+            self.assertEqual(post(dict(read, pool="8402"))[0], 403)
+            self.assertEqual(
+                self.request(
+                    "/ops-pool-api/ocean/profile", headers, "POST", dict(read, pool="8402")
+                )[0],
+                403,
+            )
+            code, reply = post(read)
+            self.assertEqual(code, 200)
+            self.assertEqual(set(reply["result"]), {"pool", "version", "displayName", "summary"})
+            command = dict(
+                reply["result"], phase="preview", displayName="North", summary="New name"
+            )
+            for extra in (dict(code="brook"), dict(actor="other"), dict(action="disable")):
+                self.assertEqual(post({**command, **extra})[0], 400)
+            worker.assert_not_called()
+            worker.return_value.returncode = 0
+            worker.return_value.stdout = '{"ok":true,"message":"ok"}'
+            code, reply = post(command)
+            self.assertEqual(code, 200)
+            request = json.loads(worker.call_args.kwargs["input"])
+            self.assertEqual(request["actor"], row["memberId"])
+            self.assertEqual(request["code"], slug)
+            self.assertEqual(lifecycle.plan(request)[2]["displayName"], "North")
+            with self.assertRaises(lifecycle.Conflict):
+                lifecycle.plan(dict(request, code="brook"))
+            apply = dict(reply["result"], phase="apply")
+            self.assertEqual(post(dict(apply, summary="Other"))[0], 409)
+            row["alias"] = "Changed"
+            self.assertEqual(post(apply)[0], 409)
+            worker.assert_called_once()
+            code, reply = post(command)
+            self.assertEqual(code, 200)
+            worker.return_value.stdout = json.dumps(dict(ok=True, job=job))
+            code, reply = post(dict(reply["result"], phase="apply"))
+            self.assertEqual(code, 202)
+            self.assertEqual(reply["result"], dict(pool="8317", jobId=job["id"]))
+            submitted = json.loads(worker.call_args.kwargs["input"])
+            self.assertEqual(lifecycle.plan(submitted)[2]["summary"], "New name")
+            row["enabled"] = False
+            with self.assertRaises(lifecycle.Conflict):
+                lifecycle.plan(submitted)
+            self.assertIn(post(read)[0], (401, 403))
+
+    def test_operation_grants_are_independent_for_each_person_and_pool(self):
         from cpa_deck import permissions
         from cpa_deck.managed import portal_admin_roster as roster
 
@@ -3023,7 +3161,10 @@ class AccessTests(unittest.TestCase):
                 email="multi@example.com",
                 pools=["spruce", "ocean"],
                 version=data["version"],
-                permissions=[],
+                poolPolicies={
+                    "spruce": dict(profile="advanced", permissions=["limits", "routeView"]),
+                    "ocean": dict(profile="daily", permissions=["issue"]),
+                },
                 **{"global": False},
             )
             for bad in (
@@ -3036,24 +3177,47 @@ class AccessTests(unittest.TestCase):
                 [1],
                 [""],
             ):
+                invalid = {**cmd["poolPolicies"], "ocean": dict(profile="daily", permissions=bad)}
                 self.assertEqual(
-                    self.request(path, headers, "POST", dict(cmd, permissions=bad))[0], 400
+                    self.request(path, headers, "POST", dict(cmd, poolPolicies=invalid))[0], 400
                 )
+            for invalid in (
+                {"poolPolicies": {"spruce": cmd["poolPolicies"]["spruce"]}},
+                {"permissions": []},
+                {"profile": "lead"},
+                *(
+                    {
+                        "poolPolicies": {
+                            **cmd["poolPolicies"],
+                            "ocean": dict(profile="daily", permissions=[blocked]),
+                        }
+                    }
+                    for blocked in permissions.NO_DAILY
+                ),
+            ):
+                self.assertEqual(self.request(path, headers, "POST", {**cmd, **invalid})[0], 400)
             self.assertEqual(self.request(path, session, "POST", cmd)[0], 403)
             self.assertEqual(self.request(path, headers, "POST", cmd)[0], 200)
             self.assertEqual(self.request(path, headers, "POST", cmd)[0], 409)
             # Even assigning both current pools cannot grant global access.
             actor = self.accounts[cmd["email"]]
             self.assertEqual(actor["poolRoles"], {"spruce": "user", "ocean": "user"})
-            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], self.fixed)
+            access = self.request("/ops-access", session)[1]
+            self.assertEqual(access["role"], "pool-admin")
+            self.assertEqual(set(access["permissions"]), set(permissions.BASIC))
             self.assertEqual(
-                self.request("/ops-access", self.headers())[1]["permissions"],
-                [k for k in permissions.DELEGATED if k not in self.fixed] + self.fixed,
+                set(access["poolPermissions"]["spruce"]),
+                {"limits", "routeView", *permissions.BASIC},
+            )
+            self.assertEqual(set(access["poolPermissions"]["ocean"]), {"issue", *permissions.BASIC})
+            self.assertEqual(
+                set(self.request("/ops-access", self.headers())[1]["permissions"]),
+                set(permissions.BASIC + permissions.DAILY),
             )
             self.assertEqual(self.request("/ops-api/operations", session)[0], 403)
             for slug in ("spruce", "ocean"):
                 for action, required in permissions.ROUTES.items():
-                    if required in self.fixed:
+                    if required in access["poolPermissions"][slug]:
                         continue
                     with self.subTest(slug=slug, action=action):
                         code, _ = self.request(
@@ -3062,22 +3226,27 @@ class AccessTests(unittest.TestCase):
                         self.assertEqual(code, 403)
             current = get()
             saved = next(item for item in current["accounts"] if item["email"] == cmd["email"])
-            self.assertEqual(saved["permissions"], self.fixed)
-            self.assertEqual(actor["deckActions"], ["oauth", "refresh"])
+            self.assertEqual(set(saved["permissions"]), set(permissions.BASIC))
+            self.assertEqual(
+                saved["poolPolicies"], permissions.projected(permissions.pool_policies(actor))
+            )
             self.assertEqual(set(saved["pools"]), {"spruce", "ocean"})
             old = dict(cmd, pools=["ocean"], version=current["version"])
-            del old["permissions"]
+            del old["poolPolicies"]
             self.assertEqual(self.request(path, headers, "POST", old)[0], 200)
-            self.assertEqual(self.request("/ops-access", session)[1]["permissions"], self.fixed)
+            self.assertEqual(
+                self.request("/ops-access", session)[1]["permissions"],
+                access["poolPermissions"]["ocean"],
+            )
             self.assertEqual(self.request("/ops-pool-api/spruce/status", session)[0], 403)
             self.assertEqual(
                 self.request("/ops-pool-api/ocean/quota/guard", session, "POST", {})[0], 403
             )
-            cmd.update(permissions=["test", "models"], version=get()["version"])
-            self.assertEqual(self.request(path, headers, "POST", cmd)[0], 200)
+            reassign = dict(old, pools=cmd["pools"], version=get()["version"])
+            self.assertEqual(self.request(path, headers, "POST", reassign)[0], 200)
             self.assertEqual(
-                self.request("/ops-access", session)[1]["permissions"],
-                ["models", "test", *self.fixed],
+                set(self.request("/ops-access", session)[1]["poolPermissions"]["spruce"]),
+                set(permissions.DAILY + permissions.BASIC),
             )
             self.assertEqual(
                 self.request(
@@ -3094,12 +3263,12 @@ class AccessTests(unittest.TestCase):
                     path,
                     headers,
                     "POST",
-                    dict(cmd, permissions=["issue"], pools=["spruce"], version=get()["version"]),
+                    dict(old, pools=["spruce"], version=get()["version"], profile="daily"),
                 )[0],
                 200,
             )
             latest = self.request("/ops-access", session)[1]
-            self.assertEqual(latest["permissions"], ["issue", *self.fixed])
+            self.assertEqual(set(latest["permissions"]), set(permissions.DAILY + permissions.BASIC))
             self.assertEqual([p["slug"] for p in latest["pools"]], ["spruce"])
 
     def test_older_selections_cannot_grant_advanced_actions_or_merge_conflicting_lists(self):
@@ -3146,11 +3315,11 @@ class AccessTests(unittest.TestCase):
             patch.object(roster, "write_roster"),
         ):
             actual = self.request("/ops-access", scope)[1]["permissions"]
-            stored = set(old).intersection(permissions.DELEGATED)
-            self.assertEqual(set(actual), stored | set(self.fixed))
+            daily = set(permissions.BASIC + permissions.DAILY)
+            self.assertEqual(set(actual), daily)
             self.assertEqual(assign(), 200)
             self.assertNotIn("poolPermissions", self.accounts[email])
-            self.assertEqual(set(self.accounts[email]["deckActions"]), stored)
+            self.assertEqual(set(permissions.pool_grants(self.accounts[email])), daily)
             self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
             # A different selection made in 0.7.0 after rollback must not combine
             # with the newer list. The owner can repair just this account.
@@ -3160,24 +3329,22 @@ class AccessTests(unittest.TestCase):
             self.assertEqual((account["enabled"], account["needsReview"]), (False, True))
             self.assertFalse(account["pools"] or account["permissions"])
             self.assertEqual(assign(), 400)
-            self.assertEqual(assign(permissions=["issue"]), 200)
+            self.assertEqual(assign(permissions=["issue"]), 400)
+            self.assertEqual(assign(profile="daily", permissions=["issue"]), 200)
             self.assertEqual(
-                self.request("/ops-access", scope)[1]["permissions"], ["issue", *self.fixed]
+                set(self.request("/ops-access", scope)[1]["permissions"]),
+                {"issue", *permissions.BASIC},
             )
             self.assertNotIn("poolPermissions", self.accounts[email])
             self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
             self.assertEqual(self.request("/ops-pool-api/spruce/status", scope)[0], 403)
             self.accounts[email]["enabled"] = False
             self.assertEqual(assign(), 200)
-            self.assertEqual(self.request("/ops-access", scope)[1]["permissions"], self.fixed)
+            self.assertEqual(set(self.request("/ops-access", scope)[1]["permissions"]), daily)
             self.assertEqual(assign(permissions=list(permissions.MANAGED)), 400)
-            self.assertEqual(assign(permissions=list(permissions.DELEGATED)), 200)
+            self.assertEqual(assign(permissions=list(permissions.DELEGATED)), 400)
             self.assertNotIn("poolActions", self.accounts[email])
-            historical = [k for k in permissions.DELEGATED if k not in self.fixed]
-            self.assertEqual(self.accounts[email]["deckActions"], historical)
-            self.assertEqual(
-                self.request("/ops-access", scope)[1]["permissions"], historical + self.fixed
-            )
+            self.assertEqual(set(self.request("/ops-access", scope)[1]["permissions"]), daily)
             self.assertEqual(self.accounts[email]["poolRoles"], {"ocean": "user"})
         for field, value in (
             ("poolActions", None),
@@ -3756,10 +3923,17 @@ class AccessTests(unittest.TestCase):
                     ):
                         self.assertEqual(self.deck_command(dict(op, ref=ref))[0], 403)
                     acc = self.deck_command({"action": "accounts"})[1]["result"]["accounts"][0]
-                    self.assertEqual("priority" in acc, role == "advanced")
+                    self.assertNotIn("priority", acc)
+                    self.assertEqual("note" in acc, role == "advanced")
                     self.assertEqual(
                         self.deck_command(
                             dict(action="accountStatus", ref=acc["ref"], disabled=True)
+                        )[0],
+                        200 if role == "advanced" else 403,
+                    )
+                    self.assertEqual(
+                        self.deck_command(
+                            dict(action="accountStatus", ref=acc["ref"], disabled=False)
                         )[0],
                         403,
                     )
@@ -4067,10 +4241,15 @@ class AccessTests(unittest.TestCase):
 
             initial = listing()
             ref = initial["providers"][0]["ref"]
+            reveal = dict(action="providerReveal", ref=ref)
+            preview = self.deck_command(reveal)[1]["result"]
+            self.assertEqual(set(preview), {"revealTicket"})
+            reveal["ticket"] = preview["revealTicket"]
             self.assertEqual(
-                self.deck_command(dict(action="providerReveal", ref=ref))[1]["result"],
+                self.deck_command(reveal)[1]["result"],
                 dict(secret=tools.provider),
             )
+            self.assertEqual(self.deck_command(reveal)[0], 409)
             cmd = dict(
                 action="providerAdd",
                 type="deepseek",
@@ -4121,6 +4300,70 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(len(tools.probes), 1)
             tools.groups[tools.family][0]["proxy-url"] = "https://example.com/"
             self.assertEqual(listing()["providers"], [])
+
+    def test_deck_routing_checks_pool_grants_and_preserves_other_native_fields(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            view = dict(action="routeView")
+            self.preset("single", "daily")
+            self.assertEqual(self.deck_command(view)[0], 403)
+            self.assertFalse(tools.native)
+            self.preset("single", "advanced")
+            response, body = self.deck_command(view)
+            self.assertEqual(response, 200)
+            self.assertEqual(len(body["result"]["routes"]), 3)
+            change = dict(
+                action="routeMode", version=body["result"]["version"], mode="weighted-round-robin"
+            )
+            old = deepcopy(tools.routing)
+            self.assertEqual(self.deck_command(change, slug="ocean")[0], 403)
+            self.assertFalse(tools.generation)
+            self.assertEqual(self.deck_command(change)[0], 200)
+            old["strategy"] = change["mode"]
+            self.assertEqual(tools.routing, old)
+            self.assertEqual(self.deck_command(change)[0], 409)
+            self.assertEqual(tools.generation, 1)
+            current = self.deck_command(view)[1]["result"]
+            exclude = dict(
+                action="routeWeight",
+                ref=current["routes"][0]["ref"],
+                version=current["version"],
+                weight=0,
+            )
+            self.assertEqual(self.deck_command(exclude)[0], 403)
+            self.assertNotIn("weight", tools.files[0])
+            self.preset("single", "lead")
+            self.assertEqual(self.deck_command(exclude)[0], 409)
+            current = self.deck_command(view)[1]["result"]
+            exclude.update(version=current["version"], ref=current["routes"][0]["ref"])
+            self.assertEqual(self.deck_command(exclude)[0], 200)
+            self.assertEqual(tools.files[0]["weight"], 0)
+
+    def test_account_test_rejects_plugin_drift_and_ambiguous_routes_before_post(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.preset("single", "daily")
+            row = self.deck_command({"action": "accounts"})[1]["result"]["accounts"][0]
+            command = dict(action="accountTest", ref=row["ref"])
+            ticket = self.deck_command(command)[1]["result"]["ticket"]
+            tools.plugin["artifact_sha256"] = "f" * 64
+            self.assertEqual(self.deck_command(dict(command, ticket=ticket))[0], 409)
+            routes = tools.plugin["management_routes"]
+            for change in (
+                dict(registered=False),
+                dict(fused=True),
+                dict(runtime_generation=None),
+                dict(management_routes=routes[1:]),
+                dict(management_routes=routes + routes),
+            ):
+                with patch.dict(tools.plugin, change):
+                    status, result = self.deck_command(command)
+                    self.assertEqual(status, 409)
+                    self.assertEqual(result["result"], {"reason": "testUnavailable"})
+            self.assertFalse(tools.saved)
+            self.assertTrue(all(path.startswith("/v8/management/") for _, path in tools.native))
 
     def test_saved_test_rejects_contradictory_billing_evidence_without_retry(self):
         from tests.pool_tools import PoolTools
@@ -4235,12 +4478,12 @@ class AccessTests(unittest.TestCase):
 
             self.restrict("single", "accounts")
             ref = inventory()["accounts"][0]["ref"]
-            edit = dict(action="accountEdit", ref=ref, note="Training", priority=3)
+            edit = dict(action="accountEdit", ref=ref, note="Training")
             self.assertEqual(self.deck_command(dict(edit, headers={}))[0], 400)
-            self.assertEqual(self.deck_command(dict(edit, priority=True))[0], 400)
+            self.assertEqual(self.deck_command(dict(edit, priority=3))[0], 400)
             self.assertEqual(self.deck_command(edit)[0], 200)
             self.assertEqual(self.deck_command(edit)[0], 409)
-            self.assertEqual((first["note"], first["priority"]), ("Training", 3))
+            self.assertEqual((first["note"], first["priority"]), ("Training", 1))
             ref = inventory()["accounts"][0]["ref"]
             self.assertEqual(self.deck_command(dict(action="accountDelete", ref=ref))[0], 403)
             self.assertEqual(
@@ -4250,18 +4493,48 @@ class AccessTests(unittest.TestCase):
             identity = dict(
                 identity=first["auth_index"], file_name=first["name"], account_id="example"
             )
+            first["id_token"] = {"chatgpt_account_id": identity["account_id"]}
             guard._record(cfg, identity, [604800], int(time.time()))
             self.addCleanup(guard._forget, cfg["id"], first["auth_index"])
-            for rights in (["accounts"], ["deleteAccounts", "guard"], ["accounts", "guard"]):
+            self.preset("single", "lead")
+            pending = inventory()["accounts"][0]
+            self.assertTrue(pending["protected"])
+            self.assertNotIn("resume", pending)
+            enable = dict(action="accountStatus", ref=pending["ref"], disabled=False)
+            self.assertEqual(self.deck_command(enable)[0], 403)
+            self.assertEqual(self.deck_command(dict(enable, resume="0" * 64))[0], 409)
+            guard._version(cfg, identity, first["modtime"])
+            for rights in (
+                ["accounts"],
+                ["deleteAccounts", "guard"],
+                ["accountEnable", "guard"],
+                ["accountEnable", "guardDisable"],
+            ):
                 self.restrict("single", *rights)
                 item = inventory()["accounts"][0]
                 self.assertTrue(item["protected"])
+                self.assertNotIn("resume", item)
                 self.assertEqual(
                     self.deck_command(dict(action="accountDelete", ref=item["ref"]))[0], 403
                 )
                 command = dict(action="accountStatus", ref=item["ref"], disabled=False)
-                if rights != ["accounts", "guard"]:
-                    self.assertEqual(self.deck_command(command)[0], 403)
+                self.assertEqual(self.deck_command(command)[0], 403)
+                self.assertEqual(self.deck_command(dict(command, resume="0" * 64))[0], 403)
+                self.assertTrue(first["disabled"])
+            self.preset("single", "lead")
+            ready = inventory()["accounts"][0]
+            command["ref"] = ready["ref"]
+            self.assertEqual(self.deck_command(command)[0], 403)
+            command["resume"] = ready["resume"]
+            first["id_token"]["chatgpt_account_id"] = "replacement"
+            self.assertNotIn("resume", inventory()["accounts"][0])
+            self.assertEqual(self.deck_command(command)[0], 409)
+            first["id_token"]["chatgpt_account_id"] = identity["account_id"]
+            guard._version(cfg, identity, "2025-01-01T11:00:00Z")
+            self.assertNotIn("resume", inventory()["accounts"][0])
+            self.assertEqual(self.deck_command(command)[0], 409)
+            self.assertTrue(first["disabled"])
+            guard._version(cfg, identity, first["modtime"])
             tools.mismatch = True
             status, result = self.deck_command(command)
             self.assertEqual(status, 502)
@@ -4369,7 +4642,7 @@ class AccessTests(unittest.TestCase):
                 peer = {"permissions": grants}
                 self.assertEqual(
                     [op for op in permissions.MANAGED if permissions.permits(peer, op)],
-                    [option] if option in permissions.DELEGATED else [],
+                    [option] if option in (*permissions.DELEGATED, "diagnostics") else [],
                 )
         # Import can replace an existing credential, but never grants export.
         self.assertFalse(permissions.permits({"permissions": ["importAccounts"]}, "accounts"))
@@ -4534,9 +4807,7 @@ class AccessTests(unittest.TestCase):
         }
         for person in (first, second, shared):
             identity.install(meta, person)
-        local = {"alpha": True, "both": True}
-        all_members = {**local, "other": True}
-        scoped = {**local, "both": False}
+        local = {"alpha": True, "both": False}
 
         def verify(path, actor, view, expected):
             status, reply = self.request(path + "?pool=8317" + view, self.headers(actor))
@@ -4556,34 +4827,38 @@ class AccessTests(unittest.TestCase):
                 server.billing_usage, "read_usage", return_value={"available": False}
             ) as ledger,
         ):
-            verify(owner, "owner", "&view=members", all_members)
-            verify(delegated, "single", "&view=members", scoped)
+            verify(owner, "owner", "&view=members", local)
+            verify(delegated, "single", "&view=members", local)
             self.assertEqual(
                 self.request(owner + "?pool=8317&view=members", self.headers())[0], 403
             )
-            keys.assert_not_called()
+            self.assertEqual(keys.call_count, 2)
             ledger.assert_not_called()
             inventory = verify(owner, "owner", "&view=directory", local)
             self.assertEqual(inventory["view"], "directory")
             self.assertEqual(len(inventory["keys"]), 2)
-            verify(owner, "owner", "", all_members)
-            verify(delegated, "single", "&view=directory", scoped)
+            verify(owner, "owner", "", local)
+            verify(delegated, "single", "&view=directory", local)
             self.assertEqual(ledger.call_count, 3)
 
     def _issuance_site(self):
         from io import BytesIO
         from types import SimpleNamespace
-        from tests.support import MockCPA, PLUGINS, BILLING, KEYS
+        from tests.support import MockCPA, PLUGINS, KEYS
 
         mock = MockCPA()
 
-        def call(path, method="GET", data=None):
+        def call(path, method="GET", data=None, headers=None):
             raw = json.dumps(data).encode()
             req = SimpleNamespace(
                 path=path,
                 command=method,
                 rfile=BytesIO(raw),
-                headers={"Content-Length": str(len(raw)), "Authorization": "Bearer " + mock.secret},
+                headers={
+                    "Content-Length": str(len(raw)),
+                    "Authorization": "Bearer " + mock.secret,
+                    **(headers or {}),
+                },
             )
             status, reply = mock.answer(req)
             if status != 200:
@@ -4599,8 +4874,11 @@ class AccessTests(unittest.TestCase):
             mock.trace.append((method, KEYS))
             return {}
 
-        def billing(cfg, method, path, body=None):
-            return call(path if path == PLUGINS else BILLING + path, method, body)
+        def billing(cfg, method, path, body=None, *, api=None):
+            if path == PLUGINS:
+                return call(path, method, body)
+            endpoint, headers = api.request(method, path)
+            return call(endpoint, method, body, headers)
 
         tmp = Path(self.enterContext(TemporaryDirectory()))
         for attr, value in dict(
@@ -4730,7 +5008,10 @@ class AccessTests(unittest.TestCase):
         member = server.member_identity.selection(
             {}, mode="new", alias_value="elm", fullname_value="Example Name"
         )
-        meta = {"_members": {member["memberId"]: member}}
+        meta = {
+            "_members": {member["memberId"]: member},
+            "8317": {server.key_id(mock.keys[0]): server.member_identity.key_fields(member)},
+        }
         server.save_key_meta(meta)
         admin = self.headers()
         prefix = "/ops-pool-api/spruce/"
@@ -4749,6 +5030,113 @@ class AccessTests(unittest.TestCase):
         self.assertNotIn(member["memberId"], json.dumps(reply))
         self.assertEqual(before, mock.keys)
         self.assertEqual(server.load_key_meta(strict=True), meta)
+
+    def test_native_link_and_single_key_are_local_and_preserve_billing(self):
+        mock = self._issuance_site()
+        original = deepcopy(mock.active)
+        headers = self.headers()
+        base = "/ops-pool-api/spruce/"
+        read = base + "keys?pool=8317"
+        self._profile("advanced")
+        first = self.request(read, headers)[1]
+        row = first["keys"][0]
+        self.assertTrue(row["unlinked"])
+        self.assertNotIn("canLinkMember", row)
+        request = dict(
+            pool="8317",
+            keyId=row["id"],
+            configVersion=first["configVersion"],
+            memberMode="new",
+            alias="birch",
+            fullname="Example Birch",
+            requestId="link-demo",
+        )
+        link = base + "members/link"
+        self.assertEqual(self.request(link, headers, "POST", request)[0], 403)
+        self._profile("lead")
+        self.assertTrue(self.request(read, headers)[1]["keys"][0]["canLinkMember"])
+        owner = self.request("/ops-api/keys?pool=8317", self.headers("owner"))[1]
+        self.assertTrue(owner["keys"][0]["canLinkMember"])
+        retired = {"8317": {row["id"]: {"deletedAt": 1}}}
+        with patch.object(server, "load_key_meta", return_value=retired):
+            held = self.request(read, headers)[1]
+            self.assertNotIn("canLinkMember", held["keys"][0])
+            attempt = dict(request, configVersion=held["configVersion"])
+            self.assertEqual(self.request(link, headers, "POST", attempt)[0], 409)
+        self.assertEqual(self.request(link, headers, "POST", dict(request, pool="8402"))[0], 403)
+        stale = dict(request, configVersion="a" * 64)
+        self.assertEqual(self.request(link, headers, "POST", stale)[0], 409)
+        status, linked = self.request(link, headers, "POST", request)
+        self.assertEqual(status, 200)
+        changed = self.request(read, headers)[1]
+        self.assertNotEqual(changed["configVersion"], first["configVersion"])
+        self.assertEqual(changed["keys"][0]["memberId"], linked["memberId"])
+        self.assertNotIn("canLinkMember", changed["keys"][0])
+        self.assertEqual(self.request(link, headers, "POST", request)[0], 409)
+        duplicate = dict(
+            request,
+            configVersion=changed["configVersion"],
+            templateVersion=changed["templateVersion"],
+            memberMode="existing",
+            memberId=linked["memberId"],
+            requestId="second-key",
+        )
+        del duplicate["keyId"]
+        for user, prefix in (("owner", "/ops-api/"), ("single", base)):
+            code, body = self.request(prefix + "keys/create", self.headers(user), "POST", duplicate)
+            self.assertEqual((code, body["code"]), (409, "member-key"))
+        self.assertEqual(len(mock.keys), 1)
+        self.assertEqual(mock.active, original)
+        self.assertFalse(mock.trace)
+
+    def test_linking_an_idle_member_checks_the_old_and_the_new_scope(self):
+        mock = self._issuance_site()
+        self._profile("lead", ["linkMember", "revoke"])
+        headers = self.headers()
+        base = "/ops-pool-api/spruce/"
+        person = server.member_identity.selection(
+            {}, mode="new", alias_value="elm", fullname_value="Example Name"
+        )
+        mid = person["memberId"]
+        past_key = secrets.token_hex(24)
+        old_id, old = server.key_id(past_key), server.billing_scope(past_key)
+        meta = {"_members": {mid: person}, "8317": {old_id: dict(person)}}
+        server.member_identity.retired(
+            meta, "8317", old_id, server.billing_usage.history_id(old), int(time.time())
+        )
+        server.save_key_meta(meta)
+        directory = self.request(base + "keys?pool=8317", headers)[1]
+        data = dict(
+            pool="8317",
+            keyId=directory["keys"][0]["id"],
+            configVersion=directory["configVersion"],
+            memberId=mid,
+            memberMode="existing",
+            alias=person["alias"],
+            fullname=person["fullname"],
+            requestId="link-idle",
+        )
+
+        def link():
+            return self.request(base + "members/link", headers, "POST", data)
+
+        self.assertEqual(link()[0], 403)
+        self._profile("lead")
+        mock.active[old] = dict(scope=old, in_config=False, concurrency_limit=3)
+        self.assertEqual(link()[1]["code"], "continuity")
+        mock.active[old]["concurrency_limit"] = 0
+        target = mock.active[server.billing_scope(mock.keys[0])]
+        target["current_concurrency"] = 1
+        self.assertEqual(link()[1]["code"], "continuity")
+        target["current_concurrency"] = 0
+        self.assertEqual(server.load_key_meta(strict=True), meta)
+        observed = deepcopy(meta)
+        observed["8317"][old_id].pop("retiredByDeck")
+        server.save_key_meta(observed)
+        self.assertEqual(link()[1]["code"], "continuity")
+        server.save_key_meta(meta)
+        self.assertEqual(link()[1]["memberId"], mid)
+        self.assertTrue(all(method == "GET" for method, _ in mock.trace))
 
     def test_key_requests_must_name_the_same_pool_as_the_url(self):
         mock = self._issuance_site()
@@ -4843,6 +5231,21 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(
             self.request(prefix + "keys/template?pool=8317", admin)[1]["template"], rule
         )
+        status, denied = self.request(prefix + "keys/rotate", admin, "POST", rotate)
+        self.assertEqual((status, denied["code"]), (409, "continuity"))
+        self.assertEqual(mock.keys, old + [issued["apiKey"]])
+        old = mock.keys[:]
+        unrestricted = dict(
+            create,
+            **read(),
+            alias="other",
+            fullname="Other Name",
+            requestId="unlimited-example",
+            override=server.issuance.UNLIMITED,
+        )
+        status, issued = self.request("/ops-api/keys/create", root, "POST", unrestricted)
+        self.assertEqual(status, 200)
+        rotate = dict(pool="8317", requestId="rotate-next", keyId=issued["keyId"], **read())
         status, new = self.request(prefix + "keys/rotate", admin, "POST", rotate)
         self.assertEqual(status, 200, new.get("code"))
         self.assertEqual(mock.keys, old + [new["apiKey"]])
@@ -4850,7 +5253,7 @@ class AccessTests(unittest.TestCase):
         raw = json.dumps(server.load_key_meta(strict=True))
         self.assertNotIn(issued["apiKey"], raw)
         self.assertNotIn(new["apiKey"], raw)
-        receipt = dict(action="rotate", pool="8317", requestId="rotate-demo")
+        receipt = dict(action="rotate", pool="8317", requestId="rotate-next")
         for route, user, action, expected in (
             (prefix, admin, "rotate", "succeeded"),
             (prefix, admin, "create", "unknown"),
@@ -4861,6 +5264,73 @@ class AccessTests(unittest.TestCase):
             )
             self.assertEqual((status, result["operationStatus"]), (200, expected))
             self.assertNotIn("apiKey", result)
+
+    def test_unified_template_rechecks_billing_and_advances_only_the_issued_anchor(self):
+        mock = self._issuance_site()
+        self._profile("advanced")
+        admin = self.headers()
+        base = "/ops-pool-api/spruce/keys"
+        path = base + "/template"
+        read = path + "?pool=8317"
+        initial = self.request(read, admin)[1]
+        anchor = int(time.time()) + 3600
+        rule = dict(amount="18.00", period="daily", concurrency=3, cycleAnchor=anchor)
+        update = dict(
+            pool="8317",
+            requestId="cycle-template",
+            templateVersion=initial["templateVersion"],
+            template=rule,
+        )
+        self.assertEqual(self.request(path, admin, "POST", update)[0], 403)
+        self.assertEqual(self.request(read, admin)[1], initial)
+        self._profile("lead")
+        promoted = self.request(read, admin)[1]
+        self.assertNotEqual(promoted["accessRevision"], initial["accessRevision"])
+        self.assertEqual(promoted, dict(initial, accessRevision=promoted["accessRevision"]))
+        mock.billing_version = "1.3.9"
+        status, error = self.request(path, admin, "POST", update)
+        self.assertEqual(status, 409)
+        self.assertEqual(error["code"], "billing-cycle")
+        self.assertEqual(self.request(read, admin)[1], promoted)
+        ordinary = dict(update, requestId="old-cycle", template=dict(rule))
+        del ordinary["template"]["cycleAnchor"]
+        self.assertEqual(self.request(path, admin, "POST", ordinary)[0], 409)
+        self.assertEqual(self.request(read, admin)[1], promoted)
+        mock.billing_version = "v1.4.13"
+        status, saved = self.request(path, admin, "POST", dict(update, requestId="new-cycle"))
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["template"], rule)
+        self.assertNotEqual(saved["templateVersion"], initial["templateVersion"])
+        self._profile("daily")
+        directory = self.request(base + "?pool=8317", admin)[1]
+        self.assertNotIn("template", directory)
+        create = dict(
+            pool="8317",
+            requestId="cycle-issue",
+            memberMode="new",
+            fullname="Example Name",
+            alias="elm",
+            configVersion=directory["configVersion"],
+            templateVersion=directory["templateVersion"],
+        )
+        issue = base + "/create"
+        override = dict(create, override=dict(rule, cycleAnchor=anchor + 1))
+        self.assertEqual(self.request(issue, admin, "POST", override)[0], 403)
+        mock.billing_version = None
+        self.assertEqual(self.request(issue, admin, "POST", create)[0], 409)
+        self.assertFalse(any(method != "GET" for method, _ in mock.trace))
+        mock.billing_version = "1.5.6"
+        with patch.object(server.budget_cycle, "time") as clock:
+            clock.time.return_value = anchor + 2 * 86400
+            status, issued = self.request(issue, admin, "POST", dict(create, requestId="issue-now"))
+        self.assertEqual(status, 200)
+        record = mock.active[server.billing_scope(issued["apiKey"])]
+        window = mock.plans[record["plan_id"]]["windows"][0]
+        expected = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(anchor + 3 * 86400))
+        self.assertEqual(window["cycle_anchor_at"], expected)
+        self.assertEqual((window["period_seconds"], record["concurrency_limit"]), (86400, 3))
+        self._profile("advanced")
+        self.assertEqual(self.request(read, admin)[1]["template"], rule)
 
     def test_rotation_can_read_the_version_without_learning_or_overriding_limits(self):
         mock = self._issuance_site()
@@ -4885,7 +5355,8 @@ class AccessTests(unittest.TestCase):
             alias="elm",
             **read(),
         )
-        status, issued = self.request(prefix + "keys/create", admin, "POST", create)
+        self.assertEqual(self.request(prefix + "keys/create", admin, "POST", create)[0], 403)
+        status, issued = self.request("/ops-api/keys/create", root, "POST", create)
         self.assertEqual(status, 200)
         original = mock.keys[:]
         old = read()
@@ -4905,14 +5376,14 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.request(url, admin, "POST", cmd)[0], 409)
         cmd.update(current, requestId="new-policy")
         denied = dict(cmd, requestId="try-override", override=update["template"])
-        self.assertEqual(self.request(url, admin, "POST", denied)[0], 403)
+        self.assertEqual(self.request(url, admin, "POST", denied)[0], 409)
         self.assertEqual(mock.keys, original)
         status, result = self.request(url, admin, "POST", cmd)
         self.assertEqual(status, 200)
         self.assertNotIn("template", result)
         self.assertEqual(mock.keys, original[:-1] + [result["apiKey"]])
         self.assertEqual(
-            mock.active[server.billing_scope(result["apiKey"])]["concurrency_limit"], 7
+            mock.active[server.billing_scope(result["apiKey"])]["concurrency_limit"], 0
         )
 
     def test_departed_scope_is_not_active_and_bad_membership_never_triggers_sync(self):
@@ -4953,19 +5424,18 @@ class AccessTests(unittest.TestCase):
         )
         issued = self.request("/ops-api/keys/create", h, "POST", create)[1]
         rotate = dict(pool="8317", requestId="test-rotate", keyId=issued["keyId"], **version())
-        apply = server.issuance.Provision.apply
+        before_replace = server.issuance.Provision.before_replace
 
-        def change(provision, *args):
-            apply(provision, *args)
-            mock.active[provision.sid]["concurrency_limit"] = 8
+        def change(provision):
+            mock.active[server.billing_scope(issued["apiKey"])]["concurrency_limit"] = 8
+            before_replace(provision)
 
-        with patch.object(server.issuance.Provision, "apply", change):
+        with patch.object(server.issuance.Provision, "before_replace", change):
             code, reply = self.request("/ops-api/keys/rotate", h, "POST", rotate)
-        self.assertIn(code, (409, 500))
+        self.assertEqual((code, reply["code"]), (409, "continuity"))
         self.assertNotIn("apiKey", reply)
-        self.assertEqual(reply["operationStatus"], "reconcile_required")
         self.assertIn(issued["apiKey"], mock.keys)
-        self.assertEqual(len(mock.keys), 3)
+        self.assertEqual(len(mock.keys), 2)
 
     def test_managed_partial_issue_has_no_delivery_or_repeated_sync(self):
         mock = self._issuance_site()
@@ -4980,6 +5450,9 @@ class AccessTests(unittest.TestCase):
             templateVersion=config["templateVersion"],
             alias="elm",
         )
+        self.assertEqual(self.request("/ops-api/keys/create", h, "POST", cmd)[0], 400)
+        self.assertEqual(len(mock.keys), 1)
+        cmd["configVersion"] = config["configVersion"]
         for _ in range(2):
             status, value = self.request("/ops-api/keys/create", h, "POST", cmd)
             self.assertIn(status, (409, 500))
@@ -5084,7 +5557,7 @@ class AccessTests(unittest.TestCase):
                     self.assertEqual((item["alias"], item["memberVersion"]), (name, revision))
                     person = members[item["memberId"]]
                     self.assertEqual((person["alias"], person["version"]), (name, revision))
-                    self.assertEqual(other["memberId"] in members, actor == "owner")
+                    self.assertNotIn(other["memberId"], members)
                     self.assertNotIn(key, str(reply))
                     self.assertNotIn("_members", reply)
                     self.assertEqual(
@@ -5210,6 +5683,66 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(timeline["jobs"], [job])
             self.assertEqual(timeline["events"], [job, notice])
 
+    def test_diagnostic_history_and_billable_runs_require_current_pool_grants(self):
+        from dataclasses import replace
+        from cpa_deck import permissions
+        from cpa_deck.managed.portal_admin_roster import with_policies
+
+        key = "multi@example.com"
+        actor = self.headers("multi")
+        features = replace(server.F, diagnostics=True)
+        job = dict(
+            id="sample-probe",
+            pool="8317",
+            kind="diagnostic",
+            status="queued",
+            summary="private",
+            steps=[dict(label="private", detail="private", status="running")],
+        )
+        timeline = dict(ok=True, jobs=[job], events=[job])
+        data = dict(pool="8317", requestId="example-probe")
+        root = "/ops-pool-api/spruce/"
+
+        def assignments(profile, **selection):
+            self.accounts[key] = with_policies(
+                self.accounts[key],
+                dict(
+                    spruce=permissions.edit_policy(dict(profile=profile, **selection)),
+                    ocean=permissions.edit_policy(dict(profile="daily")),
+                ),
+            )
+
+        with (
+            patch.object(server, "F", features),
+            patch.object(settings, "_active", replace(cfg, features=features)),
+            patch.object(server, "operations_snapshot", return_value=timeline),
+            patch.object(server.ops_runtime, "submit_diagnostic", return_value=job) as run,
+        ):
+            for profile, options, visible in (
+                ("daily", {}, False),
+                ("advanced", {}, True),
+                ("lead", {"permissions": ["diagnosticRun"]}, False),
+            ):
+                assignments(profile, **options)
+                code, result = self.request(root + "operations", actor)
+                self.assertEqual(code, 200)
+                self.assertEqual(bool(result["jobs"]), visible)
+                self.assertEqual(bool(result["events"]), visible)
+                self.assertNotIn("private", json.dumps(result))
+                self.assertEqual(self.request(root + "diagnostics", actor, "POST", data)[0], 403)
+            assignments("lead")
+            other = "/ops-pool-api/ocean/diagnostics"
+            self.assertEqual(self.request(other, actor, "POST", dict(data, pool="8402"))[0], 403)
+            run.assert_not_called()
+            code, result = self.request(root + "diagnostics", actor, "POST", data)
+            self.assertEqual(code, 202)
+            self.assertEqual(result["job"]["id"], job["id"])
+            self.assertNotIn("private", json.dumps(result))
+            run.assert_called_once_with(
+                server.stack_by_id("spruce"), data["requestId"], server.read_api_keys
+            )
+            self.assertEqual(job["summary"], "private")
+
     def test_reset_notices_follow_authorized_status_only_without_changing_cached_data(self):
         data = dict(ok=True, cached=True, snapshotId="spruce", operations={}, generatedAt=20)
         url = "/ops-pool-api/spruce/status?compact=2&noticePool=8317"
@@ -5257,15 +5790,132 @@ class AccessTests(unittest.TestCase):
             self.assertNotIn("codexReset", self.request(public, visitor)[1])
             transport.assert_not_called()
 
+    def _cycle_limits(self, *, wrong_anchor=False):
+        from tests.support import BILLING
+
+        mock = self._issuance_site()
+        self._profile("lead")
+        headers = self.headers()
+        path = "/ops-pool-api/spruce/keys/limits"
+        record = mock.active[server.billing_scope(mock.keys[0])]
+        record["concurrency_limit"] = 3
+        anchor = int(time.time()) + 3600
+        original = mock.answer
+
+        def stamp(seconds):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+        def answer(req):
+            result = original(req)
+            if req.path == BILLING + "/plans" and req.command in ("POST", "PATCH"):
+                window = mock.plans[record["plan_id"]]["windows"][0]
+                if wrong_anchor:
+                    window["cycle_anchor_at"] = stamp(anchor + 1)
+                # Managed reads require Billing's balance and a live usage window.
+                view = record["windows"][0]
+                view.update(start_at=stamp(anchor - 86400), end_at=stamp(anchor))
+                amount = view["dimensions"][0]
+                amount["remaining"] = amount["limit"] - amount["used"]
+            return result
+
+        mock.answer = answer
+
+        def read():
+            status, data = self.request(path + "?pool=8317", headers)
+            self.assertEqual(status, 200)
+            return data
+
+        def save(row, policy, request):
+            cmd = dict(
+                pool="8317",
+                requestId=request,
+                keyId=row["keyId"],
+                expectedVersion=row["version"],
+                policy=policy,
+            )
+            return self.request(path, headers, "POST", cmd)
+
+        return mock, anchor, read, save
+
+    def test_unified_limits_check_permissions_version_and_preserve_same_phase(self):
+        mock, anchor, read, save = self._cycle_limits()
+        policy = dict(enabled=True, amount="12.00", period="daily", cycleAnchor=anchor)
+        initial = read()
+        self.assertEqual(initial["pluginHealth"], dict(available=True, usdBudgets=True))
+        row = initial["keys"][0]
+        self._profile("daily")
+        self.assertEqual(save(row, policy, "no-limits")[0], 403)
+        self._profile("advanced")
+        self.assertEqual(save(row, policy, "no-cycle")[0], 403)
+        self._profile("lead")
+        mock.billing_version = "1.3.9"
+        self.assertEqual(read()["pluginHealth"], dict(available=True, usdBudgets=False))
+        self.assertEqual(save(row, policy, "old-plugin")[0], 409)
+        mock.billing_version = "1.5.6"
+        for invalid, expected in ((True, 400), (anchor - 86400, 409), (anchor + 86400, 409)):
+            with self.subTest(invalid=invalid):
+                bad = dict(policy, cycleAnchor=invalid)
+                self.assertEqual(save(row, bad, secrets.token_hex(16))[0], expected)
+        self.assertFalse(any(method != "GET" for method, _ in mock.trace))
+        status, saved = save(row, policy, "new-cycle")
+        self.assertEqual(status, 200)
+        first = saved["keys"][0]
+        self.assertEqual(first["policy"], policy)
+        self.assertEqual(first["usage"]["used"], "2")
+        window = next(iter(mock.plans.values()))["windows"][0]
+        # Billing can retain an earlier origin with the same reset phase.
+        prior = time.strftime("%Y-%m-%dT%H:%M:%S.000+00:00", time.gmtime(anchor - 86400))
+        window["cycle_anchor_at"] = prior
+        current = read()["keys"][0]
+        self.assertNotEqual(current["version"], first["version"])
+        self.assertEqual(current["policy"]["cycleAnchor"], anchor - 86400)
+        self.assertEqual(save(first, policy, "stale-phase")[0], 409)
+        self.assertEqual(sum(method != "GET" for method, _ in mock.trace), 1)
+        rolling = dict(enabled=True, amount="20.00", period="daily")
+        for change in (dict(policy, amount="15.00"), rolling):
+            status, saved = save(current, change, secrets.token_hex(16))
+            self.assertEqual(status, 200)
+            self.assertEqual(mock.submitted_window["cycle_anchor_at"], prior)
+            self.assertEqual(mock.submitted_window["id"], window["id"])
+            current = saved["keys"][0]
+            self.assertEqual(current["policy"]["cycleAnchor"], anchor - 86400)
+            for field in ("used", "periodStart", "periodEnd"):
+                self.assertEqual(current["usage"][field], first["usage"][field])
+        status, saved = save(current, dict(rolling, cycleAnchor=None), "independent")
+        self.assertEqual(status, 200)
+        self.assertNotIn("cycle_anchor_at", mock.submitted_window)
+        self.assertEqual(saved["keys"][0]["policy"], rolling)
+        self.assertEqual(saved["keys"][0]["concurrencyLimit"], 3)
+
+    def test_unified_limit_wrong_anchor_stays_unconfirmed_without_repeating_write(self):
+        mock, anchor, read, save = self._cycle_limits(wrong_anchor=True)
+        row = read()["keys"][0]
+        policy = dict(enabled=True, amount="12.00", period="daily", cycleAnchor=anchor)
+        for _ in range(2):
+            status, result = save(row, policy, "wrong-anchor")
+            self.assertEqual(status, 409)
+            self.assertEqual(result["operationStatus"], "reconcile_required")
+            self.assertEqual(result["requestId"], "wrong-anchor")
+        self.assertEqual(sum(method != "GET" for method, _ in mock.trace), 1)
+        latest = read()
+        self.assertTrue(latest["writePending"])
+        self.assertEqual(latest["keys"][0]["policy"], dict(policy, cycleAnchor=anchor + 1))
+
     def test_batch_limits_require_the_same_live_grant_and_verify_each_result(self):
         path = "/ops-pool-api/spruce/keys/limits"
         owner = "/ops-api/keys/limits"
-        self.restrict("single", "limits")
+        self._profile("advanced", ["concurrency", "batchLimits"])
         h = self.headers()
         key = secrets.token_hex(24)
         sid = server.billing_scope(key)
         record = dict(scope=sid, in_config=True, concurrency_limit=2)
-        meta = {}
+        member = server.member_identity.selection(
+            {}, mode="new", alias_value="birch", fullname_value="Sample Member"
+        )
+        meta = {
+            "_members": {member["memberId"]: member},
+            "8317": {server.key_id(key): server.member_identity.key_fields(member)},
+        }
 
         def snapshot(_):
             return dict(records={sid: dict(record)}, plans={})
@@ -5304,7 +5954,9 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(self.request(path, h, "POST", dict(cmd, pool="8402"))[0], 403)
             self.restrict("single")
             self.assertEqual(self.request(path, h, "POST", cmd)[0], 403)
-            self.restrict("single", "limits")
+            self._profile("advanced", ["concurrency"])
+            self.assertEqual(self.request(path, h, "POST", cmd)[0], 403)
+            self._profile("advanced", ["concurrency", "batchLimits"])
             Path(cfg.paths.roster).write_bytes(json.dumps(self.document).encode() + b" ")
             code, stale = self.request(path, h, "POST", cmd)
             self.assertEqual(code, 409)
@@ -5377,7 +6029,7 @@ class AccessTests(unittest.TestCase):
             self.assertNotIn("weeklyVisibility", self.request(global_status + "8402", owner)[1])
             row = self.request(status, admin)[1]["weeklyVisibility"]
             self.assertTrue(row["enabled"])
-            self.assertEqual(published()["weeklyQuota"]["groups"][0]["remainingPct"], 67)
+            self.assertEqual(published()["weeklyQuota"]["remainingPct"], 67)
             self.assertEqual(published()["poolStatus"], "limited")
             hide = dict(row, enabled=False)
             for actor in (visitor, self.headers("viewer"), dict(admin, Origin="https://x.invalid")):
@@ -5402,7 +6054,9 @@ class AccessTests(unittest.TestCase):
                 self.assertNotIn("weeklyVisibility", self.request(status, admin)[1])
                 self.assertEqual(self.request(route, owner, "POST", show)[0], 403)
             self.assertEqual(self.request(route, owner, "POST", show)[0], 200)
-            self.assertEqual(published()["weeklyQuota"]["groups"][0]["sampleCount"], 4)
+            self.assertEqual(
+                published()["weeklyQuota"], dict(available=True, partial=False, remainingPct=67)
+            )
             self.assertNotIn("weeklyVisibility", snapshot)
             transport.assert_not_called()
 
@@ -5782,6 +6436,45 @@ class AccessTests(unittest.TestCase):
                     self.assertFalse(server.pending_key_write(meta, cfg["id"]))
                     self.assertFalse(server.pending_key_write(meta, other["id"]))
                     self.assertEqual(server._key_timeline(meta, cfg), ([], []))
+
+    def test_limit_history_uses_current_pool_grant_and_preserves_unresolved_writes(self):
+        base = "/ops-pool-api/spruce/"
+        finished = dict(pool="8317", id="past", status="succeeded")
+        hold = dict(pool="8317", id="pending", status="reconcile_required")
+        timeline = dict(
+            ok=True,
+            events=[dict(row, kind="key_limits") for row in (finished, hold)],
+            keyOperations=[
+                dict(row, kind="limits", requestId=row["id"]) for row in (finished, hold)
+            ],
+            keyOperationsAvailable=True,
+        )
+        status = dict(
+            ok=True, cached=True, operations=timeline, snapshotId="spruce", generatedAt=100
+        )
+        headers = self.headers("single")
+        with (
+            patch.object(server, "operations_snapshot", return_value=timeline),
+            patch.object(server, "build_pool_status_payload", return_value=status),
+        ):
+            for rights in (("limits",), (), ("concurrency",)):
+                self.restrict("single", *rights)
+                for route in ("operations", "status", "status?compact=2&since=spruce"):
+                    code, data = self.request(base + route, headers)
+                    self.assertEqual(code, 200)
+                    history = data if route == "operations" else data["operations"]
+                    self.assertEqual(history["keyOperationsUnresolved"], 1)
+                    operations = history["keyOperations"]
+                    self.assertEqual(operations[-1]["requestId"], "pending")
+                    self.assertEqual(len(operations), 2 if rights else 1)
+                    self.assertEqual(len(history["events"]), len(operations))
+                    if not rights:
+                        self.assertEqual(operations[0]["kind"], "operation")
+                        self.assertEqual(history["events"][0]["kind"], "operation")
+                        self.assertNotIn("past", str(history))
+                        self.assertNotIn("限制", str(history))
+            self.assertEqual(timeline["events"][1]["kind"], "key_limits")
+            self.assertEqual(timeline["keyOperations"][1]["kind"], "limits")
 
     def test_pool_history_shows_only_the_operators_own_key_request_ids(self):
         def operation(actor, kind):
@@ -6210,6 +6903,11 @@ class AccessTests(unittest.TestCase):
                 403,
             )
             redeem.assert_not_called()
+            self.preset("single", "daily")
+            self.assertEqual(self.request(path, pool, "POST", {"phase": "preview"})[0], 403)
+            redeem.assert_not_called()
+            self.preset("single", "advanced")
+            self.preset("multi", "advanced")
             for h, slug in (
                 (pool, "spruce"),
                 (owner, "spruce"),
@@ -6232,6 +6930,7 @@ class AccessTests(unittest.TestCase):
         pool = target["id"]
         root = "/ops-pool-api/spruce/"
         path = root + "quota/guard"
+        self.preset("single", "lead")
         h = self.headers("single")
         auto = dict(identity="c" * 16, file_name="auto.json", account_id="first")
         manual = dict(identity="d" * 16, file_name="manual.json", account_id="second")
@@ -7322,8 +8021,13 @@ class MixedSubscriptions(unittest.TestCase):
                 },
             )
             self.assertEqual((quota["codexAccounts"], quota["cachedAccounts"]), (7, 6))
-            self.assertEqual(server.published_quota(quota)["groups"], [])
-            self.assertNotIn("identity", str(server.public_weekly_quota(quota)))
+            with patch.object(server, "PUBLIC", weekly=True, minimum=3):
+                self.assertFalse(server.published_quota(quota)["available"])
+            estimate = quota["weeklyEstimate"]
+            self.assertEqual(estimate["sampleCount"], 4)
+            self.assertEqual(estimate["remainingPct"], 40.4)
+            self.assertTrue(estimate["partial"])
+            self.assertNotIn("identity", str(estimate))
             from cpa_deck.managed.codex_quota_guard import exhausted
 
             self.assertEqual(
@@ -7341,7 +8045,7 @@ class MixedSubscriptions(unittest.TestCase):
                 "status": "completed",
                 "refreshedAt": now - 10,
                 "quota": {
-                    "subscription": {"plan": "pro"},
+                    "subscription": {"plan": "pro-200"},
                     "quota": [
                         dict(
                             key="rate_limit.primary_window",
@@ -7383,13 +8087,13 @@ class MixedSubscriptions(unittest.TestCase):
                         self.assertIsNone(server.quota_guard.exhausted(q["accounts"][1], now))
                     self.assertEqual(q["windows"][0]["remainingPct"], 20)
                     self.assertEqual(q["windows"][0]["sampleCount"], 1)
-                    self.assertEqual(server.published_quota(q)["groups"], [])
+                    self.assertFalse(server.published_quota(q)["available"])
             q = server.summarize_quota_cache(
                 rows, [a, sample("b", 0, reset=now + 1, refreshedAt=now - 300)]
             )
             self.assertEqual(server.quota_freshness(q, {})["status"], "fresh")
             self.assertEqual(q["capacity"]["readyAccounts"], 2)
-            self.assertEqual(server.published_quota(q)["groups"][0]["remainingPct"], 60)
+            self.assertEqual(server.published_quota(q)["remainingPct"], 60)
             stale = server.summarize_quota_cache(rows[:1], [sample("a", 70, refreshedAt=now - 301)])
             self.assertEqual(server.quota_freshness(stale, {})["status"], "stale")
             self.assertFalse(stale["available"])
@@ -7790,15 +8494,21 @@ class MemberConsistencyTests(unittest.TestCase):
             "plans": {},
         }
 
-    def test_names_are_global_and_old_duplicates_are_never_coalesced(self):
+    def test_names_are_unique_per_pool_and_old_duplicates_are_never_coalesced(self):
         identity = server.member_identity
+        pid = self.a["id"]
+        self.meta[self.b["id"]].clear()
         for short, full in (("  ＡLPHA ", "Example B"), ("beta", "EXAMPLE  MEMBER")):
+            choice = dict(mode="new", alias_value=short, fullname_value=full)
             with self.assertRaises(identity.NameConflict):
-                identity.selection(self.meta, mode="new", alias_value=short, fullname_value=full)
+                identity.selection(self.meta, pool_id=pid, **choice)
+            other = identity.selection(self.meta, pool_id=self.b["id"], **choice)
+            self.assertNotEqual(other["memberId"], self.mid)
         b = identity.selection(
             self.meta, mode="new", alias_value="alpha-2", fullname_value="Example Member 2"
         )
         identity.install(self.meta, b)
+        self.meta[pid]["second"] = identity.key_fields(b)
         with self.assertRaises(identity.NameConflict):
             server.prepare_member_edit(self.mid, "alpha-2", "Different")
         with self.assertRaises(identity.NameConflict):
@@ -8093,15 +8803,17 @@ class MemberConsistencyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server.prepare_member_edit(self.mid, "beta", "Example Member", self.a["id"])
             self.save.assert_not_called()
-            self.change_name("beta")
-            self.assertEqual(parked[self.kid]["alias"], "beta")
+            with self.assertRaises(ValueError):
+                self.change_name("beta")
+            self.assertEqual(parked[self.kid]["alias"], "alpha")
             self.assertEqual(parked["old"]["alias"], "alpha")
-        self.assertEqual(self.meta[self.a["id"]][self.kid]["alias"], "beta")
+        self.assertEqual(self.meta[self.a["id"]][self.kid]["alias"], "alpha")
         self.assertFalse(server.member_directory(self.a["id"])[0]["canEditMember"])
         parked[self.kid]["deletedAt"] = 2
         self.assertTrue(server.member_directory(self.a["id"])[0]["canEditMember"])
 
     def test_previously_stale_notes_project_live_identity_without_rewriting_history(self):
+        self.meta[self.b["id"]].clear()
         self.change_name("beta")
         self.meta[self.a["id"]][self.kid] = dict(self.note)
         before = deepcopy(self.meta)
@@ -8120,6 +8832,7 @@ class MemberConsistencyTests(unittest.TestCase):
         self.assertEqual(before, self.meta)
 
     def test_limits_bind_only_target_member_revision_and_preserve_committed_receipts(self):
+        self.meta[self.b["id"]].clear()
         original = self.limit()["version"]
         other = server.member_identity.selection(
             {}, mode="new", alias_value="alpha", fullname_value="Example Member"
@@ -8350,6 +9063,20 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(submitted["id"], "week")
                 self.assertEqual(submitted.get("cycle_anchor_at"), anchor if active else None)
 
+    def test_shared_usage_does_not_invalidate_a_concurrency_edit_but_settings_do(self):
+        pool = server.limit_cfg("8317")
+        key = secrets.token_hex(22)
+        scope = server.billing_scope(key)
+        plan = dict(id="shared", shared_quota=True, name="group", quota=dict(used=1))
+        record = dict(scope=scope, in_config=True, plan_id="shared")
+        snapshot = dict(records={scope: record}, plans={"shared": plan})
+        version = server.limit_version(pool, key, snapshot, {})
+        plan["quota"]["used"] += 1
+        self.assertEqual(server.limit_version(pool, key, snapshot, {}), version)
+        plan["name"] = "other"
+        self.assertNotEqual(server.limit_version(pool, key, snapshot, {}), version)
+        self.assertEqual(plan["quota"]["used"], 2)
+
     def test_indexed_limit_list_matches_individual_reads_including_shared_plans(self):
         pool = server.limit_cfg("8317")
         keys = [secrets.token_hex(22) for _ in range(5)]
@@ -8496,9 +9223,19 @@ class RecoveryTests(unittest.TestCase):
 class LoopbackClientTests(unittest.TestCase):
     def test_reference_price_write_requires_a_complete_reply_and_never_replays(self):
         from unittest.mock import Mock
+        from cpa_deck.billing_compat import BillingAPI
         from cpa_deck.managed import prices
+        from tests.support import BILLING
 
         port = prices.POOLS[0][1]
+        billing = BillingAPI().observe(
+            dict(
+                id="cpa-key-billing",
+                runtime_generation=9,
+                artifact_sha256="7" * 64,
+                management_routes=[dict(method="POST", path=prices.BASE + "/refresh")],
+            )
+        )
         for remaining in (0, 1):
             reply = Mock(status=200, length=remaining)
             reply.read.return_value = b"{}"
@@ -8511,11 +9248,15 @@ class LoopbackClientTests(unittest.TestCase):
                 args = (port, "POST", prices.BASE + "/refresh", "example")
                 if remaining:
                     with self.assertRaises(OSError):
-                        prices.request(*args)
+                        prices.request(*args, billing=billing)
                 else:
-                    self.assertEqual(prices.request(*args), {})
+                    self.assertEqual(prices.request(*args, billing=billing), {})
                 factory.assert_called_once_with("127.0.0.1", port, timeout=45)
                 client.request.assert_called_once()
+                call = client.request.call_args
+                self.assertEqual(call.args, ("POST", BILLING + "/prices/reference/refresh"))
+                self.assertEqual(call.kwargs["headers"]["X-CPA-Plugin-Generation"], "9")
+                self.assertEqual(call.kwargs["headers"]["X-CPA-Plugin-SHA256"], "7" * 64)
                 client.close.assert_called_once()
 
     def test_local_model_catalog_checks_origin_tls_and_response_length(self):
@@ -8632,7 +9373,17 @@ class LoopbackClientTests(unittest.TestCase):
 
     def test_local_requests_never_load_tls_or_consult_proxies(self):
         from urllib import request
+        from cpa_deck.billing_compat import BillingAPI
+        from tests.support import BILLING, MockCPA
 
+        api = BillingAPI().observe(
+            dict(
+                id="cpa-key-billing",
+                runtime_generation=9,
+                artifact_sha256="7" * 64,
+                management_routes=MockCPA().routes,
+            )
+        )
         with (
             patch.object(request.HTTPSHandler, "__init__", side_effect=AssertionError),
             patch.object(request, "getproxies", side_effect=AssertionError),
@@ -8641,7 +9392,7 @@ class LoopbackClientTests(unittest.TestCase):
         ):
             pool = dict(port=8401, apiBase="http://127.0.0.1:8401", keeperDataDir="/example")
             server.cpa_management_request(pool)
-            server.billing_request(pool, "GET", "/keys")
+            server.billing_request(pool, "GET", "/keys", api=api)
             server.key_authorization_status(pool, "example")
             self.assertEqual(
                 server.ops_runtime._request(
@@ -8654,6 +9405,10 @@ class LoopbackClientTests(unittest.TestCase):
             requests = [call.args[0] for call in send.call_args_list]
             self.assertEqual([r.host for r in requests], ["127.0.0.1:8401"] * 4 + ["[::1]:8402"])
             self.assertEqual([r.timeout for r in requests], [8, 8, 5, 25, 5])
+            self.assertEqual(requests[1].selector, BILLING + "/keys")
+            headers = {k.lower(): v for k, v in requests[1].header_items()}
+            self.assertEqual(headers["x-cpa-plugin-generation"], "9")
+            self.assertEqual(headers["x-cpa-plugin-sha256"], "7" * 64)
 
     def test_remote_urls_other_schemes_and_explicit_proxies_never_reach_transport(self):
         from urllib import error, request
@@ -8730,14 +9485,175 @@ class ManagementContractTests(unittest.TestCase):
         id="cpa-key-billing", registered=True, enabled=True, effective_enabled=True, fused=False
     )
 
+    def test_billing_probe_uses_snapshot_generation_for_the_event_read(self):
+        from email.message import Message
+        from unittest.mock import Mock
+        from urllib.parse import parse_qs, urlsplit
+        from cpa_deck.billing_compat import BillingAPI
+        from cpa_deck.managed import management_check, peer_policy
+        from tests.support import BILLING
+
+        pool = dict(port=8317, keeperDataDir="/example/keeper")
+        plugin = dict(
+            self.entry,
+            management_routes=[dict(method="GET", path=self.billing + "/events")],
+            runtime_generation=4,
+            artifact_sha256="8" * 64,
+        )
+        reply = Mock(status=200, length=0, headers=Message())
+        reply.getheaders.return_value = []
+        reply.read.return_value = b'{"entries":[]}'
+        with (
+            patch.object(peer_policy, "POOLS", {"spruce": pool}),
+            patch.object(server, "read_env_value", return_value="example"),
+            patch.object(server, "billing_snapshot") as snapshot,
+            patch.object(http.client, "HTTPConnection") as factory,
+        ):
+            snapshot.return_value = {"_api": BillingAPI().observe(plugin)}
+            client = factory.return_value
+            client.getresponse.return_value = reply
+            self.assertEqual(
+                list(management_check.verify(pool, "billing")),
+                ["billing-keys-plans", "billing-events"],
+            )
+            snapshot.assert_called_once_with(pool)
+            method, target = client.request.call_args.args
+            self.assertEqual((method, urlsplit(target).path), ("GET", BILLING + "/events"))
+            query = parse_qs(urlsplit(target).query)
+            self.assertEqual(set(query), {"from", "to", "limit"})
+            self.assertEqual(query["limit"], ["1"])
+            headers = client.request.call_args.kwargs["headers"]
+            self.assertEqual(headers["X-CPA-Plugin-Generation"], "4")
+            self.assertEqual(headers["X-CPA-Plugin-SHA256"], "8" * 64)
+            plugin["management_routes"] = []
+            snapshot.return_value = {"_api": BillingAPI().observe(plugin)}
+            with self.assertRaises(ValueError):
+                list(management_check.verify(pool, "billing"))
+            client.request.assert_called_once()
+
+    def test_bootstrap_binds_one_generation_and_does_not_sync_existing_keys(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from cpa_deck.managed import pool_service
+        from tests.support import BILLING, MockCPA
+
+        pool = SimpleNamespace(slug="spruce", port=8317)
+        scope = pool_service._scope("sample-client")
+        pending = dict(scope=scope, started=True, port=pool.port)
+        plugin = dict(
+            self.entry,
+            management_routes=MockCPA().routes,
+            runtime_generation=9,
+            artifact_sha256="7" * 64,
+        )
+
+        def reply(data):
+            response = Mock(status=200)
+            response.read.return_value = json.dumps(data).encode()
+            return response
+
+        with (
+            patch.dict(pool_service._pending, {pool.slug: pending}, clear=True),
+            patch.object(pool_service.http.client, "HTTPConnection") as factory,
+        ):
+            client = factory.return_value
+            client.getresponse.side_effect = [
+                reply(["sample-client"]),
+                reply(dict(keys=[])),
+                reply({}),
+                reply(dict(keys=[dict(scope=scope, in_config=True)])),
+                reply(dict(data=[])),
+            ]
+            pool_service._check_keys(pool, "example", plugin)
+            calls = client.request.call_args_list
+            self.assertEqual(
+                [call.args for call in calls],
+                [
+                    ("GET", self.clients),
+                    ("GET", BILLING + "/keys"),
+                    ("POST", BILLING + "/keys/sync"),
+                    ("GET", BILLING + "/keys"),
+                    ("GET", "/v1/models"),
+                ],
+            )
+            for call in calls[1:4]:
+                self.assertEqual(call.kwargs["headers"]["X-CPA-Plugin-Generation"], "9")
+                self.assertEqual(call.kwargs["headers"]["X-CPA-Plugin-SHA256"], "7" * 64)
+            self.assertEqual(
+                json.loads(calls[2].kwargs["body"]), dict(keys=["sample-client"], allow_empty=False)
+            )
+            for call in (calls[0], calls[-1]):
+                self.assertNotIn("X-CPA-Plugin-Generation", call.kwargs["headers"])
+            client.request.reset_mock()
+            client.getresponse.side_effect = [reply(["sample-client"]), reply(dict(keys=[]))]
+            plugin["management_routes"] = [dict(method="GET", path=self.billing + "/keys")]
+            with self.assertRaises(ValueError):
+                pool_service._check_keys(pool, "example", plugin)
+            self.assertEqual([c.args[0] for c in client.request.call_args_list], ["GET", "GET"])
+            pool_service._pending.clear()
+            client.request.reset_mock()
+            client.getresponse.side_effect = [reply(["sample-client"]), reply(dict(data=[]))]
+            pool_service._check_keys(pool, "example", plugin)
+            self.assertEqual(
+                [c.args for c in client.request.call_args_list],
+                [("GET", self.clients), ("GET", "/v1/models")],
+            )
+
+    def test_price_reads_and_writes_preserve_query_and_stop_at_a_generation_change(self):
+        from unittest.mock import Mock
+        from cpa_deck.billing_compat import BillingAPI
+        from cpa_deck.managed import prices
+        from tests.support import BILLING
+
+        port = prices.POOLS[0][1]
+        routes = [dict(method=method, path=prices.PRICES) for method in ("GET", "PUT")]
+        plugin = dict(self.entry, management_routes=routes, runtime_generation=3)
+        billing = BillingAPI().observe(plugin)
+        query = "?model=demo%2Fsmall&include_custom=true"
+        reply = Mock(status=200, length=0)
+        reply.read.return_value = b"{}"
+        with patch.object(prices.http.client, "HTTPConnection") as factory:
+            client = factory.return_value
+            client.getresponse.return_value = reply
+            prices.price_request(port, "GET", prices.PRICES + query, "example", billing=billing)
+            prices.price_request(port, "PUT", prices.PRICES, "example", {}, billing=billing)
+            self.assertEqual(
+                [call.args for call in client.request.call_args_list],
+                [("GET", BILLING + "/prices" + query), ("PUT", BILLING + "/prices")],
+            )
+            for call in client.request.call_args_list:
+                self.assertEqual(call.kwargs["headers"]["X-CPA-Plugin-Generation"], "3")
+            with self.assertRaisesRegex(prices.RefreshError, "billing_routes_unavailable"):
+                prices.request(port, "POST", prices.BASE + "/refresh", "example", billing=billing)
+            with self.assertRaisesRegex(prices.RefreshError, "billing_routes_unavailable"):
+                prices.price_request(port, "PUT", prices.PRICES, "example", {})
+            self.assertEqual(client.request.call_count, 2)
+        status = dict(plugins_enabled=True, plugins=[dict(plugin, runtime_generation=4)])
+        with (
+            patch.object(prices, "price_request", return_value=status) as requester,
+            self.assertRaisesRegex(prices.RefreshError, "billing_routes_unavailable"),
+        ):
+            prices.sync_usd_prices(
+                port, catalog_ok=True, billing=billing, read_credential=lambda _: "example"
+            )
+        requester.assert_called_once_with(port, "GET", self.inventory, "example")
+
     def test_managed_billing_uses_only_v8_builtins_and_preserves_plugin_routes(self):
         from io import BytesIO
+        from tests.support import BILLING, MockCPA
+
+        plugin = dict(
+            self.entry,
+            management_routes=MockCPA().routes,
+            runtime_generation=9,
+            artifact_sha256="7" * 64,
+        )
 
         pool = dict(port=8317, apiBase="http://127.0.0.1:8317", keeperDataDir="/example/keeper")
         replies = {
-            self.inventory: dict(plugins_enabled=True, plugins=[self.entry]),
-            self.billing + "/keys": dict(keys=[]),
-            self.billing + "/plans": dict(plans=[]),
+            self.inventory: dict(plugins_enabled=True, plugins=[plugin]),
+            BILLING + "/keys": dict(keys=[]),
+            BILLING + "/plans": dict(plans=[]),
             self.config: dict(request_event_retention_days=10),
         }
         seen = []
@@ -8745,6 +9661,10 @@ class ManagementContractTests(unittest.TestCase):
         def serve(request, timeout):
             self.assertEqual(request.get_method(), "GET")
             self.assertEqual(request.host, "127.0.0.1:8317")
+            if request.selector.startswith(BILLING + "/"):
+                headers = {k.lower(): v for k, v in request.header_items()}
+                self.assertEqual(headers["x-cpa-plugin-generation"], "9")
+                self.assertEqual(headers["x-cpa-plugin-sha256"], "7" * 64)
             seen.append(request.selector)
             return BytesIO(json.dumps(replies[request.selector]).encode())
 
@@ -8753,7 +9673,11 @@ class ManagementContractTests(unittest.TestCase):
             patch.object(server.ops_runtime, "loopback_opener") as opener,
         ):
             opener.return_value.open.side_effect = serve
-            self.assertEqual(server.billing_snapshot(pool), {"records": {}, "plans": {}})
+            snapshot = server.billing_snapshot(pool)
+            self.assertEqual(snapshot.pop("_api").identity, (None, 9, "7" * 64))
+            self.assertEqual(snapshot, {"records": {}, "plans": {}, "usdBudgets": False})
+            with self.assertRaises(ValueError):
+                server.billing_request(pool, "GET", "/keys")
             self.assertEqual(server.billing_request(pool, "GET", "/config"), replies[self.config])
             self.assertEqual(seen, list(replies))
             for forbidden in ("/v0/management/plugins", self.providers, self.clients, self.config):
@@ -8810,10 +9734,20 @@ class ManagementContractTests(unittest.TestCase):
         )
         protected = True
 
-        def serve(port, method, route, key):
+        plugin = dict(
+            self.entry,
+            runtime_generation=3,
+            management_routes=[
+                dict(method="GET", path=prices.PRICES),
+                dict(method="GET", path=prices.BASE + "/status"),
+                dict(method="POST", path=prices.BASE + "/refresh"),
+            ],
+        )
+
+        def serve(port, method, route, key, *, billing=None):
             calls.append((port, method, route))
             if route == self.inventory:
-                return dict(plugins_enabled=True, plugins=[self.entry])
+                return dict(plugins_enabled=True, plugins=[plugin])
             if route == self.config:
                 return dict(allow_unpriced_models=not protected)
             if route == self.clients:

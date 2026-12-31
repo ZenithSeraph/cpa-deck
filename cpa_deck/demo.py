@@ -7,6 +7,7 @@ from .config import Pool
 from .http import router, public_page, admin_read, answer, one
 from .ledger import known
 from .metrics import management_usage, publication, quotas
+from .publication import LEGACY, project_stack
 from .plans import PLANS
 from .service import StatusRead
 from .state import Problem, version
@@ -147,6 +148,7 @@ def fixtures(pool, n, now):
     )
     public = publication(pool, data, quota, now, people)
     stack["poolStatus"] = public["stacks"][0]["poolStatus"] = "online"
+    public["stacks"][0] = project_stack(public["stacks"][0], LEGACY, True, 1)
     rows = [
         {**people[row["keyId"]], **row, "id": row["keyId"], "maskedKey": "•••• " + row["keyId"][:6]}
         for row in usage["items"]
@@ -172,6 +174,9 @@ def fixtures(pool, n, now):
 
 
 class Examples:
+    def public_enabled(self, pool):
+        return True
+
     def __init__(self, port):
         self.host = f"127.0.0.1:{port}"
         self.pools = [

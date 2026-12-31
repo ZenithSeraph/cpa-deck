@@ -97,3 +97,16 @@ jobs:
         run: |
           python -m playwright install --with-deps chromium
           python tools/browser_check.py
+      - name: Verify native CPA and Billing on isolated loopback
+        if: matrix.python == '3.12' && github.event_name == 'push'
+        timeout-minutes: 4
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          assets="$(mktemp -d)"
+          python -I -B tools/native_check.py download "$assets"
+          sudo -n /usr/bin/unshare --net -- /bin/sh -ec '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups \
+              --bounding-set=-all --no-new-privs -- /usr/bin/env -i \
+              HOME="$3" TMPDIR="$3" PATH=/usr/bin:/bin "$4" -I -B "$5" run "$3"
+          ' sh "$(id -u)" "$(id -g)" "$assets" "$PWD/.venv/bin/python" "$PWD/tools/native_check.py"

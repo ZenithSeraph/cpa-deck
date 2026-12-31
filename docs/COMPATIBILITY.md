@@ -8,22 +8,38 @@
 
 ## 支持范围
 
-| 组件 | 接入方式和已验证范围 |
+| 组件 | 0.15.0 接入条件 |
 | --- | --- |
 | Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。服务端仅支持 Linux |
-| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | 以 8.1.31 验证 `/v8/management/config/access/api-keys`。写入要求强 ETag、If-Match 和写后回读。不自动降级到其他写协议 |
+| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/docs/management-api-v8.md) | 内置管理接口使用 v8。写入客户端 Key 要求强 ETag、`If-Match` 和写后回读。Billing 限制、同步 Key、账号测试和托管价格任务需要 CPA 自 8.1.29 起提供的插件专属路由和运行代次校验。调度写入另需正式版 CPA 8.1.31 或更新的兼容 8.x |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 独立模式为 HTTPS 链接，由目标面板鉴权。托管模式可选按池代理，只允许总管理员打开 |
-| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 以 1.5.6 验证插件自有路径 `/v0/management/plugins/cpa-key-billing/*` 下的 keys、sync、concurrency、plans 和 unbind。支持 `credentials/sync` 仅发送 `config_ref` 的格式。另可选只读 SQLite `request_events` |
-| [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | 以 2.2.3 验证登录、缓存、登出。按本地 `usage_identities` 中的有效 Codex OAuth 身份选择缓存。只使用登录密码，不支持需要交互式二次验证的 Keeper 登录 |
+| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | 独立周期和统一周期的美元预算均需 Billing 1.4.13 或以上的 `amount`、`currency` 格式。并发、同步、解绑按实际路由核对。另可只读 SQLite `request_events` |
+| [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | 按本地 `usage_identities` 中的有效 Codex OAuth 身份读取额度缓存。需要密码登录、会话 Cookie 和登出。需要交互式二次验证的登录不受支持 |
 | 浏览器 | 现代 Chromium 的桌面与移动视口。移动视口验证不等同于实体设备或 Safari 验证 |
 
 最小安装只依赖可用的 CPA 管理接口和 Cloudflare Access。生产服务单实例运行在回环地址，禁止用多个 worker 或多个 Deck 实例共写一套 CPA。API Key 的生成和撤销走原生 CPA 接口。服务不提供模型代理，不能保证撤销前已经开始的连接立即停止。
 
+**组件更新规则**　Deck 随版本淘汰上游已停止维护的旧接口。升级前逐池核对实际使用的功能，缺少所需接口时先升级相应组件。Deck 不用试写探测能力，也不在失败后改走旧接口重发。旧版 Deck 本身的[升级和回滚](UPGRADE.md)另按配置、数据和目标版本核对。
+
 ## CPA v8 接口
 
-[上游公告](https://github.com/router-for-me/CLIProxyAPI/blob/main/README_CN.md)计划于 2027 年 1 月 1 日 00:00 UTC 停用内置 v0 管理接口。Deck 使用 `/v8/management/plugins` 识别运行中的插件，通过 `/v8/management/config/plugins/configs/cpa-key-billing` 读取 Billing 配置。价格刷新从 `/v8/management/config/access/api-keys` 取得客户端 Key 数组。`/v8/management/config/api-keys` 是上游供应商配置，不能用作客户端 Key 列表。
+根据[上游公告](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/README_CN.md#L6)，CPA 计划于 2027 年 1 月 1 日 00:00 UTC 停用内置 v0 管理接口，插件自行注册的管理接口和资源路径不受影响。Deck 通过 `/v8/management/config/plugins/configs/cpa-key-billing` 读取 Billing 配置。价格刷新从 `/v8/management/config/access/api-keys` 取得客户端 Key 数组。`/v8/management/config/api-keys` 是上游供应商配置，不能用作客户端 Key 列表。
 
-保留插件自己注册的业务接口和资源路径。升级时请同时检查独立运行的维护脚本和第三方面板。托管代理只转换已核对的等价操作，不保证依赖旧内置接口的任意客户端可用。
+**接入已有实例**　独立部署沿用各池实际的回环地址和端口。托管引导的[固定安装材料](../cpa_deck/managed/seed.py)为 CPA 8.1.31、Billing 1.5.6、Keeper 2.2.3 和 CPAMC 1.29.8。这些是引导时的组合，既有实例按下列操作逐项核验能力。Deck 升级不会强制替换已安装的组件。
+
+**请求调度**　在「上游管理」里按权限选择账号、供应商 Key、请求调度或保护与转发。调度写入要求 `config-version=8`、可识别的 `X-CPA-Version`、强 ETag 和独立实例。按 [CPA 的原生配置](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/config.example.yaml#L199-L258)选择轮询、按权重分配或优先填满。仅向 `PATCH /v8/management/config` 发送修改过的调度字段。OAuth 账号的优先级和权重走凭据接口，直接配置的供应商 Key 按类别更新并回读。多把 Key 共用的组优先级、严格会话规则和自定义配置请在 CPA 核对。Deck 不代理请求，也不另存会话绑定。
+
+**Billing 路由**　管理预算、并发和同步 Key 时，Deck 从 `GET /v8/management/plugins` 确认本池插件已注册、启用且未熔断，核对 `management_routes` 中的方法和完整路径，并用 `X-CPA-Plugin-Generation` 传递当前 `runtime_generation`。例如，Billing [注册的路径](https://github.com/haowang02/cpa-plugin-key-billing/blob/v1.5.6/internal/plugin/management.go#L14)是 `/v0/management/plugins/cpa-key-billing/keys`，Deck 通过 [CPA 的插件专属路由](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.29/internal/pluginhost/management.go#L519-L524)请求 `/v8/management/plugin-routes/cpa-key-billing/plugins/cpa-key-billing/keys`。
+
+- 读取限制需要 `GET /keys` 和 `GET /plans`。按操作另需 `POST /keys/sync`、`POST /keys/concurrency`、`POST /keys/unbind`、`POST /plans` 或 `PATCH /plans`。插件换代或回执不明时先核对原操作结果。
+- 托管新池初始化只同步本次引导创建的首把 Key，既有池的启动检查不会同步。账号原生测试需要 `GET /credentials/test-model` 和 `POST /credentials/test`，确认测试和可能的费用后才发起。托管参考价需要 `GET /prices/reference/status` 和刷新时的 `POST /prices/reference/refresh`。覆盖检查读取 `GET /prices`。需同步自定义美元价时另需 `GET /prices/reference` 和 `PUT /prices`。这些调用按本池本次操作绑定插件代次，注册信息提供制品摘要时同时传递 `X-CPA-Plugin-SHA256`。缺少所需能力时停止对应操作。
+- [Billing 1.4.12](https://github.com/haowang02/cpa-plugin-key-billing/blob/v1.4.12/internal/billing/plan.go#L12-L28) 等旧版虽支持周期锚点，仍使用 `amount_usd`。设置美元预算或按含预算的模板发放前，请升级至 [1.4.13](https://github.com/haowang02/cpa-plugin-key-billing/blob/v1.4.13/internal/billing/plan.go#L13-L29) 或更高兼容版本。Billing 1.5.6 无法把一把 Key 的消费和在途并发转给另一把。轮换和重发仅在确认没有需要转移的限制时继续。
+
+升级时请同时检查独立运行的维护脚本和第三方面板。托管代理只转换已核对的等价操作。Billing 的 `credentials/sync` 支持仅发送 `config_ref` 的格式。
+
+## Keeper 额度接口
+
+在 Keeper 的部署前缀下使用 `/api/v1`。普通读取通过 `POST /auth/login` 登录，向 [`POST /quota/cache`](https://github.com/Willxup/cpa-usage-keeper/blob/v2.3.1/internal/api/quota.go#L151-L177) 提交本池的 `auth_indexes`，读取 `items`，再通过 `POST /auth/logout` 登出。另行启用主动刷新时，需要 [`POST /quota/refresh` 和 `GET /quota/refresh/<auth_index>`](https://github.com/Willxup/cpa-usage-keeper/blob/v2.3.1/internal/api/quota.go#L212-L267) 提交任务并逐账号查询。受理不代表已完成。托管代理仅开放明确允许的接口，不转发 `usage/sessions`。
 
 ## 统计口径
 
@@ -54,7 +70,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本、管理界面协议 `2.1.0-portal` 与公开页协议 `2.0.0-portal` 分开变化。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/metrics.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本与两套界面协议分别维护。0.15.0 管理界面和公开页均使用 `3.0.0-portal`。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/publication.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 **Fast 兼容性**　0.12.0 新增 `fast`，在 CPA 8.1.38 上核对过 `PUT /v8/management/config/requests/payload/filter` 的强版本条件、冲突保护和写后读回。前端根据后端返回的能力和本池授权显示操作。
 
@@ -68,34 +84,35 @@ python3 tools/export_ui.py --output ./exported \
 | `/ops-api/`、`/ops-pool-api/<slug>/` | 总管理员与按池授权的两个 API 前缀。每次访问都由后端检查当前权限和实际目标 |
 | `GET status?compact=2`、`GET operations` | 当前授权范围的 `cliproxyStacks`、采样时间和事件，单池响应同时返回 `scope.pool` |
 | `GET latency?pool=…&hours=24` | 仅按需查询一个已授权号池的 24 或 72 小时数据。`latency` 返回可用状态、计数与首字和完成耗时百分位，不含单条事件 |
-| `GET keys?pool=…`、`GET keys/limits?pool=…` | 本池成员、脱敏 Key 和版本。预算、并发另查，需要单把 Key 的限制权限 |
-| `POST members/update`、`members/delete`、`keys/create`、`keys/delete`、`keys/rotate`、`keys/limits` | 按操作核对当前对象和版本。写入使用请求编号。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
+| `GET keys?pool=…`、`GET keys/limits?pool=…` | 本池成员、脱敏 Key 和版本。预算、并发另查，分别按权限返回。批量操作还需 `batchVersion` |
+| `POST members/link`、`members/update`、`members/delete`、`keys/create`、`keys/delete`、`keys/rotate`、`keys/limits` | 按操作核对当前对象和版本。写入使用请求编号。独立版同时要求 HTTPS 同源、JSON 和 `X-Deck-Request: 1` |
 | 独立版 `POST members/update` | 0.13.0 起，新编辑须携带 `expectedVersion` 和打开表单时本池的 `expectedProfile`，含原 `alias`、`fullname`、`inactiveSince`（在用时为 `null`）、`generatedName`、`linkRequired`（缺省均为 `false`）。资料或恢复意图变化会被拒绝。已确认的原请求仍可查回执。托管模式不发送 `expectedProfile`。 |
 | `GET/POST keys/template`、`POST operations` | 核对发放模板版本。发放或轮换响应丢失时按原编号查回执，不再写入，不返回密钥明文 |
 | `POST upstream`、`POST keys/reveal` | 本池固定上游操作和按需查看一把下游 Key。每次核权，测试先预览再确认。独立模式分别要求 `upstream` 和 `keys_write` |
 | `POST upstream` 的 `fast`、`fastSet` | 需要 `fast` 权限。`GET /ops-access` 返回 `capabilities.fastControl` 后，先用 `fast` 查询本池。`fastSet` 只接收 `pool`、`action`、查询返回的 `version` 和布尔值 `enabled`。自定义策略不返回可编辑版本。未收到回执时重新读取，不重提修改。 |
 | `GET/POST admins`、`GET/POST pools` | 仅全局前缀。`admins` 的 `Batch` 以同一版本对现有人员批量授予或收回操作。独立版允许管理员分配和已登记号池启停，启停在页面先预览再确认 |
-| `POST quota/reset` | 仅按池前缀。两个模式都支持，需启用 `banked_reset` |
+| `POST profile` | 托管模式按池前缀，需支持 `poolEdit`。以 `phase=read` 读本池资料及版本，`preview` 提交 `pool`、`version`、`displayName` 和 `summary`，`apply` 加回 `ticket`、`expires`。收到 202 后用 `read` 和返回的 `jobId` 核实结果 |
+| `POST diagnostics` | 托管模式的池管理员须同时有 `diagnostics` 和 `diagnosticRun`。单有前者只能看本池脱敏历史。执行会调用模型，可能计费 |
+| `POST quota/reset` | 仅按池前缀。两个模式都支持，需启用 `banked_reset`。查询次数需 `resetCheck` 或 `reset`，确认消耗须有 `reset` |
 | `POST quota/refresh` | 主动向 Keeper 请求本池 Codex 额度。独立模式要求 `keeper_refresh`。受理不能证明已完成 |
-| `POST quota/guard` | 独立模式要求 `quota_guard`，使用本池前缀。设置自动启停需要 Credit 保护权限，立即恢复还需账号启停权限 |
+| `POST quota/guard` | 独立模式要求 `quota_guard`，使用本池前缀。开启需 `guard`，关闭需 `guardDisable`。关闭时立即恢复还需 `accountEnable` 和 `resumePaused` |
 | `GET/POST /ops-api/maintenance` | 仅总管理员。两种模式绑定本机更新服务后均可更新 Deck。托管模式另可启用 CPA、Keeper、Billing 维护 |
-| `/<code>/`、`/ops-public-api/<code>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`。0.15.0 起提供 `poolStatus`。池关闭精确周额度后不返回 `weeklyQuota`，客户端应清空旧值。可选 `weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
+| `/<code>/`、`/ops-public-api/<code>/status?compact=1` | 仅独立公开域名，GET。`public=true`、单个 `stacks[]`。0.15.0 起按池选择是否提供 `poolStatus`。池关闭精确周额度后不返回 `weeklyQuota`，客户端应清空旧值。可选 `plans`、`accountCount`、`weeklyQuota`、`usageSummary`、`modelUsage`、`keyUsage24h` 与 `keyUsage72h`。兼容既有 `keyUsage` 数据 |
 
 独立后端返回 `capabilities.standalone=true`，以每池 `links`、`billing`、`limits`、`writable`、`bankedReset`、`codexLogin`、`upstream`、`keeperRefresh`、`quotaGuard` 和操作者的当前权限控制显示。池管理员进入工作区时必须确认独立模式或获知 `deckWorkspace` 能力。不能确认时返回首页重读权限。托管后端还可提供主机指标、网关与上游事件、价格检查、建池任务、诊断和同源原生代理。独立版没有这些特权接口，不会因修改页面字段得到主机权限。
 
 `portal-native-scope.js` 仅供已有受保护代理集成，处理浏览器路径与存储前缀。脚本中的会话标记是公开常量，不能作为认证依据。代理必须自己验证 Access、实际身份、池权限和上游目标，并在服务端处理凭据。独立后端不提供该代理，不会用此标记登录。
 
-登录者的 `permissions` 适用于本人获分配的所有池。`GET /ops-api/admins` 仅向所有者提供 `profiles`、`basicPermissions`、`permissionOptions` 和当前名单。见[授权说明](ACCESS.md#4-分配和验收池权限)。
+0.15.0 起，池管理员从 `GET /ops-access` 的 `poolPermissions` 按当前池内部标识读取权限。顶层 `permissions` 仅为本人各生效池的权限交集。切池时须重新选取本池权限，不能用并集。只有总管理员能通过 `GET /ops-api/admins` 读取 `profiles`、`basicPermissions`、`permissionOptions` 和实际分配。见[授权说明](ACCESS.md#4-分配和验收池权限)。
 
-0.14.0 起，在任管理员的有效权限包含 `providerAdd`、`oauth` 和 `refresh`，即使旧记录为空也一样。实际操作还要核对本池分配、启用状态与功能设置。三项归入 `basicPermissions`，不要放入新版表单的可调列表。其余四项基础操作仍按档案授予。
+以 `scopedPermissions: true` 确认分池协议。名单中每人的 `poolPolicies` 按本次返回的 `pools[].id` 索引。独立模式用端口字符串，托管模式用内部标识。不同池等级不同时，个人 `profile` 汇总为 `mixed`。各池详情中的 `permissions` 含基础项，写入时仅提交可调项。
 
-日常、高级、负责人预设的可调项分别为 1、9、16 项。高级保留 `limits` 并新增 `deleteMember` 和 `template`。两种模式都将权限策略代次计入名单版本。遇到旧表单版本冲突（HTTP 409），请重读名单并重新核对。升级不会改写名单。
+日常、高级、负责人预设分别选中 2、19、37 项，另有 7 项基础权限。按 `excludedDailyPermissions` 和 `leadOnlyPermissions` 限定可选范围。首次升级时，原有效池管理员统一按日常生效。独立模式写入新版分配，托管模式在显式保存前按日常解释旧名单。两种模式均将策略代次计入名单版本。旧表单发生版本冲突（HTTP 409）后请重新读取和预览。
 
 托管模式下，总管理员只有在收到 `canDeleteRevoked: true` 时才可清理已撤销的记录。向 `POST /ops-api/admins` 仅提交 `action: "Delete"`、`email` 和最新名单的 `version`。服务端再次核对总管理员身份、名单版本和明确的撤销状态。旧版未声明此能力时不显示「删除」。独立模式撤权已移除记录。两种模式都不会代改 Cloudflare。
 
-- 新客户端用当前名单版本提交 Add 或 Set。`profile` 取 `daily`、`advanced` 或 `lead`。`permissions` 只填 16 项可选操作中实际选择的标识，不能重复。省略时沿用所选预设，空数组仍有基础操作。新建省略两项时默认日常管理员。
-- 保留旧授权时使用本人原有的 `legacy` 档。旧版只读分配也会获得上述三项操作。旧格式 Set 在编辑已有的有效分配时保留单独存放的历史开关值，Batch 不接受单独增减这些开关。重新授权时要明确选择。编辑所有者或撤权时不传这两个字段。
-- `Batch` 用 `profile=adjust` 逐项调整，`add` 和 `remove` 至少一项非空，两者不能包含同一操作。要替换整个预设，指定 `profile` 为 `daily`、`advanced` 或 `lead`，并将两个数组都留空。版本或目标改变后须重新预览。
+- 新客户端用当前名单版本提交 `Add` 或 `Set`，`poolPolicies` 的键与 `pools` 中选择的启用池一一对应。每个值只含 `profile` 和 `permissions`，例如 `{"profile":"daily","permissions":["issue","resetCheck"]}`。等级可选 `daily`、`advanced` 或 `lead`。权限标识不可重复，空数组仅保留基础权限。不得同时传入顶层 `profile` 或 `permissions`。无需重发停用池。
+- `Batch` 的 `poolTargets` 必须列出 `emails` 中每个人及本次操作的具体启用池 ID 列表。用 `profile=adjust` 逐项调整，`add` 和 `remove` 至少一项非空，两者不能包含同一操作。替换整个预设时，指定 `profile` 为 `daily`、`advanced` 或 `lead`，并将两个数组都留空。未选池保持原样。版本或目标改变后须重新预览。
 
 ### 重复读取与模型排行
 
@@ -106,6 +123,9 @@ python3 tools/export_ui.py --output ./exported \
 托管内页使用 `compact=2&modelRows=summary` 精简模型排行。每行保留 Key 标识、显示名、历史标记和两个窗口。完整的美元记账窗口可用 `recordedUsd` 表示金额，附请求数和成功统计。其余窗口及旧版服务仍使用 `money` 对象。
 
 ## 验证边界
+
+- **0.15.0 静态核对**　对照了 CPA 8.1.29、8.1.41 和 8.1.43 的插件路由、8.1.31 和 8.1.43 的调度配置、Billing 1.4.12、1.4.13 和 1.5.6 的计划格式，以及 Keeper 2.3.1 的登录与额度接口。本版新路由和统一周期仍待用实际组件隔离验证。
+- **0.14.0 隔离实测**　以 CPA 8.1.31 和 Billing 1.5.6 的真实程序、虚构账号与数据核对了 Key 同步、预算和并发，也核对了 Keeper 额度缓存。Keeper 登录、缓存、登出的既有实测参考版本为 2.2.3。
 
 0.13.0 的管理入口已在隔离环境中用签名测试身份和 Nginx 核对，覆盖旧网关、新网关和向导专用网关。供应商选模和成员界面使用模拟数据核对。上线前还需在目标环境检查浏览器跳转、Access 登录和授权范围。
 

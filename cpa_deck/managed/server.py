@@ -32,13 +32,13 @@ from itertools import chain
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from .. import __version__, updates, timing, permissions, issuance
+from .. import __version__, updates, timing, permissions, issuance, budget_cycle, publication
+from ..billing_compat import BillingAPI, plan_settings
 from ..state import Problem as PolicyConflict
 from ..state import version as state_version
 from ..cpa_api import (
     read_reply,
     response_etag,
-    BILLING as KEY_BILLING_BASE,
     BILLING_CONFIG,
     KEYS,
     PLUGINS,
@@ -54,6 +54,7 @@ from ..pool_display import PoolDisplay, WeeklyVisibility, model_signal, pool_sta
 from ..reset_notice import ResetNotices
 from ..plans import PLANS as QUOTA_PLAN_LABELS
 from ..plans import (
+    weekly_estimate,
     latest_samples,
     quota_poll_targets,
     quota_reply_ok,
@@ -106,7 +107,12 @@ from .rankings import (
 CONFIG = current()
 S, P, F, PUBLIC = CONFIG.site, CONFIG.paths, CONFIG.features, CONFIG.public
 RESET_NOTICES = ResetNotices(ops_runtime.db) if S.tibosay else None
-WEEKLY_VISIBILITY = WeeklyVisibility(ops_runtime.db)
+PUBLICATIONS = publication.Publications(ops_runtime.db)
+WEEKLY_VISIBILITY = WeeklyVisibility(
+    ops_runtime.db,
+    default=lambda scope: PUBLICATIONS.get(scope).legacy,
+    publications=PUBLICATIONS,
+)
 USER_API_HOST = S.api_host
 USER_API_ORIGIN = "https://" + USER_API_HOST
 USER_API_PORT = 443
@@ -246,6 +252,7 @@ STATUS_BUILD_LOCK = threading.Lock()
 POOL_STATUS_CONTEXT = None
 # The monitor runs about once a minute. Public polls must never start probes.
 POOL_MODEL_SIGNALS = {}
+PUBLIC_LIMITS = {}
 POOL_BUILD_LOCKS = {}
 POOL_USAGE_BUILD_LOCKS = {}
 KEY_META_PATH = P.key_meta
@@ -267,6 +274,7 @@ def invalidate_status_cache():
         STATUS_CACHE["payload"] = None
         POOL_STATUS_CONTEXT = None
         POOL_MODEL_SIGNALS.clear()
+        PUBLIC_LIMITS.clear()
 
 
 def run_cmd(cmd, timeout=TIMEOUT, env=None):
@@ -651,6 +659,7 @@ def key_directory_for_stack(cfg, api_keys=None, usage=None, meta=None):
                 "label": display_label_for_key(api_key, note),
                 "note": note.get("note") or "",
                 "memberId": note.get("memberId"),
+                **({"unlinked": True} if not note.get("memberId") else {}),
                 "alias": note.get("alias"),
                 "fullname": note.get("fullname"),
                 "memberVersion": note.get("memberVersion"),
@@ -668,6 +677,11 @@ def codex_base_url_for_stack(cfg):
 
 
 POOL_HELD = "本池有其他变更待核实。本次未执行，请联系总管理员。"
+MEMBER_ERRORS = {
+    "member-key": "该成员在本池已有 Key，请先核对现有分配。",
+    "continuity": "无法确认换发后保留已用额度及并发限制，本次未写入。需要停用时可单独撤销。",
+    "template-required": "请先由有权管理员保存同时限制预算和并发的发放模板。",
+}
 
 
 class KeyOperationError(RuntimeError):
@@ -1022,7 +1036,8 @@ def prepare_member_identity(payload, pool_id, scope=None, proposed=None, *, meta
             member_id=payload.get("memberId"),
             alias_value=payload.get("alias"),
             fullname_value=payload.get("fullname"),
-            visible_ids=member_identity.linked_ids(meta, cfg["id"]) if scope else None,
+            visible_ids=member_identity.linked_ids(meta, cfg["id"]),
+            pool_id=cfg["id"],
             proposed=proposed,
         )
 
@@ -1133,7 +1148,7 @@ def remove_pool_member(cfg, data, authorize):
     return 200, {"ok": True, "memberId": mid, "requestId": request_id}
 
 
-def member_directory(pool_id=None, *, meta=None, allow_shared_edits=False):
+def member_directory(pool_id=None, *, meta=None):
     meta = meta if meta is not None else load_key_meta(strict=True)
     active = {cfg["id"] for cfg in CLIPROXY_STACKS}
     shared = set()
@@ -1144,10 +1159,9 @@ def member_directory(pool_id=None, *, meta=None, allow_shared_edits=False):
         if pool_id not in active:
             return []
         allowed = set(member_identity.linked_ids(meta, pool_id))
-        if not allow_shared_edits:
-            for pid in registered_pool_ids():
-                if pid != pool_id:
-                    shared.update(allowed.intersection(member_identity.linked_ids(meta, pid)))
+        for pid in registered_pool_ids():
+            if pid != pool_id:
+                shared.update(allowed.intersection(member_identity.linked_ids(meta, pid)))
     return [
         {
             **member_identity.public_member(member),
@@ -1169,26 +1183,24 @@ def prepare_member_edit(member_id, alias, fullname, scope=None):
         current = member_identity.active_member(meta, member_id)
         if not current:
             raise ValueError("The authorized member does not exist")
-        if scope:
-            cfg = stack_by_id(scope)
-            if (
-                not cfg
-                or member_id not in member_identity.linked_ids(meta, cfg["id"])
-                or any(
-                    member_id in member_identity.linked_ids(meta, pid)
-                    for pid in registered_pool_ids()
-                    if pid != cfg["id"]
-                )
-            ):
-                raise ValueError("Global administrator access is required for this member")
+        owners = {
+            pid
+            for pid in registered_pool_ids()
+            if member_id in member_identity.linked_ids(meta, pid)
+        }
+        if len(owners) != 1 or (scope and scope not in owners):
+            raise ValueError("Pool-local membership is required")
+        pid = next(iter(owners))
         after = {
             **current,
             "alias": member_identity.alias(alias),
             "fullname": member_identity.fullname(fullname),
             "version": current["version"] + 1,
         }
-        member_identity.check_names(meta, after["alias"], after["fullname"], except_id=member_id)
-        return {"before": current, "after": after}
+        member_identity.check_names(
+            meta, after["alias"], after["fullname"], pool_id=pid, except_id=member_id
+        )
+        return {"before": current, "after": after, "pool": pid}
 
 
 def commit_member_edit(edit):
@@ -1200,17 +1212,108 @@ def commit_member_edit(edit):
             return
         if current != old:
             raise ValueError("Member metadata changed concurrently")
-        member_identity.check_names(meta, new["alias"], new["fullname"], except_id=old["memberId"])
+        pid = edit["pool"]
+        if {
+            other
+            for other in registered_pool_ids()
+            if old["memberId"] in member_identity.linked_ids(meta, other)
+        } != {pid}:
+            raise ValueError("Member scope changed concurrently")
+        member_identity.check_names(
+            meta, new["alias"], new["fullname"], pool_id=pid, except_id=old["memberId"]
+        )
         meta["_members"][old["memberId"]] = new
-        for pid in registered_pool_ids():
-            for item in meta.get(pid, {}).values():
-                if member_identity.link_id(item) == old["memberId"]:
-                    item.update(member_identity.key_fields(new))
+        for item in meta.get(pid, {}).values():
+            if member_identity.link_id(item) == old["memberId"]:
+                item.update(member_identity.key_fields(new))
         save_key_meta(meta)
         invalidate_status_cache()
 
 
-def create_member_api_key(pool_id, data, scope=None, *, authorize=None):
+def mark_linkable_keys(result, meta):
+    if not F.members or result.get("writePending") or not result.get("configVersion"):
+        return
+    notes = meta.get(str(result["pool"]), {})
+    for row in result.get("keys", ()):
+        if row.get("unlinked") and member_identity.can_link(notes.get(row["id"], {})):
+            row["canLinkMember"] = True
+
+
+def link_member(cfg, data, authorize, rights):
+    fields = {"pool", "requestId", "keyId", "memberMode", "alias", "fullname", "configVersion"}
+    if (
+        not fields <= data.keys() <= fields | {"memberId"}
+        or data["memberMode"] not in ("new", "existing")
+        or (data["memberMode"] == "existing") != ("memberId" in data)
+        or type(data["keyId"]) is not str
+    ):
+        raise ValueError("Invalid member link")
+    request = normalize_request_id(data["requestId"])
+    pid, kid = cfg["id"], data["keyId"]
+    issuance.require(rights, "linkMember")
+    if data["memberMode"] == "existing":
+        issuance.require(rights, "issue", "revoke")
+        if not F.keys:
+            raise PolicyConflict("forbidden", 403)
+        if not F.billing:
+            raise PolicyConflict("continuity")
+    with MUTATION_LOCK:
+        meta = load_key_meta(strict=True)
+        if pending_key_write(meta, pid):
+            raise KeyOperationError(POOL_HELD, request, "failed", code="pool-held")
+        if any(request in meta.get(k, {}) for k in ("_operations", "_limitOperations")):
+            raise PolicyConflict("changed")
+        keys, tag = cpa_api_key_snapshot(cfg)
+        notes = meta.setdefault(pid, {})
+        note = notes.get(kid, {})
+        if (
+            not tag
+            or kid not in map(key_id, keys)
+            or read_api_keys(cfg["configPath"]) != keys
+            or not member_identity.can_link(note)
+            or data["configVersion"] != key_issuance.versions(cfg, meta, keys)["configVersion"]
+        ):
+            raise PolicyConflict("changed")
+        member = prepare_member_identity(data, pid, pid, meta=meta)
+        mid = member["memberId"]
+        if data["memberMode"] == "existing":
+            if any(member_identity.link_id(row) == mid for row in notes.values()):
+                raise PolicyConflict("member-key")
+            prior = member_identity.prior_scopes(meta, pid, mid)
+            if not prior:
+                raise PolicyConflict("continuity")
+            target = next(key for key in keys if key_id(key) == kid)
+            saved = billing_snapshot(cfg)
+            issuance.continuity(
+                pid, prior, target, saved["records"], saved["plans"], active_keys=keys
+            )
+        if (
+            cpa_api_key_snapshot(cfg) != (keys, tag)
+            or read_api_keys(cfg["configPath"]) != keys
+            or not authorize()
+        ):
+            raise PolicyConflict("changed")
+        member_identity.install(meta, member, pool_id=pid)
+        member_identity.seen(meta, pid, mid)
+        notes[kid] = dict(note, **member_identity.key_fields(member))
+        now = int(time.time())
+        meta.setdefault("_operations", {})[request] = dict(
+            requestId=request,
+            pool=pid,
+            poolRef=key_issuance.reference(cfg),
+            keyId=kid,
+            actor=request_actor.get(),
+            kind="link",
+            startedAt=now,
+            finishedAt=now,
+            status="succeeded",
+        )
+        save_key_meta(meta)
+        invalidate_status_cache()
+        return dict(ok=True, pool=pid, memberId=mid, requestId=request)
+
+
+def create_member_api_key(pool_id, data, scope=None, *, authorize=None, rights=permissions.ALL):
     fields = ("memberMode", "memberId", "alias", "fullname")
     if not any(field in data for field in fields):
         previous = load_key_meta(strict=True).get("_operations", {}).get(data.get("requestId"), {})
@@ -1228,6 +1331,7 @@ def create_member_api_key(pool_id, data, scope=None, *, authorize=None):
         member_scope=scope,
         issue={k: data[k] for k in ("configVersion", "templateVersion", "override") if k in data},
         authorize=authorize,
+        rights=rights,
     )
 
 
@@ -1243,6 +1347,7 @@ def mutate_api_key(
     member_proposal=None,
     issue=None,
     authorize=None,
+    rights=permissions.ALL,
 ):
     cfg = stack_by_id(pool_id)
     issuing = kind in ("create", "rotate")
@@ -1292,18 +1397,15 @@ def mutate_api_key(
                 previous.get("status") or "reconcile_required",
                 409,
             )
+        if kind == "create" and member_payload is not None and "configVersion" not in issue:
+            # Older clients may still retrieve a confirmed receipt above.
+            raise ValueError("Missing member directory revision")
         # Do not begin another mutation while a crash or rollback failure is unresolved.
         if pending_key_write(meta, cfg["id"]):
             raise KeyOperationError(POOL_HELD, request_id, "failed", code="pool-held")
         member = old_key = provision = None
-        if (
-            issuing
-            and "configVersion" in issue
-            and issue["configVersion"] != key_issuance.versions(cfg, meta)["configVersion"]
-        ):
-            raise KeyOperationError("成员信息有变化，请重新读取。", request_id, "conflict")
         if kind == "rotate":
-            member = key_issuance.rotate_member(cfg, meta, issue, kid)
+            member = key_issuance.rotate_member(cfg, meta, kid)
         elif kind == "create" and member_payload is not None:
             member = prepare_member_identity(
                 member_payload, cfg["id"], member_scope, member_proposal, meta=meta
@@ -1319,6 +1421,26 @@ def mutate_api_key(
                 "CPA 当前列表与持久配置不一致，请稍后重试。", request_id, "conflict"
             )
         if issuing:
+            if (
+                "configVersion" in issue
+                and issue["configVersion"]
+                != key_issuance.versions(cfg, meta, before)["configVersion"]
+            ):
+                raise KeyOperationError("成员信息有变化，请重新读取。", request_id, "conflict")
+            prior = ()
+            if member:
+                mid = member["memberId"]
+                notes = meta.get(cfg["id"], {})
+                if any(
+                    member_identity.link_id(row) == mid and (kind != "rotate" or other != kid)
+                    for other, row in notes.items()
+                ):
+                    raise PolicyConflict("member-key")
+                if kind == "create" and member_payload["memberMode"] == "existing":
+                    issuance.require(rights, "issue", "revoke")
+                    prior = member_identity.prior_scopes(meta, cfg["id"], mid)
+                    if not prior:
+                        raise PolicyConflict("continuity")
             if kind == "rotate":
                 old_key = next((key for key in before if key_id(key) == kid), None)
                 if not old_key or "templateVersion" not in issue:
@@ -1328,7 +1450,15 @@ def mutate_api_key(
                 cfg["id"], {}
             ):
                 raise RuntimeError("failed to generate unique key")
-            expected = before + [target]
+            if (old_key or prior) and (
+                (F.billing and not F.billing_sync) or "templateVersion" not in issue
+            ):
+                raise PolicyConflict("continuity")
+            expected = (
+                [target if key == old_key else key for key in before]
+                if old_key
+                else before + [target]
+            )
             try:
                 provision = key_issuance.provision(
                     cfg,
@@ -1339,8 +1469,13 @@ def mutate_api_key(
                     F.billing and F.billing_sync,
                     billing_snapshot,
                     billing_request,
+                    rights=rights,
+                    replace=old_key,
+                    prior=prior,
                 )
-            except PolicyConflict:
+            except PolicyConflict as exc:
+                if exc.code != "changed":
+                    raise
                 raise KeyOperationError(
                     "发放模板已更改或不可用，请重新核对。", request_id, "conflict"
                 ) from None
@@ -1374,7 +1509,9 @@ def mutate_api_key(
             operation["replaces"] = kid
         if member:
             operation["member"] = member
-            member_identity.install(meta, member)
+            member_identity.install(meta, member, pool_id=cfg["id"])
+        if provision:
+            provision.before_replace()
         if authorize and not authorize():
             raise KeyOperationError("授权已变化。", request_id, "failed", 403)
         operations[request_id] = operation
@@ -1438,20 +1575,8 @@ def mutate_api_key(
                     if provision:
                         provision.apply(expected, lambda: confirm(bound))
                     if old_key:
-                        operation["phase"] = "retiring"
-                        save_key_meta(meta)
-                        if provision:
-                            provision.before_retire(expected, lambda: confirm(bound))
-                        else:
-                            confirm(bound)
-                        expected = [key for key in expected if key != old_key]
-                        cpa_management_request(cfg, "PUT", expected, etag=bound)
                         verify_key_state(cfg, expected, old_key, False)
-                        after = confirm()
-                        if after == bound:
-                            raise RuntimeError("Unchanged CPA revision")
-                        if provision:
-                            provision.retire(expected, old_key, lambda: confirm(after))
+                        confirm(bound)
                         member_identity.retired(
                             meta,
                             cfg["id"],
@@ -1591,6 +1716,7 @@ def create_api_key(
     member_proposal=None,
     issue=None,
     authorize=None,
+    rights=permissions.ALL,
 ):
     return mutate_api_key(
         "create",
@@ -1603,11 +1729,12 @@ def create_api_key(
         member_proposal=member_proposal,
         issue=issue,
         authorize=authorize,
+        rights=rights,
     )
 
 
-def delete_api_key(pool_id, kid, request_id=None):
-    return mutate_api_key("delete", pool_id, kid=kid, request_id=request_id)
+def delete_api_key(pool_id, kid, request_id=None, *, authorize=None):
+    return mutate_api_key("delete", pool_id, kid=kid, request_id=request_id, authorize=authorize)
 
 
 KEY_LIMIT_PERIODS = issuance.PERIODS
@@ -1621,7 +1748,7 @@ def billing_plan_id(cfg, scope):
     return "ops-key-" + cfg["id"] + "-" + scope
 
 
-def billing_request(cfg, method, path, body=None):
+def billing_request(cfg, method, path, body=None, *, api=None):
     """Only server-selected, pool-local billing operations are reachable."""
     allowed = {
         ("GET", PLUGINS),
@@ -1641,12 +1768,18 @@ def billing_request(cfg, method, path, body=None):
     )
     if not secret:
         raise RuntimeError("billing management unavailable")
-    endpoint = {PLUGINS: PLUGINS, "/config": BILLING_CONFIG}.get(path, KEY_BILLING_BASE + path)
+    headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"}
+    endpoint = {PLUGINS: PLUGINS, "/config": BILLING_CONFIG}.get(path)
+    if endpoint is None:
+        if api is None:
+            raise ValueError("billing route not verified")
+        endpoint, extra = api.request(method, path)
+        headers.update(extra)
     request = urllib.request.Request(
         cfg["apiBase"] + endpoint,
         method=method,
         data=json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None,
-        headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+        headers=headers,
     )
     opener = ops_runtime.loopback_opener()
     with gate.attempt("cpa", cfg["port"]), opener.open(request, timeout=8) as response:
@@ -1693,10 +1826,14 @@ def normalize_limit_policy(value):
         return {"concurrency": value["concurrency"]}
     if (
         not isinstance(value, dict)
-        or set(value) != {"enabled", "amount", "period"}
+        or set(value) - {"cycleAnchor"} != {"enabled", "amount", "period"}
         or type(value["enabled"]) is not bool
     ):
         raise ValueError("policy requires enabled, amount and period")
+    if "cycleAnchor" in value:
+        anchor = value["cycleAnchor"]
+        if not value["enabled"] or (anchor is not None and not budget_cycle.valid(anchor)):
+            raise ValueError("invalid cycle anchor")
     if not value["enabled"]:
         if value["amount"] is not None or value["period"] is not None:
             raise ValueError("disabled policy requires null amount and period")
@@ -1707,6 +1844,7 @@ def normalize_limit_policy(value):
         "enabled": True,
         "amount": limit_amount(value["amount"], True),
         "period": value["period"],
+        **({"cycleAnchor": value["cycleAnchor"]} if "cycleAnchor" in value else {}),
     }
 
 
@@ -1717,8 +1855,8 @@ def limit_cfg(pool_id):
     raise ValueError("unknown pool")
 
 
-def billing_key_records(cfg):
-    rows = billing_request(cfg, "GET", "/keys").get("keys")
+def billing_key_records(cfg, **options):
+    rows = billing_request(cfg, "GET", "/keys", **options).get("keys")
     if not isinstance(rows, list):
         raise RuntimeError("invalid billing data")
     records = {}
@@ -1736,10 +1874,13 @@ def billing_key_records(cfg):
 
 def billing_snapshot(cfg):
     status = billing_request(cfg, "GET", PLUGINS)
-    if active_billing(status) is None:
+    plugin = active_billing(status)
+    if plugin is None:
         raise RuntimeError("billing plugin unavailable")
-    records = billing_key_records(cfg)
-    plans = billing_request(cfg, "GET", "/plans").get("plans")
+    api = BillingAPI().observe(plugin)
+    options = {"api": api}
+    records = billing_key_records(cfg, **options)
+    plans = billing_request(cfg, "GET", "/plans", **options).get("plans")
     if not isinstance(plans, list):
         raise RuntimeError("invalid billing plans")
     catalog = {}
@@ -1751,7 +1892,7 @@ def billing_snapshot(cfg):
         ):
             raise RuntimeError("invalid billing plans")
         catalog[plan["id"]] = plan
-    return {"records": records, "plans": catalog}
+    return {"records": records, "plans": catalog, "usdBudgets": api.budgets, "_api": api}
 
 
 def limit_bindings(snapshot, plan_id):
@@ -1778,9 +1919,11 @@ def limit_version(cfg, api_key, snapshot, note=None, *, concurrency=None):
             for field in ("memberId", "memberVersion", "createdAt", "alias", "identity")
         ],
         "boundPlan": row.get("plan_id") or "",
-        "plan": snapshot["plans"].get(row.get("plan_id") or plan_id),
+        "plan": plan_settings(snapshot["plans"].get(row.get("plan_id") or plan_id)),
         "bindings": limit_bindings(snapshot, plan_id),
     }
+    if snapshot.get("_api"):
+        value["plugin"] = snapshot["_api"].identity
     if concurrency is None:
         concurrency = row.get("concurrency_limit")
     if concurrency:
@@ -1804,6 +1947,7 @@ def owned_limit_plan(cfg, api_key, snapshot):
         if (
             plan.get("shared_quota", False) is not False
             or plan.get("currency") != "USD"
+            or plan.get("scopes") not in (None, [], [scope])
             or not isinstance(windows, list)
             or len(windows) != 1
             or not isinstance(windows[0], dict)
@@ -1814,6 +1958,7 @@ def owned_limit_plan(cfg, api_key, snapshot):
         ):
             raise ValueError("policy is managed outside Ops")
         limit_amount(str(windows[0].get("amount")), True)
+        budget_cycle.native(windows[0])
     return plan
 
 
@@ -1887,6 +2032,7 @@ def key_limit_row(cfg, api_key, meta, snapshot=None):
         or len(views) != 1
         or not isinstance(views[0], dict)
         or views[0].get("id") != window["id"]
+        or not budget_cycle.consistent(views[0], window)
     ):
         return result
     dimensions = views[0].get("dimensions")
@@ -1913,6 +2059,8 @@ def key_limit_row(cfg, api_key, meta, snapshot=None):
         usage={"used": used, "remaining": remaining, "periodStart": started, "periodEnd": ended},
         state="exhausted" if Decimal(used) >= Decimal(amount) else "active",
     )
+    if (anchor := budget_cycle.native(window)) is not None:
+        result["policy"]["cycleAnchor"] = anchor
     return result
 
 
@@ -1928,12 +2076,15 @@ def key_limits_payload(cfg, native_keys, snapshot=None):
         "poolName": cfg["name"],
         "available": available,
         "currency": "USD",
-        "pluginHealth": {"available": snapshot is not None},
+        "pluginHealth": {
+            "available": snapshot is not None,
+            "usdBudgets": snapshot is not None and snapshot.get("usdBudgets") is True,
+        },
         "writePending": error is not None or cfg["id"] in held,
         "keys": rows,
     }
     if snapshot is not None and not result["writePending"]:
-        result["configVersion"] = key_issuance.versions(cfg, meta)["configVersion"]
+        result["configVersion"] = key_issuance.versions(cfg, meta, native_keys)["configVersion"]
     if not available:
         result["error"] = "金额限额暂不可读取；不会将未知用量当作零或不限额。"
     return result
@@ -1952,7 +2103,27 @@ def get_key_limits(pool_id):
         return key_limits_payload(cfg, keys, None)
 
 
-def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batch_guard=None):
+def same_limit_policy(policy, anchor, row):
+    if row["state"] in ("unavailable", "unmanaged", "syncing"):
+        return False
+    saved = dict(row["policy"])
+    actual = saved.pop("cycleAnchor", None)
+    return saved == policy and budget_cycle.equivalent(
+        actual, anchor, KEY_LIMIT_PERIODS.get(policy["period"])
+    )
+
+
+def mutate_key_limit(
+    pool_id,
+    kid,
+    policy,
+    expected_version,
+    request_id,
+    *,
+    batch_guard=None,
+    authorize=None,
+    rights=permissions.ALL,
+):
     cfg = limit_cfg(pool_id)
     policy = normalize_limit_policy(policy)
     concurrent = "concurrency" in policy
@@ -1960,6 +2131,10 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
     if not isinstance(request_id, str) or (batch_guard and not request_id):
         raise ValueError("requestId required")
     request_id = normalize_request_id(request_id)
+    try:
+        issuance.edit_rights(policy, rights, batch=batch_guard is not None)
+    except PolicyConflict:
+        raise KeyOperationError("授权已变化。", request_id, "failed", 403) from None
     if not isinstance(kid, str) or not re.fullmatch("[0-9a-f]{18}", kid):
         raise ValueError("invalid key id")
     if not isinstance(expected_version, str) or not re.fullmatch("[0-9a-f]{64}", expected_version):
@@ -1969,6 +2144,8 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
     ).hexdigest()
     with MUTATION_LOCK:
         meta = load_key_meta(strict=True)
+        if authorize and not authorize():
+            raise KeyOperationError("授权已变化。", request_id, "failed", 403)
         if batch_guard and not batch_guard(cfg, meta):
             raise KeyOperationError("权限或成员已变化，请重新核对。", request_id, "conflict")
         if request_id in meta.get("_operations", {}):
@@ -2007,7 +2184,8 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
         scope = billing_scope(api_key)
         if batch_guard and before_row["concurrencyLimit"] is None:
             raise KeyOperationError("请等待 Billing 同步后重试。", request_id, "conflict")
-        plan = None
+        plan = anchor = None
+        same_cycle = False
         if concurrent:
             # A native per-Key limit is independent of any plan, including shared plans.
             if before_row["concurrencyLimit"] is None:
@@ -2026,6 +2204,48 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
                 raise KeyOperationError("请等待 Billing 同步后重试。", request_id, "conflict")
             if before_row["state"] == "unavailable":
                 raise RuntimeError("billing usage unavailable")
+            previous = before_row["policy"]
+            try:
+                anchor, same_cycle = budget_cycle.resolve(
+                    policy,
+                    KEY_LIMIT_PERIODS.get(policy["period"]),
+                    previous.get("cycleAnchor"),
+                    KEY_LIMIT_PERIODS.get(previous.get("period")),
+                )
+            except ValueError as exc:
+                raise KeyOperationError(
+                    "重置时间已失效，请重新选择。", request_id, "conflict"
+                ) from exc
+            if policy["enabled"]:
+                try:
+                    issuance.cycle_rights(
+                        rights, same=same_cycle, previous=plan is not None, anchor=anchor
+                    )
+                except PolicyConflict:
+                    raise KeyOperationError("授权已变化。", request_id, "failed", 403) from None
+            if policy["enabled"] and snapshot.get("usdBudgets") is False:
+                raise KeyOperationError(
+                    "美元预算需要 Billing 1.4.13 或更高版本。", request_id, "conflict"
+                )
+            policy.pop("cycleAnchor", None)
+        api = snapshot.get("_api")
+        options = {"api": api} if api else {}
+        if api:
+            try:
+                if concurrent:
+                    api.require("POST", "/keys/concurrency")
+                elif policy["enabled"]:
+                    api.require("PATCH" if plan else "POST", "/plans")
+                else:
+                    api.require("POST", "/keys/unbind")
+                if before_row["state"] == "syncing":
+                    api.require("POST", "/keys/sync")
+            except ValueError as exc:
+                raise KeyOperationError(
+                    "当前 Billing 不支持此操作。", request_id, "conflict"
+                ) from exc
+        if authorize and not authorize():
+            raise KeyOperationError("授权已变化。", request_id, "failed", 403)
         operation = {
             "requestId": request_id,
             "pool": cfg["id"],
@@ -2047,11 +2267,15 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
                 if batch_guard:
                     raise RuntimeError("batch cannot synchronize keys")
                 # A budget may be edited before background reconciliation finishes.
-                if set(cpa_api_keys(cfg)) != set(keys) or set(
-                    read_api_keys(cfg["configPath"])
-                ) != set(keys):
+                if (
+                    set(cpa_api_keys(cfg)) != set(keys)
+                    or set(read_api_keys(cfg["configPath"])) != set(keys)
+                    or (authorize and not authorize())
+                ):
                     raise RuntimeError("native key list changed")
-                billing_request(cfg, "POST", "/keys/sync", {"keys": keys, "allow_empty": False})
+                billing_request(
+                    cfg, "POST", "/keys/sync", {"keys": keys, "allow_empty": False}, **options
+                )
             current = billing_snapshot(cfg)
             if (
                 scope not in current["records"]
@@ -2060,15 +2284,12 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
                 or set(read_api_keys(cfg["configPath"])) != set(keys)
                 or limit_version(cfg, api_key, current, key_meta_for(cfg["id"], api_key, meta))
                 != expected_version
+                or (not concurrent and policy["enabled"] and current.get("usdBudgets") is False)
                 or (batch_guard and not batch_guard(cfg, meta))
+                or (authorize and not authorize())
             ):
                 raise RuntimeError("policy changed before write")
             attempted = not concurrent or policy["concurrency"] != before_row["concurrencyLimit"]
-            same_cycle = (
-                policy.get("enabled")
-                and before_row["policy"].get("enabled")
-                and before_row["policy"].get("period") == policy["period"]
-            )
             if concurrent:
                 if attempted:
                     billing_request(
@@ -2076,6 +2297,7 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
                         "POST",
                         "/keys/concurrency",
                         {"scope": scope, "concurrency_limit": policy["concurrency"]},
+                        **options,
                     )
             elif policy["enabled"]:
                 window = {
@@ -2083,29 +2305,29 @@ def mutate_key_limit(pool_id, kid, policy, expected_version, request_id, *, batc
                     "period_seconds": KEY_LIMIT_PERIODS[policy["period"]],
                     "amount": float(Decimal(policy["amount"])),
                 }
+                budget_cycle.set_window(window, anchor)
                 if plan is not None:
-                    window["id"] = plan["windows"][0]["id"]
-                    anchor = plan["windows"][0].get("cycle_anchor_at")
-                    if anchor and same_cycle:
-                        window["cycle_anchor_at"] = anchor
+                    old = plan["windows"][0]
+                    window["id"] = old["id"]
+                    if same_cycle and anchor is not None:
+                        window["cycle_anchor_at"] = old["cycle_anchor_at"]
                 body = {"id": own_id, "currency": "USD", "windows": [window], "scopes": [scope]}
                 if plan is None:
                     body["name"] = "Ops Key " + kid
-                billing_request(cfg, "POST" if plan is None else "PATCH", "/plans", body)
+                method = "POST" if plan is None else "PATCH"
+                billing_request(cfg, method, "/plans", body, **options)
             elif current["records"].get(scope, {}).get("plan_id"):
-                billing_request(cfg, "POST", "/keys/unbind", {"scope": scope})
+                billing_request(cfg, "POST", "/keys/unbind", {"scope": scope}, **options)
             after = billing_snapshot(cfg)
+            if getattr(after.get("_api"), "identity", None) != getattr(api, "identity", None):
+                raise RuntimeError("billing plugin changed during write")
             after_row = key_limit_row(cfg, api_key, meta, after)
             if concurrent:
                 if after_row["concurrencyLimit"] != policy["concurrency"]:
                     raise RuntimeError("concurrency read-back failed")
-            elif after_row["policy"] != policy or after_row["state"] in (
-                "unavailable",
-                "unmanaged",
-                "syncing",
-            ):
+            elif not same_limit_policy(policy, anchor, after_row):
                 raise RuntimeError("quota policy read-back failed")
-            elif batch_guard and after_row["concurrencyLimit"] != before_row["concurrencyLimit"]:
+            elif after_row["concurrencyLimit"] != before_row["concurrencyLimit"]:
                 raise RuntimeError("concurrency changed during a budget update")
             if policy.get("enabled") and plan is not None:
                 after_window = after["plans"][own_id]["windows"][0]
@@ -3168,6 +3390,7 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
             seconds, used, reset = row["windowSeconds"], row["usedPct"], row["resetAt"]
             if (
                 not current
+                or account["windowConflict"]
                 or not seconds
                 or used is None
                 or quota_guard.invalid_reset(row)
@@ -3214,7 +3437,7 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
             bucket[field] = round(bucket[field] / bucket["sampleCount"], 1)
         windows.append(bucket)
 
-    return {
+    result = {
         "ok": bool(windows) or auth_count == 0,
         "sourceAvailable": True,
         "available": bool(windows),
@@ -3228,11 +3451,12 @@ def summarize_quota_cache(auth_rows, cache_items, *, cfg=None):
             {"plan": plan, "label": quota_plan_label(plan), "count": count}
             for plan, count in sorted(plans.items())
         ],
-        "aggregationNote": "按套餐与实际额度窗口分别显示账号平均比例；不同套餐不折算为总额度，仅含通用额度。",
         "accounts": accounts,
         "capacity": quota_capacity_summary(accounts, now=now),
         "oldestRefresh": oldest_refresh,
     }
+    result["weeklyEstimate"] = weekly_estimate(result)
+    return result
 
 
 CODEX_LOGINS = codex_login.Logins()
@@ -4382,6 +4606,35 @@ def read_pool_usage(cfg, api_keys, key_meta, cutoffs):
     }
 
 
+def collect_published_limits(cfg, context, key_state, meta, pending):
+    """Join optional member figures on a normal monitor read, never a public poll."""
+    if context is None or not F.billing or not PUBLIC.ranking or not PUBLIC.includes(cfg["slug"]):
+        return
+    scope = ops_runtime.pool_ref(cfg)
+    page = PUBLICATIONS.get(scope)
+    if not page.limits:
+        return
+    keys = key_state.get("items") or []
+    values = {}
+    if not pending and key_state.get("ok") and keys:
+        try:
+            snapshot = billing_snapshot(cfg)
+            directory = {kid: key_note(meta, cfg["id"], kid) for kid in map(key_id, keys)}
+            if (
+                read_api_key_state(cfg["configPath"]) == key_state
+                and load_key_meta(strict=True) == meta
+            ):
+                values = issuance.public_limits(
+                    cfg, keys, directory, snapshot["records"], snapshot["plans"], page.limits
+                )
+        except Exception:
+            # Failure to verify one of the inputs hides optional details only.
+            pass
+    with STATUS_LOCK:
+        if context["generation"] == STATUS_CACHE["generation"] and PUBLICATIONS.get(scope) == page:
+            PUBLIC_LIMITS[cfg["id"]] = (scope, page.revision, context["createdAt"], values)
+
+
 def build_cliproxy_stack(
     cfg,
     listener_snapshot=None,
@@ -4399,6 +4652,7 @@ def build_cliproxy_stack(
         snapshot = read_config_snapshot(cfg["configPath"])
         keys = read_api_key_state(cfg["configPath"], snapshot=snapshot)
         items = keys.get("items") or []
+        collect_published_limits(cfg, context, keys, key_meta, key_pending)
         usage = get_pool_usage(
             cfg, context or get_status_collection(pool=cfg["id"]), key_state=keys, key_meta=key_meta
         )
@@ -4468,6 +4722,7 @@ def build_cliproxy_stack(
         usage_data = get_pool_usage(cfg, context, key_state=key_state, key_meta=key_meta)
     key_usage = usage_data["keyUsage"]
     quota_summary = usage_data["quotaSummary"]
+    collect_published_limits(cfg, context, key_state, key_meta, key_pending)
     try:
         guard = quota_guard.policy(cfg) if F.quota_guard else None
     except (OSError, sqlite3.Error):
@@ -4652,7 +4907,7 @@ def build_infrastructure(listener_snapshot=None, unit_snapshot=None):
         {
             "key": "nginx",
             "name": "Nginx HTTPS 网关",
-            "summary": "模型 API、公开用量页和管理门户的路由。",
+            "summary": "模型 API、公开页和管理门户的路由。",
             "url": f"https://{PORTAL_HOST}/",
             "actions": ["nginx_reload"],
             "checks": [
@@ -5104,6 +5359,7 @@ def get_pool_status(
                 selected["building"] -= 1
                 if selected["generation"] == STATUS_CACHE["generation"]:
                     POOL_MODEL_SIGNALS.pop(pool, None)
+                    PUBLIC_LIMITS.pop(pool, None)
                 if (
                     selected is POOL_STATUS_CONTEXT
                     and not selected["building"]
@@ -5434,74 +5690,31 @@ def public_billing_coverage(value):
     }
 
 
-def public_usage_rankings(value, public_slug, available):
+def public_usage_rankings(value, public_slug, available, *, limits=None):
     from .projection import rankings
 
-    return rankings(value, available, PUBLIC, public_usage_window)
+    return rankings(value, available, PUBLIC, public_usage_window, limits=limits)
 
 
-def public_weekly_quota(value):
-    """Expose existing per-plan weekly averages without account or maintenance data."""
-    quota = value if isinstance(value, dict) else {}
+def published_quota(quota, minimum=None):
+    if not PUBLIC.weekly:
+        return {"available": False}
+    return weekly_estimate(quota, PUBLIC.minimum if minimum is None else minimum)
 
-    def plan_identity(raw):
-        plan = raw if isinstance(raw, str) and raw in QUOTA_PLAN_LABELS else "unknown"
-        return {"plan": plan, "planLabel": quota_plan_label(plan)}
 
-    plans = {}
-    for item in quota.get("plans") if isinstance(quota.get("plans"), list) else []:
-        if isinstance(item, dict) and isinstance(item.get("plan"), str):
-            count = item.get("count")
-            plans[item["plan"]] = count if type(count) is int and count >= 0 else None
-    groups, covered = [], set()
-    readable = quota.get("sourceAvailable") is True and quota.get("available") is True
-    for item in quota.get("windows") if isinstance(quota.get("windows"), list) else []:
-        if not isinstance(item, dict):
-            continue
-        key, seconds = item.get("key"), item.get("windowSeconds")
-        if (
-            key not in ("rate_limit.primary_window", "rate_limit.secondary_window")
-            or type(seconds) not in (int, float)
-            or seconds != 604800
-        ):
-            continue
-        raw_plan = item.get("plan") if isinstance(item.get("plan"), str) else None
-        remaining, samples = item.get("remainingPct"), item.get("sampleCount")
-        valid = (
-            readable
-            and type(remaining) in (int, float)
-            and 0 <= remaining <= 100
-            and math.isfinite(remaining)
-            and type(samples) is int
-            and samples > 0
-        )
-        groups.append(
-            {
-                **plan_identity(raw_plan),
-                "window": "primary" if key == "rate_limit.primary_window" else "secondary",
-                "remainingPct": remaining if valid else None,
-                "sampleCount": samples if valid else None,
-                "accountCount": plans.get(raw_plan),
-            }
-        )
-        covered.add(raw_plan)
-    for raw_plan, count in plans.items():
-        if raw_plan not in covered:
-            identity = plan_identity(raw_plan)
-            if raw_plan == "unknown":
-                refresh = quota.get("refresh")
-                syncing = isinstance(refresh, dict) and refresh.get("refreshing") is True
-                identity["planLabel"] = "套餐同步中" if syncing else "套餐暂不可用"
-            groups.append(
-                {
-                    **identity,
-                    "window": None,
-                    "remainingPct": None,
-                    "sampleCount": None,
-                    "accountCount": count,
-                }
-            )
-    return {"available": any(item["remainingPct"] is not None for item in groups), "groups": groups}
+def publication_options():
+    return publication.options(
+        statistics=True,
+        models=PUBLIC.models,
+        ranking=PUBLIC.ranking,
+        aliases=PUBLIC.aliases,
+        weekly=PUBLIC.weekly,
+        limits=F.billing,
+    )
+
+
+def published_pool(cfg):
+    return PUBLIC.includes(cfg["slug"]) and PUBLICATIONS.get(ops_runtime.pool_ref(cfg)).enabled
 
 
 def public_pool_status(cfg, quota):
@@ -5515,7 +5728,7 @@ def public_pool_status(cfg, quota):
     return pool_status(signal, quota or {})
 
 
-def public_stack_status(stack):
+def public_stack_status(stack, *, limits=None, minimum=None):
     from .projection import publishable_label
 
     cfg = stack_by_id(stack.get("id"))
@@ -5541,7 +5754,7 @@ def public_stack_status(stack):
                     "available": model_available,
                     "usage24h": public_usage_window(model.get("usage24h"), 24, model_available),
                     "usage72h": public_usage_window(model.get("usage72h"), 72, model_available),
-                    **public_usage_rankings(model, cfg["slug"], model_available),
+                    **public_usage_rankings(model, cfg["slug"], model_available, limits=limits),
                     "billingCoverage": public_billing_coverage(model.get("billingCoverage")),
                 }
             )
@@ -5556,11 +5769,11 @@ def public_stack_status(stack):
             "usage24h": public_usage_window(key_usage.get("usage24h"), 24, available),
             "usage72h": public_usage_window(key_usage.get("usage72h"), 72, available),
         },
-        **public_usage_rankings(key_usage, cfg["slug"], available),
+        **public_usage_rankings(key_usage, cfg["slug"], available, limits=limits),
         "modelUsage": models,
         "billingCoverage": public_billing_coverage(key_usage.get("billingCoverage")),
         "poolStatus": public_pool_status(cfg, stack.get("quotaSummary")),
-        "weeklyQuota": published_quota(stack.get("quotaSummary")),
+        "weeklyQuota": published_quota(stack.get("quotaSummary"), minimum),
     }
 
 
@@ -5578,7 +5791,7 @@ def public_pool_directory():
                 publicPath=cfg["publicPath"],
             )
             for cfg in CLIPROXY_STACKS
-            if PUBLIC.includes(cfg["slug"])
+            if published_pool(cfg)
         ],
     }
 
@@ -5587,7 +5800,7 @@ def _public_pool(pool_slug, directory=None):
     if directory is None:
         directory = CLIPROXY_STACKS
     pool = next((item for item in directory if item.get("code", item["slug"]) == pool_slug), None)
-    if pool is None or not PUBLIC.includes(pool["slug"]):
+    if pool is None or not published_pool(pool):
         raise ValueError("unknown public pool")
     return pool
 
@@ -5596,12 +5809,34 @@ def build_public_status_payload(pool_slug=None):
     if pool_slug is None:
         return public_pool_directory()
     cfg = _public_pool(pool_slug)
+    scope = ops_runtime.pool_ref(cfg)
+    page = PUBLICATIONS.get(scope)
     context = get_status_collection(pool=cfg["id"])
     usage = get_pool_usage(cfg, context)
-    stack = public_stack_status({"id": cfg["id"], **usage})
+    limits = None
+    if page.limits and F.billing and PUBLIC.ranking:
+        with STATUS_LOCK:
+            cached = PUBLIC_LIMITS.get(cfg["id"])
+        if (
+            cached
+            and cached[:2] == (scope, page.revision)
+            and 0 <= time.monotonic() - cached[2] <= 120
+        ):
+            limits = cached[3]
+    minimum = PUBLIC.minimum
+    if page.legacy and not CONFIG.public_minimum_explicit:
+        minimum = max(3, minimum)
+    stack = public_stack_status({"id": cfg["id"], **usage}, limits=limits, minimum=minimum)
+    stack = publication.project_stack(
+        stack, page.fields & publication_options(), PUBLIC.weekly, minimum
+    )
     # A slow ledger read can overlap a rename, retirement or suspension.
     # Never redirect the previous public code to a new listing.
-    if stack["publicSlug"] != pool_slug or _public_pool(pool_slug) != cfg:
+    if (
+        stack["publicSlug"] != pool_slug
+        or _public_pool(pool_slug) != cfg
+        or page != PUBLICATIONS.get(scope)
+    ):
         raise ValueError("unknown public pool")
     return {
         "ok": True,
@@ -5763,6 +5998,16 @@ def pool_usage_window(value):
     return result
 
 
+def can_issue_from_template(cfg, meta):
+    return bool(
+        F.keys
+        and F.billing
+        and F.billing_sync
+        and not pending_key_write(meta, cfg["id"])
+        and issuance.bounded(key_issuance.template(cfg, meta)["template"])
+    )
+
+
 def pool_key_row(value, *, summary=False):
     result = pool_fields(
         value,
@@ -5779,6 +6024,7 @@ def pool_key_row(value, *, summary=False):
             "alias",
             "fullname",
             "memberVersion",
+            "unlinked",
             "maskedKey",
             "active",
             "deleted",
@@ -5989,7 +6235,7 @@ def pool_quota_summary(value, cfg):
         value.get("freshness"), ("status", "label", "ok", "updatedAt", "ageSec", "staleAfterSec")
     )
     result["refresh"] = pool_quota_refresh(value.get("refresh"), cfg)
-    result["aggregationNote"] = "按套餐与实际额度窗口显示账号平均比例；不同套餐不折算为总额度。"
+    result["weeklyEstimate"] = weekly_estimate(result)
     return result
 
 
@@ -6123,6 +6369,8 @@ def pool_limit_row(value):
         "amount": None,
         "period": period if isinstance(period, str) and period in KEY_LIMIT_PERIODS else None,
     }
+    if result["policy"]["enabled"] and budget_cycle.valid(policy.get("cycleAnchor")):
+        result["policy"]["cycleAnchor"] = policy["cycleAnchor"]
     try:
         if policy.get("amount") is not None:
             result["policy"]["amount"] = limit_amount(policy["amount"], True)
@@ -6233,15 +6481,6 @@ def run_action(action_key):
         finish(False, None, "Action worker unavailable")
         raise RuntimeError("action worker unavailable") from exc
     return True
-
-
-def published_quota(quota):
-    if not PUBLIC.weekly:
-        return {"available": False, "groups": []}
-    groups = public_weekly_quota(quota)["groups"]
-    if PUBLIC.minimum > 1:
-        groups = [row for row in groups if (row["sampleCount"] or 0) >= PUBLIC.minimum]
-    return {"available": any(r["remainingPct"] is not None for r in groups), "groups": groups}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -6356,6 +6595,7 @@ class Handler(BaseHTTPRequestHandler):
             directory = CLIPROXY_STACKS
             try:
                 notice_pool = _public_pool(public_match.group(1), directory)
+                self._published_page = PUBLICATIONS.get(ops_runtime.pool_ref(notice_pool))
                 payload = build_public_status_payload(public_match.group(1))
             except ValueError:
                 self._send(404, {"ok": False, "error": "unknown public pool"})
@@ -6381,23 +6621,22 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 meta = load_key_meta(strict=True)
                 view = qs.get("view")
-                # The owner can pick an existing member from another pool when issuing.
-                # A per-pool inventory must not cache that whole list for every pool.
+                native = read_api_keys(cfg["configPath"])
                 directory = view == ["directory"]
                 result = {
                     "ok": True,
                     "pool": cfg["id"],
                     "poolName": cfg["name"],
                     "writePending": pending_key_write(meta, cfg["id"]),
-                    **key_issuance.versions(cfg, meta),
-                    "members": member_directory(
-                        cfg["id"] if directory else None, meta=meta, allow_shared_edits=True
-                    ),
+                    **key_issuance.versions(cfg, meta, native),
+                    "members": member_directory(cfg["id"], meta=meta),
+                    "canIssueFromTemplate": can_issue_from_template(cfg, meta),
                 }
                 if directory:
                     result["view"] = "directory"
                 if view != ["members"]:
-                    result["keys"] = key_directory_for_stack(cfg, meta=meta)
+                    result["keys"] = key_directory_for_stack(cfg, api_keys=native, meta=meta)
+                    mark_linkable_keys(result, meta)
             except Exception as exc:
                 self._send(
                     503,
@@ -6708,6 +6947,24 @@ def pool_operations_snapshot(cfg, snapshot=None, *, diagnostics=True):
     }
 
 
+def _hide_limit_history(snapshot):
+    """Hide completed limit changes while keeping pending writes reconcilable."""
+    for field, kind in (("events", "key_limits"), ("keyOperations", "limits")):
+        if field not in snapshot:
+            continue
+        retained = []
+        for row in snapshot[field]:
+            if row.get("kind") == kind:
+                if row.get("status") in ("succeeded", "failed", "conflict"):
+                    continue
+                # The scoped projection has already removed other actors' IDs.
+                row = dict(row, kind="operation")
+                if field == "events":
+                    row.update(title="本池操作", detail="本池操作记录")
+            retained.append(row)
+        snapshot[field] = retained
+
+
 def pool_stack(value, cfg, *, summary=False):
     result = pool_business_stack(value, cfg, summary=summary)
     if isinstance(value.get("serviceHistory"), dict):
@@ -6826,6 +7083,8 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
                 result[field] = value
     if payload.get("pool") == cfg["id"] and type(payload.get("writePending")) is bool:
         result["writePending"] = payload["writePending"]
+        if type(payload.get("canIssueFromTemplate")) is bool:
+            result["canIssueFromTemplate"] = payload["canIssueFromTemplate"]
     if code == 200 and payload.get("pool") == cfg["id"] and "latency" in payload:
         result["latency"] = timing.project(payload["latency"])
     if "cliproxyStacks" in payload:
@@ -6864,7 +7123,10 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
             result.update(
                 available=payload.get("available") is True,
                 currency="USD",
-                pluginHealth={"available": health.get("available") is True},
+                pluginHealth={
+                    "available": health.get("available") is True,
+                    "usdBudgets": health.get("usdBudgets") is True,
+                },
             )
             result["keys"] = [pool_limit_row(row) for row in pool_rows(payload["keys"])]
         else:
@@ -6903,6 +7165,8 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
         result["action"] = payload["action"]
     if code == 409 and payload.get("code") == "alias-in-use":
         result.update(member_identity.NameConflict().payload())
+    elif code in (403, 409) and payload.get("code") in MEMBER_ERRORS:
+        result.update(code=payload["code"], error=MEMBER_ERRORS[payload["code"]])
     elif payload.get("error"):
         result["error"] = {
             400: "输入或池范围不正确。",
@@ -6914,7 +7178,12 @@ def pool_response_payload(payload, code, cfg, *, member_meta=None, summary=False
             415: "请使用 JSON 请求。",
         }.get(code, "本池服务暂不可用，请联系总管理员核对。")
         if code == 409 and payload.get("operationStatus") == "conflict":
-            result["error"] = "内容已变化，请刷新后再操作。"
+            if payload.get("code") == "billing-cycle" and "keyId" not in payload:
+                result.update(
+                    code="billing-cycle", error="美元预算需要 Billing 1.4.13 或更高版本。"
+                )
+            else:
+                result["error"] = "内容已变化，请刷新后再操作。"
         elif code == 409 and payload.get("code") == "pool-held":
             result.update(code="pool-held", error=POOL_HELD)
     return result
@@ -6978,8 +7247,10 @@ BILLING_RECHECK_SECONDS = 600
 def sync_pool_billing_membership(cfg):
     """Compare live scopes, preserving historical rows and all budget bindings."""
 
+    api = BillingAPI().observe(active_billing(billing_request(cfg, "GET", PLUGINS)))
+
     def active_scopes():
-        return billing_scopes(billing_key_records(cfg))
+        return billing_scopes(billing_key_records(cfg, api=api))
 
     keys = read_api_keys(cfg["configPath"])
     if not keys:
@@ -7001,7 +7272,7 @@ def sync_pool_billing_membership(cfg):
                 raise RuntimeError("native key set changed during membership sync")
 
         verify_native()
-        billing_request(cfg, "POST", "/keys/sync", {"keys": keys, "allow_empty": False})
+        billing_request(cfg, "POST", "/keys/sync", {"keys": keys, "allow_empty": False}, api=api)
         if active_scopes() != wanted:
             raise RuntimeError("billing membership read-back failed")
         verify_native()
@@ -7174,7 +7445,7 @@ def pool_management_state():
     }
 
 
-def pool_management_change(data, actor=""):
+def pool_management_change(data, actor="", *, pool_grant=None):
     from .maintenance import signature
 
     editing = isinstance(data, dict) and data.get("action") == "edit"
@@ -7213,7 +7484,12 @@ def pool_management_change(data, actor=""):
         }
         if type(expires) is not int or not time.time() < expires <= time.time() + 300:
             return 409, {"ok": False, "error": "请重新预览号池变更"}
-        ticket = signature("pool-edit", actor, payload, [expires, retire])
+        scope = [expires, retire]
+        if pool_grant is not None:
+            if not pool_grant or retire or not previous["enabled"]:
+                return 403, {"ok": False}
+            scope.append(pool_grant)
+        ticket = signature("pool-edit", actor, payload, scope)
         if not preview and (
             data.get("retire") != retire
             or not isinstance(data.get("ticket"), str)
@@ -7222,6 +7498,8 @@ def pool_management_change(data, actor=""):
         ):
             return 409, {"ok": False, "error": "请重新预览号池变更"}
         data = {**payload, "phase": data["phase"]}
+        if pool_grant is not None:
+            data["poolGrant"] = pool_grant
         confirmation = dict(ticket=ticket, expires=expires, retire=retire)
     result = subprocess.run(
         CONFIG.command("pool-worker", "preview" if preview else "submit"),
@@ -7250,6 +7528,70 @@ def pool_management_change(data, actor=""):
             **confirmation,
         }
     return 202, {"ok": True, "job": pool_job_view(output["job"])}
+
+
+def pool_profile(cfg, actor, data):
+    """Project a single profile. The directory, gateway and other jobs stay private."""
+    phase = data.get("phase")
+    fields = {"phase", "pool"}
+    if phase not in ("read", "preview", "apply") or data.get("pool") != cfg["id"]:
+        return 400, {}
+    slug = cfg["slug"]
+    registry = peer_policy.REGISTRY
+    row = next((p for p in registry["pools"] if p["slug"] == slug and p["enabled"]), None)
+    if not row or stack_by_id(cfg["id"]) != cfg:
+        return 409, {}
+    if phase == "read":
+        result = dict(
+            pool=cfg["id"],
+            version=pool_registry.registry_version(registry),
+            displayName=pool_registry.display_name(row),
+            summary=row.get("summary", ""),
+        )
+        if "jobId" in data:
+            fields.add("jobId")
+            if not isinstance(data["jobId"], str) or not re.fullmatch(
+                "[a-f0-9]{24}", data["jobId"]
+            ):
+                return 400, {}
+            job = json.loads(POOL_JOB.read_bytes())
+            if (
+                job["id"] != data["jobId"]
+                or job["slug"] != slug
+                or job["action"] != "edit"
+                or job["request"]["actor"] != actor
+                or "poolGrant" not in job["request"]
+            ):
+                return 409, {}
+            result.update(jobId=job["id"], status=pool_job_view(job)["status"])
+        return (200, result) if set(data) == fields else (400, {})
+    fields.update(("displayName", "summary", "version"))
+    if phase == "apply":
+        fields.update(("ticket", "expires"))
+    if set(data) != fields:
+        return 400, {}
+    grant = portal_admin_roster.edit_grant(actor, slug)
+    if not grant:
+        return 403, {}
+    command = {k: v for k, v in data.items() if k != "pool"}
+    command.update(action="edit", slug=slug, code=row.get("code", slug))
+    if phase == "apply":
+        command["retire"] = ""
+    code, output = pool_management_change(command, actor, pool_grant=grant)
+    if code == 200 and phase == "preview":
+        return 200, dict(
+            pool=cfg["id"],
+            displayName=output["pool"]["name"],
+            summary=output["pool"]["summary"],
+            version=output["version"],
+            ticket=output["ticket"],
+            expires=output["expires"],
+        )
+    if code == 202 and phase == "apply":
+        job = output["job"]
+        if job["action"] == "edit" and job["slug"] == slug:
+            return 202, dict(pool=cfg["id"], jobId=job["id"])
+    return (code, {}) if code >= 400 else (503, {})
 
 
 class Handler(RequestBoundary, LegacyHandler):
@@ -7307,12 +7649,27 @@ class Handler(RequestBoundary, LegacyHandler):
                 principal["globalAdmin"],
                 tuple(sorted(principal["poolRoles"].items())),
                 tuple(principal.get("permissions", permissions.MANAGED)),
+                tuple(
+                    (slug, tuple(actions))
+                    for slug, actions in sorted(principal.get("poolPermissions", {}).items())
+                ),
             )
             if getattr(self, "_request_grant", None) not in (None, grant):
                 return None
             self._request_grant = grant
             request_actor.set(actor)
+            cfg = getattr(self, "_pool_scope", None) or getattr(self, "_native_cfg", None)
+            if cfg:
+                return permissions.scoped(principal, cfg["slug"])
         return principal
+
+    def _grant_rights(self):
+        if self._request_grant[0]:
+            return permissions.ALL
+        cfg = getattr(self, "_pool_scope", None)
+        if cfg and self._request_grant[3]:
+            return dict(self._request_grant[3]).get(cfg["slug"], ())
+        return self._request_grant[2]
 
     def _access_role(self):
         peer = self._principal()
@@ -7376,14 +7733,14 @@ class Handler(RequestBoundary, LegacyHandler):
         self._send(200, dict(ok=True, pool=number, latency=value))
 
     def _grant_revision(self):
-        owner, roles, rights = self._request_grant
+        owner, roles, rights, by_pool = self._request_grant
         assigned = dict(roles)
         visible = [
             (slug, p["id"], p["name"], p.get("code"))
             for slug, p in peer_policy.POOLS.items()
             if owner or assigned.get(slug) == "admin"
         ]
-        grant = json.dumps([request_actor.get(), owner, visible, rights])
+        grant = json.dumps([request_actor.get(), owner, visible, rights, by_pool])
         return hashlib.sha256(grant.encode()).hexdigest()[:24]
 
     def _send_status(self, parsed, build, *args):
@@ -7425,7 +7782,7 @@ class Handler(RequestBoundary, LegacyHandler):
             data = dict(brief, unchanged=True)
         elif data.get("cliproxyStacks"):
             # Cached Keeper data can predate both site and personal restrictions.
-            allow = F.banked_reset and "reset" in self._request_grant[2]
+            allow = F.banked_reset and {"reset", "resetCheck"}.intersection(self._grant_rights())
             stacks = []
             for stack in data["cliproxyStacks"]:
                 if not allow:
@@ -7470,14 +7827,25 @@ class Handler(RequestBoundary, LegacyHandler):
             if not peer or not pools:
                 code, payload = 403, {"ok": False, "error": "administrator access required"}
             else:
+                by_pool = {
+                    pool["slug"]: permissions.scoped(peer, pool["slug"])["permissions"]
+                    for pool in pools
+                    if not peer["globalAdmin"] and "poolPermissions" in peer
+                }
                 payload = {
                     "ok": True,
                     "displayTimeZone": updates.display_zone(CONFIG),
                     "role": "full-admin" if peer["globalAdmin"] else "pool-admin",
-                    "permissions": peer.get("permissions", permissions.MANAGED),
+                    "permissions": permissions.common(by_pool)
+                    if by_pool
+                    else peer.get("permissions", permissions.MANAGED),
+                    **({"poolPermissions": by_pool} if by_pool else {}),
                     "pools": pools,
                 }
                 if peer.get("accessMode") == "https":
+                    visible_rights = list(by_pool.values()) or [
+                        permissions.ALL if peer["globalAdmin"] else peer.get("permissions", ())
+                    ]
                     payload["accessMode"] = "https"
                     payload["capabilities"] = {
                         "managed": True,
@@ -7495,18 +7863,24 @@ class Handler(RequestBoundary, LegacyHandler):
                                     "administrators",
                                     "lifecycle",
                                     "actions",
-                                    "diagnostics",
                                 )
                             },
+                            "diagnostics": F.diagnostics
+                            and any("diagnostics" in row for row in visible_rights),
                         },
                         "publicAliases": PUBLIC.aliases,
                         "publicPools": [x["slug"] for x in pools if PUBLIC.includes(x["slug"])],
                     }
                     if F.native and F.native_write and permissions.permits(peer, "oauth"):
                         payload["capabilities"]["loginProviders"] = codex_login.PROVIDERS
-                    if F.native and F.native_write and permissions.permits(peer, "fast"):
+                    if F.native and F.native_write and any("fast" in row for row in visible_rights):
                         payload["capabilities"]["fastControl"] = True
-                    if F.billing and permissions.permits(peer, "limits"):
+                    if F.lifecycle and any("poolEdit" in row for row in visible_rights):
+                        payload["capabilities"]["poolEdit"] = True
+                    if F.billing and any(
+                        "batchLimits" in row and {"limits", "concurrency"}.intersection(row)
+                        for row in visible_rights
+                    ):
                         payload["capabilities"]["batchLimits"] = True
                     if RESET_NOTICES:
                         payload["capabilities"]["tibosay"] = True
@@ -7541,8 +7915,12 @@ class Handler(RequestBoundary, LegacyHandler):
                 cfg,
                 member_meta=member_meta,
                 summary=summary,
-                diagnostics=bool(self._request_grant and self._request_grant[0]),
+                diagnostics=bool(
+                    self._request_grant and F.diagnostics and "diagnostics" in self._grant_rights()
+                ),
             )
+            if code == 200 and member_meta is not None and "linkMember" in self._grant_rights():
+                mark_linkable_keys(payload, member_meta)
         if cfg and deck_result is not None:
             # Only business operations construct this projection. Never pass through a raw reply.
             payload["result"] = deck_result
@@ -7567,12 +7945,25 @@ class Handler(RequestBoundary, LegacyHandler):
             compact_status_rankings(payload, summary=summary)
         if cfg and self._request_grant and not self._request_grant[0]:
             # pool_response_payload projected these into fresh dictionaries.
+            rights = self._grant_rights()
+            if not issuance.LIMIT_RIGHTS.intersection(rights):
+                _hide_limit_history(payload.get("operations", payload))
+            if payload.get("currency") == "USD" and "keys" in payload:
+                if not issuance.LIMIT_RIGHTS.intersection(rights):
+                    return self._send(403, {"ok": False})
+                payload = issuance.limits_view(payload, rights)
+            if "template" in payload:
+                payload = issuance.template_view(payload, rights)
+            if "issue" not in rights:
+                payload.pop("canIssueFromTemplate", None)
             payload.pop("managementUrl", None)
             for stack in payload.get("cliproxyStacks", ()):
                 for field in ("managementUrl", "usagePath", "usageUrl"):
                     stack.pop(field, None)
-                if "guard" not in self._request_grant[2]:
+                if not {"guard", "guardDisable"}.intersection(self._grant_rights()):
                     stack.pop("quotaGuard", None)
+                if not F.diagnostics or "diagnostics" not in self._grant_rights():
+                    stack.pop("modelCompatibility", None)
         if code == 200 and is_status:
             payload = dict(payload, displayTimeZone=updates.display_zone(CONFIG))
 
@@ -7590,6 +7981,17 @@ class Handler(RequestBoundary, LegacyHandler):
                 except OSError:
                     binding = None
                 admin = (notice_pool["id"], binding)
+                if binding and PUBLIC.includes(notice_pool["slug"]):
+                    payload = dict(
+                        payload,
+                        publicSettings=PUBLICATIONS.control(
+                            ops_runtime.pool_ref(notice_pool),
+                            notice_pool["id"],
+                            binding,
+                            publication_options(),
+                            self._grant_rights(),
+                        ),
+                    )
             weekly = PUBLIC.weekly and PUBLIC.includes(notice_pool["slug"])
             display = PoolDisplay(
                 ops_runtime.pool_ref(notice_pool),
@@ -7599,6 +8001,14 @@ class Handler(RequestBoundary, LegacyHandler):
             raw = display.project(payload, encode_status, admin=admin)
         else:
             raw = encode_status(payload)
+        if public_directory is not None:
+            if "pools" in payload and public_pool_directory()["pools"] != payload["pools"]:
+                return self._send(503, {"ok": False, "error": "pool directory changed"})
+            if notice_pool and (
+                getattr(self, "_published_page", None)
+                != PUBLICATIONS.get(ops_runtime.pool_ref(notice_pool))
+            ):
+                return self._send(404, {"ok": False, "error": "unknown public pool"})
         # Directory reloads replace the list. Recheck just the requested pool
         # after encoding, without holding a write lock during a public read.
         if public_directory is not None and public_directory is not CLIPROXY_STACKS:
@@ -7742,7 +8152,7 @@ class Handler(RequestBoundary, LegacyHandler):
             if cfg is None:
                 return self._access_role() == "full-admin"
             return self._can_admin_pool(cfg["slug"]) and permissions.permits(
-                self._principal(), "deleteMember"
+                permissions.scoped(self._principal(), cfg["slug"]), "deleteMember"
             )
 
         if not allowed():
@@ -7794,7 +8204,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     data["memberId"],
                     data["alias"],
                     data["fullname"],
-                    scope=cfg["id"] if cfg else None,
+                    scope=cfg["id"] if cfg else data["pool"],
                 )
                 before, after = edit["before"], edit["after"]
                 identical = all(before[field] == after[field] for field in ("alias", "fullname"))
@@ -7998,10 +8408,10 @@ class Handler(RequestBoundary, LegacyHandler):
                 owner_id = state["ownerMemberId"]
                 accounts = []
                 for email, account in sorted(state["accounts"].items()):
-                    roles, allowed = permissions.managed_access(account)
+                    roles = permissions.managed_roles(account)
+                    by_pool = permissions.projected(permissions.pool_policies(account))
                     review = account.get("enabled", True) and permissions.needs_review(account)
-                    if account.get("enabled", True) and "admin" in roles.values() and not review:
-                        allowed = permissions.for_pool_admin(allowed)
+                    names = {row["profile"] for row in by_pool.values()}
                     accounts.append(
                         {
                             "email": email,
@@ -8012,15 +8422,18 @@ class Handler(RequestBoundary, LegacyHandler):
                             "needsReview": review,
                             "owner": account["memberId"] == owner_id,
                             "global": account["memberId"] == owner_id,
-                            "permissions": permissions.expand(allowed),
-                            "profile": permissions.profile_of(account),
+                            "permissions": permissions.common(
+                                {slug: row["permissions"] for slug, row in by_pool.items()}
+                            ),
+                            "poolPolicies": by_pool,
+                            "profile": names.pop() if len(names) == 1 else "mixed",
                             "suspendedPools": portal_admin_roster.suspended_pools(
                                 account, state["registry"]
                             ),
                             "pools": sorted(
                                 slug
                                 for slug, role in roles.items()
-                                if role == "admin" and slug in directory
+                                if role == "admin" and slug in directory and slug in by_pool
                             ),
                         }
                     )
@@ -8068,6 +8481,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     "version",
                     "permissions",
                     "profile",
+                    "poolPolicies",
                 }
                 or data.get("action") not in ("Add", "Set", "Remove", "Delete")
                 or (data.get("action") == "Delete" and set(data) != {"action", "email", "version"})
@@ -8151,10 +8565,34 @@ class Handler(RequestBoundary, LegacyHandler):
         self._pool_scope = cfg
         return True
 
+    def _pool_profile(self, cfg):
+        if (
+            not F.lifecycle
+            or self.path != f"/ops-pool-api/{cfg['slug']}/profile"
+            or self.headers.get_all("Origin", []) != ["https://" + PORTAL_HOST]
+            or not permissions.permits(self._principal(), "poolEdit")
+        ):
+            self._send(403, {"ok": False})
+            return
+        data = self._read_json_body(max_bytes=4096)
+        if data is None or not self._authorize_pool(cfg, body=data):
+            return
+        peer = self._principal()
+        if not permissions.permits(peer, "poolEdit") or peer["accessMode"] != "https":
+            self._send(403, {"ok": False})
+            return
+        try:
+            code, result = pool_profile(cfg, peer["memberId"], data)
+        except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+            code, result = 503, {}
+        self._send(code, {"ok": code in (200, 202)}, deck_result=result)
+
     def _configure_display(self, cfg, suffix):
         setting = RESET_NOTICES
         if suffix == "quota/weekly":
             setting = WEEKLY_VISIBILITY if PUBLIC.weekly and PUBLIC.includes(cfg["slug"]) else None
+        elif suffix == "quota/display":
+            setting = PUBLICATIONS if PUBLIC.includes(cfg["slug"]) else None
         if (
             not setting
             or self.path != f"/ops-pool-api/{cfg['slug']}/{suffix}"
@@ -8180,7 +8618,12 @@ class Handler(RequestBoundary, LegacyHandler):
                         and portal_admin_roster.access_stamp() == stamp
                     )
 
-                code = setting.save(ops_runtime.pool_ref(cfg), cfg["id"], data, binding, authorized)
+                extra = ()
+                if setting is PUBLICATIONS:
+                    extra = (publication_options(), self._grant_rights())
+                code = setting.save(
+                    ops_runtime.pool_ref(cfg), cfg["id"], data, binding, authorized, *extra
+                )
         except OSError:
             code = 503
         self._send(code, {"ok": code == 200})
@@ -8197,7 +8640,8 @@ class Handler(RequestBoundary, LegacyHandler):
             and peer
             and peer.get("accessMode") == "https"
             and peer_policy.can_admin(peer, cfg["slug"])
-            and permissions.permits(peer, "limits")
+            and permissions.permits(peer, "batchLimits")
+            and any(permissions.permits(peer, field) for field in issuance.LIMIT_RIGHTS)
             and stack_by_id(cfg["id"]) == cfg
         ):
             return None
@@ -8219,8 +8663,20 @@ class Handler(RequestBoundary, LegacyHandler):
 
     def _apply_limit(self, data, pool_id):
         args = (pool_id, data["keyId"], data["policy"], data["expectedVersion"], data["requestId"])
+        target = limit_cfg(pool_id)
+
+        def authorize():
+            return (
+                F.billing
+                and stack_by_id(pool_id) == target
+                and self._can_admin_pool(target["slug"])
+            )
+
+        if not authorize():
+            raise KeyOperationError("授权已变化。", data["requestId"], "failed", 403)
+        rights = self._grant_rights()
         if "batchVersion" not in data:
-            return mutate_key_limit(*args)
+            return mutate_key_limit(*args, authorize=authorize, rights=rights)
         if pool_id != data["pool"] or not isinstance(data["batchVersion"], str):
             raise ValueError("invalid batch")
 
@@ -8228,11 +8684,19 @@ class Handler(RequestBoundary, LegacyHandler):
             grant = self._limit_grant(cfg)
             if not grant:
                 return False
-            directory = key_issuance.versions(cfg, meta)["configVersion"]
+            native = read_api_keys(cfg["configPath"])
+            notes = meta.get(str(cfg["id"]), {})
+            mid = member_identity.link_id(notes.get(data["keyId"]))
+            if (
+                not member_identity.active_member(meta, mid)
+                or sum(member_identity.link_id(notes.get(key_id(k))) == mid for k in native) != 1
+            ):
+                return False
+            directory = key_issuance.versions(cfg, meta, native)["configVersion"]
             return data["batchVersion"] == state_version([grant, directory])
 
         try:
-            return mutate_key_limit(*args, batch_guard=current)
+            return mutate_key_limit(*args, batch_guard=current, authorize=authorize, rights=rights)
         except KeyOperationError as exc:
             exc.target = dict(pool=pool_id, keyId=data["keyId"])
             raise
@@ -8244,10 +8708,8 @@ class Handler(RequestBoundary, LegacyHandler):
             and F.keys
             and F.billing
             and F.billing_sync
-            and (
-                permissions.permits(peer, "template")
-                or permissions.permits(peer, "issue", "limits")
-            )
+            and any(permissions.permits(peer, field) for field in issuance.LIMIT_RIGHTS)
+            and (permissions.permits(peer, "template") or permissions.permits(peer, "issue"))
         ):
             self._send(403, {"ok": False})
             return
@@ -8277,10 +8739,9 @@ class Handler(RequestBoundary, LegacyHandler):
             "keys/create": ("issue",),
             "keys/rotate": ("issue", "revoke"),
             "keys/template": ("template",),
+            "members/link": ("linkMember",),
             "operations": (),
         }[suffix]
-        if "override" in data:
-            required += ("limits",)
 
         def authorize():
             return bool(
@@ -8295,12 +8756,22 @@ class Handler(RequestBoundary, LegacyHandler):
             request = normalize_request_id(data["requestId"])
             base = {"pool", "requestId"}
             with MUTATION_LOCK:
-                if not authorize() or (suffix != "operations" and not F.keys):
+                if not authorize() or (suffix not in ("operations", "members/link") and not F.keys):
                     self._send(403, {"ok": False})
                     return
-                if suffix == "operations":
+                rights = self._grant_rights()
+                if suffix == "members/link":
+                    if not F.members:
+                        self._send(403, {"ok": False})
+                        return
+                    result = link_member(cfg, data, authorize, rights)
+                elif suffix == "operations":
                     if set(data) != base | {"action"}:
                         raise ValueError("unexpected receipt fields")
+                    if data["action"] in ("budget", "concurrency"):
+                        issuance.require(
+                            rights, "limits" if data["action"] == "budget" else "concurrency"
+                        )
                     result = key_issuance.receipt(
                         cfg,
                         load_key_meta(strict=True),
@@ -8309,7 +8780,9 @@ class Handler(RequestBoundary, LegacyHandler):
                         request,
                     )
                 elif suffix == "keys/template":
-                    if not (F.billing and F.billing_sync):
+                    if not (
+                        F.billing and F.billing_sync and issuance.LIMIT_RIGHTS.intersection(rights)
+                    ):
                         self._send(403, {"ok": False})
                         return
                     if set(data) != base | {"templateVersion", "template"}:
@@ -8317,7 +8790,24 @@ class Handler(RequestBoundary, LegacyHandler):
                     meta = load_key_meta(strict=True)
                     if pending_key_write(meta, cfg["id"]):
                         raise KeyOperationError(POOL_HELD, request, "failed", code="pool-held")
+                    current = key_issuance.template(cfg, meta)
+                    if current["templateVersion"] != data["templateVersion"]:
+                        raise PolicyConflict("changed")
+                    data["template"] = issuance.merge_policy(
+                        current["template"], data["template"], rights
+                    )
                     if key_issuance.update_template(cfg, meta, data):
+                        if data["template"].get("amount") is not None:
+                            plugin = active_billing(billing_request(cfg, "GET", PLUGINS))
+                            api = BillingAPI().observe(plugin)
+                            if not api.budgets:
+                                raise KeyOperationError(
+                                    "美元预算需要 Billing 1.4.13 或更高版本。",
+                                    request,
+                                    "conflict",
+                                    code="billing-cycle",
+                                )
+                            api.issuance(data["template"])
                         if not authorize():
                             self._send(403, {"ok": False})
                             return
@@ -8343,6 +8833,7 @@ class Handler(RequestBoundary, LegacyHandler):
                             if k in data
                         },
                         authorize=authorize,
+                        rights=rights,
                     )
                 else:
                     if (
@@ -8362,7 +8853,7 @@ class Handler(RequestBoundary, LegacyHandler):
                     ):
                         raise ValueError("unexpected key fields")
                     result = create_member_api_key(
-                        cfg["id"], data, None if owner_path else cfg["id"], authorize=authorize
+                        cfg["id"], data, cfg["id"], authorize=authorize, rights=rights
                     )
         except member_identity.NameConflict as exc:
             self._send(
@@ -8370,7 +8861,19 @@ class Handler(RequestBoundary, LegacyHandler):
             )
         except KeyOperationError as exc:
             self._send(exc.http_status, exc.payload())
-        except PolicyConflict:
+        except PolicyConflict as exc:
+            if exc.code in MEMBER_ERRORS or exc.status == 403:
+                self._send(
+                    exc.status,
+                    dict(
+                        ok=False,
+                        code=exc.code,
+                        error=MEMBER_ERRORS.get(exc.code, "授权已变化。"),
+                        requestId=data.get("requestId"),
+                        operationStatus="failed",
+                    ),
+                )
+                return
             self._send(
                 409,
                 dict(
@@ -8455,15 +8958,15 @@ class Handler(RequestBoundary, LegacyHandler):
                 grants = set(
                     permissions.ALL if peer["globalAdmin"] else peer.get("permissions", ())
                 )
-                if not F.quota_guard and not peer["globalAdmin"]:
+                if not F.quota_guard:
                     grants.discard("guard")
+                    grants.discard("guardDisable")
                 action = actions.validate(data, cfg, grants)
                 with actions.command_lock(action, MUTATION_LOCK):
                     actor = peer["memberId"]
-                    if action in ("fast", "fastSet"):
-                        # An identical grant reissued later is a new approval.
-                        stamp = portal_admin_roster.access_stamp()
-                        actor = (actor, stamp)
+                    # An identical grant reissued later is a new approval.
+                    stamp = portal_admin_roster.access_stamp()
+                    actor = (actor, stamp)
                     actions.check(authorize(), 403, "denied")
                     actions.check(
                         not pending_key_write(load_key_meta(strict=True), cfg["id"]), 409, "pending"
@@ -8481,6 +8984,7 @@ class Handler(RequestBoundary, LegacyHandler):
                         authorize,
                         F.billing,
                         owner=peer["globalAdmin"],
+                        shared=sum(p["port"] == cfg["port"] for p in CLIPROXY_STACKS) != 1,
                     )
                     result = actions.perform(access, data)
             actions.check(authorize(), 403, "denied")
@@ -8751,7 +9255,9 @@ class Handler(RequestBoundary, LegacyHandler):
                     or (
                         method == "PATCH"
                         and route.endswith("/status")
-                        and permissions.permits(peer, "guard")
+                        and permissions.permits(
+                            peer, "guardDisable", "accountEnable", "resumePaused"
+                        )
                     )
                     else quota_guard.delegated_edit(cfg, targets)
                 )
@@ -8875,20 +9381,22 @@ class Handler(RequestBoundary, LegacyHandler):
                     # Keep private metadata separate from the response. Project
                     # keys and people from one snapshot, even during a slow read.
                     meta = load_key_meta(strict=True)
+                    native = read_api_keys(cfg["configPath"])
                     result = {
                         "ok": True,
                         "pool": cfg["id"],
                         "_includeMembers": True,
                         "writePending": pending_key_write(meta, cfg["id"]),
-                        **key_issuance.versions(cfg, meta),
+                        **key_issuance.versions(cfg, meta, native),
+                        "canIssueFromTemplate": can_issue_from_template(cfg, meta),
                     }
                     if parse_qs(parsed.query).get("view") != ["members"]:
-                        result["keys"] = key_directory_for_stack(cfg, meta=meta)
+                        result["keys"] = key_directory_for_stack(cfg, api_keys=native, meta=meta)
                     self._send(200, result, member_meta=meta)
                 elif suffix == "keys/template":
                     self._read_template(cfg)
                 elif suffix == "keys/limits":
-                    if not permissions.permits(self._principal(), "limits"):
+                    if not issuance.LIMIT_RIGHTS.intersection(self._grant_rights()):
                         self._send(403, {"ok": False})
                         return
                     self._send(200, self._review_limits(cfg["id"]))
@@ -8982,7 +9490,7 @@ class Handler(RequestBoundary, LegacyHandler):
             if data is not None:
                 self._update_portal_member(data)
             return
-        commands = ("operations", "keys/rotate", "keys/create", "keys/template")
+        commands = ("operations", "keys/rotate", "keys/create", "keys/template", "members/link")
         if parsed.path.startswith("/ops-api/") and parsed.path[9:] in commands:
             self._issue_command(parsed.path[9:])
             return
@@ -8999,11 +9507,20 @@ class Handler(RequestBoundary, LegacyHandler):
         if suffix in ("upstream", "keys/reveal"):
             self._deck_action(cfg, suffix)
             return
-        if suffix in ("quota/notice", "quota/weekly"):
+        if suffix in ("quota/notice", "quota/weekly", "quota/display"):
             self._configure_display(cfg, suffix)
             return
+        if suffix == "profile":
+            self._pool_profile(cfg)
+            return
         required = permissions.ROUTES.get(suffix)
-        if not required or not permissions.permits(self._principal(), required):
+        if suffix == "keys/limits":
+            if not issuance.LIMIT_RIGHTS.intersection(self._grant_rights()):
+                self._send(403, {"ok": False, "error": "pool operation denied"})
+                return
+        elif suffix not in ("quota/guard", "quota/reset") and (
+            not required or not permissions.permits(self._principal(), required)
+        ):
             self._send(403, {"ok": False, "error": "pool operation denied"})
             return
         if suffix == "members/delete":
@@ -9034,10 +9551,12 @@ class Handler(RequestBoundary, LegacyHandler):
                     and peer.get("memberId") == actor
                     and peer.get("accessMode") == "https"
                     and peer_policy.can_admin(peer, cfg["slug"])
-                    and permissions.permits(peer, "guard")
+                    and permissions.permits(
+                        peer, "guard" if data.get("action") == "enable" else "guardDisable"
+                    )
                     and (
                         data.get("action") != "disable-resume"
-                        or permissions.permits(peer, "accountStatus")
+                        or permissions.permits(peer, "accountEnable", "resumePaused")
                     )
                     and stack_by_id(cfg["id"]) == cfg
                 )
@@ -9070,9 +9589,17 @@ class Handler(RequestBoundary, LegacyHandler):
                     and peer.get("accessMode") == "https"
                     and peer.get("memberId") == actor
                     and peer_policy.can_admin(peer, cfg["slug"])
-                    and permissions.permits(peer, "reset")
+                    and (
+                        permissions.permits(peer, "reset")
+                        or data.get("phase") == "check"
+                        and permissions.permits(peer, "resetCheck")
+                    )
+                    and stack_by_id(cfg["id"]) == cfg
                 )
 
+            if not authorize_reset():
+                self._send(403, {"ok": False})
+                return
             try:
                 reply = reset_client(cfg).redeem(data, actor, authorize_reset)
             except banked.Refused as exc:
@@ -9097,6 +9624,11 @@ class Handler(RequestBoundary, LegacyHandler):
                 self._send(200, {"ok": True, **reply})
             return
         if suffix in ("quota/refresh", "diagnostics"):
+            if suffix == "diagnostics" and not permissions.permits(
+                self._principal(), "diagnostics"
+            ):
+                self._send(403, {"ok": False})
+                return
             data = self._read_json_body()
             if data is None or not self._authorize_pool(cfg, parsed.query, data):
                 return
@@ -9144,7 +9676,16 @@ class Handler(RequestBoundary, LegacyHandler):
                 if suffix == "keys/delete":
                     if set(data) - {"pool", "keyId", "requestId"}:
                         raise ValueError("unexpected key fields")
-                    result = delete_api_key(cfg["id"], data.get("keyId"), data.get("requestId"))
+                    result = delete_api_key(
+                        cfg["id"],
+                        data.get("keyId"),
+                        data.get("requestId"),
+                        authorize=lambda: (
+                            stack_by_id(cfg["id"]) == cfg
+                            and self._can_admin_pool(cfg["slug"])
+                            and permissions.permits(self._principal(), "revoke")
+                        ),
+                    )
                 else:
                     if not self._limit_fields(data):
                         raise ValueError("unexpected quota fields")
@@ -9237,8 +9778,12 @@ class ManagedServer(ThreadingHTTPServer):
 def serve():
     with ManagedServer((HOST, PORT), Handler) as httpd:
         # Only after owning the listener can this process recover interrupted diagnostics.
-        with ops_runtime.db():
-            pass
+        existing = Path(ops_runtime.DB_PATH).is_file()
+        PUBLICATIONS.initialize(
+            (ops_runtime.pool_ref(cfg), publication_options())
+            for cfg in CLIPROXY_STACKS
+            if existing and PUBLIC.includes(cfg["slug"])
+        )
         if F.quota_refresh:
             start_quota_scheduler()
         if F.monitor:

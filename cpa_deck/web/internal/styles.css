@@ -121,8 +121,8 @@
 
 body {
   --focus-ring: var(--text);
-  --accent-hover: #ddd;
-  --accent-pressed: #bbb;
+  --accent-hover:var(--button-hover);
+  --accent-pressed:var(--button-pressed);
   background: var(--bg);
   background-image: var(--bg-gradient);
   background-attachment: fixed;
@@ -2511,7 +2511,7 @@ button:disabled { cursor: default; opacity: .6; }
   flex: 0 0 40px; width: 40px; height: 40px; padding: 0; --control-icon-size: 19px;
   background: transparent; color: var(--text); border: 0; box-shadow: none;
 }
-#refreshBtn:hover:not(:disabled) { background: #1c1c1c; }
+#refreshBtn:hover:not(:disabled) { background: var(--control-hover); }
 :root { --control-height: 40px; --control-height-small: 36px; --control-icon-size: 16px; --control-gap: 6px; --control-weight: 600; }
 .control-icon { display: block; flex: 0 0 var(--control-icon-size); width: var(--control-icon-size); height: var(--control-icon-size); stroke-width: 2; pointer-events: none; }
 :where(.btn, .copy-chip, .icon-btn, .usage-periods button) { font-family: var(--font); font-weight: var(--control-weight); line-height: 20px; letter-spacing: 0; }

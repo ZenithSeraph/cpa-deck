@@ -1,5 +1,5 @@
 'use strict';
-const UI_REVISION = '2.0.0-portal';
+const UI_REVISION = '3.0.0-portal';
 function requireCurrentUi(data) {
   const serverRevision = data?.uiRevision;
   if (typeof serverRevision !== 'string') return;
@@ -22,6 +22,7 @@ function requireCurrentUi(data) {
 const els = {
   title: document.getElementById('pageTitle'),
   statusRow: document.getElementById('poolStatusRow'),
+  composition: document.getElementById('poolComposition'),
   status: document.getElementById('poolStatus'),
   weekly: document.getElementById('weeklyQuota'),
   weeklyContent: document.getElementById('weeklyContent'),
@@ -154,168 +155,187 @@ function modelEntries(stack) {
 
 function renderPoolStatus(stack) {
   if (!els.status || !els.statusRow) return;
+  const shown = typeof stack?.poolStatus === 'string';
   const {condition, label} = deckPoolStatus(stack?.poolStatus);
-  els.statusRow.hidden = false;
+  els.statusRow.hidden = !shown;
   if (els.status.dataset.condition !== condition) els.status.dataset.condition = condition;
-  if (els.status.textContent !== label) els.status.textContent = label;
+  if (els.status.textContent !== label || !shown) els.status.textContent = shown ? label : '';
 }
 
 function renderWeeklyQuota(stack) {
-  const quota = stack.weeklyQuota || {};
-  const groups = Array.isArray(quota.groups) ? quota.groups.filter(item => item && typeof item === 'object') : [];
-  els.weekly.hidden = !groups.length;
-  if (!sectionChanged('weekly', [quota.available, groups.map(item => [
-    item.plan, item.planLabel, item.window, item.remainingPct, item.sampleCount, item.accountCount,
-  ])])) return;
-  if (!groups.length) {
-    updateMarkup(els.weeklyContent, '');
-    return;
+  const quota = stack.weeklyQuota;
+  if (els.composition) {
+    const entries = [];
+    if (Number.isSafeInteger(stack.accountCount)) entries.push(deckT("{0} 个账号",fmtNumber(stack.accountCount)));
+    for (const item of stack.plans || []) {
+      const name = deckPlanName(item.plan);
+      entries.push(Number.isSafeInteger(item.count) ? `${name} × ${fmtNumber(item.count)}` : name);
+    }
+    const line = entries.join('  ·  ');
+    if (els.composition.textContent !== line) els.composition.textContent = line;
+    els.composition.hidden = !line;
   }
-  const planCounts = new Map();
-  groups.forEach(item => planCounts.set(item.plan, (planCounts.get(item.plan) || 0) + 1));
-  updateMarkup(els.weeklyContent, `<div class="weekly-groups">${groups.map(item => {
-    const known = quota.available === true && typeof item.remainingPct === 'number'
-      && Number.isFinite(item.remainingPct) && item.remainingPct >= 0 && item.remainingPct <= 100;
-    const remaining = known ? item.remainingPct : null;
-    const label = deckLocale.message(item.planLabel) || deckT("类型未知");
-    const repeatedPlan = planCounts.get(item.plan) > 1;
-    const windowLabel = repeatedPlan ? ({ primary: deckT("主窗口"), secondary: deckT("次窗口") }[item.window] || '') : '';
-    const sampleKnown = Number.isInteger(item.sampleCount) && item.sampleCount >= 0;
-    const countKnown = Number.isInteger(item.accountCount) && item.accountCount >= 0;
-    const coverage = sampleKnown && countKnown && item.sampleCount === item.accountCount
-      ? deckT("{0} 个账号", fmtNumber(item.accountCount))
-      : sampleKnown && countKnown ? deckT("样本覆盖 {0} / {1} 个账号", fmtNumber(item.sampleCount), fmtNumber(item.accountCount))
-        : countKnown ? deckT("{0} 个账号 · 样本待确认", fmtNumber(item.accountCount)) : deckT("样本覆盖待确认");
-    return `<article class="weekly-group${known && remaining <= 10 ? ' low' : known && remaining <= 25 ? ' caution' : ''}${known ? '' : ' unknown'}" data-weekly-plan="${escapeHtml(item.plan || 'unknown')}" data-weekly-window="${escapeHtml(item.window || 'unknown')}">
-      <div class="weekly-group-heading"><h3>${escapeHtml(label)}${windowLabel ? `<span> · ${windowLabel}</span>` : ''}</h3><strong data-weekly-remaining>${known ? `${usagePercentFormatter.format(remaining)}%` : deckT("周剩余未知")}</strong></div>
-      <div class="weekly-track" aria-hidden="true">${known ? `<progress max="100" value="${remaining}"></progress>` : ''}</div>
-      <p class="weekly-coverage">${escapeHtml(coverage)}</p>
-    </article>`;
-  }).join('')}</div>`);
+  els.weekly.hidden = !quota;
+  if (!sectionChanged('weekly', quota || null)) return;
+  updateMarkup(els.weeklyContent, quota ? deckWeeklyBar(quota) : '');
 }
 
 function syncModelOptions(stack) {
-  const hasUsage = stack.usageSummary?.available === true;
-  const unavailable = !hasUsage || stack.usageSummary.modelsAvailable === false;
+  const shown = Array.isArray(stack.modelUsage);
+  const aggregate = !!stack.usageSummary || Array.isArray(stack.keyUsage24h) || Array.isArray(stack.keyUsage);
+  const unavailable = stack.usageSummary?.modelsAvailable === false;
   const entries = unavailable ? [] : modelEntries(stack);
+  const filter = els.model.closest('label');
+  if (filter) filter.hidden = !shown;
+  if (!shown) {
+    selectedModel = '';
+    pendingRank = null;
+    modelOptionsDeferred = false;
+    els.modelNotice.hidden = true;
+    els.modelNotice.textContent = '';
+    sectionInputs.delete('models');
+    updateMarkup(els.model, '');
+    els.model.title = '';
+    return;
+  }
+  if (!aggregate && !selectedModel && entries.length) selectedModel = JSON.stringify(entries[0].model);
   const waiting = !!selectedModel && !entries.some(item => JSON.stringify(item.model) === selectedModel);
-  els.modelNotice.hidden = !hasUsage || (!unavailable && !waiting);
-  els.modelNotice.textContent = els.modelNotice.hidden ? '' : !unavailable
-    ? deckT("本次统计没有所选模型。可等待下次同步，或选择「全部模型」。")
+  els.modelNotice.hidden = !unavailable && !waiting;
+  els.modelNotice.textContent = els.modelNotice.hidden ? '' : !aggregate ? deckT("当前模型暂无可用记录。")
+    : !unavailable ? deckT("本次统计没有所选模型。可等待下次同步，或选择「全部模型」。")
     : waiting ? deckT("模型明细暂不可用，可切换到「全部模型」。")
     : deckT("暂时无法按模型筛选，仍可查看全部模型用量。");
-  // Keep the original native select AND its options connected while the
-  // picker is active. Removing/re-focusing it can reopen the picker on phones.
-  if (document.activeElement === els.model) {
+  // Do not replace an open native picker on a background update.
+  if (document.activeElement === els.model && aggregate === !!els.model.querySelector('option[value=""]')) {
     modelOptionsDeferred = true;
     return;
   }
   modelOptionsDeferred = false;
-  if (!sectionChanged('models', [hasUsage, unavailable, selectedModel,
+  if (!sectionChanged('models', [aggregate, unavailable, selectedModel,
     entries.map(item => [item.model, item.label])])) return;
   const retained = waiting ? `<option value="${escapeHtml(selectedModel)}">${escapeHtml(els.model.selectedOptions[0]?.textContent || deckT("未记录模型"))}</option>` : '';
-  const markup = `<option value="">${deckT("全部模型")}</option>${retained}${entries.map(item => {
+  const all = aggregate ? `<option value="">${deckT("全部模型")}</option>` : '';
+  const markup = all + retained + entries.map(item => {
     const value = JSON.stringify(item.model);
     return `<option value="${escapeHtml(value)}">${escapeHtml(item.model == null ? deckT("未记录模型") : item.label || item.model)}</option>`;
-  }).join('')}`;
+  }).join('');
   updateMarkup(els.model, markup);
-  els.model.disabled = !hasUsage || (!entries.length && !waiting);
+  els.model.disabled = !entries.length && !waiting;
   els.model.value = selectedModel;
-  els.model.title = els.model.selectedOptions[0]?.textContent || deckT("全部模型");
+  els.model.title = els.model.selectedOptions[0]?.textContent || '';
+}
+
+function memberFigures(limits) {
+  if (!limits) return '';
+  const values = [];
+  const cycle = {daily:deckT("24 小时"),weekly:deckT("7 天"),monthly:deckT("30 天")};
+  if (limits.amount && cycle[limits.period]) values.push(deckT("预算 {0} / {1}",`$${limits.amount}`,cycle[limits.period]));
+  if (limits.remaining != null) values.push(deckT("剩余 {0}",`$${limits.remaining}`));
+  if (Number.isSafeInteger(limits.concurrency)) values.push(deckT("并发上限 {0}",fmtNumber(limits.concurrency)));
+  return values.length ? `<span class="member-figures">${escapeHtml(values.join(' · '))}</span>` : '';
 }
 
 function renderUsage(stack, change = '') {
-  const ready = stack.usageSummary?.available === true && stack.usageSummary.modelsAvailable !== false;
+  const ready = stack.usageSummary?.modelsAvailable !== false;
   const model = selectedModel && ready && modelEntries(stack).find(item => JSON.stringify(item.model) === selectedModel);
-  if (!change && selectedModel && !model) pendingRank ||= usageRanking.suspended(usageRanking.capture(els.content));
-  if (selectedModel && !model && stack.usageSummary?.available === true) {
-    // Keep the selection and its notice without rendering the pool's totals.
+  if (selectedModel && !model) {
+    if (!change) pendingRank ||= usageRanking.suspended(usageRanking.capture(els.content));
     sectionInputs.delete('usage');
     updateMarkup(els.content, '');
     return;
   }
   const source = model || stack;
-  const summary = model || stack.usageSummary || {};
-  const total = summary[selectedPeriod];
+  const summary = model || stack.usageSummary;
+  const total = summary?.[selectedPeriod];
   const field = selectedPeriod === 'usage72h' ? 'keyUsage72h' : 'keyUsage24h';
-  // Compact responses may share a list. Never recycle another period's
-  // labels when this window is withheld or a row has no data for it.
   const windowItems = source[field] === undefined ? source.keyUsage : source[field];
+  const ranking = Object.hasOwn(source,field) || Array.isArray(source.keyUsage);
   const sourceItems = Array.isArray(windowItems) ? windowItems.filter(item => {
     const usage = item?.[selectedPeriod];
     return usage && usage.available !== false && Number.isSafeInteger(usage.requests) && usage.requests > 0;
   }) : [];
   const history = model?.billingCoverage || stack.billingCoverage;
-  if (!sectionChanged('usage', [selectedPeriod, selectedModel, ready, Boolean(selectedModel && !model),
-    summary.available, total, sourceItems, model?.label, model?.model,
-    history, deckResetNotice.zone()])) return;
-  if (summary.available !== true || !total || total.available === false
-      || !Number.isSafeInteger(total.requests) || total.requests < 0) {
-    updateMarkup(els.content, `<p class="empty">${deckT("用量暂不可用，请稍后刷新。")}</p>`);
-    return;
-  }
-  const paged = total.requests > 0 && sourceItems.length > directoryPageSize;
+  if (!sectionChanged('usage', [selectedPeriod, selectedModel, ready, ranking, summary?.available, total,
+    sourceItems, model?.label, model?.model, history, deckResetNotice.zone()])) return;
+  const ok = summary?.available === true && total && total.available !== false && Number.isSafeInteger(total.requests) && total.requests >= 0;
+  const hasAmount = ok ? !!total.money : sourceItems.some(item => !!item[selectedPeriod].money);
+  const shareColumn = hasAmount && ok;
+  const paged = sourceItems.length > directoryPageSize;
   const name = item => item.label || deckT("未命名");
   const label = selectedPeriod === 'usage72h' ? deckT("近 72 小时") : deckT("近 24 小时");
   const modelLabel = model?.model === null ? deckT("未记录模型") : model?.label || model?.model || deckT("全部模型");
   const totalMoney = usageMoney(total);
-  const amountLabel = totalMoney.recorded ? deckT("记账金额") : deckT("参考金额");
+  const recorded = (total || !sourceItems.length ? totalMoney : usageMoney(sourceItems[0][selectedPeriod])).recorded;
+  const amountLabel = recorded ? deckT("记账金额") : deckT("参考金额");
   const hours = selectedPeriod === 'usage72h' ? 72 : 24;
-  const coverage = totalMoney.recorded ? billingCoverageText(history, hours) : '';
-  const numbered = total.requests > 0 && sourceItems.some(item => /^#\d+$/.test(item.label));
+  const coverage = recorded ? billingCoverageText(history, hours) : '';
+  const numbered = sourceItems.some(item => /^#\d+$/.test(item.label));
+  let overview = '';
+  if (summary && !ok) overview = `<p class="empty">${deckT("用量暂不可用，请稍后刷新。")}</p>`;
+  if (ok) {
+    const note = [];
+    if (hasAmount) {
+      if (!recorded) note.push(deckT("按当前模型价格估算，非实际扣费。"));
+      if (totalMoney.state === 'partial') note.push(recorded ? deckT("账本有缺价或质量异常记录，未重新计价。") : deckT("部分请求缺少逐请求明细，金额仅含可可靠计价部分。"));
+      if (totalMoney.state === 'unknown') note.push(recorded ? deckT("记账金额暂未确认。") : deckT("当前价格或用量细分不足，参考金额暂未确认。"));
+      if (totalMoney.excluded) note.push(deckT("{0} 个{1}未计入金额。",totalMoney.excluded,recorded ? deckT("异常记录") : deckT("图片请求")));
+    }
+    if (coverage) note.push(`<span data-billing-coverage>${escapeHtml(coverage)}</span>`);
+    overview = `<div class="usage-overview" data-window="${selectedPeriod}">
+      <article><span>${deckT("请求")}</span><strong data-total-requests>${fmtNumber(total.requests)}</strong></article>
+      ${hasAmount ? `<article><span>${amountLabel} · USD</span>${moneyMarkup(total, true)}</article>` : `<article><span>Tokens</span><strong>${fmtNumber(total.totalTokens)}</strong></article>`}
+    </div><p class="money-note" ${note.length ? '' : 'hidden'}>${note.join(' ')}</p>`;
+  }
+  if (!ranking) {
+    pendingRank = null;
+    updateMarkup(els.content, overview || `<p class="empty">${deckT("当前模型暂无可用记录。")}</p>`);
+    return;
+  }
   let empty = '';
-  if (total.requests === 0) {
-    const full = totalMoney.recorded && history?.[hours === 72 ? 'fullWindow72h' : 'fullWindow24h'] === true;
-    empty = coverage ? deckT("已有记录中没有请求，记录未覆盖完整时段。")
-      : full ? deckT("{0}没有请求记录。", escapeHtml(label))
-      : deckT("当前可见记录中没有匹配的请求。");
-  } else if (!sourceItems.length) empty = deckT("本时段有请求，暂不展示使用者明细。");
-  const row = item => {
-    const usage = item[selectedPeriod] || {};
-    const known = usage.available !== false;
+  if (!sourceItems.length) {
+    const full = recorded && history?.[hours === 72 ? 'fullWindow72h' : 'fullWindow24h'] === true;
+    empty = ok && total.requests > 0 ? deckT("本时段有请求，暂不展示使用者明细。")
+      : coverage ? deckT("已有记录中没有请求，记录未覆盖完整时段。")
+      : full ? deckT("{0}没有请求记录。", escapeHtml(label)) : deckT("当前可见记录中没有匹配的请求。");
+  }
+  const shareCell = (item, usage) => {
     const money = usageMoney(usage);
-    const share = money.amount !== null && totalMoney.amount !== null
-      && totalMoney.amount > 0 && money.amount <= totalMoney.amount
+    const share = money.amount !== null && totalMoney.amount > 0 && money.amount <= totalMoney.amount
       ? (money.amount / totalMoney.amount) * 100 : null;
     const partial = money.state === 'partial' || totalMoney.state === 'partial';
-    const shareText = share === null ? '—' : share > 0 && share < 0.1 ? '&lt;0.1%'
-      : `${usagePercentFormatter.format(share)}%`;
+    const shareText = share === null ? '—' : share > 0 && share < 0.1 ? '&lt;0.1%' : `${usagePercentFormatter.format(share)}%`;
     const state = share === null ? (money.complete && totalMoney.complete && money.amount === 0 && totalMoney.amount === 0 ? 'zero' : 'unknown')
       : partial ? 'partial' : 'known';
-    const shareDescription = share === null ? (state === 'zero' ? deckT("当前窗口{0}为零，暂无占比", amountLabel) : deckT("{0}不完整或未知，暂无占比", amountLabel))
-      : deckT("占本窗口{0} {1}", totalMoney.recorded ? deckT("已记账金额") : deckT("已计价参考金额"), share > 0 && share < 0.1 ? deckT("不足 0.1%") : shareText);
-    return `<tr class="usage-user-row" data-usage-user="${escapeHtml(item.label || deckT("未命名"))}">
-      <th scope="row"><span class="user-label" title="${escapeHtml(item.label || deckT("未命名"))}">${escapeHtml(item.label || deckT("未命名"))}</span>${item.history === 'some' ? `<span class="history-key">${deckT("含历史")}</span>` : item.history === 'only' || item.active === false || item.deleted ? `<span class="history-key">${deckT("历史")}</span>` : ''}</th>
-      <td>${known ? fmtNumber(usage.requests) : '—'}</td>
-      <td>${moneyMarkup(usage)}</td>
-      <td><div class="usage-meter-line">
-        <div class="usage-meter" data-usage-bar="${escapeHtml(item.label || deckT("未命名"))}" data-share-pct="${share === null ? '' : share}" data-state="${state}" role="img" aria-label="${escapeHtml(item.label || deckT("未命名"))}${deckT("：")}${escapeHtml(shareDescription)}">${share === null ? '' : `<progress data-usage-fill max="100" value="${share}"></progress>`}</div>
-        <span class="usage-share" data-usage-share aria-label="${escapeHtml(shareDescription)}">${shareText}</span>
-      </div></td>
+    const description = share === null ? (state === 'zero' ? deckT("当前窗口{0}为零，暂无占比", amountLabel) : deckT("{0}不完整或未知，暂无占比", amountLabel))
+      : deckT("占本窗口{0} {1}", recorded ? deckT("已记账金额") : deckT("已计价参考金额"), share > 0 && share < 0.1 ? deckT("不足 0.1%") : shareText);
+    return `<td><div class="usage-meter-line">
+      <div class="usage-meter" data-usage-bar="${escapeHtml(name(item))}" data-share-pct="${share === null ? '' : share}" data-state="${state}" role="img" aria-label="${escapeHtml(name(item))}${deckT("：")}${escapeHtml(description)}">${share === null ? '' : `<progress data-usage-fill max="100" value="${share}"></progress>`}</div>
+      <span class="usage-share" data-usage-share aria-label="${escapeHtml(description)}">${shareText}</span>
+    </div></td>`;
+  };
+  const row = item => {
+    const usage = item[selectedPeriod];
+    const history = item.history === 'some' ? deckT("含历史") : item.history === 'only' || item.active === false || item.deleted ? deckT("历史") : '';
+    return `<tr class="usage-user-row" data-usage-user="${escapeHtml(name(item))}">
+      <th scope="row"><span class="user-label" title="${escapeHtml(name(item))}">${escapeHtml(name(item))}</span>${history ? `<span class="history-key">${history}</span>` : ''}${memberFigures(item.limits)}</th>
+      <td>${fmtNumber(usage.requests)}</td>
+      <td>${hasAmount ? moneyMarkup(usage) : fmtNumber(usage.totalTokens)}</td>
+      ${shareColumn ? shareCell(item, usage) : ''}
     </tr>`;
   };
-  const rows = paged || !total.requests ? '' :
-    usageRanking.sorted(sourceItems, selectedPeriod, name).map(entry => row(entry.item)).join('');
+  const rows = paged ? '' : usageRanking.sorted(sourceItems, selectedPeriod, name).map(entry => row(entry.item)).join('');
   const previous = usageRanking.capture(els.content) || pendingRank;
   pendingRank = null;
   if (change && previous) {
     previous.page = '0';
-    // A space separates search terms, so "# 12" can match "#12". Numbers
-    // cannot identify the same person if either window assigns local labels.
     const numberQuery = /^[#\d\s]+$/.test(previous.query.normalize('NFKC'));
-    if (change === 'model' || (numberQuery && (numbered || els.content.querySelector('.rank-note')))) {
-      previous.query = '';
-    }
+    if (change === 'model' || (numberQuery && (numbered || els.content.querySelector('.rank-note')))) previous.query = '';
   }
-  updateMarkup(els.content, `<div class="usage-overview" data-window="${selectedPeriod}">
-      <article><span>${deckT("请求")}</span><strong data-total-requests>${fmtNumber(total.requests)}</strong></article>
-      <article><span>${amountLabel} · USD</span>${moneyMarkup(total, true)}</article>
-    </div>
-    <p class="money-note" ${totalMoney.recorded && totalMoney.state === 'complete' && !totalMoney.excluded && !coverage ? 'hidden' : ''}>${totalMoney.recorded ? '' : deckT("按当前模型价格估算，非实际扣费。")}${totalMoney.state === 'partial' ? totalMoney.recorded ? deckT("账本有缺价或质量异常记录，未重新计价。") : deckT("部分请求缺少逐请求明细，金额仅含可可靠计价部分。") : totalMoney.state === 'unknown' ? totalMoney.recorded ? deckT("记账金额暂未确认。") : deckT("当前价格或用量细分不足，参考金额暂未确认。") : ''}${totalMoney.excluded ? ` ${deckT("{0} 个{1}未计入金额。", totalMoney.excluded, totalMoney.recorded ? deckT("异常记录") : deckT("图片请求"))}` : ''}${coverage ? ` <span data-billing-coverage>${escapeHtml(coverage)}</span>` : ''}</p>
-    <div class="usage-table-head"><h2>${deckT("使用者用量")}</h2><span${empty ? ' hidden' : ''} title="${escapeHtml(label)} · ${escapeHtml(modelLabel)}">${deckT("{0}金额占比", totalMoney.recorded ? deckT("记账") : deckT("已计价"))}</span></div>
+  updateMarkup(els.content, `${overview}
+    <div class="usage-table-head"><h2>${deckT("使用者用量")}</h2>${shareColumn && !empty ? `<span title="${escapeHtml(label)} · ${escapeHtml(modelLabel)}">${deckT("{0}金额占比", recorded ? deckT("记账") : deckT("已计价"))}</span>` : ''}</div>
     ${numbered ? `<p class="rank-note">${deckT("编号只在当前榜单内有效，刷新或换时段后可能代表其他人。")}</p>` : ''}
     ${empty ? `<p class="empty">${empty}</p>`
-      : `${paged ? usageRanking.controls() : ''}<div class="usage-table-wrap" data-rank-table><table class="usage-table"><thead><tr><th scope="col">${deckT("使用者")}</th><th scope="col">${deckT("请求")}</th><th scope="col">${deckT("{0}（USD）", amountLabel)}</th><th scope="col">${deckT("金额占比")}</th></tr></thead><tbody data-rank-rows>${rows}</tbody></table></div>${paged ? usageRanking.navigation() : ''}`}`);
+      : `${paged ? usageRanking.controls() : ''}<div class="usage-table-wrap" data-rank-table><table class="usage-table${shareColumn ? '' : ' no-share'}"><thead><tr><th scope="col">${deckT("使用者")}</th><th scope="col">${deckT("请求")}</th><th scope="col">${hasAmount ? deckT("{0}（USD）", amountLabel) : 'Tokens'}</th>${shareColumn ? `<th scope="col">${deckT("金额占比")}</th>` : ''}</tr></thead><tbody data-rank-rows>${rows}</tbody></table></div>${paged ? usageRanking.navigation() : ''}`}`);
   usageRanking.retain(previous, els.content);
   usageRanking.mount(els.content, sourceItems, selectedPeriod, name, row);
 }
@@ -325,8 +345,13 @@ function renderStatus() {
   if (!stack) return;
   renderPoolStatus(stack);
   renderWeeklyQuota(stack);
+  els.panel.hidden = els.controls.hidden = !stack.usageSummary && !stack.modelUsage && !stack.keyUsage24h && !stack.keyUsage;
   syncModelOptions(stack);
-  renderUsage(stack);
+  if (!els.panel.hidden) renderUsage(stack);
+  else {
+    sectionInputs.delete('usage');
+    updateMarkup(els.content, '');
+  }
 }
 
 function loadStatus(interactive = true) {
@@ -352,7 +377,9 @@ function clearUnavailablePool() {
   selectedModel = '';
   sectionInputs.clear();
   document.title = publicPageTitle;
-  els.title.textContent = deckT("用量");
+  els.title.textContent = '';
+  els.panel.hidden = true;
+  if (els.composition) { els.composition.hidden = true; els.composition.textContent = ''; }
   els.updatedAt.textContent = '';
   if (els.statusRow) els.statusRow.hidden = true;
   if (els.status) els.status.textContent = '';
@@ -369,7 +396,7 @@ function clearUnavailablePool() {
 
 function showPoolTitle(stack, demo) {
   const name = demo ? deckLocale.message(stack.name) : stack.name;
-  document.title = `${publicPageTitle} · ${name}`;
+  document.title = `${name} · CPA Deck`;
   els.title.textContent = name + (demo ? ` ${deckT("· 演示")}` : '');
   els.model.setAttribute('aria-label', deckT("{0} 用量模型", name));
 }
@@ -395,7 +422,7 @@ deckLocale.onChange(() => {
     renderStatus();
   } else if (state === 'failed') {
     if (els.controls.hidden) return clearUnavailablePool();
-    els.error.textContent = deckT("暂时无法读取用量，请点击刷新重试。");
+    els.error.textContent = deckT("暂时无法读取数据，请点击刷新重试。");
     updateMarkup(els.content, `<p class="empty">${deckT("尚未读取到用量。")}</p>`);
     updateMarkup(els.weeklyContent, `<p class="weekly-empty">${deckT("尚未读取到周剩余。")}</p>`);
   }
@@ -435,7 +462,7 @@ async function readStatus(interactive) {
       showPoolTitle(stack, data.demo);
     }
     if (data.displayTimeZone && deckResetNotice.setZone(data.displayTimeZone)) publicTime = makePublicTime();
-    if (delayed) stack.poolStatus = 'unknown';
+    if (delayed && stack.poolStatus) stack.poolStatus = 'unknown';
     lastPayload = data;
     deckResetNotice.update(delayed ? null : data.codexReset, noticeStart);
     els.controls.hidden = false;
@@ -448,14 +475,18 @@ async function readStatus(interactive) {
     deckResetNotice.clear();
     // A dated usage report can remain, but publication of quota may have been withdrawn.
     if (lastPayload) {
-      const {weeklyQuota, ...stack} = lastPayload.stacks[0];
-      stack.poolStatus = 'unknown';
+      const {weeklyQuota, plans, accountCount, ...stack} = lastPayload.stacks[0];
+      if (stack.poolStatus) stack.poolStatus = 'unknown';
+      for (const source of [stack, ...(stack.modelUsage || [])]) {
+        for (const key of ['keyUsage', 'keyUsage24h', 'keyUsage72h']) {
+          if (source[key]) source[key] = source[key].map(({limits, ...item}) => item);
+        }
+      }
       lastPayload = {...lastPayload, stacks:[stack]};
-      renderPoolStatus(stack);
-      renderWeeklyQuota(stack);
+      renderStatus();
     }
     setPublicReadState(lastPayload ? 'stale' : 'failed');
-    els.error.textContent = lastPayload ? deckT("同步失败，保留上次数据。可点击刷新重试。") : deckT("暂时无法读取用量，请点击刷新重试。");
+    els.error.textContent = lastPayload ? deckT("同步失败，保留上次数据。可点击刷新重试。") : deckT("暂时无法读取数据，请点击刷新重试。");
     els.error.hidden = false;
     if (!lastPayload) {
       updateMarkup(els.content, `<p class="empty">${deckT("尚未读取到用量。")}</p>`);

@@ -33,7 +33,7 @@ cpa_deck = [
   "web/public/*.html", "web/public/*.css", "web/public/*.js",
   "web/shared/ranking.js", "web/shared/ranking.css",
   "web/shared/reset-notice.js", "web/shared/reset-notice.css",
-  "web/shared/pool-status.js",
+  "web/shared/pool-status.js", "web/shared/theme.css",
 ]
 
 [tool.ruff]

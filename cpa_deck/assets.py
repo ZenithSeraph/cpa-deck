@@ -10,8 +10,8 @@ PACKAGE = Path(__file__).resolve().parent
 WEB = PACKAGE / "web"
 LOCALES = PACKAGE / "locales"
 PUBLIC_ROBOTS = "User-agent: *\nDisallow: /\n"
-PUBLIC_UI = "2.0.0-portal"
-MANAGEMENT_UI = "2.1.0-portal"
+PUBLIC_UI = "3.0.0-portal"
+MANAGEMENT_UI = "3.0.0-portal"
 
 
 @lru_cache(maxsize=1)
@@ -61,6 +61,8 @@ def language_script(area, name):
 def asset_bytes(area, name):
     """Callers must supply the route's fixed, allowlisted asset name."""
     source = (WEB / area / name).read_bytes()
+    if area == "internal" and name == "app.js":
+        source = (WEB / area / "budget-cycle.js").read_bytes() + b"\n" + source
     if area == "internal" and name == "members.js":
         source += b"\n" + (WEB / area / "batch-limits.js").read_bytes()
     if area == "internal" and name in ("index.html", "app.js", "workspace.js"):
@@ -78,7 +80,7 @@ def asset_bytes(area, name):
     if name in {"app.js", "pool-select.js", "admins.js", "upstream.js"}:
         return language_script(area, name) + source
     if name == "styles.css":
-        for part in ("ranking.css", "reset-notice.css"):
+        for part in ("ranking.css", "reset-notice.css", "theme.css"):
             source += b"\n" + (WEB / "shared" / part).read_bytes()
     return source
 

@@ -9,8 +9,11 @@ import signal
 import stat
 import time
 import urllib.parse
+from functools import partial
 from pathlib import Path
 
+from ..billing_compat import BillingAPI
+from ..config import ConfigError
 from ..cpa_api import BILLING, BILLING_CONFIG, KEYS, PLUGINS, active_billing, read_reply
 from . import provider_checks
 from .pool_registry import active_pools
@@ -106,7 +109,25 @@ def credential(port):
     return values[0]
 
 
-def request(port, method, route, secret):
+def _observe(billing, plugin):
+    try:
+        return billing.observe(plugin)
+    except ConfigError:
+        raise RefreshError("billing_routes_unavailable") from None
+
+
+def _target(billing, method, route):
+    if billing is None:
+        raise RefreshError("billing_routes_unavailable")
+    path, separator, query = route.removeprefix(BILLING).partition("?")
+    try:
+        scoped, headers = billing.request(method, path)
+    except ConfigError:
+        raise RefreshError("billing_routes_unavailable") from None
+    return scoped + separator + query, headers
+
+
+def request(port, method, route, secret, *, billing=None):
     if (
         port not in POOL_PORTS
         or (method, route) not in (("GET", BASE + "/status"), ("POST", BASE + "/refresh"))
@@ -115,6 +136,7 @@ def request(port, method, route, secret):
         or any(char in secret for char in "\r\n\0")
     ):
         raise RefreshError("invalid_request_scope")
+    route, extra = _target(billing, method, route)
     connection = http.client.HTTPConnection(
         "127.0.0.1", port, timeout=45 if method == "POST" else 8
     )
@@ -123,7 +145,11 @@ def request(port, method, route, secret):
             method,
             route,
             body=b"" if method == "POST" else None,
-            headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+            headers={
+                "Authorization": "Bearer " + secret,
+                "Content-Type": "application/json",
+                **extra,
+            },
         )
         response = connection.getresponse()
         raw = read_reply(response, MAX_BODY)
@@ -282,7 +308,7 @@ def official_usd_price(model, rows):
     raise RefreshError("official_USD_price_unavailable")
 
 
-def price_request(port, method, route, secret, body=None):
+def price_request(port, method, route, secret, body=None, *, billing=None):
     parsed = urllib.parse.urlsplit(route)
     allowed = (
         (
@@ -313,6 +339,9 @@ def price_request(port, method, route, secret, body=None):
     ):
         raise RefreshError("invalid_price_request_scope")
     headers = {"Authorization": "Bearer " + secret}
+    if parsed.path in (PRICES, BASE):
+        route, extra = _target(billing, method, route)
+        headers.update(extra)
     if route == "/v1/models":
         # Price coverage must include models omitted by the first key's routing rules.
         headers["X-CPA-Key-Billing-Models"] = "all"
@@ -345,11 +374,18 @@ def price_request(port, method, route, secret, body=None):
     raise RefreshError("price_http_{}".format(last_status))
 
 
-def unpriced_guard(port, secret, requester):
+def _bind(port, secret, billing):
+    plugin = active_billing(price_request(port, "GET", PLUGINS, secret))
+    return _observe(billing or BillingAPI(), plugin)
+
+
+def unpriced_guard(port, secret, requester, *, billing=None):
     # Check the running plugin, not just the YAML defaults.
-    plugins = requester(port, "GET", PLUGINS, secret)
-    if active_billing(plugins) is None:
+    plugin = active_billing(requester(port, "GET", PLUGINS, secret))
+    if plugin is None:
         return False
+    if billing is not None:
+        _observe(billing, plugin)
     config = requester(port, "GET", BILLING_CONFIG, secret)
     return isinstance(config, dict) and config.get("allow_unpriced_models") is False
 
@@ -418,7 +454,13 @@ def check_coverage(models, prices, result, guard):
 
 
 def sync_usd_prices(
-    port, *, catalog_ok, requester=price_request, read_credential=credential, allow_overrides=True
+    port,
+    *,
+    catalog_ok,
+    requester=None,
+    read_credential=credential,
+    allow_overrides=True,
+    billing=None,
 ):
     result = {
         "port": port,
@@ -430,6 +472,13 @@ def sync_usd_prices(
         "nonUsdModels": [],
     }
     secret = read_credential(port)
+    if requester is None:
+        billing = _bind(port, secret, billing)
+        requester = partial(price_request, billing=billing)
+
+    def guard():
+        return unpriced_guard(port, secret, requester, billing=billing)
+
     custom_route = PRICES + "?include_custom=true"
     custom_rows = requester(port, "GET", custom_route, secret)
     if not isinstance(custom_rows, list):
@@ -458,7 +507,7 @@ def sync_usd_prices(
         prices = custom_rows
     if not isinstance(prices, list):
         raise RefreshError("invalid_model_price_list")
-    check_coverage(models, prices, result, lambda: unpriced_guard(port, secret, requester))
+    check_coverage(models, prices, result, guard)
     # Retain coverage and pending items even when a catalog or override fails.
     names = [row.get("model_id") for row in custom]
     if (
@@ -473,7 +522,7 @@ def sync_usd_prices(
         result["nonUsdModels"] = list(dict.fromkeys(result["nonUsdModels"] + bad_currency))
         result.update(status="incomplete", reason="unexpected_custom_currency")
     if not allow_overrides:
-        if not unpriced_guard(port, secret, requester):
+        if not guard():
             result.update(status="incomplete", reason="unpriced_not_protected")
         return result
     if not catalog_ok or result["status"] == "incomplete" or not custom:
@@ -541,10 +590,20 @@ def sync_usd_prices(
 
 
 def refresh_pool(
-    slug, port, *, requester=request, read_credential=credential, now=utcnow, only_if_needed=False
+    slug,
+    port,
+    *,
+    requester=None,
+    read_credential=credential,
+    now=utcnow,
+    only_if_needed=False,
+    billing=None,
 ):
     result = {"pool": slug, "status": "incomplete", "refreshAttempts": 0}
     secret = read_credential(port)
+    if requester is None:
+        billing = _bind(port, secret, billing)
+        requester = partial(request, billing=billing)
     before = requester(port, "GET", BASE + "/status", secret).get("metadata")
     result["before"] = metadata(before, before_refresh=True)
     if (
@@ -566,6 +625,8 @@ def refresh_pool(
     if before.get("retry_after") and timestamp(before["retry_after"]) > started:
         result["reason"] = "native_backoff_active"
         return result
+    if billing is not None:
+        _target(billing, "POST", BASE + "/refresh")
     result["refreshAttempts"] = 1
     refreshed = None
     try:
@@ -609,24 +670,29 @@ def refresh_pool(
 def reference_only(authorize, on_row=None):
     """Use the native catalog and read back current model coverage. Never PUT a custom rate."""
 
+    sessions = {}
+
     def fetch(slug, port):
         authorize()
         secret = credential(port)
-        if not unpriced_guard(port, secret, price_request):
+        billing = sessions[port] = BillingAPI()
+        if not unpriced_guard(port, secret, price_request, billing=billing):
             raise RefreshError("unpriced_not_protected")
 
         def guarded(port, method, route, secret):
             if method == "POST":
                 authorize()
-            return request(port, method, route, secret)
+            return request(port, method, route, secret, billing=billing)
 
-        return refresh_pool(slug, port, requester=guarded, read_credential=lambda _: secret)
+        return refresh_pool(
+            slug, port, requester=guarded, read_credential=lambda _: secret, billing=billing
+        )
 
     def readback(port, *, catalog_ok):
         return sync_usd_prices(
             port,
             catalog_ok=catalog_ok,
-            requester=price_request,
+            billing=sessions.get(port),
             read_credential=credential,
             allow_overrides=False,
         )
@@ -634,7 +700,7 @@ def reference_only(authorize, on_row=None):
     return run_once(refresher=fetch, price_sync=readback, on_row=on_row)
 
 
-def run_once(*, refresher=refresh_pool, price_sync=sync_usd_prices, on_row=None):
+def run_once(*, refresher=None, price_sync=None, on_row=None):
     result = {
         "status": "incomplete",
         "startedAt": utcnow().isoformat(),
@@ -649,8 +715,15 @@ def run_once(*, refresher=refresh_pool, price_sync=sync_usd_prices, on_row=None)
         "automaticRetries": 0,
     }
     for slug, port in POOLS:
+        # A plugin reload between the reference update and coverage checks
+        # must never authorize custom price writes to a different generation.
+        billing = BillingAPI()
         try:
-            row = refresher(slug, port)
+            row = (
+                refresher(slug, port)
+                if refresher is not None
+                else refresh_pool(slug, port, billing=billing)
+            )
         except Rejected:
             raise
         except Exception as error:
@@ -661,7 +734,12 @@ def run_once(*, refresher=refresh_pool, price_sync=sync_usd_prices, on_row=None)
             }
         row["refreshStatus"] = row["status"]
         try:
-            prices = price_sync(port, catalog_ok=row["refreshStatus"] == "passed")
+            catalog_ok = row["refreshStatus"] == "passed"
+            prices = (
+                price_sync(port, catalog_ok=catalog_ok)
+                if price_sync is not None
+                else sync_usd_prices(port, catalog_ok=catalog_ok, billing=billing)
+            )
             if not isinstance(prices, dict):
                 raise RefreshError("invalid_price_sync_result")
             row["priceSync"] = prices

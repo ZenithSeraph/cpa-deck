@@ -1,5 +1,6 @@
 """One issuance, optional policy, and ordered replacement without live upstreams."""
 
+from time import time
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -62,7 +63,7 @@ class StandaloneToolTests(TestCase):
                 404,
             )
             s.grant(permissions=[])
-            self.assertEqual(s.state.roster()["permissions"][MEMBER], [])
+            self.assertEqual(s.state.roster()["poolPolicies"][MEMBER][s.a.id]["actions"], [])
             self.assertTrue(s.data("/ops-access", MEMBER)["pools"][0]["keeperRefresh"])
             self.assertEqual(
                 s.request(path, MEMBER, body=dict(command, auth_indexes=["x"])).status_code, 400
@@ -152,7 +153,7 @@ class StandaloneToolTests(TestCase):
             )
             self.assertTrue(s.data("/ops-access", MEMBER)["capabilities"]["providerForms"])
             self.assertEqual(command("providerReveal", ref="sample").status_code, 403)
-            self.assertEqual(s.state.roster()["permissions"][MEMBER], [])
+            self.assertEqual(s.state.roster()["poolPolicies"][MEMBER][s.a.id]["actions"], [])
             edit(s, "daily", "Set")
             self.assertTrue(s.data("/ops-access", MEMBER)["capabilities"]["providerForms"])
             self.assertEqual(s.request(route, MEMBER).status_code, 405)
@@ -211,13 +212,15 @@ class StandaloneToolTests(TestCase):
             )
             account = result("accounts")["accounts"][0]
             self.assertEqual(account["note"], tools.private)
-            self.assertTrue(
-                result("accountEdit", ref=account["ref"], priority=3, note="edited")["changed"]
-            )
+            self.assertNotIn("priority", account)
+            self.assertTrue(result("accountEdit", ref=account["ref"], note="edited")["changed"])
             self.assertEqual(command("accountDelete", ref=account["ref"]).status_code, 403)
             edit(s, "lead", "Set")
             ref = result("providers")["providers"][0]["ref"]
-            self.assertEqual(result("providerReveal", ref=ref)["secret"], "next-sample")
+            challenge = result("providerReveal", ref=ref)
+            self.assertEqual(set(challenge), {"revealTicket"})
+            answer = result("providerReveal", ref=ref, ticket=challenge["revealTicket"])
+            self.assertEqual(answer["secret"], "next-sample")
             account = result("accounts")["accounts"][0]
             self.assertTrue(result("accountStatus", ref=account["ref"], disabled=True)["changed"])
             self.assertEqual(
@@ -267,6 +270,8 @@ class TemplateTests(TestCase):
             {},
             dict(LIMITS, extra=True),
             dict(LIMITS, period="hour"),
+            dict(issuance.UNLIMITED, cycleAnchor=1767830400),
+            *(dict(LIMITS, cycleAnchor=v) for v in (None, True, 0, 1.5, "1", 253402300800)),
             *(dict(LIMITS, amount=v) for v in (0.5, None, "0", "1e3", "0.001", "1000001", True)),
             *(dict(LIMITS, concurrency=v) for v in (False, "3", -1, 10001)),
         ):
@@ -283,6 +288,104 @@ class TemplateTests(TestCase):
             for body in old, stale:
                 self.assertEqual(s.request("/ops-api/keys/create", body=body).status_code, 409)
             self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
+
+    def test_unified_template_and_issue_recheck_billing_before_writes(self):
+        with site() as s, patch("cpa_deck.budget_cycle.time") as clock:
+            now = clock.time.return_value = 1767312000
+            edit(s, permissions=["template", "limits", "concurrency", "budgetCycle"])
+            revision = s.directory()["templateVersion"]
+            schedule = dict(LIMITS, cycleAnchor=1767830400)
+
+            def save(anchor):
+                command = dict(
+                    pool=s.a.number,
+                    requestId=rid(),
+                    templateVersion=revision,
+                    template=dict(LIMITS, cycleAnchor=anchor),
+                )
+                return s.request(PREFIX + "keys/template", MEMBER, command)
+
+            for invalid in (now - 1, now, now + 604801):
+                self.assertEqual(save(invalid).status_code, 400)
+            s.cpa.billing_version = "1.3.9"
+            denied = save(schedule["cycleAnchor"])
+            self.assertEqual(denied.status_code, 409)
+            self.assertEqual(denied.json()["code"], "billing-cycle")
+            self.assertEqual(s.directory()["templateVersion"], revision)
+            s.cpa.billing_version = "1.5.6"
+            saved = save(schedule["cycleAnchor"])
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(saved.json()["template"], schedule)
+            current = saved.json()["templateVersion"]
+            s.cpa.billing_version = None
+            command = dict(s.create(), templateVersion=current)
+            refused = s.request("/ops-api/keys/create", body=command)
+            self.assertEqual(refused.status_code, 409)
+            self.assertEqual(refused.json()["code"], "billing-cycle")
+            self.assertFalse(s.state.pending(s.a.id))
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+            self.assertEqual(s.directory()["templateVersion"], current)
+
+    def test_sync_crossing_a_reset_uses_the_next_template_boundary_once(self):
+        with site() as s, patch("cpa_deck.budget_cycle.time") as clock:
+            anchor = 1767830400
+            clock.time.return_value = anchor - 1
+            revision = change(s, dict(LIMITS, cycleAnchor=anchor))
+            command = dict(s.create(), templateVersion=revision)
+            answer = s.cpa.answer
+
+            def cross_boundary(req):
+                reply = answer(req)
+                if req.command == "POST" and req.path == BILLING + "/keys/sync":
+                    clock.time.return_value = anchor
+                return reply
+
+            s.cpa.answer = cross_boundary
+            s.data("/ops-api/keys/create", body=command)
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], "2026-01-15T00:00:00Z")
+            self.assertEqual(s.cpa.trace.count(("POST", BILLING + "/plans")), 1)
+            self.assertEqual(s.directory()["templateVersion"], revision)
+
+    def test_expired_template_recurs_and_only_limits_can_override_the_schedule(self):
+        with site() as s, patch("cpa_deck.budget_cycle.time") as clock:
+            clock.time.return_value = 1767312000  # 2026-01-02 UTC
+            schedule = dict(LIMITS, cycleAnchor=1767830400)  # 2026-01-08 UTC
+            edit(s, permissions=["issue"])
+            revision = change(s, schedule)
+            now = clock.time.return_value = schedule["cycleAnchor"] + 2 * 604800
+            path = PREFIX + "keys/create"
+            command = dict(s.create(), templateVersion=revision)
+            override = dict(LIMITS, amount="7.50", concurrency=1, cycleAnchor=now + 3600)
+            denied = s.request(path, MEMBER, dict(command, override=override))
+            self.assertEqual(denied.status_code, 403)
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+            issued = s.data(path, MEMBER, command)
+            self.assertNotIn("template", issued)
+            first = s.cpa.active[scope(issued["apiKey"])]
+            self.assertEqual(first["concurrency_limit"], 3)
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], "2026-01-29T00:00:00Z")
+            self.assertEqual(s.directory()["templateVersion"], revision)
+
+            edit(s, "daily", "Set", permissions=["issue", "limits", "concurrency", "budgetCycle"])
+            revised = dict(schedule, amount="11.00")
+            revision = change(s, revised)
+            command = dict(s.create("second"), fullname="Second Member", templateVersion=revision)
+            for invalid in (now - 1, now + 604801):
+                bad = dict(command, requestId=rid(), override=dict(override, cycleAnchor=invalid))
+                self.assertEqual(s.request(path, MEMBER, bad).status_code, 400)
+            self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
+            second = s.data(path, MEMBER, dict(command, override=override))
+            active = s.cpa.active[scope(second["apiKey"])]
+            self.assertNotEqual(active["plan_id"], first["plan_id"])
+            self.assertEqual(active["concurrency_limit"], 1)
+            self.assertEqual(s.cpa.submitted_window["cycle_anchor_at"], "2026-01-22T01:00:00Z")
+            self.assertEqual(s.cpa.submitted_window["amount"], 7.5)
+            original = s.cpa.plans[first["plan_id"]]["windows"][0]
+            self.assertEqual(original["cycle_anchor_at"], "2026-01-29T00:00:00Z")
+            self.assertEqual(original["amount"], 12.34)
+            saved = s.data("/ops-api/keys/template?pool=" + s.a.number)
+            self.assertEqual(saved["template"], revised)
+            self.assertEqual(saved["templateVersion"], revision)
 
     def test_daily_cannot_see_or_override_limits_and_advanced_can_rotate(self):
         with site() as s:
@@ -304,7 +407,6 @@ class TemplateTests(TestCase):
             self.assertNotIn("template", issued)
             self.assertEqual(s.cpa.active[scope(issued["apiKey"])]["concurrency_limit"], 3)
             self.assertEqual(s.cpa.submitted_window["period_seconds"], 604800)
-            member = s.directory()["keys"][-1]["memberId"]
             rotate = dict(
                 pool=s.a.number,
                 requestId=rid(),
@@ -314,9 +416,26 @@ class TemplateTests(TestCase):
             )
             self.assertEqual(s.request(PREFIX + "keys/rotate", MEMBER, rotate).status_code, 403)
             edit(s, "advanced", "Set")
-            replaced = s.data(
-                PREFIX + "keys/rotate", MEMBER, dict(rotate, override=issuance.UNLIMITED)
+            blocked = s.request(PREFIX + "keys/rotate", MEMBER, rotate)
+            self.assertEqual((blocked.status_code, blocked.json()["code"]), (409, "continuity"))
+            self.assertIn(issued["apiKey"], s.cpa.keys)
+            self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
+            issued = s.data(
+                "/ops-api/keys/create",
+                body=dict(
+                    s.create("other"),
+                    fullname="Other",
+                    templateVersion=rev,
+                    override=issuance.UNLIMITED,
+                ),
             )
+            member = s.directory()["keys"][-1]["memberId"]
+            rotate.update(
+                requestId=rid(),
+                keyId=issued["keyId"],
+                configVersion=s.directory()["configVersion"],
+            )
+            replaced = s.data(PREFIX + "keys/rotate", MEMBER, rotate)
             self.assertNotIn(issued["apiKey"], s.cpa.keys)
             self.assertEqual(s.cpa.keys[-1], replaced["apiKey"])
             self.assertEqual(s.directory()["keys"][-1]["memberId"], member)
@@ -336,13 +455,57 @@ class TemplateTests(TestCase):
                 self.assertEqual(event["title"], "轮换 Key")
                 self.assertEqual(event.get("receipt"), expected)
 
+    def test_linking_a_retained_member_requires_both_grants_and_continuity(self):
+        with site() as s:
+            edit(s, "lead", permissions=["linkMember", "issue"])
+            old = s.data("/ops-api/keys/create", body=s.create())
+            retired = scope(old["apiKey"])
+            current = s.directory()
+            mid = next(k["memberId"] for k in current["keys"] if k["id"] == old["keyId"])
+            s.data(
+                "/ops-api/keys/delete",
+                body=dict(
+                    pool=s.a.number,
+                    requestId=rid(),
+                    keyId=old["keyId"],
+                    configVersion=current["configVersion"],
+                ),
+            )
+            target = s.directory()["keys"][0]
+            command = dict(s.create(), memberId=mid, memberMode="existing", keyId=target["id"])
+            s.cpa.trace.clear()
+
+            def link():
+                return s.request(PREFIX + "members/link", MEMBER, command)
+
+            self.assertEqual(link().status_code, 403)
+            edit(s, "lead", "Set", permissions=["linkMember", "issue", "revoke"])
+            self.assertEqual(link().status_code, 409)
+            previous = dict(scope=retired, in_config=False, concurrency_limit=0)
+            s.cpa.active[retired] = previous
+            incoming = s.cpa.active[scope(s.cpa.keys[0])]
+            for record in (previous, incoming):
+                for field, value in (("plan_id", "external"), ("concurrency_limit", 3)):
+                    original = dict(record)
+                    record[field] = value
+                    reply = link()
+                    self.assertEqual((reply.status_code, reply.json()["code"]), (409, "continuity"))
+                    record.clear()
+                    record.update(original)
+            self.assertEqual(link().json()["memberId"], mid)
+            self.assertEqual(s.directory()["keys"][0]["memberId"], mid)
+            self.assertTrue(all(method == "GET" for method, _ in s.cpa.trace))
+
     def test_rotation_without_limits_uses_only_the_current_template_version(self):
         with site() as s:
             edit(s, permissions=["issue", "revoke"])
             initial = s.directory()["templateVersion"]
-            issued = s.data(
+            denied = s.request(
                 PREFIX + "keys/create", MEMBER, dict(s.create(), templateVersion=initial)
             )
+            self.assertEqual(denied.status_code, 403)
+            self.assertEqual(denied.json()["code"], "template-required")
+            issued = s.data("/ops-api/keys/create", body=s.create())
             before = s.directory()
             revision = change(s, LIMITS)
             path = PREFIX + "keys?pool=" + s.a.number + "&view=members"
@@ -367,13 +530,13 @@ class TemplateTests(TestCase):
             self.assertIn(issued["apiKey"], s.cpa.keys)
             command.update(templateVersion=revision, requestId=rid())
             denied = dict(command, override=issuance.UNLIMITED, requestId=rid())
-            self.assertEqual(s.request(url, MEMBER, denied).status_code, 403)
+            self.assertEqual(s.request(url, MEMBER, denied).status_code, 409)
             self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 1)
             result = s.data(url, MEMBER, command)
             self.assertNotIn("template", result)
             self.assertNotIn(issued["apiKey"], s.cpa.keys)
-            self.assertEqual(s.cpa.active[scope(result["apiKey"])]["concurrency_limit"], 3)
-            self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 3)
+            self.assertEqual(s.cpa.active[scope(result["apiKey"])]["concurrency_limit"], 0)
+            self.assertEqual(s.cpa.trace.count(("PUT", KEYS)), 2)
 
     def test_template_only_cannot_read_or_change_an_existing_limit(self):
         with site() as s:
@@ -387,6 +550,8 @@ class TemplateTests(TestCase):
                 template=LIMITS,
                 templateVersion=s.directory()["templateVersion"],
             )
+            self.assertEqual(s.request(PREFIX + "keys/template", MEMBER, command).status_code, 403)
+            edit(s, "daily", "Set", permissions=["template", "limits", "concurrency"])
             saved = s.data(PREFIX + "keys/template", MEMBER, command)
             self.assertEqual(saved["template"], LIMITS)
             self.assertEqual(s.request(PREFIX + "keys/template", MEMBER, command).status_code, 409)
@@ -429,8 +594,8 @@ class TemplateTests(TestCase):
                 with self.subTest(field=field, value=val), self.assertRaises(ValueError):
                     billing_scopes({"unknown": {field: val}})
 
-    def test_partial_rotation_never_retires_before_limits_or_repeats(self):
-        for step in ("plan", "remove", "receipt", "readback", "drift"):
+    def test_partial_rotation_uses_a_single_replacement_and_never_repeats(self):
+        for step in ("sync", "receipt", "readback", "drift"):
             with self.subTest(step=step), site() as s:
                 issued = s.data("/ops-api/keys/create", body=s.create())
                 rev = change(s, LIMITS)
@@ -443,38 +608,94 @@ class TemplateTests(TestCase):
                 )
                 answer = s.cpa.answer
 
-                apply = issuance.Provision.apply
+                before = issuance.Provision.before_replace
 
-                def after_apply(provision, *args):
-                    apply(provision, *args)
+                def check_again(provision):
                     if step == "drift":
-                        s.cpa.active[provision.sid]["concurrency_limit"] = 0
+                        s.cpa.active[scope(issued["apiKey"])]["concurrency_limit"] = 2
+                    before(provision)
 
                 def flaky(req):
                     status, data = answer(req)
-                    if req.command == "POST" and req.path == BILLING + "/plans":
-                        if step == "plan":
+                    if req.command == "POST" and req.path == BILLING + "/keys/sync":
+                        if step == "sync":
                             return 503, {}
                         if step == "receipt":
                             return 200, dict(status=" FAILED ")
-                        if step == "remove":
-                            s.cpa.reject_put = True
-                    if step == "readback" and req.path == BILLING + "/keys" and s.cpa.plans:
+                    if (
+                        step == "readback"
+                        and req.path == BILLING + "/keys"
+                        and issued["apiKey"] not in s.cpa.keys
+                    ):
                         return status, dict(data, success=False)
                     return status, data
 
                 with (
                     patch.object(s.cpa, "answer", flaky),
-                    patch.object(issuance.Provision, "apply", after_apply),
+                    patch.object(issuance.Provision, "before_replace", check_again),
                 ):
+                    s.cpa.trace.clear()
                     result = s.request("/ops-api/keys/rotate", body=rotate)
-                    self.assertEqual(result.json()["code"], "pending")
                     self.assertNotIn("apiKey", result.json())
-                    self.assertIn(issued["apiKey"], s.cpa.keys)
+                    if step == "drift":
+                        self.assertEqual(result.json()["code"], "continuity")
+                        self.assertIn(issued["apiKey"], s.cpa.keys)
+                        self.assertFalse(s.state.pending(s.a.id))
+                        self.assertFalse(any(method != "GET" for method, _ in s.cpa.trace))
+                        continue
+                    self.assertEqual(result.json()["code"], "pending")
+                    self.assertNotIn(issued["apiKey"], s.cpa.keys)
+                    self.assertEqual(len(s.cpa.keys), 2)
                     self.assertEqual(s.state.pending(s.a.id), rotate["requestId"])
-                    before = list(s.cpa.trace)
+                    trace = list(s.cpa.trace)
                     self.assertEqual(
                         s.request("/ops-api/keys/rotate", body=rotate).status_code, 409
                     )
-                    self.assertEqual(before, s.cpa.trace)
-                    self.assertEqual(before.count(("POST", BILLING + "/plans")), 1)
+                    self.assertEqual(trace, s.cpa.trace)
+                    self.assertEqual(trace.count(("PUT", KEYS)), 1)
+                    self.assertEqual(trace.count(("POST", BILLING + "/keys/sync")), 1)
+                    self.assertNotIn(("POST", BILLING + "/plans"), trace)
+
+    def test_budget_and_concurrency_are_separately_visible_and_editable(self):
+        with site() as s:
+            path = PREFIX + "keys/limits"
+            template = PREFIX + "keys/template"
+            query = "?pool=" + s.a.number
+            key = s.directory()["keys"][0]["id"]
+            revision = change(s, LIMITS)
+            edit(s, permissions=["concurrency", "template"])
+            view = s.data(path + query, MEMBER)
+            self.assertNotIn("batchVersion", view)
+            self.assertFalse({"policy", "usage", "state"}.intersection(view["keys"][0]))
+            self.assertEqual(s.data(template + query, MEMBER)["template"], dict(concurrency=3))
+            saved = s.data(
+                template,
+                MEMBER,
+                dict(
+                    pool=s.a.number,
+                    requestId=rid(),
+                    templateVersion=revision,
+                    template=dict(concurrency=5),
+                ),
+            )
+            self.assertEqual(saved["template"], dict(concurrency=5))
+            self.assertEqual(
+                s.data("/ops-api/keys/template" + query)["template"], dict(LIMITS, concurrency=5)
+            )
+            set_budget = dict(enabled=True, amount="5.00", period="weekly")
+            for changes in (dict(concurrency=0), set_budget):
+                self.assertEqual(s.request(path, MEMBER, s.policy(key, **changes)).status_code, 403)
+            s.data(path, MEMBER, s.policy(key, concurrency=1))
+            edit(s, "daily", "Set", permissions=["limits", "template"])
+            self.assertNotIn("concurrencyLimit", s.data(path + query, MEMBER)["keys"][0])
+            self.assertNotIn("concurrency", s.data(template + query, MEMBER)["template"])
+            s.data(path, MEMBER, s.policy(key, **set_budget))
+            for changes in (
+                dict(concurrency=2),
+                dict(enabled=False, amount=None, period=None),
+                dict(set_budget, period="daily"),
+                dict(set_budget, cycleAnchor=int(time()) + 3600),
+            ):
+                self.assertEqual(s.request(path, MEMBER, s.policy(key, **changes)).status_code, 403)
+            s.data(path, MEMBER, s.policy(key, **dict(set_budget, amount="12.00")))
+            self.assertEqual(s.cpa.active[scope(s.cpa.keys[0])]["concurrency_limit"], 1)

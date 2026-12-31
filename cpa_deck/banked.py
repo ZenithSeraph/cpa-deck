@@ -301,9 +301,8 @@ class Resets:
         check(actor and authorize(), "forbidden")
         phase, ref = data.get("phase"), data.get("ref")
         check(
-            phase in ("preview", "apply")
-            and set(data)
-            == ({"ref", "phase"} if phase == "preview" else {"ref", "phase", "ticket"})
+            phase in ("check", "preview", "apply")
+            and set(data) == ({"ref", "phase", "ticket"} if phase == "apply" else {"ref", "phase"})
             and all(type(x) is str for x in data.values())
             and re.fullmatch("[a-f0-9]{64}", ref),
             "invalid",
@@ -315,8 +314,17 @@ class Resets:
             check(0 <= time.time() - stamp <= MAX_AGE)
         row = self.match(ref)
         check(authorize(), "forbidden")
-        options = choices(request(self.call, row), time.time())
+        credits = request(self.call, row)
         check(authorize(), "forbidden")
+        if phase == "check":
+            # A balance can exist before a reset is applicable. Do not issue a
+            # redemption ticket or expose any individual credit to a viewer.
+            count = credits.get("available_count", credits.get("availableCount"))
+            if count is None:
+                count = len(choices(credits, time.time()))
+            check(type(count) is int and 0 <= count <= 1000, "unavailable")
+            return dict(resetStatus="checked", resetAvailable=count)
+        options = choices(credits, time.time())
 
         def ticket(cid, expiry):
             return (

@@ -22,7 +22,8 @@ from cpa_deck.state import State, version
 # The fixture models CPA independently of the paths chosen by the client.
 KEYS = "/v8/management/config/access/api-keys"
 PLUGINS = "/v8/management/plugins"
-BILLING = "/v0/management/plugins/cpa-key-billing"
+PLUGIN_PATH = "/v0/management/plugins/cpa-key-billing"
+BILLING = "/v8/management/plugin-routes/cpa-key-billing/plugins/cpa-key-billing"
 
 OWNER = "owner@example.com"
 MEMBER = "member@example.com"
@@ -61,11 +62,28 @@ class MockCPA:
         self.reject_put = False
         self.reject_sync = False
         self.billing_available = True
+        self.billing_version = "1.5.6"
+        self.generation = 17
+        self.routes = [
+            dict(method=method, path=PLUGIN_PATH + suffix)
+            for method, suffix in (
+                ("GET", "/keys"),
+                ("GET", "/plans"),
+                ("POST", "/plans"),
+                ("PATCH", "/plans"),
+                ("POST", "/keys/sync"),
+                ("POST", "/keys/unbind"),
+                ("POST", "/keys/concurrency"),
+            )
+        ]
         self.oauth = None
 
     def sync(self, keys):
         self.active = {
-            scope(k): self.active.get(scope(k), dict(scope=scope(k), in_config=True)) for k in keys
+            scope(k): self.active.get(
+                scope(k), dict(scope=scope(k), in_config=True, concurrency_limit=0)
+            )
+            for k in keys
         }
 
     def answer(self, req):
@@ -93,19 +111,33 @@ class MockCPA:
                 plugins_enabled=True,
                 plugins=[
                     dict(
-                        id="cpa-key-billing", registered=True, enabled=True, effective_enabled=True
+                        id="cpa-key-billing",
+                        registered=True,
+                        enabled=True,
+                        effective_enabled=True,
+                        metadata=dict(version=self.billing_version),
+                        runtime_generation=self.generation,
+                        artifact_sha256="7" * 64,
+                        management_routes=self.routes,
                     )
                 ],
             )
+        if path.startswith(BILLING + "/"):
+            headers = {k.lower(): v for k, v in req.headers.items()}
+            if (
+                headers.get("x-cpa-plugin-generation") != str(self.generation)
+                or headers.get("x-cpa-plugin-sha256") != "7" * 64
+            ):
+                return 409, {}
         if path == BILLING + "/keys":
             return 200, dict(keys=list(self.active.values()))
         if path == BILLING + "/plans":
             if req.command == "GET":
                 return 200, dict(plans=list(self.plans.values()))
             win = payload["windows"][0]
+            balance = dict(metric="amount", currency="USD", used=2, limit=win["amount"])
             self.submitted_window = dict(win)
             win.setdefault("id", rid())
-            win.setdefault("cycle_anchor_at", "2026-01-01T00:00:00Z")
             self.plans[payload["id"]] = payload
             record = self.active[payload["scopes"][0]]
             record["plan_id"] = payload["id"]
@@ -114,7 +146,7 @@ class MockCPA:
                     id=win["id"],
                     start_at="2026-01-01T00:00:00Z",
                     end_at="2026-01-08T00:00:00Z",
-                    dimensions=[dict(metric="amount", currency="USD", used=2, limit=win["amount"])],
+                    dimensions=[balance],
                 )
             ]
             return 200, {}
@@ -256,9 +288,12 @@ class Site:
         return response.json()
 
     def grant(self, pools=None, *, permissions=None):
+        from cpa_deck.permissions import ACTIONS
+
         data = self.data("/ops-api/admins")
+        previous = next((row for row in data["accounts"] if row["email"] == MEMBER), None)
         cmd = {
-            "action": "Set",
+            "action": "Set" if previous else "Add",
             "email": MEMBER,
             "alias": "sample",
             "fullname": "Sample",
@@ -266,8 +301,20 @@ class Site:
             "pools": pools or [self.a.number],
             "version": data["version"],
         }
-        if permissions is not None:
+        if (
+            permissions is not None
+            and len(cmd["pools"]) == 1
+            and (not previous or previous["profile"] == "legacy")
+        ):
             cmd["permissions"] = permissions
+        else:
+            cmd["poolPolicies"] = {
+                pid: {
+                    "profile": "lead",
+                    "permissions": ACTIONS if permissions is None else permissions,
+                }
+                for pid in cmd["pools"]
+            }
         return self.data("/ops-api/admins", body=cmd)
 
     def directory(self):
@@ -296,7 +343,7 @@ class Site:
 
 
 @contextmanager
-def site(*, tibosay=False, **overrides):
+def site(*, tibosay=False, legacy_public=False, **overrides):
     s = Site()
     s.cpa = MockCPA()
     s.other = MockCPA()
@@ -332,14 +379,18 @@ def site(*, tibosay=False, **overrides):
             {"spruce": s.a, "ocean": s.b},
             tibosay=tibosay,
         )
-        with running(s):
+        with running(s, legacy_public=legacy_public):
             yield s
 
 
 @contextmanager
-def running(s):
+def running(s, *, legacy_public=False):
     s.state = State(s.cfg)
     s.state.initialize(OWNER)
+    if legacy_public:
+        # Simulate the last released schema; no per-pool publication table yet.
+        with s.state.db() as db:
+            db.execute("DROP TABLE pool_publication")
     s.issuer = Issuer(s.cfg)
     with (
         patch("cpa_deck.auth.fetch", return_value=[s.issuer.jwk]) as s.fetch,

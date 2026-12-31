@@ -8,22 +8,38 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 ## Supported integrations
 
-| Component | Integration and reference versions |
+| Component | Requirements for 0.15.0 |
 | --- | --- |
 | Deck | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
-| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/docs/management-api-v8.md) | Reference version 8.1.31. Writes to `/v8/management/config/access/api-keys` require a strong ETag, If-Match and readback. |
+| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/docs/management-api-v8.md) | Deck uses the built-in v8 management API. Client key writes require a strong ETag, `If-Match` and readback. Billing limits, key synchronization, account tests and managed pricing tasks require scoped plugin routes and runtime generation checks, available since CPA 8.1.29. Editing routing requires a stable CPA 8.x release from 8.1.31 onward. |
 | [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Independently authenticated HTTPS links in standalone. Optional authenticated per-pool proxy in managed mode. |
-| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Reference version 1.5.6. Uses keys, sync, concurrency, plans and unbind under the plugin-owned prefix `/v0/management/plugins/cpa-key-billing/*`. Supports `credentials/sync` with just `config_ref` as the reference. Optional read-only access to SQLite `request_events`. |
-| [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | Reference version 2.2.3. Login, cache and logout, using active Codex OAuth identities from `usage_identities`. Password login only. Interactive second factors for Keeper are unsupported. |
+| [Key Billing](https://github.com/haowang02/cpa-plugin-key-billing) | Both per-key and aligned USD budgets require the `amount` and `currency` format in Billing 1.4.13 or later. Check the specific routes for concurrency, synchronization and unbinding. Optional read-only access to SQLite `request_events`. |
+| [Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) | Deck reads cached quotas for active Codex OAuth identities in the local `usage_identities` table. It requires password login, a session cookie and logout. Interactive second factors are unsupported. |
 | Browser | Modern Chromium at desktop and mobile viewport sizes. Physical phones and Safari require separate testing. |
 
 The minimal deployment needs a CPA management endpoint and Cloudflare Access. Bind to loopback and keep one writer. Deck changes keys through the native CPA API. It does not forward model traffic. Revocation might leave existing connections running.
 
+**Component updates**  New Deck releases phase out interfaces that upstream no longer maintains. Before upgrading, check the features you use in each pool. Upgrade any component missing a required interface first. Deck never probes support with a write or retries a failed write through an older API. For [Deck upgrades and rollbacks](UPGRADE_EN.md), check the configuration and data against the target Deck version separately.
+
 ## CPA v8 endpoints
 
-[Upstream plans](https://github.com/router-for-me/CLIProxyAPI#readme) to retire built-in v0 management endpoints on January 1, 2027 at 00:00 UTC. Deck checks running plugins at `/v8/management/plugins` and reads Billing settings at `/v8/management/config/plugins/configs/cpa-key-billing`. Price refresh reads the client key array from `/v8/management/config/access/api-keys`. The separate `/v8/management/config/api-keys` endpoint lists upstream provider groups.
+[CPA plans](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/README_CN.md#L6) to retire built-in v0 management endpoints on January 1, 2027 at 00:00 UTC. Plugin-registered management endpoints and resources are exempt. Deck reads Billing settings at `/v8/management/config/plugins/configs/cpa-key-billing`. Price refresh reads the client key array from `/v8/management/config/access/api-keys`. The separate `/v8/management/config/api-keys` endpoint lists upstream provider groups.
 
-Keep the routes and resources registered by the plugin itself. Check external maintenance scripts and third-party panels during upgrades. The managed proxy translates only verified equivalents. Older clients that rely on other built-in v0 operations may fail.
+**Existing instances**  Standalone deployments use the actual loopback address and port configured for each pool. The managed [bootstrap bundle](../cpa_deck/managed/seed.py) pins CPA 8.1.31, Billing 1.5.6, Keeper 2.2.3 and CPAMC 1.29.8. Check existing components against the requirements for each action. Upgrading Deck leaves installed components in place.
+
+**Request routing**  Upstream management shows the permitted tabs for accounts, provider keys, request routing, and protection and forwarding. To change routing, use a dedicated CPA instance with `config-version=8`, a recognized `X-CPA-Version` and a strong ETag. Choose round robin, weighted round robin or fill first using [CPA's native settings](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/config.example.yaml#L199-L258). Deck sends only changed routing fields to `PATCH /v8/management/config`. OAuth priorities and weights use the credentials API. Direct provider keys use a per-family update and readback. Manage shared group priorities, strict session rules and custom entries in CPA. Deck does not relay requests or keep a separate session map.
+
+**Billing routes**  For budgets, concurrency and key synchronization, Deck checks `GET /v8/management/plugins` for a registered, active Billing plugin in the target pool and rejects a plugin marked `fused`. It checks the method and full path in `management_routes` and sends the current `runtime_generation` in `X-CPA-Plugin-Generation`. For example, Billing [registers](https://github.com/haowang02/cpa-plugin-key-billing/blob/v1.5.6/internal/plugin/management.go#L14) `/v0/management/plugins/cpa-key-billing/keys`. Deck uses [CPA's scoped route](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.29/internal/pluginhost/management.go#L519-L524) at `/v8/management/plugin-routes/cpa-key-billing/plugins/cpa-key-billing/keys`.
+
+- Reading limits requires `GET /keys` and `GET /plans`. Individual changes also require the corresponding `POST /keys/sync`, `POST /keys/concurrency`, `POST /keys/unbind`, `POST /plans` or `PATCH /plans` route. If the plugin generation changes or a reply is ambiguous, check the original operation's outcome first.
+- Managed pool creation synchronizes only the new bootstrap key. Startup checks on existing pools skip synchronization. Native account tests require `GET /credentials/test-model` and, after confirming possible charges, `POST /credentials/test`. Managed reference pricing requires `GET /prices/reference/status` and, to refresh, `POST /prices/reference/refresh`. Coverage checks read `GET /prices`. Synchronizing custom USD rates also needs `GET /prices/reference` and `PUT /prices`. Each operation binds to one plugin generation in its pool and includes `X-CPA-Plugin-SHA256` when the host reports the artifact digest. Missing capabilities stop the affected operation.
+- Older releases such as [Billing 1.4.12](https://github.com/haowang02/cpa-plugin-key-billing/blob/v1.4.12/internal/billing/plan.go#L12-L28) support cycle anchors but use `amount_usd`. Upgrade to [1.4.13](https://github.com/haowang02/cpa-plugin-key-billing/blob/v1.4.13/internal/billing/plan.go#L13-L29) or a later compatible version before setting USD budgets or issuing keys with budget defaults. Billing 1.5.6 cannot transfer spending or in-flight requests between keys. Rotation and reissuance proceed only when Deck can confirm there are no limits to transfer.
+
+Check external maintenance scripts and third-party panels during upgrades. The managed proxy translates only verified equivalents. Billing's `credentials/sync` supports sending just `config_ref` as the reference.
+
+## Keeper quota endpoints
+
+Use `/api/v1` under the configured Keeper base path. For a normal read, Deck signs in with `POST /auth/login`, sends the pool's `auth_indexes` to [`POST /quota/cache`](https://github.com/Willxup/cpa-usage-keeper/blob/v2.3.1/internal/api/quota.go#L151-L177), reads `items` and signs out with `POST /auth/logout`. Optional active refresh requires [`POST /quota/refresh` and `GET /quota/refresh/<auth_index>`](https://github.com/Willxup/cpa-usage-keeper/blob/v2.3.1/internal/api/quota.go#L212-L267). Acceptance does not confirm completion. The managed proxy allows specific routes only and does not forward `usage/sessions`.
 
 ## Statistics and quotas
 
@@ -54,7 +70,7 @@ Deploy both complete directories together. Retain the previous pair. Protect adm
 
 ## API contract
 
-The application version, admin UI revision `2.1.0-portal` and public UI revision `2.0.0-portal` change independently. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/metrics.py) and [synthetic fixtures](../cpa_deck/demo.py).
+The application and its two UI protocols are versioned independently. In 0.15.0 the admin and public pages both use `3.0.0-portal`. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/publication.py) and [synthetic fixtures](../cpa_deck/demo.py).
 
 **Fast compatibility** Version 0.12.0 added the `fast` grant. Tests with CPA 8.1.38 covered strong version checks, conflicts and readback for `PUT /v8/management/config/requests/payload/filter`. The UI checks the capabilities returned by the server and the pool assignment.
 
@@ -68,34 +84,35 @@ The application version, admin UI revision `2.1.0-portal` and public UI revision
 | `/ops-api/` and `/ops-pool-api/<slug>/` | Global and scoped API prefixes. The server verifies the active grant and target on every request. |
 | `GET status?compact=2` and `GET operations` | Authorized `cliproxyStacks`, sampling time and events. Scoped responses also identify `scope.pool`. |
 | `GET latency?pool=…&hours=24` | On demand, for one authorized pool and 24 or 72 hours. `latency` contains availability and aggregate counts with first-token and completion percentiles. No individual events. |
-| `GET keys?pool=…` and `GET keys/limits?pool=…` | Pool members, masked keys and versions. Reading budgets and concurrency requires individual limit permission. |
-| `POST members/update`, `members/delete`, `keys/create`, `keys/delete`, `keys/rotate`, `keys/limits` | Supply the operation ID and applicable versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
+| `GET keys?pool=…` and `GET keys/limits?pool=…` | Pool members, masked keys and versions. Each limit field requires its own permission. Bulk changes also require `batchVersion`. |
+| `POST members/link`, `members/update`, `members/delete`, `keys/create`, `keys/delete`, `keys/rotate`, `keys/limits` | Supply the operation ID and applicable versions. Standalone requires same-origin HTTPS, JSON and `X-Deck-Request: 1`. |
 | Standalone `POST members/update` | From 0.13.0, send `expectedVersion` and the local `expectedProfile` captured when editing began. Include the original `alias`, `fullname`, `inactiveSince` (`null` while active), `generatedName` and `linkRequired` (default both flags to `false`). Reopen the form if the profile or recovery state changed. The original confirmed request still returns its receipt. Omit `expectedProfile` in managed mode. |
 | `GET/POST keys/template` and `POST operations` | Check the key defaults version. Query a lost issuance or rotation result by its original ID. Readback never repeats the write or reveals a raw key. |
 | `POST upstream` and `POST keys/reveal` | Scoped operations and on-demand reveal of one client key. Tests require preview and confirmation. Standalone requires `upstream` and `keys_write` respectively. |
 | `POST upstream` with `fast` or `fastSet` | Requires the `fast` grant. When `GET /ops-access` returns `capabilities.fastControl`, read the pool with `fast`. The `fastSet` action accepts only `pool`, `action`, the returned `version` and a Boolean `enabled`. A custom policy has no editable version. On a lost reply read again without resending the change. |
 | `GET/POST admins` and `GET/POST pools` | Global prefix only. `admins` supports `Batch` to grant or revoke actions for existing admins against one version. Standalone supports delegated roles and previewing a change to an existing pool before applying it. |
-| `POST quota/reset` | Pool prefix only. Both profiles support `banked_reset`. |
+| `POST profile` | Managed pool prefix with `poolEdit`. Read the profile and version with `phase=read`. Submit `pool`, `version`, `displayName` and `summary` with `preview`. Include the returned `ticket` and `expires` with `apply`. On HTTP 202, confirm the outcome with `read` and the returned `jobId`. |
+| `POST diagnostics` | Managed pool admins need both `diagnostics` and `diagnosticRun`. The first grant alone permits reading redacted pool history. Running a check can incur model charges. |
+| `POST quota/reset` | Pool prefix only. Both modes support `banked_reset`. Checking requires `resetCheck` or `reset`. Redeeming one requires `reset`. |
 | `POST quota/refresh` | Request a Codex quota refresh through Keeper. Standalone requires `keeper_refresh`. Acceptance does not confirm completion. |
-| `POST quota/guard` | Standalone requires `quota_guard` and the pool prefix. Auto-pause and resume requires credit protection permission. Immediate recovery also requires permission to enable and disable accounts. |
+| `POST quota/guard` | Standalone requires `quota_guard` and the pool prefix. Enabling protection requires `guard`, disabling it requires `guardDisable`. Immediate recovery on disabling also requires `accountEnable` and `resumePaused`. |
 | `GET/POST /ops-api/maintenance` | Owner only. Both profiles can update Deck with a bound local updater. Managed installations can also enable maintenance for CPA, Keeper and Billing. |
-| `/<code>/` and `/ops-public-api/<code>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack with a coarse `poolStatus` in 0.15.0. When the pool hides detailed quota, omit `weeklyQuota` and clear any previous values. Optional `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
+| `/<code>/` and `/ops-public-api/<code>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack with an optional `poolStatus` in 0.15.0. When the pool hides detailed quota, omit `weeklyQuota` and clear any previous values. Optional `plans`, `accountCount`, `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
 
 Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits`, `writable`, `bankedReset`, `codexLogin`, `upstream`, `keeperRefresh` and `quotaGuard`. Combine these flags with the current operator’s permissions. A pool admin needs confirmed standalone mode or the `deckWorkspace` capability. If neither is available, return to the admin root to recheck access. Managed features can add host metrics, events, pricing, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
 
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
-The signed-in person's `permissions` apply to every assigned pool. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
+From 0.15.0, pool admins read their current grants from `poolPermissions` in `GET /ops-access`, keyed by internal pool slug. Top-level `permissions` contains only the grants shared by all of their active pools. Select the correct entry on every pool change. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
 
-From 0.14.0, effective permissions for active admins include `providerAdd`, `oauth` and `refresh` even for an old empty assignment. Pool scope, availability and feature checks still apply. These three actions belong to `basicPermissions`. Omit them from editable selections. The other four basic actions still depend on the profile or saved grant.
+Confirm `scopedPermissions: true` before editing. Each account's `poolPolicies` map uses the returned `pools[].id` values, port strings in standalone mode and internal slugs in managed mode. The account-level `profile` reads `mixed` when roles differ across pools. Pool-level `permissions` includes basic grants on read. Send only the adjustable selections on write.
 
-Daily admin, Advanced admin and Pool lead have 1, 9 and 16 adjustable actions respectively. Advanced admin keeps `limits` and adds `deleteMember` and `template`. Both modes include the policy revision in the roster version. Reload stale forms and review changes again after a version conflict (HTTP 409). Upgrading leaves the stored roster intact.
+Daily admin, Advanced admin and Pool lead select 2, 19 and 37 actions respectively, plus 7 basic grants. Use `excludedDailyPermissions` and `leadOnlyPermissions` to restrict the selectable actions. On first upgrade, existing active pool admins transition to Daily admin. Standalone mode saves assignments. Managed mode treats old grants as Daily admin until explicitly saved. Both modes include the policy revision in the roster version. Reload the roster and preview again after a version conflict (HTTP 409).
 
 In managed mode the owner can clean up revoked entries only when the response includes `canDeleteRevoked: true`. Send only `action: "Delete"`, `email` and the current roster `version` to `POST /ops-api/admins`. The service rechecks ownership, roster version and explicit revocation. Older servers without this capability get no Delete button. Standalone revocation already removes the entry. Both modes leave Cloudflare unchanged.
 
-- Modern Add and Set clients supply the current roster version and a `profile` of `daily`, `advanced` or `lead`. List distinct selected IDs from the 16 switches in `permissions`. Omit the list for preset defaults or send an empty list for basic actions only. Omitting both fields on Add selects Daily admin.
-- Keep an existing `legacy` profile to retain earlier restrictions. Previously read-only admins also gain the three actions above. Legacy Set preserves separately stored historical switches when editing an existing valid assignment. Batch rejects individual changes to those switches. Explicitly select a profile on reassignment. Omit both fields for owner edits and revocation.
-- For `Batch` with `profile=adjust`, supply at least one action in `add` or `remove`. An action cannot appear in both arrays. To replace the full preset, set `profile` to `daily`, `advanced` or `lead` and supply two empty arrays. If the version or targets changed, preview the whole batch again.
+- Modern `Add` and `Set` clients supply the current roster version. The keys of `poolPolicies` must match the selected active IDs in `pools`. Each entry has exactly `profile` and `permissions`, for example `{"profile":"daily","permissions":["issue","resetCheck"]}`. Choose `daily`, `advanced` or `lead`. Send distinct IDs or an empty array for basic grants only. Omit top-level `profile` and `permissions`. Suspended pools are retained separately.
+- For `Batch`, include a `poolTargets` entry for each address in `emails`, listing the active pool IDs to change for that person. With `profile=adjust`, supply at least one action in `add` or `remove`. An action cannot appear in both arrays. To replace the full preset, set `profile` to `daily`, `advanced` or `lead` and supply two empty arrays. Unselected pools retain their grants. If the version or targets changed, preview the whole batch again.
 
 ### Repeat reads and model rankings
 
@@ -106,6 +123,9 @@ Both modes use `keyUsage.byMember` for member rankings. Within one pool snapshot
 Managed clients use `compact=2&modelRows=summary` for per-model rankings. Each row keeps the key ID, label, history flag and both periods. A period with complete recorded USD costs can use `recordedUsd` alongside requests and success statistics. For other periods and older servers, read the full `money` object.
 
 ## Verification boundaries
+
+- **0.15.0 source review** covered plugin routes in CPA 8.1.29, 8.1.41 and 8.1.43, routing settings in 8.1.31 and 8.1.43, plan formats in Billing 1.4.12, 1.4.13 and 1.5.6, and authentication and quota endpoints in Keeper 2.3.1. The new scoped calls and aligned cycles still need isolated checks with the actual components.
+- **0.14.0 isolated tests** used actual CPA 8.1.31 and Billing 1.5.6 binaries with synthetic accounts and data to check key synchronization, budgets and concurrency. They also covered Keeper quota cache access. The earlier reference version for Keeper login, cache access and logout was 2.2.3.
 
 For 0.13.0, isolated Nginx checks with signed test identities cover the previous, current and wizard-specific admin gateways. Model selection and member interfaces were checked with simulated data. Verify browser redirects, Access sign-in and permissions on the target deployment before rollout.
 

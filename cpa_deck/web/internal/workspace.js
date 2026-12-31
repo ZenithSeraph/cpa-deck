@@ -1,5 +1,5 @@
 /* Navigation follows the pool list returned by the verified Access session. */
-const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),members:deckT("成员与密钥"),guide:deckT("使用指南"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("更新与维护")};
+const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),display:deckT("公开页设置"),members:deckT("成员与密钥"),guide:deckT("使用指南"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("更新与维护")};
 const legacyViews = {overview:'pools',history:'pools',operations:'pools'};
 let workspaceView = 'pools';
 let workspacePool = scopedPoolId || readPreference('opsPool', '');
@@ -60,12 +60,9 @@ function workspaceSelectPool(pool) {
   if (previous !== workspacePool) savePreference('opsPool', workspacePool);
 }
 function refreshPoolLabel() {
-  // The member list can span pools while shortcuts still target the workspace pool.
   let name = '';
   if (!managementAccessBlocked && !window.isAdminView() && workspaceView !== 'host') {
-    name = workspaceView === 'members' && !scopedAdmin
-      ? document.getElementById('peerPoolFilter').selectedOptions[0]?.label || ''
-      : poolDefinitions[scopedPoolSlug || poolSlugById[workspacePool]]?.name || '';
+    name = poolDefinitions[scopedPoolSlug || poolSlugById[workspacePool]]?.name || '';
   }
   setMarkup(document.getElementById('navPool'), compactPoolName(name));
 }
@@ -74,20 +71,22 @@ function refreshPoolLinks() {
   const currentPool = !managementAccessBlocked && slug && poolDefinitions[slug];
   if (currentPool) {
     poolSelect.value = slug;
-    const filter = document.getElementById('peerPoolFilter');
-    if (filter.dataset.lastPool !== slug) {
-      const selected = !scopedAdmin && !filter.dataset.lastPool && !filter.value ? '' : slug;
-      filter.dataset.lastPool = slug;
-      if (filter.value !== selected) {
-        filter.value = selected;
-        if (workspaceView === 'members') filter.dispatchEvent(new Event('change'));
-      }
+    if (poolSelect.dataset.lastPool !== slug) {
+      poolSelect.dataset.lastPool = slug;
+      window.changeMemberPool?.();
     }
   }
   refreshPoolLabel();
   const valid = Boolean(currentPool && httpsAccess);
   const tools = document.getElementById('officialTools');
   const external = document.getElementById('publicConsole');
+  const visit = document.getElementById('poolDisplayVisit');
+  const settings = document.getElementById('poolDisplayButton');
+  if (settings) settings.hidden = !valid || !poolNotices.available(workspacePool);
+  const upstream = document.getElementById('upstreamShortcut');
+  if (upstream) upstream.hidden = !valid || !poolById(workspacePool) ||
+    !upstreamTabs.some(([name]) => mayOpenPoolTool(workspacePool, name));
+  if (visit) { visit.hidden = true; visit.removeAttribute('href'); }
   if (!valid) {
     tools.hidden = external.hidden = true;
     tools.open = false;
@@ -98,6 +97,8 @@ function refreshPoolLinks() {
   }
   if (poolSelect.dataset.linkedPool !== slug) tools.open = false;
   poolSelect.dataset.linkedPool = slug;
+  const published = deckOptions.demo || !deckOptions.publicPools?.includes(slug) ||
+    (typeof poolNotices !== 'undefined' && poolNotices.published(workspacePool));
   if (deckOptions.standalone) {
     const links = poolDefinitions[slug].links;
     const targets = {nativeConsole:'CPAMC', nativeKeeper:'Keeper', nativeBilling:'Billing', publicConsole:'Public'};
@@ -105,7 +106,7 @@ function refreshPoolLinks() {
       const node = document.getElementById(id);
       node.removeAttribute('href');
       node.hidden = true;
-      if (!links[name] || (name !== 'Public' && !isPortalOwner)) continue;
+      if (!links[name] || (name === 'Public' ? !published : !isPortalOwner)) continue;
       const url = new URL(links[name],location.origin);
       if (url.username || url.password || url.search ||
           (url.protocol !== 'https:' && !(deckOptions.demo && name === 'Public' && url.origin === location.origin))) continue;
@@ -116,7 +117,7 @@ function refreshPoolLinks() {
     const native = isPortalOwner && deckFeature('native');
     const panel = `/pool-native/${slug}/management.html`;
     const origin = document.querySelector('meta[name="deck-public"]')?.content;
-    const showPublic = origin && (!deckOptions.managed || deckOptions.publicPools?.includes(slug));
+    const showPublic = published && origin && (!deckOptions.managed || deckOptions.publicPools?.includes(slug));
     const paths = {
       nativeConsole: native && panel,
       nativeKeeper: native && `/ops-pool-api/${slug}/keeper-native/`,
@@ -129,6 +130,10 @@ function refreshPoolLinks() {
       if (path) link.href = id === 'publicConsole' ? deckLocale.link(path) : path;
       else link.removeAttribute('href');
     }
+  }
+  if (visit && !external.hidden && external.hasAttribute('href')) {
+    visit.href = external.href;
+    visit.hidden = false;
   }
   tools.hidden = !tools.querySelector('a[href]');
   if (tools.hidden) tools.open = false;
@@ -148,7 +153,7 @@ function demoGuideLinks(slug, report, manual) {
   return `<aside class="guide-handoff guide-preview"><h2>${deckT("对照演示视图")}</h2>
     <p>${deckT("演示使用虚构数据，只能查看。正式站点的视图由登录身份和授权决定。")}</p>
     <a href="${escapeHtml(deckLocale.link(path))}">${label} →</a>
-    ${report ? `<a href="${escapeHtml(report)}">${deckT("用量查询")} →</a>` : ''}
+    ${report ? `<a href="${escapeHtml(report)}">${deckT("查看公开页")} →</a>` : ''}
     <p class="guide-privacy">${manual}</p></aside>`;
 }
 
@@ -192,14 +197,14 @@ function renderGuide() {
   } else {
     step(deckT("设置管理入口"), [
       deckT("只收藏管理域首页 /。总管理员进入全站管理，池管理员按授权进入号池工作区或选择号池。"),
-      deckT("在隐私窗口确认管理域要求登录。为模型 API 单独配置网关和证书，公开用量页使用第三个域名。")
+      deckT("在隐私窗口确认管理域要求登录。为模型 API 单独配置网关和证书，公开页使用第三个域名。")
     ], manual);
   }
   if (!demo) {
     const upstream = [];
     if (mayAddCodex(pool)) upstream.push(loginChoices(pool).length > 1
-      ? deckT("在「号池概览」选择「添加上游账号」。按提示粘贴本次回调，或在服务商页面确认设备码。不要分享链接或设备码。")
-      : deckT("已有可用上游可跳过。空池在概览添加 Codex 账号，完成登录后把完整回调地址粘回原窗口。不要转发回调地址。"));
+      ? deckT("在「号池概览」选择「添加上游」。按提示粘贴本次回调，或在服务商页面确认设备码。不要分享链接或设备码。")
+      : deckT("在「添加上游」登录 Codex，完成后把完整回调地址粘回原窗口。不要转发回调地址。"));
     const providers = mayOpenPoolTool(pool.id, 'providers');
     const accounts = mayOpenPoolTool(pool.id, 'accounts') && canListAccounts(pool.id);
     if (providers || accounts) {
@@ -209,19 +214,22 @@ function renderGuide() {
           : deckT("在「供应商 Key」新建一组，填入 Key 和下游可用模型。"));
         upstream.push(deckT("想沿用接口和组默认模型？展开该组第一条可用记录，点「同组加 Key」。原 Key 会保留。"));
       }
-      if (accounts && deckAllows('accountEdit')) upstream.push(deckT("在「上游设置」编辑账号备注和优先级。"));
-      if (accounts && deckAllows('accountStatus')) upstream.push(deckT("在「上游设置」启用或停用指定账号。"));
-      if (accounts && deckAllows('deleteAccounts')) upstream.push(deckT("在「上游设置」删除账号会移除该池的登录凭据。"));
-      if (providers && accounts && deckAllows('models')) upstream.push(deckT("从「供应商 Key」获取模型，或在「上游设置」查看 CPA 登记的模型。"));
+      if (accounts && deckAllows('accountEdit')) upstream.push(deckT("在「上游管理」的账号页编辑备注。"));
+      if (accounts && deckAllows('accountStatus')) upstream.push(deckT("停用账号会停止向它分配新请求。"));
+      if (accounts && deckAllows('accountEnable')) upstream.push(deckT("启用账号后，CPA 会按当前策略分配请求。"));
+      if (accounts && deckAllows('deleteAccounts')) upstream.push(deckT("删除上游账号会移除本池的登录凭据。"));
+      if (providers && accounts && deckAllows('models')) upstream.push(deckT("从「供应商 Key」获取模型，或在「上游账号」查看 CPA 登记的模型。"));
+      if (providers && deckAllows('providerModels')) upstream.push(deckT("编辑供应商的可用模型时，请先核对变更会影响的下游请求。"));
       if (deckAllows('test') || deckAllows('testSaved')) upstream.push(deckT("短测会实际调用选定的模型，可能收费。"));
     }
-    if (showQuotaGuard(pool)) upstream.push(deckT("在「上游设置」设置本池账号自动启停。"));
-    if (canSetFast(pool.id)) upstream.push(deckT("在「上游设置」切换「允许 Fast」。确认前查看当前计费说明。"));
+    if (mayOpenPoolTool(pool.id, 'routeView')) upstream.push(deckT("在「请求调度」查看本池 CPA 的分配方式、优先级和会话保持设置。"));
+    if (showQuotaGuard(pool)) upstream.push(deckT("在「保护与转发」查看 Codex 额度保护。手动停用的账号不会自动恢复。"));
+    if (canSetFast(pool.id)) upstream.push(deckT("在「保护与转发」切换「允许 Fast」。确认前查看计费说明。"));
     if (upstream.length) step(deckT("接入上游账号"), upstream, jump('pools'));
     if (!scopedAdmin) {
       const assign = deckFeature('administrators');
       step(deckT("邀请池管理员"), assign ? [
-        deckT("在「管理员权限」填入邮箱、分配号池并选择角色。点权限行勾选或取消，点「?」看说明。保存后对该管理员的所有池生效。"),
+        deckT("在「管理员权限」填入邮箱并分配号池，逐池选择角色和操作权限。点「?」看说明，保存前核对每个号池的变化。"),
         deckT("按 Deck 推荐配置，在 Cloudflare 的共用管理员组添加同一邮箱，再发送团队门户地址。请对方登录 CPA Deck，核对可见号池。"),
         deckT("只改权限，在 Deck 保存即可。移除管理员时先在 Deck 撤权。如果对方不再需要通过共用组登录，再请 Cloudflare 管理员移除邮箱。")
       ] : [deckT("本机未开启管理员分配。需要邀请时，请先在托管配置开启此功能。")], assign ? jump('admins') : '');
@@ -236,13 +244,13 @@ function renderGuide() {
   const usageHelp = [
     ledger ? deckT("首笔请求后，在内页按成员、Key 或模型核对用量和费用。仅查看模型列表不会产生推理用量。")
       : deckT("本池未连接 Billing 账本，无法在 Deck 查看请求量和费用。"),
-    external ? deckT("从侧栏打开「用量查询」。知道地址的人都能查看，分享前请用隐私窗口核对单人用量、历史记录和公开简称。")
-      : deckT("当前池没有公开页入口。需要时由总管理员单独配置，使用者无需登录 Deck。")
+    external ? deckT("从侧栏选择「查看公开页」。分享前请用隐私窗口核对用量、简称和限额等公开内容。")
+      : deckT("当前池没有可用的公开页入口。请检查本池显示设置及站点许可。")
   ];
   if (!demo && deckOptions.weeklyPools?.includes(poolSlugById[pool.id])) usageHelp.push(
-    deckT("在「号池概览」或「用量统计」打开「显示设置」，可关闭「公开精确周额度」。公开页保留号池状态，隐藏周额度、套餐和账号数。"));
+    deckT("在侧栏打开「公开页设置」，分别选择是否公开号池状态、预计周额度、套餐类型和账号数。"));
   if (deckOptions.tibosay === true && !demo) usageHelp.push(
-    deckT("在「显示设置」切换「Codex 额外重置预告」，本池管理端和公开用量页会同步更新。预告时间仅供参考。"));
+    deckT("在「公开页设置」切换「Codex 额外重置预告」，本池管理端和已开放的公开页会同步更新。预告时间仅供参考。"));
   step(deckT("核对用量与公开范围"), usageHelp, ledger ? jump('usage') : '');
   if (!scopedAdmin && !demo && canMaintain) {
     step(deckT("安排维护"), [deckOptions.deckUpdates
@@ -347,7 +355,6 @@ function workspaceApplyView() {
   for (const details of els.stackList.querySelectorAll('[data-quota-pool][open]')) updateQuotaAccounts(details);
   if (workspaceView === 'usage') showUsagePanel(workspacePool);
   for (const node of document.querySelectorAll('[data-operations-pool]')) node.hidden = node.dataset.operationsPool !== workspacePool;
-  for (const node of document.querySelectorAll('[data-workspace-pool]')) node.setAttribute('aria-pressed', String(node.dataset.workspacePool === workspacePool));
   refreshPoolLinks();
   if (workspaceView === 'guide') renderGuide();
   if (pendingSection && workspaceView === 'pools' && lastPayload) {
@@ -372,6 +379,7 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
       (view === 'maintenance' && !canMaintain) || (view === 'registry' && !canManagePools)) view = 'pools';
   const previousView = workspaceView, previousPool = workspacePool;
   if (pool) workspaceSelectPool(pool);
+  if (view === 'display' && httpsAccess && !poolNotices.available(workspacePool)) view = 'pools';
   if (previousView === 'usage' && (view !== 'usage' || previousPool !== workspacePool)) {
     if (els.modalBody.querySelector('[data-stream-timing]')) closeModal();
     releaseUsagePanel(previousPool);
@@ -386,7 +394,7 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
   }
   workspaceView = view;
   if (typeof poolNotices !== 'undefined' &&
-      (previousPool !== workspacePool || ['pools','usage'].includes(previousView) !== ['pools','usage'].includes(view))) {
+      (previousPool !== workspacePool || ['pools','usage','display'].includes(previousView) !== ['pools','usage','display'].includes(view))) {
     poolNotices.navigate();
   }
   if (leavingAdmin && (!lastPayload || Date.now() - lastPayload.generatedAt * 1000 > 15000)) void load();
@@ -457,20 +465,14 @@ function workspaceFromHash() {
   else window.workspaceNavigate(hash,null,false);
 }
 document.addEventListener('click', event => {
-  const tile = event.target.closest('[data-workspace-pool]');
   const link = event.target.closest('.shell a[href^="#"]');
-  if (tile) {
-    event.preventDefault();
-    window.workspaceNavigate(tile.dataset.workspaceTarget || 'pools', tile.dataset.workspacePool);
-  } else if (link && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+  if (link && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
     const hash = link.hash.slice(1);
     if (!Object.hasOwn(workspaceNames,hash) && !Object.hasOwn(legacyViews,hash) && !hash.startsWith('pool-')) return;
     event.preventDefault();
-    if (hash === 'members' && link.closest('#guideView') && !scopedAdmin) {
-      document.getElementById('peerPoolFilter').value = poolSlugById[workspacePool] || '';
-    }
     if (hash.startsWith('pool-')) window.workspaceNavigate('pools',hash.slice(5));
     else window.workspaceNavigate(hash);
+    if (link.id === 'upstreamShortcut' && !link.hidden) void openPoolTool(workspacePool, 'manage');
   }
 });
 menuToggle.addEventListener('click', () => setMenu(!rail.classList.contains('is-open')));

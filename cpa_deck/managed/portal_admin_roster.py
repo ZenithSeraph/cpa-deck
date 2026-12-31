@@ -70,13 +70,15 @@ def propose(request, email, accounts, pool_names, owner_id):
     if request["action"] == "Set" and current is None:
         raise RosterConflict("管理员名单已有更新，请刷新后重试")
     if request["action"] == "Remove":
-        if {"permissions", "profile"} & request.keys():
+        if {"permissions", "profile", "poolPolicies"} & request.keys():
             raise ValueError("Cannot change permissions while revoking an administrator")
         if current and current["memberId"] == owner_id:
             raise ValueError("不能撤销所有者的管理员权限")
         return {**current, "enabled": False} if current else None
 
     assigned = sorted(set(request["pools"]))
+    if len(assigned) != len(request["pools"]):
+        raise ValueError("请核对可管理的号池。")
     is_global = current is not None and current["memberId"] == owner_id
     if request["global"] is not is_global:
         raise ValueError("只有所有者可以担任总管理员，其他管理员只能分配号池。")
@@ -109,37 +111,18 @@ def propose(request, email, accounts, pool_names, owner_id):
         raise ValueError("That member already has a portal administrator address")
     for field in ("identity", "alias", "fullname"):
         portal_auth._display_name(account.get(field, account["identity"]))
-    if is_global and {"permissions", "profile"} & request.keys():
+    if is_global and {"permissions", "profile", "poolPolicies"} & request.keys():
         raise ValueError("The owner's permissions cannot be changed")
     review = permissions.needs_review(account)
-    if review and "permissions" not in request and "profile" not in request:
+    if review and not {"poolPolicies", "profile"} & request.keys():
         raise ValueError("请重新选择可管理的号池和操作权限。")
-    pools = [*assigned, *suspended]
-    previous = None
-    if (
-        not is_global
-        and current
-        and not review
-        and current.get("enabled", True)
-        and "admin" in permissions.managed_roles(current).values()
-    ):
-        previous = permissions.current_policy(current)
     if is_global:
         updated = {**account, "globalAdmin": True, "poolRoles": {}}
-    elif "profile" in request or (not current and "permissions" not in request):
-        updated = with_policy(account, pools, permissions.edit_policy(request, previous))
-    elif "poolPolicy" in account:
-        # A cached legacy form must not reinterpret a fine-grained profile.
-        if review or "permissions" in request or not account.get("enabled", True):
-            raise RosterConflict("请刷新管理员名单并重新选择等级。")
-        updated = with_policy(account, pools, permissions.current_policy(account))
     else:
-        prior = permissions.pool_grants(account) if current else []
-        actions = permissions.legacy_selection(
-            request.get("permissions", prior), permissions.DELEGATED, prior if previous else None
-        )
-        updated = with_grants(account, pools, actions)
-        updated["globalAdmin"] = False
+        previous = permissions.pool_policies(current) if current and not review else {}
+        policies = permissions.edit_assignments(request, assigned, previous, permissions.DELEGATED)
+        policies.update({slug: previous[slug] for slug in suspended})
+        updated = with_policies(account, policies)
     if updated.get("enabled") is False:
         updated["enabled"] = True
     return updated
@@ -158,12 +141,18 @@ def _roles(account, assigned):
 
 
 def with_policy(account, assigned, policy):
+    return with_policies(
+        account, {slug: dict(policy, actions=list(policy["actions"])) for slug in assigned}
+    )
+
+
+def with_policies(account, assignments):
     """Old clients see only inert roles. Remove all older grant fields together."""
     updated = dict(
         account,
         globalAdmin=False,
-        poolRoles=_roles(account, assigned),
-        poolPolicy={**policy, "pools": sorted(assigned)},
+        poolRoles=_roles(account, assignments),
+        poolPolicy={"assignments": assignments, "pools": sorted(assignments)},
     )
     for field in permissions.LEGACY_FIELDS:
         updated.pop(field, None)
@@ -228,6 +217,23 @@ def access_stamp():
     return _generation(ROSTER), _generation(pool_registry.REGISTRY_PATH)
 
 
+def edit_grant(actor, slug):
+    """Resolve only this pool from the same roster generation as the preview."""
+    stamp = access_stamp()
+    data, accounts = read_roster()
+    owner = owner_member_id(json.loads(data, object_pairs_hook=portal_auth._unique_object))
+    if owner != actor:
+        row = next((r for r in accounts.values() if r["memberId"] == actor), None)
+        if not row or "poolEdit" not in permissions.pool_policies(row).get(slug, {}).get(
+            "actions", ()
+        ):
+            return None
+    if access_stamp() != stamp:
+        return None
+    scope = json.dumps([permissions.POLICY_REVISION, actor, slug, stamp]).encode()
+    return hashlib.sha256(scope + b"\0" + data).hexdigest()
+
+
 def roster_version(data, registry):
     from . import peer_policy, pool_registry
 
@@ -259,7 +265,7 @@ def read_versioned(registry):
 
 
 def _batch(request, accounts, pool_names, owner_id, registry):
-    """Only edit grants on unambiguous, existing assignments, including suspended pools."""
+    """A batch never edits an unselected or suspended pool."""
     known = {row["slug"] for row in registry["pools"]}
     eligible = {}
     for address, row in accounts.items():
@@ -268,37 +274,11 @@ def _batch(request, accounts, pool_names, owner_id, registry):
             and row.get("enabled", True)
             and not permissions.needs_review(row)
         ):
-            roles, allowed = permissions.managed_access(row)
+            roles = permissions.managed_roles(row)
             if roles.keys() <= known and "admin" in roles.values():
-                eligible[address] = allowed
-    if "profile" in request:
-        current = {
-            email: permissions.current_policy(accounts[email])
-            for email in permissions.targets(request, eligible)
-        }
-        updates = permissions.batch_policies(request, current)
-        return {
-            email: with_policy(
-                accounts[email],
-                [
-                    slug
-                    for slug, role in permissions.managed_roles(accounts[email]).items()
-                    if role == "admin"
-                ],
-                profile,
-            )
-            for email, profile in updates.items()
-        }
-    if any("poolPolicy" in accounts[email] for email in permissions.targets(request, eligible)):
-        raise RosterConflict("请刷新管理员名单并重新选择等级。")
-    updates = permissions.batch_changes(request, eligible, permissions.DELEGATED)
-    proposed = {}
-    for email, grants in updates.items():
-        roles = permissions.managed_roles(accounts[email])
-        assigned = [slug for slug in pool_names if roles.get(slug) == "admin"]
-        command = {"action": "Set", "global": False, "pools": assigned, "permissions": grants}
-        proposed[email] = propose(command, email, accounts, pool_names, owner_id)
-    return proposed
+                eligible[address] = permissions.pool_policies(row)
+    updates = permissions.batch_assignments(request, eligible, set(pool_names))
+    return {email: with_policies(accounts[email], rows) for email, rows in updates.items()}
 
 
 def execute(request, actor_member_id=None):

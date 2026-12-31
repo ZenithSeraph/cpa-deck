@@ -15,7 +15,8 @@ from pathlib import Path
 import bcrypt
 import yaml
 
-from ..cpa_api import BILLING, KEYS, PLUGINS, active_billing, billing_key_active
+from ..billing_compat import BillingAPI
+from ..cpa_api import KEYS, PLUGINS, active_billing, billing_key_active
 from . import provider_checks, storage
 from .pool_registry import active_pools, validate_registry
 from .settings import current
@@ -433,14 +434,18 @@ def stop(pool):
     _disable(p)
 
 
-def _request(port, path, *, key=None, read_json=False, payload=None):
+def _request(port, path, *, key=None, read_json=False, payload=None, billing=None):
+    method = "POST" if payload is not None else "GET"
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    if billing is not None:
+        path, extra = billing.request(method, path)
+        headers.update(extra)
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
-        headers = {"Authorization": "Bearer " + key} if key else {}
         if payload is not None:
             headers["Content-Type"] = "application/json"
         conn.request(
-            "POST" if payload is not None else "GET",
+            method,
             path,
             body=json.dumps(payload).encode() if payload is not None else None,
             headers=headers,
@@ -492,11 +497,8 @@ def _scope(key):
     return hashlib.sha256(b"cli-proxy-api:caller-scope:v1\0" + key.encode()).hexdigest()
 
 
-def _check_keys(p, management):
-    def read(path):
-        return _request(p.port, path, key=management, read_json=True)
-
-    keys = read(KEYS)
+def _check_keys(p, management, plugin=None):
+    keys = _request(p.port, KEYS, key=management, read_json=True)
     _require(
         isinstance(keys, list) and keys and all(isinstance(k, str) and k for k in keys),
         "CPA 原生密钥不可用",
@@ -511,14 +513,23 @@ def _check_keys(p, management):
             and _scope(keys[0]) == pending["scope"],
             "新池初始化密钥回读不一致",
         )
-        path = BILLING + "/keys"
-        rows = read(path)["keys"]
+        billing = BillingAPI().observe(plugin)
+
+        def read_keys():
+            result = _request(p.port, "/keys", key=management, read_json=True, billing=billing)
+            return result["keys"]
+
+        rows = read_keys()
         if rows in ([], None):
             code = _request(
-                p.port, path + "/sync", key=management, payload={"keys": keys, "allow_empty": False}
+                p.port,
+                "/keys/sync",
+                key=management,
+                payload={"keys": keys, "allow_empty": False},
+                billing=billing,
             )
             _require(code in (200, 204), "Billing 初始化密钥同步失败")
-            rows = read(path).get("keys")
+            rows = read_keys()
         _require(
             isinstance(rows, list)
             and len(rows) == 1
@@ -566,7 +577,7 @@ def verify_pool(p, *, expected_billing=None):
                 and plugin.get("metadata", {}).get("version", "").removeprefix("v") == version
             )
         if ok:
-            _check_keys(p, keys[0])
+            _check_keys(p, keys[0], plugin)
     except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError, TypeError):
         ok = False
     _require(ok, "CPA 管理接口或 Billing 插件检查失败")

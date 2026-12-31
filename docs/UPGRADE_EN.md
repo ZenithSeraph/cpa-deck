@@ -12,9 +12,19 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ### Steps for this upgrade
 
-**Public quota visibility.** Existing sites keep their publication policy. In 0.15.0, the owner and every assigned pool admin can turn off **Show exact weekly quota** in **Display settings** for a pool where the site allows it. Only the public page loses the detail. The pool status remains visible. Refresh both views after switching.
+**Review pool admins first.** Version 0.15.0 resets active legacy grants to the new Daily preset in each pool. Read the [migration and rollback precautions](#permissions-and-configuration-during-upgrades), particularly for read-only, custom and multi-pool assignments.
 
-**Before rolling back to 0.14.0 or earlier**, review each public pool. Older releases ignore the new setting and can expose previously hidden amounts, plans and counts. If any must stay private, block public access to that detail before switching and verify the public response before reopening. Keep current pool preferences for a later upgrade.
+**Public quota visibility.** The owner and every assigned pool admin can turn off **Show exact weekly quota** in **Public page settings** for a pool where the site allows it. Pool status, plan types, account counts and usage have separate controls. Admin quota details remain available. Refresh both views after switching. Existing public pools retain the old sample floor until the weekly switch changes. New pools start closed, with weekly quota, plan names, counts and member limits hidden.
+
+**Members and keys.** The upgrade preserves existing keys, defaults and budget rules. Review permissions in each pool. A member may have one key per pool. Existing multiple keys stay in place for review and block additional issuance. An authorized admin can link unassigned native keys. Matching names in different pools stay separate. Before daily admins issue keys, verify both a budget cap and a concurrency cap in each pool’s defaults.
+
+**Aligned budget cycles.** Version 0.15.0 adds a [reset schedule](CONFIGURATION_EN.md#key-budget-cycles) option. Check [Billing compatibility](COMPATIBILITY_EN.md) in each pool before using it. Older versions lack the one-key, rotation and reissuance safeguards. Keep those writes paused after rollback and verify the original limits in each pool.
+
+**Before rolling back to 0.14.0 or earlier**, review every pool. Earlier releases ignore both the page switch and the individual visibility settings. Even a closed page may reveal usage, costs, rankings, aliases, plan quotas and account counts again. If any of these must remain private, restrict anonymous access at the site entrance before switching. Apply the older version’s controls and verify the public response before reopening. Keep current pool preferences for a later upgrade.
+
+- **Key defaults.** Pause issuance and rotation first. In the new version, switch every aligned template to **Per key** or remove its budget. Keep the existing concurrency setting. Save, reopen and verify that the target version can read the templates before switching. Version 0.14.0 rejects templates with aligned reset times.
+- **Issued keys.** Template edits leave existing keys alone. Check and record their reset times separately. Version 0.14.0 hides aligned reset times and drops that setting if you change the period length.
+- **Billing plugin.** If the target plugin lacks support for aligned cycles or multiple currencies, use its native tools to check plans, bindings and ledger compatibility separately. Defer any plugin downgrade until you confirm compatibility.
 
 1. **Before switching**, back up the site. Finish or cancel sign-ins and admin writes. Point the CPA Deck tile to the admin root `/` and keep the entire admin hostname protected by Access.
 2. **Standalone** serves the new pages from the wheel. **Managed sites** switch the program and all 17 matching exports together. Keep an existing 0.13.0 gateway in place. Only sites still using older routes need to [migrate the admin gateway](MANAGED_EN.md#migrate-the-admin-entry) separately. For wizard installations, use the [private portal steps](MANAGED_EN.md#private-portal-installed-by-the-wizard). A program-only upgrade keeps the old gateway routes.
@@ -23,21 +33,23 @@ Before enabling [scheduled maintenance](DAILY_EN.md), check existing timers and 
 
 ### Permissions and configuration during upgrades
 
+**Only legacy formats are migrated.** Back up the protected roster and current state, then check owner access. Active legacy Advanced, Lead, custom and read-only assignments all start at the new Daily preset. Identities and pool assignments remain in place. Previous exceptions no longer apply. Owner, revoked, conflicting and unassigned entries receive no new pool grants. Paused pools remain inaccessible. Review their new grants or Daily defaults before re-enabling them.
+
+- **Review the impact.** Daily includes seven basic actions, issuing client keys using pool defaults and checking available resets. Formerly read-only admins may gain member editing and potentially billable tests with saved credentials. Revocation, changes to limits, revealing existing keys and managing Fast require fresh grants. Remove assignments in advance if needed. See the [permission table](ACCESS_EN.md#4-assign-and-check-a-pool).
+- **Standalone.** On startup, the service uses a transaction to persist per-pool grants for legacy admins with at least one enabled pool. Checking configuration alone does not write them. Enabling a paused pool checks the remaining legacy entries. Restarting or upgrading again preserves migrated grants.
+- **Managed.** Deck applies Daily to legacy assignments from the first request. Startup leaves the roster file untouched. The owner can preview and persist the change with `pool-admin-daily` below or save new grants per person and pool in Administrators. The command skips assignments already saved in the new format.
+- **Verify access.** Reopen Administrators and apply necessary roles and exceptions per pool. Check allowed and denied actions in two pools with different grants. Verify suspended and revoked assignments. Discard old previews.
+- **Before reverting to 0.14.0 or earlier**, restrict management access to the owner and retain the current roster and database. Older releases cannot use migrated grants. Admins may lose access. Legacy records still on disk may restore earlier, broader grants, including when paused pools resume. Verify each person's effective access in every pool before reopening. Avoid editing grants on the old release or restoring an earlier roster. Review assignments again when returning to 0.15.0.
+
 From v0.14.0, pages follow the confirmed maintenance time zone. Without a bound schedule, Deck uses `[site].timezone` or UTC. When reverting to v0.13.0 or earlier, **standalone sites** must also remove the new `timezone` line. **Managed sites** keep their existing `timezone`. Validate the final configuration with the target version and update the matching digests. Keep current grants and data.
 
 [Extra Codex reset notices](CONFIGURATION_EN.md#extra-codex-reset-notices) default to off. Upgrade to a version that supports them before opting in. Before reverting to v0.13.0 or earlier, remove the `tibosay` line from `[site]` even if set to `false`. Check the configuration with the target version, verify any installer-managed digests and keep the saved pool preferences. Refresh open admin and public pages after an upgrade or rollback.
 
-**0.14.0 expands access for existing pool admins.** [Review assignments](ACCESS_EN.md#4-assign-and-check-a-pool) before upgrading. Every active admin can add provider keys (including to an existing group), connect upstream accounts and refresh account quotas in assigned active pools where these features are enabled. This includes former read-only admins and anyone who had these actions removed. There are no individual switches for these three actions. Remove assignments or revoke access before upgrading if needed.
+**From 0.14.0**, active admins can add provider keys, including to an existing group, connect upstream accounts and refresh account quotas in assigned active pools where these features are enabled. There are no individual switches for these three actions. Check the scope of legacy groups such as `providers` before reverting to 0.13.0.
 
-Upgrading leaves the roster intact. Editing existing assignments in the new UI preserves the three old selections for rollback. The legacy API groups several actions under `providers`. Changing that group also changes who can add provider keys after rollback. On return to 0.13.0, check the stored grants for each person, including new, reauthorized and edited assignments. Keep the latest roster so subsequent revocations remain effective.
-
-**Advanced admin in 0.14.0** now includes removing members without keys and managing pool issuance defaults, in addition to per-key limits. Existing admins retain their optional grants and exclusions. Reload open permission forms after upgrading or rolling back and review changes again.
-
-**[Allow Fast](MAINTENANCE_EN.md#allow-fast) is available from 0.12.0.** Upgrading preserves each pool’s CPA forwarding rules, Billing settings and Fast grants. The owner and admins newly assigned the pool lead preset can change this setting. For an existing lead, select just **Manage Fast** in the individual adjustments. Reload open tabs after upgrading.
+**[Allow Fast](MAINTENANCE_EN.md#allow-fast)** preserves CPA forwarding rules and Billing settings. The 0.15.0 Daily preset cannot change Fast by default. Grant **Manage Fast** individually or select Pool lead if appropriate.
 
 **For both modes**, check [Deck's recommended sign-in setup](ACCESS_EN.md#2-protect-the-entire-admin-hostname). App Launcher and Deck share one email group. Each of the two application policies requires a particular method, either a passkey or an email PIN plus an authenticator code. Verify that administrators can reach their authenticators and passkeys and use the CPA Deck tile to return. **Sign-in security** uses your configured team domain. Upgrading leaves Cloudflare policies and device enrollments unchanged.
-
-**From 0.12.0 or 0.13.0**, keep current pool settings and assignments. Older installations should also review the changes below. A standard upgrade leaves the roster intact and does not automatically grant Fast.
 
 **Review provider permissions.** Since 0.11.1, Deck recognizes more existing configurations for official endpoints. Some keys previously managed in CPA are now accessible in Deck under the current policy. Check who can add, replace, reveal or delete keys and edit model lists. The upgrade leaves provider settings and member profiles intact.
 
@@ -50,21 +62,21 @@ Upgrading leaves the roster intact. Editing existing assignments in the new UI p
 **Check three settings before switching.**
 
 1. **Public rankings** group keys by member within each pool, including marked historical usage in the selected window. An enabled ranking can now show one member. Public aliases may appear in historical rows. Turn off rankings or public aliases first if necessary and review what visitors can see. Quota sample protection stays in place.
-2. **Administrators** retain their assignments, including formerly read-only and paused ones. Adding a provider key is now a basic action. Other provider permissions split into four actions and account management into two. Installation assigns no presets, key default management or member removal rights. For selected people use **Administrators → Batch permissions**. Replacing a preset grants the [basic actions](ACCESS_EN.md#4-assign-and-check-a-pool), including potentially billable tests.
-3. **Key defaults** start unlimited and affect new and rotated keys only. Set limits in each pool before resuming issuance if needed. Billing still applies limits per key. Names and public aliases each have to be unique across the installation. The owner should disambiguate existing conflicts. Memberships without a verified active key are retained for 30 days after absence is confirmed. Cleanup preserves historical ledgers.
+2. **Administrators → Batch permissions** selects assignments by person and pool. Check all selected assignments, including those hidden by a filter. Replacing a preset overwrites adjustments for those assignments.
+3. **Key defaults** apply only to initial issuance in this pool. Names and public aliases must each be unique in the pool. Memberships without an active key are retained for 30 days after absence is confirmed. Cleanup preserves historical ledgers.
 
 <details>
 <summary>Which permissions are now owner-only?</summary>
 
-The 17 actions below used to be assignable through the native panels. Only the owner can use them there after the upgrade.
+Only the owner can use the native panels. Pool admins use the actions available in Deck for each assigned pool.
 
 | Area | Owner only | Pool admins can still do the following when authorized |
 | --- | --- | --- |
 | Sign-in files | Import and export accounts | Add upstream accounts in Deck using a callback or a device code. |
 | Quota | Set Keeper's automatic refresh or delete quota history | Refresh quota or use an account reset. Deck's background checks continue. |
-| Billing | Reset budget usage, manage subscriptions, configure prices and billing routes | Set a client key's budget or concurrency cap. A change in amount preserves spending. Switching periods or removing and re-enabling the budget starts a new cycle. |
-| History and rankings | Recalculate past charges, reset member statistics, delete billing events, publish rankings | Read pool usage summaries. Viewing a client key does not reveal individual requests. |
-| Operations | Change other CPA request settings, clear cooldowns, run pool diagnostics, manage Keeper sessions | Manage Fast when granted. List models and test a selected credential. Tests may incur charges. |
+| Billing | Reset budget usage, manage subscriptions, configure prices and billing routes | Set a client key's budget or concurrency cap. Changing only the amount preserves spending. Changing the reset mode, period length or recurring reset times clears current spending, as does removing and re-enabling the budget. |
+| History and rankings | Recalculate past charges, reset member statistics, delete billing events | Read pool usage summaries and adjust ranking visibility within site policy. Viewing a client key does not reveal individual requests. |
+| Operations | Change other CPA request settings, clear cooldowns, manage Keeper sessions | Manage Fast, change routing, view sanitized results or run API checks with the appropriate grants. Tests and API checks may incur charges. |
 | Logs | Read and delete operational logs | Review sanitized pool status and incident summaries. |
 
 Retained grants cover the actions available in Deck. The owner handles custom endpoints, proxies and routing shared by multiple keys. See [provider keys](MANAGED_EN.md#provider-keys).
@@ -73,7 +85,7 @@ Retained grants cover the actions available in Deck. The owner handles custom en
 
 **Before rollback**, pause issuance, rotation, limit changes and roster edits. Restore access to any unreadable operation history. Check outstanding writes by their original request IDs without resubmitting them. Rolling back the application cannot undo a completed rotation or restore expired membership links.
 
-**Rolling back from 0.12.0 or later to 0.11.1 or 0.11.0** Admins with the `fast` grant will lose all delegated pool access on these older releases. To keep their access, remove just **Manage Fast** on the new version before rollback and verify their other actions. Standalone stores assignments with Fast in a separate table on first use. Managed hosts mark unknown actions for review on older versions. Do not reassign these users from an old editor. Rolling back Deck leaves the saved CPA filter in place.
+**When reverting to 0.11.1 or 0.11.0**, review unmigrated `fast` grants too. Those versions cannot use these grants. Removing Fast alone does not make a 0.15.0 assignment readable by an older release. Rolling back Deck leaves the CPA filter in place.
 
 Keep the current roster, key defaults, member data, operation history, verified gateway and matching checksums. Restore Deck and its matching pages together. Reload old tabs and check each pool's grants, keys and limits. Older versions may omit pending-write warnings. Resolve outstanding results before resuming edits.
 
@@ -92,9 +104,9 @@ Before rolling back, preview the current roster with the command below. If `befo
 If expanded access is unacceptable, limit the management entry to the owner before rollback and verify the scope. Keep the latest roster, state, grants and ledgers. **Do not edit pool administrators in the old version or restore an older roster.** Its editor can show new assignments as empty and grant unrestricted legacy access if saved again. Switch the application and pages together. Review assignments on the new version after returning. Avoid reverting to the 0.7.0 source tag, which bundled several permissions.
 
 <details>
-<summary>Optional local owner operation for all active managed pool admins</summary>
+<summary>Preview and persist legacy assignments as the managed site owner</summary>
 
-Run separately after verifying the installation. This replaces permissions for every pool admin with at least one active pool, **including former read-only admins**. The Daily admin preset grants all basic preset actions plus issuing client keys. It removes other actions, including revealing existing keys, revocation and changing budgets. The owner, revoked users, unassigned people, conflicts and people with only paused pools are skipped. Identity, pool assignments and external Access policy stay intact. Skip this operation to keep existing grants.
+Run separately after verifying the installation with `administrators` enabled. This persists the new Daily preset for legacy admins with at least one active pool, including their retained assignments in paused pools. It skips migrated entries, admins with only paused pools, revoked users, unassigned people, conflicts and the owner. Identities, assignments and external Access policy stay intact. If you defer this step, 0.15.0 still applies Daily. Restrict management access before rollback.
 
 Run as local root with the current managed interpreter and verified owner identifier. Supply JSON on standard input. Keep identities out of arguments and logs.
 
@@ -137,13 +149,13 @@ The first redemption adds a `deck_resets` deduplication table to the existing SQ
 
 ### Bilingual interface and deployment checks
 
-The admin UI uses `2.1.0-portal` and public usage retains `2.0.0-portal`. The Python dependency locks and 17 asset names stay the same. On managed hosts with `lifecycle` enabled, verify that `/usr/bin/python3` is 3.11 or later and run the [managed preflight](MANAGED_EN.md). Use the exporter to assemble translations, navigation and cache labels before deployment.
+The admin and public pages both use UI revision `3.0.0-portal`. The Python dependency locks and 17 asset names stay the same. On managed hosts with `lifecycle` enabled, verify that `/usr/bin/python3` is 3.11 or later and run the [managed preflight](MANAGED_EN.md). Use the exporter to assemble translations, navigation and cache labels before deployment.
 
 Check the usual roles, then open `/?lang=en`. In a published pool, switch the period, model and language. Verify that unauthorized pools stay inaccessible. On managed hosts, verify that the owner alone can open the native panels. Use `?lang=zh` to switch back to Chinese on that origin.
 
 ### Connecting an existing CPA
 
-Preserve the endpoint, port, client keys and plugin data. Deck does not import sign-in sessions or administrator records from another console. Review Access policy and grants. Existing keys appear with short identifiers. Fill in profiles manually and choose an existing member when issuing another key. Matching display names never merge members automatically.
+Preserve the endpoint, port, client keys and plugin data. Deck does not import sign-in sessions or administrator records from another console. Review Access policy and grants. Existing keys appear with short identifiers. Confirm each user and select **Link member** to create a member in the pool or choose one without a key. Matching names never merge profiles automatically.
 
 For an existing `ops-key-<namespace>-<scope>` plan, set `billing_namespace` to its known namespace, for example `"8317"`. Check the plan, window and spending in read-only mode first. An amount change within a period preserves its window ID and anchor. Check reset behavior before changing periods or detaching a plan. External and shared budgets stay under the original manager. Separate per-key concurrency remains editable. Stop other writers and resolve outstanding changes first.
 

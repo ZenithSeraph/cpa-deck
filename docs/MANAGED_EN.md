@@ -166,30 +166,36 @@ Recheck and restart Deck after changes under `[features]`. Review the gateway an
 
 | Feature | Effect |
 | --- | --- |
-| `members`, `administrators` | Edit member profiles or assign pool admins. Only the single owner may delegate specific pools. The web UI cannot add, replace or disable the owner. [Check legacy grants before upgrading](UPGRADE_EN.md). |
+| `members`, `administrators` | Edit member profiles or assign pool admins. Only the owner can assign a role and adjust actions separately for each person and pool. The web UI cannot add, replace or disable the owner. [Check legacy grants before upgrading](UPGRADE_EN.md#permissions-and-configuration-during-upgrades). |
 | `monitor`, `billing_sync` | Periodic collection and Billing membership synchronization. Sync writes to Billing and needs monitoring. Verify historical memberships and plans first. |
-| `keys`, `billing` | Issue and revoke native keys, manage budgets and concurrency. Keys require synchronization. Preserve existing plan IDs, windows and anchors. Manage complex shared plans in their original system. |
+| `keys`, `billing` | Issue and revoke native keys, manage budgets and concurrency. Keys require synchronization. Changing only the amount preserves the current window and reset schedule. Manage complex shared plans in their original system. |
 | `native`, `native_write` | Only the owner can use the CPA, Billing and Keeper panels with `native`. Upstream operations in Deck also require `native_write`, which depends on `native`, `keys` and `billing`. |
 | `host`, `actions` | Host metrics and predefined global-admin operations. Actions require host metrics. Check Docker, unit names and systemd first. |
-| `diagnostics` | Allow the owner to run pool-wide checks using `site.diagnostic_model`. **These may incur charges.** |
+| `diagnostics` | Enable API checks using `site.diagnostic_model`. Viewing results and running checks have separate grants. **Running checks may incur charges.** |
 | `quota_refresh`, `quota_guard` | Scheduled and manual Codex quota refresh. Auto-pause and resume requires automatic refresh. Enabling this feature keeps existing settings and turns it on for pools without a policy. Manual CPA changes take precedence. |
-| `banked_reset` | Allow one Codex reset on an authorized account via CPA, independently of auto-pause and resume. |
+| `banked_reset` | Enable account-level Codex resets via CPA. Daily admins can check credits by default. Spending one needs an additional grant. Auto-pause and resume is independent. |
 | `maintenance` | Owner only. Configure `paths.maintenance_adapter` as described in the [adapter guide](MAINTENANCE_EN.md). |
 | `maintenance_checks` | Limited local health endpoints, described below. |
 | `prices` | Requires a trusted HTTPS `site.price_source`. Use `deck_managed prices` when unbound. [Dedicated refresh](SCHEDULES_EN.md) uses `price-daily` and rejects the old command. |
 | `lifecycle` | Create, edit, enable or disable pools. Requires `host`, `prices` and a private Docker bridge in `site.bridge`. Verify gateways, services and recovery files first. |
 
-Pool diagnostics require owner confirmation. Deck reads the catalog with the first client key in the pool. If the catalog is valid and lists the configured model, Deck may send one request each for a regular answer, a streamed answer and a tool call. These requests can use that key’s budget and upstream quota. Check usage if the outcome is uncertain. Older results retain their original checks. Deck does not revalidate past answers.
+In **Pool overview**, the Advanced preset allows viewing this pool's sanitized API check results. The Lead preset also allows running checks. Viewing history makes no model requests. Running checks requires confirmation by the owner or an admin with both **View API check results** and **Run API checks**. Deck reads the catalog with the first client key in the pool. If the catalog is valid and lists the configured model, Deck may send one request each for a regular answer, a streamed answer and a tool call. These requests can use that key’s budget and upstream quota. Check usage if the outcome is uncertain. Older results retain their original checks.
 
-Pool administrators may manage one or more assigned, enabled pools. The server checks each action and prevents an edit to a shared profile from affecting an unauthorized pool.
+Pool admins can have [independent grants](ACCESS_EN.md#4-assign-and-check-a-pool) in several enabled pools. Version 0.15.0 applies the new Daily preset to active legacy assignments. The owner can [preview and persist the migration](UPGRADE_EN.md#permissions-and-configuration-during-upgrades) separately. The server checks the feature, pool and action on each request.
 
 **Lifecycle prerequisites** include a verified reference pool, trusted plugin and panel files, and a JSON-formatted Keeper `compose.yaml` with `services.keeper.image` pinned to an installed `sha256` image ID. Check Docker Compose, `systemd-run`, `socat`, Nginx, ports, private work paths and names `<slug>.service`, `<slug>-relay.service` and `cpa-usage-keeper-<port>`. New pools receive independent secrets. `gateway.disable_fast` and `filter_image_tools` set new-pool defaults. Existing per-pool settings are retained. Operations check registry versions, gateway changes and concurrent jobs. Applying a change can reload Nginx. Leave this off without a full test host.
+
+### Key budget cycles
+
+Set the [budget cycle](CONFIGURATION_EN.md#key-budget-cycles) in **Members & keys**. By default, each key's first allowed request starts its cycle. For **Aligned**, choose the next reset in the Deck time zone within one period. Each key keeps its own balance. Changing only the amount preserves spending. Changing the mode, period length or recurring reset times clears current spending and preserves billing history.
+
+Budget and concurrency permissions are separate. Bulk edits, changing an existing cycle, aligning resets and removing caps each require the corresponding permission. Defaults apply only to initial issuance. With `members` enabled, an authorized admin can link an unassigned native key to a member in this pool. Each member can have one key per pool. Rotation and reissuance require both issue and revoke permissions. Deck stops if it cannot verify continuity of the old budget and concurrency limit. See [member and key management](ACCESS_EN.md#4-assign-and-check-a-pool).
 
 ### Optional summary edit receipts
 
 A deployment with a custom whole-file check may need these receipts. Deck creates no journal by default. To opt in, independently preserve the verified registry and admin roster. Provision `summary-receipts.json` under the private `paths.jobs` directory. The worker's effective user must own both the directory and file. Only the owner may write the directory. Use a regular file with one link, mode 0600 and no symlinks in its path. Start with a JSON object containing only `schema` (integer 1), `baseSha256` and `head` (both set to the lowercase SHA-256 hex digest of the original registry bytes) and an empty `records` array.
 
-A successful authorized edit can append a receipt only when the exact bytes can be reproduced by changing one pool summary and the gateway is unchanged. Records contain a job ID, time and digests. They omit the original text, emails and keys. The limits are 1024 records and 1 MiB. If evidence cannot be recorded, a completed edit still stands. Check the directory before retrying.
+A successful edit by the owner can append a receipt only when the exact bytes can be reproduced by changing one pool summary and the gateway is unchanged. Review delegated pool edits and name changes manually. Records contain a job ID, time and digests. They omit the original text, emails and keys. The limits are 1024 records and 1 MiB. If evidence cannot be recorded, a completed edit still stands. Check the directory before retrying.
 
 Keep a trusted starting point, current head and any intermediate originals needed to reconstruct each step independently. The journal establishes internal continuity only. Verify its origin and freshness separately. Review gaps, renames, other field changes and mismatches manually. Receipts leave installation metadata and upgrade checks untouched.
 
@@ -197,13 +203,13 @@ Keep a trusted starting point, current head and any intermediate originals neede
 
 Pages and reset notices follow the confirmed [maintenance time zone](SCHEDULES_EN.md). Without a bound schedule, they use the existing managed `[site].timezone`. Check all next run times when changing it.
 
-**Allow TiboSay lookups** defaults to off in the [setup guide](GUIDE_EN.md). For an existing site, use the [managed configuration and privacy instructions](CONFIGURATION_EN.md#extra-codex-reset-notices). No standalone configuration is needed. Once enabled, pool admins can open **Display settings** in **Pool overview** or **Usage** and toggle **Extra Codex reset**. Each pool has one setting for its dashboard and any existing public usage page.
+**Allow TiboSay lookups** defaults to off in the [setup guide](GUIDE_EN.md). For an existing site, use the [managed configuration and privacy instructions](CONFIGURATION_EN.md#extra-codex-reset-notices). No standalone configuration is needed. Once enabled, pool admins can open **Public page settings** in the sidebar and toggle **Extra Codex reset**. Each pool has one setting for its dashboard and any existing public page.
 
 ### Accounts and pool settings
 
 New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins open the admin root `/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
 
-- In **Pool overview**, copy the base URL beside the pool name. Open **Upstream settings** for **Auto-pause & resume**. Turning it off requires **Manage credit protection**. Wait for quota recovery or, with **Enable or disable accounts** as well, request immediate recovery. Manually disabled accounts stay disabled.
+- In **Pool overview**, copy the base URL beside the pool name. Open **Upstream settings** for **Auto-pause & resume**. Turning protection on and off requires separate grants. When turning it off, wait for quota recovery or obtain both the account re-enable and immediate recovery grants. Only pool leads can receive the latter. Manually disabled accounts stay disabled.
 - [Allow Fast](MAINTENANCE_EN.md#allow-fast) is in **Upstream settings**. The gateway option `disable_fast` sets the starting policy for newly provisioned pools only. Changing a pool in Deck leaves that default and Billing untouched.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
 
@@ -246,7 +252,7 @@ DeepSeek Chat Completions and Codex (Responses) are separate routes. Specify at 
 
 Deck matches the CPA family and official API address. A key replacement preserves the selected DeepSeek API, native connection pooling, model aliases and individual settings. For existing Gemini Interactions, Vertex AI, Meta and recognized GLM Coding or Kimi Code groups, you can manage keys as permitted. Direct model lookup and tests are unavailable for these groups. See below for custom addresses and special transports.
 
-All new presets allow fetching models and testing an entered key or a saved credential on supported APIs. Previous model listing and testing grants stay in effect. Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable request. You can save without testing. A successful save does not verify model availability.
+All three presets allow fetching models and testing an entered key or a saved credential on supported APIs. This includes formerly read-only admins reset to Daily. Fetching models does not generate content. Review the pool, credential and model before confirming a potentially billable request. You can save without testing. A successful save does not verify model availability.
 
 - All active admins can add provider keys in assigned pools where enabled. Set initial models on creation or append a key to an existing group. Replacing, revealing, deleting and editing existing models each require a [separate permission](ACCESS_EN.md#4-assign-and-check-a-pool).
 - Deck uses fixed HTTPS destinations. Custom endpoints, proxies, special headers and shared routing may require the native console. The owner can open the pool's CPA provider page from the notice when connected. Otherwise check the pool's CPA configuration. Provider checks ignore environment proxies and never follow redirects or retry automatically.
@@ -255,21 +261,23 @@ All new presets allow fetching models and testing an entered key or a saved cred
 
 ### Edit a pool
 
-With lifecycle enabled, the owner can edit the display name, description and public code under **Pool management → Edit**. The gateway uses the approved host. Ports, internal `slug`, services, grants, keys, stored data and recovery identities stay the same. If the response is lost, refresh and check the job and current pool before taking further action.
+With `lifecycle` enabled, admins with **Edit pool details** can select the edit button beside the name in **Pool overview**. This updates only the current pool's display name and summary. Preview before confirming. Check again after changing pools, editing the draft or changing grants. This action rejects gateway changes. If the installer pins the registry file, follow the host's review and registration procedure after an edit.
+
+Only the owner can change the public code in **Pool management → Edit**. The owner can also edit the name and summary there. The gateway uses the approved host. Ports, internal `slug`, services, grants, keys, stored data and recovery identities stay the same. If the response is lost, refresh and check the job and current pool before taking further action.
 
 Tell clients before changing a code. Once confirmed, the previous `/api/<old-code>/v1` and public usage paths stop accepting new requests **without a redirect period**. Distribute the new Base URL and check the model list, native access and any authorized public page. Only the original pool may reclaim a retired code. Adapt custom gateway checks, deployment and recovery tools for `code`, `displayName` and `retiredCodes` before the first edit. Management routes and grants continue to use `slug`. Review [downgrade requirements](UPGRADE_EN.md) first.
 
 ### Publication
 
-Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The latter also publishes future enabled pools. `models` exposes model names and usage, `weekly` permits weekly quota publication and `ranking` enables rankings. `aliases` can reveal personal information. Enable it only after reviewing the names and obtaining consent.
+Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The latter makes future pools eligible. Each new pool still starts with its public page closed. `models`, `weekly`, `ranking` and `aliases` allow model usage, weekly quota details, rankings and member aliases respectively. Review names and obtain consent before enabling aliases.
 
 **Pool status** follows the same rules on both pages. A successful, nonempty model list gives **Service online**. A confirmed empty pool gives **No upstreams**. A model API 5xx response or a stopped CPA service with a confirmed missing listener gives **Service issue**. When all Codex accounts have reached their limits or have paused for quota, the status is **Codex quota limited**. Without recent service evidence, a ready account can give **Codex likely available**. Insufficient evidence gives **Unknown status**. These estimates cannot guarantee a successful request.
 
 The public page reuses service checks from the last two minutes and existing quota data. It does not probe models. Individual issues with the native admin page, WebSocket setup, usage page, Keeper or relay appear in admin diagnostics. Maintenance and upgrades retain their own checks. Ports, diagnostic details and account identities stay private.
 
-Pools that allow weekly quota publication initially show eligible samples. The owner or any current admin of the pool can turn off **Show exact weekly quota** in **Display settings**. The public response then omits plan groups, percentages and account counts while keeping pool status visible. Other pools and admin quota details are unaffected.
+Open **Public page settings** in the sidebar. Choose status, exact weekly quota, counts, plans and usage independently within the site policy. New pools start with quota, counts and plans hidden. Review the preview before opening a page and verify the result in a signed-out window. Closing the page or hiding rankings clears member limit disclosures.
 
-`minimum` defaults to 3 and applies only to weekly quota samples per plan. Rankings combine each member's keys within a pool, separately per model and per 24-hour or 72-hour window. Previously linked usage remains marked as historical after key revocation or member removal. Enabled aliases also apply to historical rows. Review the audience first, since even one member can appear.
+`minimum` defaults to 1. An explicit value filters weekly samples by plan and limits the counts and plan names shown. Without an explicit value, existing public pools retain the old floor of three samples until an admin first changes the exact weekly quota switch. Rankings combine each member's keys within a pool, separately per model and per 24-hour or 72-hour window. Previously linked usage remains marked as historical after key revocation or member removal. Enabled aliases also apply to historical rows. Review the audience first, since even one member can appear.
 
 ### Re-enabling a pool
 
@@ -287,7 +295,7 @@ Open **Pool overview → View details**. With `host` and `monitor` enabled, the 
 - If successive reads fall behind, Deck prioritizes the latest page. A missing overlap marks a gap. Deck never joins incidents or confirms recovery across a gap.
 - Upstream events may include retries. When the sample hits its limit or timestamps are incomplete, the count is a lower bound. An overlap with the gateway sample (up to 100 recent POSTs) or CPA responses does not establish the cause. Keep these counts separate. A 200 stream can still be interrupted.
 
-The monitor reads up to 1,024 rows and 1 MiB per pool per pass. It commits the journal cursor, counters and alert transitions together in the existing private operations database. It stores no request text, addresses, headers or account IDs from the journal. Keep this database private and retain it on rollback. Version 0.6.10 ignores the added `observations` table. The public usage page receives no incident or timing data.
+The monitor reads up to 1,024 rows and 1 MiB per pool per pass. It commits the journal cursor, counters and alert transitions together in the existing private operations database. It stores no request text, addresses, headers or account IDs from the journal. Keep this database private and retain it on rollback. Version 0.6.10 ignores the added `observations` table. The public page receives no incident or timing data.
 
 **Stream timing** reads at most the latest 50,000 Billing events with a client key identifier, only when opened. The report flags a truncated sample. Both modes use indexed, read-only queries and can reuse a result for 20 seconds within a pool and period. Old or unindexed ledgers may lack timings. Each percentile uses the nearest rank among valid samples. See [the usage guide](GUIDE_EN.md#3-verify-and-use-deck).
 
@@ -326,7 +334,9 @@ printf 'Previous release %s\n' "$OLD"
 sudo ln -sT "$VENV" "$ACTIVE.next" && sudo mv -T "$ACTIVE.next" "$ACTIVE"
 ```
 
-**Rollback**. If verification fails, restrict writes. Before reverting to 0.13.0 or earlier, remove `tibosay` from `[site]` even if set to `false`. Verify the matching configuration digest and check the configuration with the target release. Retain pool preferences. Before returning to 0.12.0 or earlier, restore the compatible admin template and its approved digest using the [full gateway](#migrate-the-admin-entry) or [wizard portal](#private-portal-installed-by-the-wizard) procedure. Verify the old routes first. If the gateway did not change, skip replacement and reload.
+**Rollback**. If verification fails, restrict writes. Before reverting to 0.14.0 or earlier, follow the [rollback checks](UPGRADE_EN.md#steps-for-this-upgrade) to protect hidden weekly quota details. In the current version, change every pool's aligned key defaults to **Per key** or remove the default budget. Save and reread each changed template. Existing keys keep their limits.
+
+Before reverting to 0.13.0 or earlier, remove `tibosay` from `[site]` even if set to `false`. Verify the matching configuration digest and check the configuration with the target release. Retain pool preferences. Before returning to 0.12.0 or earlier, restore the compatible admin template and its approved digest using the [full gateway](#migrate-the-admin-entry) or [wizard portal](#private-portal-installed-by-the-wizard) procedure. Verify the old routes first. If the gateway did not change, skip replacement and reload.
 
 Stop the new service. Confirm the previous version reads current state. Restore the recorded target, unit, matching UI and pointer, then start and verify again. For a first migration restore the original launch command and files. Avoid overwriting newer data. A program rollback cannot undo accepted upstream changes.
 

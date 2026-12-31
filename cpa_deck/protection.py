@@ -51,12 +51,14 @@ class Protection:
         generation = service.directory_generation
 
         def authorize():
-            _, pools, rights = service.state.access(actor)
+            _, pools, rights = service.state.access(actor, self.pool.id)
             return (
                 verify_actor() == actor
                 and self.pool.id in pools
-                and "guard" in rights
-                and (action != "disable-resume" or "accountStatus" in rights)
+                and ("guard" if action == "enable" else "guardDisable") in rights
+                and (
+                    action != "disable-resume" or {"accountEnable", "resumePaused"}.issubset(rights)
+                )
                 and not service.stop.is_set()
                 and generation == service.directory_generation
             )

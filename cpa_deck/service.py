@@ -8,7 +8,8 @@ import sqlite3
 import threading
 import time
 from typing import NamedTuple
-from . import __version__, updates, banked, timing, permissions, issuance
+from . import __version__, updates, banked, timing, permissions, issuance, budget_cycle, publication
+from .billing_compat import BillingAPI
 from .config import check, email, label, strict
 from .metrics import collect, Keeper
 from .cpa_api import plan_members
@@ -28,7 +29,7 @@ def usage_amount(value):
     return format(value, "f" if value.as_tuple().exponent < -4 else ".4f")
 
 
-def policy_row(pool, key, records, plans, directory_version, *, bindings=None):
+def policy_row(pool, key, records, plans, directory_version, *, bindings=None, api=None):
     data = dict(
         keyId=key_id(key),
         state="unavailable",
@@ -61,12 +62,13 @@ def policy_row(pool, key, records, plans, directory_version, *, bindings=None):
         )
         data.update(
             state=state if value["managed"] else "unmanaged",
-            version=limit_version(directory_version, value["version"]),
+            version=limit_version(directory_version, value["version"], api),
             concurrencyLimit=value["concurrency"],
             policy=dict(
                 enabled=amount is not None,
                 amount=f"{amount:.2f}" if amount is not None else None,
                 period=next((p for p, v in PERIODS.items() if v == value["period"]), None),
+                **({"cycleAnchor": value["cycleAnchor"]} if "cycleAnchor" in value else {}),
             ),
             usage=dict(
                 used=usage_amount(used),
@@ -91,7 +93,12 @@ class Service:
         self.state = State(config)
         self.state.validate()
         self.reset_notices = ResetNotices(self.state.db) if config.tibosay else None
-        self.weekly_visibility = WeeklyVisibility(self.state.db)
+        self.publications = publication.Publications(self.state.db)
+        self.weekly_visibility = WeeklyVisibility(
+            self.state.db,
+            default=lambda scope: self.publications.get(scope).legacy,
+            publications=self.publications,
+        )
         self.native = {p.id: Native(p) for p in config.pools.values()}
         self.keeper = {p.id: Keeper(p) for p in config.pools.values()}
         self.locks = {p: threading.Lock() for p in config.pools}
@@ -149,7 +156,7 @@ class Service:
             self.stop.wait(25)
 
     def queue_public(self, pool):
-        if not pool.public_slug or self.stop.is_set():
+        if not self.public_enabled(pool) or self.stop.is_set():
             return
         try:
             self._snapshot_job(pool)
@@ -212,7 +219,15 @@ class Service:
 
     def _snapshot(self, pool):
         try:
-            stack, public = collect(self.state, self.native[pool.id], self.keeper[pool.id])
+            page = self.publications.get(self._notice_key(pool))
+            fields = page.limits & self._offered(pool) if pool.public_slug else frozenset()
+            stack, public = collect(
+                self.state,
+                self.native[pool.id],
+                self.keeper[pool.id],
+                **({"limit_fields": fields} if fields else {}),
+                **({"minimum": 3} if page.legacy and self._offers_weekly(pool) else {}),
+            )
         except Exception:
             stack, public = self._unavailable(pool), None
         stamp = time.monotonic()
@@ -250,14 +265,14 @@ class Service:
         check(type(body) is dict and body.get("pool") == pool.number)
         cfg = self.guard_configs.get(slug) or dict(id=pool.number, slug=slug, port=pool.port)
         generation = self.directory_generation
-        owner, active, rights = self.state.access(actor)
+        owner, active, rights = self.state.access(actor, slug)
 
         def allowed():
             try:
                 return (
                     slug in active
                     and verify_actor() == actor
-                    and self.state.access(actor) == (owner, active, rights)
+                    and self.state.access(actor, slug) == (owner, active, rights)
                     and generation == self.directory_generation
                 )
             except Exception:
@@ -303,6 +318,7 @@ class Service:
                         pool.billing,
                         owner=owner,
                         client=client,
+                        shared=sum(p.port == pool.port for p in self.config.pools.values()) != 1,
                     )
                     result = actions.perform(access, body)
             actions.check(allowed(), 403, "denied")
@@ -372,6 +388,33 @@ class Service:
     def _offers_weekly(pool):
         return bool(pool and pool.public_slug and pool.public_quota)
 
+    @staticmethod
+    def _offered(pool):
+        return publication.options(
+            statistics=bool(pool.ledger),
+            models=bool(pool.public_models),
+            ranking=pool.public_ranking,
+            aliases=pool.public_aliases,
+            weekly=pool.public_quota,
+            limits=pool.billing,
+        )
+
+    def initialize_publications(self):
+        self.publications.initialize(
+            (self._notice_key(p), self._offered(p))
+            for p in self.config.pools.values()
+            if p.public_slug and self.state.enabled(p)
+        )
+
+    def public_enabled(self, pool):
+        return bool(pool.public_slug and self.publications.get(self._notice_key(pool)).enabled)
+
+    def configure_publication(self, actor, slug, body, verify_actor):
+        pool = self.config.pools.get(slug)
+        if not pool or not pool.public_slug:
+            raise Problem("missing", 404)
+        return self._configure_display(self.publications, actor, slug, body, verify_actor)
+
     def configure_notice(self, actor, slug, body, verify_actor):
         return self._configure_display(self.reset_notices, actor, slug, body, verify_actor)
 
@@ -385,7 +428,7 @@ class Service:
         if not setting or not pool:
             raise Problem("missing", 404)
         generation = self.directory_generation
-        grant = self.state.access(actor)
+        grant = self.state.access(actor, slug)
 
         def allowed():
             try:
@@ -393,14 +436,22 @@ class Service:
                     slug in grant[1]
                     and generation == self.directory_generation
                     and verify_actor() == actor
-                    and self.state.access(actor) == grant
+                    and self.state.access(actor, slug) == grant
                 )
             except Exception:
                 return False
 
         binding = (self._access_revision(actor, *grant), generation)
+        scope = self._notice_key(pool)
+        extra = ()
+        if setting is self.publications:
+            extra = (self._offered(pool), permissions.ALL if grant[0] else grant[2])
         with self.mutation:
-            code = setting.save(self._notice_key(pool), pool.number, body, binding, allowed)
+            before = self.publications.get(scope)
+            code = setting.save(scope, pool.number, body, binding, allowed, *extra)
+            after = self.publications.get(scope)
+        if before.enabled != after.enabled or before.limits != after.limits:
+            self.invalidate(pool)
         if not allowed():
             raise Problem("forbidden", 403)
         return {"ok": code == 200}, code
@@ -455,10 +506,19 @@ class Service:
         p = self.config.pools.get(slug)
         if p is None or not p.banked_reset:
             raise Problem("missing", 404)
+        check(type(body) is dict)
+        generation = self.directory_generation
+        lookup = body.get("phase") == "check"
 
         def allowed():
             try:
-                return verify_actor() == actor and p in self.authorized(actor, "reset")[1]
+                _, pools, rights = self.state.access(actor, slug)
+                return (
+                    generation == self.directory_generation
+                    and verify_actor() == actor
+                    and slug in pools
+                    and ("reset" in rights or lookup and "resetCheck" in rights)
+                )
             except Exception:
                 return False
 
@@ -506,13 +566,30 @@ class Service:
             if pool.public_slug != slug:
                 continue
             generation = self.directory_generation
-            if self.state.enabled(pool):
+            scope = self._notice_key(pool)
+            page = self.publications.get(scope)
+            if page.enabled and self.state.enabled(pool):
                 cached = self.published.get(pool.id)
                 if not cached or time.monotonic() - cached[0] > 120:
                     raise Problem("not-ready", 503)
                 data = dict(cached[1], displayTimeZone=updates.display_zone(self.config))
+                display = self._display(pool)
+                if "stacks" in data:
+                    fields = page.fields & self._offered(pool)
+                    # Existing standalone pools had a three-sample floor until
+                    # an admin makes an explicit precision choice.
+                    minimum = 3 if page.legacy else 1
+                    data["stacks"] = [
+                        publication.project_stack(stack, fields, self._offers_weekly(pool), minimum)
+                        for stack in data["stacks"]
+                    ]
                 output = self._status_encoder(encode, generation, pool)
-                return self._display(pool).response(data, output)
+                response = display.project(data, output)
+                if self.publications.get(scope) != page:
+                    raise Problem("missing", 404)
+                if encode:
+                    display.refresh()
+                return response
         raise Problem("missing", 404)
 
     def authorized(self, actor, permission=None):
@@ -528,24 +605,38 @@ class Service:
         return links
 
     def _access_revision(self, actor, owner, active, rights):
-        return version([self.salt, actor, owner, sorted(active), rights])[:24]
+        scope = getattr(rights, "by_pool", rights)
+        return version([self.salt, actor, owner, sorted(active), scope])[:24]
 
     def identity(self, actor, owner, allowed, rights=None):
         grants = (
             list(permissions.ALL if owner else permissions.STANDALONE) if rights is None else rights
         )
+        by_pool = getattr(grants, "by_pool", {})
+
+        def rights_for(pool):
+            return by_pool.get(pool.id, grants)
+
         options = {}
-        if "limits" in grants and any(p.billing_write for p in allowed):
+        if any(
+            p.billing_write
+            and "batchLimits" in rights_for(p)
+            and {"limits", "concurrency"}.intersection(rights_for(p))
+            for p in allowed
+        ):
             options["batchLimits"] = True
         if self.reset_notices:
             options["tibosay"] = True
+        public = [p.id for p in allowed if p.public_slug]
+        if public:
+            options["publicPools"] = public
         weekly = [p.id for p in allowed if self._offers_weekly(p)]
         if weekly:
             options["weeklyPools"] = weekly
         if any(p.upstream for p in allowed):
             from .managed import deck_providers
 
-            if "fast" in grants:
+            if any(p.upstream and "fast" in rights_for(p) for p in allowed):
                 options["fastControl"] = True
             if "oauth" in grants and any(p.upstream and p.codex_login for p in allowed):
                 options["loginProviders"] = codex_login.PROVIDERS
@@ -555,6 +646,7 @@ class Service:
             role="full-admin" if owner else "pool-admin",
             displayTimeZone=updates.display_zone(self.config),
             permissions=grants,
+            **({"poolPermissions": by_pool} if by_pool else {}),
             accessRevision=self._access_revision(actor, owner, (p.id for p in allowed), grants),
             accessMode="https",
             sessionActor=version([self.salt, actor]),
@@ -585,8 +677,9 @@ class Service:
                     billing=p.billing,
                     ledger=bool(p.ledger),
                     keeper=bool(p.keeper_db),
-                    keeperRefresh=p.keeper_refresh and "refresh" in grants,
-                    quotaGuard=p.id in self.protection and "guard" in grants,
+                    keeperRefresh=p.keeper_refresh and "refresh" in rights_for(p),
+                    quotaGuard=p.id in self.protection
+                    and bool({"guard", "guardDisable"}.intersection(rights_for(p))),
                     limits=p.billing_write,
                 )
                 for p in allowed
@@ -594,6 +687,7 @@ class Service:
         )
 
     def events(self, pools, owner, actor):
+        """Collect one bounded journal snapshot. Filter it at the final access check."""
         events = []
         names = {
             "create": "新建 Key",
@@ -636,6 +730,20 @@ class Service:
             updatedAt=int(time.time()),
         )
 
+    @staticmethod
+    def _filter_events(snapshot, rights):
+        required = {
+            "budget": "limits",
+            "concurrency": "concurrency",
+            "template": "template",
+            "link": "linkMember",
+        }
+        snapshot["events"] = [
+            row
+            for row in snapshot["events"]
+            if row["kind"] not in required or required[row["kind"]] in rights
+        ]
+
     def _snapshot_id(
         self, actor, owner, slug, pools, stacks, *, live_resets=True, live_guard=False
     ):
@@ -665,7 +773,8 @@ class Service:
     def _confirm_scope(self, actor, owner, pools):
         # Pool reads can outlive a role edit or a pause. Do not keep a DB
         # transaction open while waiting for CPA, Billing or Keeper.
-        still_owner, active, rights = self.state.access(actor)
+        slug = pools[0].id if len(pools) == 1 else None
+        still_owner, active, rights = self.state.access(actor, slug)
         if owner != still_owner or any(pool.id not in active for pool in pools):
             raise Problem("forbidden", 403)
         return active, rights
@@ -692,7 +801,7 @@ class Service:
                     # Collection may have waited. Confirm access before a
                     # separate credential lookup, then again before returning.
                     _, rights = self._confirm_scope(actor, owner, (pool,))
-                    if "reset" in rights:
+                    if {"reset", "resetCheck"}.intersection(rights):
                         live_resets = True
                         stack = banked.for_admin(stack, self.reset_client(pool))
                 stacks.append(stack)
@@ -706,7 +815,11 @@ class Service:
             display = self._display(target) if target else None
             generation = self.directory_generation
             active, rights = self._confirm_scope(actor, owner, pools)
-            if live_resets and "reset" not in rights:
+            if not owner:
+                self._filter_events(result["operations"], rights)
+            can_reset = bool({"reset", "resetCheck"}.intersection(rights))
+            can_guard = bool({"guard", "guardDisable"}.intersection(rights))
+            if live_resets and not can_reset:
                 raise Problem("forbidden", 403)
             if params.get("compact") == "2":
                 result["accessRevision"] = self._access_revision(actor, owner, active, rights)
@@ -716,15 +829,15 @@ class Service:
                     slug,
                     pools,
                     stacks,
-                    live_resets="reset" in rights,
-                    live_guard="guard" in rights,
+                    live_resets=can_reset,
+                    live_guard=can_guard,
                 )
                 if tag:
                     result["snapshotId"] = tag
                     if not force and params.get("since") == tag:
                         del result["cliproxyStacks"]
                         result["unchanged"] = True
-            if self.protection and "guard" in rights and "cliproxyStacks" in result:
+            if self.protection and can_guard and "cliproxyStacks" in result:
                 # Overlay only on the authorized response, never the shared snapshot.
                 result["cliproxyStacks"] = [
                     dict(stack, quotaGuard=self.protection[p.id].policy())
@@ -732,12 +845,22 @@ class Service:
                     else stack
                     for p, stack in zip(pools, stacks)
                 ]
-                if "guard" not in self._confirm_scope(actor, owner, pools)[1]:
+                if not {"guard", "guardDisable"}.intersection(
+                    self._confirm_scope(actor, owner, pools)[1]
+                ):
                     raise Problem("forbidden", 403)
             result["displayTimeZone"] = updates.display_zone(self.config)
             output = self._status_encoder(encode, generation)
             if display:
                 revision = self._access_revision(actor, owner, active, rights)
+                if target.public_slug:
+                    result["publicSettings"] = self.publications.control(
+                        self._notice_key(target),
+                        target.number,
+                        (revision, generation),
+                        self._offered(target),
+                        permissions.ALL if owner else rights,
+                    )
                 return display.response(
                     result, output, admin=(target.number, (revision, generation))
                 )
@@ -768,19 +891,19 @@ class Service:
         elif route == "keys/template":
             pool = self.select(pools, params.get("pool"))
             pools = [pool]
-            self._can_read_template(pool, self.state.access(actor)[2])
+            self._can_read_template(pool, self.state.access(actor, pool.id)[2])
             result = dict(
                 pool=pool.number, **issuance.template(pool.id, self.state.templates(pool.id))
             )
         elif route in ("keys", "keys/limits"):
             pool = self.select(pools, params.get("pool"))
             pools = [pool]
-            if route == "keys/limits":
-                self.state.role(actor, "limits")
+            if route == "keys/limits" and not issuance.LIMIT_RIGHTS.intersection(
+                self.state.access(actor, pool.id)[2]
+            ):
+                raise Problem("forbidden", 403)
             generation = self.directory_generation
             result = self.directory(pool, route == "keys/limits", owner=owner)
-            if owner and slug is None and route == "keys" and params.get("view") == "members":
-                result["members"] = self.state.owner_choices(actor, result["members"])
         elif slug is None and owner and route in ("admins", "pools"):
             result = self.administration(actor, route)
             # The site roster includes paused pools. Only ownership is required.
@@ -788,15 +911,24 @@ class Service:
         else:
             raise Problem("missing", 404)
         active, rights = self._confirm_scope(actor, owner, pools)
-        if route == "keys/limits" and not owner and "limits" not in rights:
-            raise Problem("forbidden", 403)
+        if route == "operations" and not owner:
+            self._filter_events(result, rights)
+        if route == "keys/limits":
+            result = issuance.limits_view(result, rights)
         if route == "keys/template":
             self._can_read_template(pool, rights)
+            result = issuance.template_view(result, rights)
+        if route == "keys" and "issue" not in rights:
+            result.pop("canIssueFromTemplate", None)
+        if route == "keys" and "linkMember" not in rights:
+            for row in result["keys"]:
+                row.pop("canLinkMember", None)
         if route in ("keys", "keys/limits", "keys/template"):
             result["accessRevision"] = self._access_revision(actor, owner, active, rights)
         if (
             route == "keys/limits"
             and pool.billing_write
+            and "batchLimits" in rights
             and generation == self.directory_generation
             and not result.get("writePending")
         ):
@@ -811,7 +943,8 @@ class Service:
         if not (
             pool.keys_write
             and pool.billing_write
-            and ("template" in rights or {"issue", "limits"}.issubset(rights))
+            and issuance.LIMIT_RIGHTS.intersection(rights)
+            and ("template" in rights or "issue" in rights)
         ):
             raise Problem("forbidden", 403)
 
@@ -828,12 +961,15 @@ class Service:
         if limits and not p.billing:
             return dict(pool=p.number, keys=[], pluginHealth=dict(available=False))
         if limits:
-            records, plans = client.policies()
+            api, health = BillingAPI(), {}
+            records, plans = client.policies(health=health, api=api)
         retained = {}
+        linkable = set() if not limits and etag else None
         by_key, pending = self.state.directory_snapshot(
             p.id,
             keys,
             retained=None if limits else retained,
+            linkable=linkable,
             observe=bool(etag),
             owner=owner,
             include_edits=not limits,
@@ -843,10 +979,13 @@ class Service:
             bindings = plan_members(records)
             return dict(
                 pool=p.number,
-                keys=[policy_row(p, k, records, plans, revision, bindings=bindings) for k in keys],
+                keys=[
+                    policy_row(p, k, records, plans, revision, bindings=bindings, api=api)
+                    for k in keys
+                ],
                 configVersion=revision,
                 writePending=pending,
-                pluginHealth=dict(available=True),
+                pluginHealth=health,
             )
         members = {m["memberId"]: m for m in by_key.values()}
         observed = revision or member_revision(p.id, etag, by_key)
@@ -871,12 +1010,22 @@ class Service:
                     usage72h=windows.get("usage72h", {"available": False}),
                 )
             )
+            if linkable and kid in linkable and m.get("unlinked"):
+                rows[-1]["canLinkMember"] = True
+        saved = issuance.template(p.id, self.state.templates(p.id))
         return dict(
             keys=rows,
             pool=p.number,
             memberRevision=observed,
             members=[*members.values(), *retained.values()],
-            templateVersion=issuance.template(p.id, self.state.templates(p.id))["templateVersion"],
+            templateVersion=saved["templateVersion"],
+            canIssueFromTemplate=bool(
+                p.keys_write
+                and p.billing_write
+                and revision
+                and not pending
+                and issuance.bounded(saved["template"])
+            ),
             configVersion=revision,
             writePending=pending,
         )
@@ -888,7 +1037,7 @@ class Service:
             slug=p.id,
             enabled=roster["enabled"][p.id],
             summary="已配置 · " + ("允许管理 Key" if p.keys_write else "Key 只读"),
-            publicUrl=self.links(p).get("Public", ""),
+            publicUrl=self.links(p).get("Public", "") if self.public_enabled(p) else "",
         )
 
     def _owner_directory(self, actor):
@@ -913,17 +1062,27 @@ class Service:
             ]
             for addr, ids in roster["admins"].items():
                 meta = roster["names"].get(addr, ["", "池管理员"])
+                by_pool = {
+                    self.config.pools[pid].number: row
+                    for pid, row in permissions.projected(roster["poolPolicies"][addr]).items()
+                }
+                names = {row["profile"] for row in by_pool.values()}
+                enabled = roster["enabled"]
                 result["accounts"].append(
                     dict(
                         email=addr,
                         alias=meta[0],
                         fullname=meta[1],
                         enabled=True,
-                        permissions=permissions.for_pool_admin(
-                            roster["permissions"].get(addr, permissions.STANDALONE)
+                        permissions=permissions.common(
+                            {pid: row["permissions"] for pid, row in by_pool.items()}
                         ),
-                        profile=roster["profiles"].get(addr, "legacy"),
-                        pools=[self.config.pools[pid].number for pid in ids],
+                        poolPolicies=by_pool,
+                        profile=names.pop() if len(names) == 1 else "mixed",
+                        pools=[self.config.pools[pid].number for pid in ids if enabled[pid]],
+                        suspendedPools=[
+                            self.config.pools[pid].number for pid in ids if not enabled[pid]
+                        ],
                     )
                 )
         return result
@@ -942,6 +1101,12 @@ class Service:
             if "profile" in body:
                 cmd["profile"] = body["profile"]
             cmd.update(action="batch", **{key: body[key] for key in permissions.BATCH_FIELDS})
+            choices = body["poolTargets"]
+            check(type(choices) is dict and all(type(ids) is list for ids in choices.values()))
+            cmd["poolTargets"] = {
+                address: [self.select(self.config.pools.values(), n).id for n in ids]
+                for address, ids in choices.items()
+            }
         elif route == "admins":
             remove = body["action"] == "Remove"
             check(remove or body["action"] in ("Add", "Set"))
@@ -959,6 +1124,7 @@ class Service:
                     "pools",
                     "permissions",
                     "profile",
+                    "poolPolicies",
                 },
             )
             addr = email(body["email"])
@@ -966,13 +1132,26 @@ class Service:
                 raise Problem("changed")
             # Older standalone clients used Set to create an assignment too.
             # A modern edit cannot revive a revoked assignment.
-            if "profile" in body and body["action"] == "Set" and addr not in roster["admins"]:
+            if (
+                {"profile", "poolPolicies"}.intersection(body)
+                and body["action"] == "Set"
+                and addr not in roster["admins"]
+            ):
                 raise Problem("changed")
             previous = roster["names"].get(addr, ["", ""])
             if not remove:
                 check(body["global"] is False and type(body["pools"]) is list)
-                if "profile" in body or (body["action"] == "Add" and "permissions" not in body):
-                    cmd["profile"] = body.get("profile", "daily")
+                if "poolPolicies" in body:
+                    check(
+                        type(body["poolPolicies"]) is dict
+                        and not {"profile", "permissions"}.intersection(body)
+                    )
+                    cmd["poolPolicies"] = {
+                        self.select(self.config.pools.values(), n).id: row
+                        for n, row in body["poolPolicies"].items()
+                    }
+                elif "profile" in body:
+                    cmd["profile"] = body["profile"]
                     if "permissions" in body:
                         cmd["permissions"] = body["permissions"]
                 elif "permissions" in body:
@@ -995,6 +1174,7 @@ class Service:
                     pid for pid in roster["admins"].get(addr, ()) if not roster["enabled"][pid]
                 ]
                 check(all(roster["enabled"][pid] or pid in retained for pid in ids))
+                ids.extend(pid for pid in retained if pid not in ids)
                 check(ids)
             cmd.update(action="grant", email=addr, pools=ids)
         else:
@@ -1064,12 +1244,20 @@ class Service:
                 pools = [p for p in pools if p.id == slug]
             p = self.select(pools, body["pool"])
             client = self.native[p.id]
+            grant = self.state.access(actor, p.id)
+            rights = grant[2]
+            if route == "keys/limits" and not issuance.LIMIT_RIGHTS.intersection(rights):
+                raise Problem("forbidden", 403)
             cmd = dict(pool=p.id, request=request_id(body["requestId"]))
             base = {"requestId", "pool"}
             if route == "operations":
                 # A POST keeps the request ID out of proxy URLs. Serialize the
                 # lookup with writes and authorize inside that same lock.
                 strict(body, base | {"action"}, base | {"action"})
+                if body["action"] in ("budget", "concurrency"):
+                    issuance.require(
+                        rights, "limits" if body["action"] == "budget" else "concurrency"
+                    )
                 return dict(
                     pool=p.number,
                     requestId=body["requestId"],
@@ -1079,18 +1267,37 @@ class Service:
             if route == "keys/template":
                 if not p.keys_write or not p.billing_write:
                     raise Problem("read-only", 403)
+                if not issuance.LIMIT_RIGHTS.intersection(rights):
+                    raise Problem("forbidden", 403)
                 fields = base | {"templateVersion", "template"}
                 strict(body, fields, fields)
-                saved = self.state.set_template(
-                    actor, p.id, dict(**body, request=cmd["request"], action="template")
-                )
-                return dict(pool=p.number, **saved)
+                previous = issuance.template(p.id, self.state.templates(p.id))
+                expect(body["templateVersion"], previous["templateVersion"])
+                template = issuance.merge_policy(previous["template"], body["template"], rights)
+                if template["amount"] is not None:
+                    api = BillingAPI()
+                    client.billing_health(api, require_budget=True)
+                    api.issuance(template)
+                expect(self.state.access(actor, p.id), grant)
+                command = dict(body, request=cmd["request"], action="template", template=template)
+                saved = self.state.set_template(actor, p.id, command)
+                return dict(pool=p.number, **issuance.template_view(saved, rights))
             if route in ("keys/create", "keys/rotate"):
                 for field in ("templateVersion", "override"):
                     if field in body:
                         cmd[field] = body[field]
-                if "override" in body:
-                    self.state.role(actor, "limits")
+            if route == "members/link":
+                fields = base | {"memberMode", "alias", "fullname", "keyId", "configVersion"}
+                strict(body, fields | {"memberId"}, fields)
+                check(
+                    body["memberMode"] in ("new", "existing")
+                    and (body["memberMode"] == "new") == ("memberId" not in body)
+                    and type(body.get("memberId", "")) is str
+                    and type(body["keyId"]) is str
+                )
+                result = self._link_member(actor, p, {**body, **cmd}, grant)
+                self.invalidate(p)
+                return result
             if route == "members/delete":
                 fields = base | {"expectedVersion", "memberId", "inactiveSince"}
                 strict(body, fields, fields)
@@ -1148,7 +1355,7 @@ class Service:
                         version=body["configVersion"],
                     )
                 elif route == "keys/rotate":
-                    self.state.role(actor, "revoke")
+                    self.state.role(actor, "revoke", p.id)
                     fields = base | {"keyId", "configVersion", "templateVersion"}
                     strict(body, fields | {"override"}, fields)
                     cmd.update(action="rotate", kid=body["keyId"], version=body["configVersion"])
@@ -1158,17 +1365,23 @@ class Service:
                 elif route == "keys/limits":
                     fields = base | {"keyId", "expectedVersion", "policy"}
                     strict(body, fields | {"batchVersion"}, fields)
+                    issuance.edit_rights(body["policy"], rights, batch="batchVersion" in body)
                     if "batchVersion" in body:
-                        revision = self._access_revision(actor, *self.state.access(actor))
+                        revision = self._access_revision(actor, *grant)
                         expect(self._limit_batch_version(p, revision), body["batchVersion"])
                     policy = body["policy"]
                     if "concurrency" in policy:
                         strict(policy, {"concurrency"})
                         cmd.update(action="concurrency", concurrency=policy["concurrency"])
                     else:
-                        strict(policy, {"enabled", "amount", "period"})
+                        required = {"enabled", "amount", "period"}
+                        strict(policy, required | {"cycleAnchor"}, required)
                         check(type(policy["enabled"]) is bool)
                         enabled = policy["enabled"]
+                        if "cycleAnchor" in policy:
+                            anchor = policy["cycleAnchor"]
+                            check(enabled and (anchor is None or budget_cycle.valid(anchor)))
+                            cmd["cycleAnchor"] = anchor
                         if enabled:
                             check(policy["period"] in PERIODS and type(policy["amount"]) is str)
                         else:
@@ -1181,9 +1394,10 @@ class Service:
                     cmd.update(kid=body["keyId"], version=body["expectedVersion"])
                 else:
                     raise Problem("missing", 404)
-                native = client.change(self.state, actor, cmd)
+                batch = route == "keys/limits" and "batchVersion" in body
+                native = client.change(self.state, actor, cmd, batch=batch)
                 result = dict(operationStatus="succeeded", pool=p.number, keyId=native["kid"])
-                if route == "keys/limits" and "batchVersion" in body:
+                if batch:
                     result.update(requestId=body["requestId"], replayed=False)
                     if "nextVersion" in native:
                         result["nextVersion"] = native["nextVersion"]
@@ -1194,5 +1408,43 @@ class Service:
                         poolName=p.name,
                         alias=native["alias"],
                     )
-            self.invalidate(p, admin_only=route == "keys/limits")
+            self.invalidate(p, refresh=route != "keys/limits")
             return result
+
+    def _link_member(self, actor, pool, cmd, grant):
+        issuance.require(grant[2], "linkMember")
+        if cmd.get("memberId"):
+            issuance.require(grant[2], "issue", "revoke")
+            if not pool.keys_write:
+                raise Problem("read-only", 403)
+            if not pool.billing:
+                raise Problem("continuity")
+        client = self.native[pool.id]
+        with client.lock:
+            keys, tag = client.keys()
+            linkable = set()
+            directory, pending = self.state.directory_snapshot(
+                pool.id, keys, include_edits=False, linkable=linkable
+            )
+            if pending:
+                raise Problem("pool-held")
+            kid = cmd["keyId"]
+            if not tag or kid not in linkable or not directory[kid].get("unlinked"):
+                raise Problem("changed")
+            expect(cmd["configVersion"], self.state.directory_version(pool.id, tag, directory))
+            choices = {kid: row for kid, row in directory.items() if kid != cmd["keyId"]}
+            profile = self.state.proposal(choices, dict(cmd, member=cmd.get("memberId")))
+            if cmd.get("memberId"):
+                prior = self.state.previous_scopes(pool.id, profile[0])
+                target = next(key for key in keys if key_id(key) == cmd["keyId"])
+                issuance.continuity(
+                    pool.billing_namespace or pool.id,
+                    prior,
+                    target,
+                    *client.policies(),
+                    active_keys=keys,
+                )
+            expect(client.keys(), (keys, tag))
+            expect(self.state.access(actor, pool.id), grant)
+            self.state.link_member(actor, pool.id, cmd, profile)
+        return dict(pool=pool.number, requestId=cmd["requestId"], memberId=profile[0])

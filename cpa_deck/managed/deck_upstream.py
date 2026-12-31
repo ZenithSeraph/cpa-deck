@@ -11,6 +11,8 @@ import time
 from urllib.parse import urlencode
 
 from .. import cpa_api, permissions
+from ..billing_compat import BillingAPI
+from ..config import ConfigError
 from . import native_management as native, provider_checks
 
 _SECRET = secrets.token_bytes(32)
@@ -33,13 +35,18 @@ _ACTIONS = {
     "test": ("test", ("type", "key", "model")),
     "savedTest": ("testSaved", ("ref", "model")),
     "accounts": ((*permissions.ACCOUNT, "models", "testSaved", "deleteAccounts"), ()),
-    "accountEdit": ("accountEdit", ("ref", "priority", "note")),
-    "accountStatus": ("accountStatus", ("ref", "disabled")),
+    "accountEdit": ("accountEdit", ("ref", "note")),
+    "accountStatus": (("accountStatus", "accountEnable"), ("ref", "disabled")),
     "accountDelete": ("deleteAccounts", ("ref",)),
     "accountModels": ("models", ("ref",)),
     "accountTest": ("testSaved", ("ref",)),
     "fast": ("fast", ()),
     "fastSet": ("fast", ("version", "enabled")),
+    "routeView": ("routeView", ()),
+    "routeMode": ("routeMode", ("version", "mode")),
+    "routeAffinity": ("routeAffinity", ("version", "changes")),
+    "routePriority": ("routePriority", ("version", "ref", "priority")),
+    "routeWeight": ("routeWeight", ("version", "ref", "weight")),
 }
 WRITES = frozenset(
     (
@@ -51,9 +58,16 @@ WRITES = frozenset(
         "accountStatus",
         "accountDelete",
         "fastSet",
+        "routeMode",
+        "routeAffinity",
+        "routePriority",
+        "routeWeight",
     )
 )
 TESTS = frozenset(("test", "savedTest", "accountTest"))
+LAST_CHECK = frozenset(
+    ("accountStatus", "accountDelete", "providerDelete", "routeWeight", "routeMode")
+)
 
 
 class Refused(Exception):
@@ -110,7 +124,17 @@ class Access:
     """Bind network work and any confirmation to the current actor, pool and grant."""
 
     def __init__(
-        self, cfg, actor, allowed, secret, authorize, billing, *, owner=False, client=None
+        self,
+        cfg,
+        actor,
+        allowed,
+        secret,
+        authorize,
+        billing,
+        *,
+        owner=False,
+        client=None,
+        shared=False,
     ):
         self.client = client
         self.guard = None
@@ -121,12 +145,14 @@ class Access:
         self.cfg = cfg
         self.allowed = frozenset(permissions.expand(allowed))
         self.owner = owner
-        self.scope = (cfg["slug"], cfg["id"], actor, sorted(allowed))
+        self.shared = shared
+        self.scope = (cfg["slug"], cfg["id"], cfg["port"], actor, sorted(allowed))
         self.secret = secret
         self.authorize = authorize
         self.billing = billing
         self.dispatched = False
         self.config_size = None
+        self.config_release = None
 
     def _measure_config(self, size):
         self.config_size = size
@@ -138,7 +164,7 @@ class Access:
         self.verify()
         self.dispatched = True
 
-    def local(self, path, method="GET", data=None, headers=None, *, short=False):
+    def local(self, path, method="GET", data=None, headers=None, *, short=False, billing=None):
         body = wire_body(data)
         check(len(body) <= native.MAX_BODY)
         self.verify()
@@ -146,11 +172,11 @@ class Access:
         measure = short and method == "GET" and path == CONFIG
         if measure:
             self.config_size = None
-        if short and self.client is None:
+        if self.client is None and (short or method != "GET"):
             # A pool may be busy or paused. Revalidate after admission, and
             # only then distinguish a lost write from an unsent request.
             options = dict(
-                short=True, before_send=self.verify if method == "GET" else self._before_write
+                short=short, before_send=self.verify if method == "GET" else self._before_write
             )
         elif measure:
             options["report_size"] = self._measure_config
@@ -159,6 +185,8 @@ class Access:
         if self.client is not None:
             from ..state import Problem
 
+            if billing is not None:
+                options["billing"] = billing
             try:
                 value, response = self.client.call(
                     path, method, data, (headers or {}).get("If-Match"), **options
@@ -169,6 +197,8 @@ class Access:
                 raise
             self.verify()
         else:
+            if billing is not None:
+                path, headers = billing.request(method, path)
             status, response, raw = native._exchange(
                 method,
                 path,
@@ -201,9 +231,9 @@ class Access:
     def ref(self, *fields):
         return _seal(self.scope, *fields)
 
-    def test(self, request, model, run):
+    def test(self, request, model, run, *, binding=None):
         check(model_id(model), 409, "model")
-        preview = _confirm(request, model, self.scope)
+        preview = _confirm(request, model, (self.scope, binding))
         if preview:
             return preview
         check(_TESTS.acquire(blocking=False), 429, "busy")
@@ -220,6 +250,8 @@ class Access:
 def config_snapshot(access, *, short=False):
     doc, headers = access.local(CONFIG, short=short)
     tag = cpa_api.response_etag(headers)
+    releases = [str(v) for k, v in headers.items() if k.lower() == "x-cpa-version"]
+    access.config_release = releases[0] if len(releases) == 1 else ""
     check(
         re.fullmatch(r'"[0-9a-f]{64}"', tag),
         502,
@@ -228,8 +260,9 @@ def config_snapshot(access, *, short=False):
     return doc, tag
 
 
-def _accounts(access):
-    files = cpa_api.credential_files(access.read(cpa_api.CREDENTIALS), 4096)
+def _accounts(access, files=None):
+    if files is None:
+        files = cpa_api.credential_files(access.read(cpa_api.CREDENTIALS), 4096)
     check(files is not None, 502, "unavailable")
     # The CPA lookup accepts a file name OR an id. Any competing match is unsafe.
     names = Counter(value for f in files for value in {f.get("id"), f.get("name")} if value)
@@ -268,6 +301,7 @@ def _accounts(access):
             "updated_at",
             "note",
             "priority",
+            "weight",
             "disabled",
             "last_refresh",
             "account_type",
@@ -277,15 +311,34 @@ def _accounts(access):
     return result, missing
 
 
+_RESUME = frozenset(("accountEnable", "guardDisable", "resumePaused"))
+
+
+def _resume_ref(access, item, ref, marker):
+    if not marker or item["provider"] != "codex" or not _RESUME <= access.allowed:
+        return None
+    token = item.get("id_token")
+    account = token.get("chatgpt_account_id") if isinstance(token, dict) else None
+    row = dict(
+        file_name=item["name"],
+        account_id=account,
+        disabled=item["disabled"],
+        revision=item["modtime"],
+    )
+    if not access.guard.confirmed_pause(access.cfg, row, marker):
+        return None
+    return access.ref("resume", ref, marker["binding"], marker["version"], marker["paused_at"])
+
+
 def _inventory(access, files, missing):
     rows = []
     guard = access.guard
     paused = guard.pauses(access.cfg) if guard else {}
-    hashed = {p["name_hash"] for p in paused.values()}
+    hashed = Counter(p["name_hash"] for p in paused.values())
     for ref, f in files.items():
-        protected = bool(
-            guard and (f["auth_index"] in paused or guard._digest(f["name"]) in hashed)
-        )
+        marker = paused.get(f["auth_index"])
+        name_hash = guard._digest(f["name"]) if paused else None
+        protected = bool(marker or name_hash in hashed)
         row = {
             "ref": ref,
             "provider": f["provider"],
@@ -293,25 +346,34 @@ def _inventory(access, files, missing):
             "disabled": f["disabled"],
             "protected": protected,
         }
+        if marker and marker["name_hash"] == name_hash and hashed[name_hash] == 1:
+            resume = _resume_ref(access, f, ref, marker)
+            if resume:
+                row["resume"] = resume
         if "accountEdit" in access.allowed:
-            priority, note = f.get("priority", 0), f.get("note", "")
-            if type(priority) is int and text(note, 256):
-                row.update(priority=priority, note=note)
+            note = f.get("note", "")
+            if text(note, 256):
+                row["note"] = note
         rows.append(row)
     return {"accounts": rows, "skipped": missing}
 
 
-def _check_protection(access, item, *, override=False):
-    # A file can be replaced while a pause still refers to its previous
-    # index. Only an exact pair is eligible for a deliberate manual override.
+def _check_protection(access, item, resume=None):
+    # A file can be replaced while a pause still refers to its previous index.
+    # A manual enable must never silently turn into an override or vice versa.
     index = item["auth_index"]
     guard = access.guard
     if not guard:
+        check(not resume, 409, "changed")
         return
     name_hash = guard._digest(item["name"])
-    for key, value in guard.pauses(access.cfg).items():
+    paused = guard.pauses(access.cfg)
+    for key, value in paused.items():
         if key == index or value["name_hash"] == name_hash:
-            check(override and key == index and value["name_hash"] == name_hash, 403, "protected")
+            check(resume and key == index and value["name_hash"] == name_hash, 403, "protected")
+    if resume:
+        expected = _resume_ref(access, item, resume["ref"], paused.get(index))
+        check(expected and hmac.compare_digest(expected, resume["resume"]), 409, "changed")
 
 
 def _test_reply(reply, index):
@@ -320,6 +382,22 @@ def _test_reply(reply, index):
     return reply.get("status", "ok") in ("ok", "success", "completed", "succeeded") and all(
         reply.get(key, index) == index for key in ("auth_index", "authIndex")
     )
+
+
+class _TestRoute(BillingAPI):
+    """Resolve the registered route before adding the server-owned query."""
+
+    def __init__(self, plugin, index):
+        self.observe(plugin)
+        self.require("GET", "/credentials/test-model")
+        self.require("POST", "/credentials/test")
+        self.query = urlencode({"auth_index": index})
+
+    def request(self, method, path):
+        target, headers = super().request(method, path)
+        if method == "GET":
+            target += "?" + self.query
+        return target, headers
 
 
 def _account_read(access, f, data):
@@ -340,8 +418,12 @@ def _account_read(access, f, data):
     # preference and is deliberately never used here.
     check(access.billing and not f["disabled"], 403, "denied")
     _check_protection(access, f)
-    prefix = cpa_api.BILLING + "/credentials/"
-    view = access.read(prefix + "test-model?" + urlencode({"auth_index": index}))
+    plugin = cpa_api.active_billing(access.read(cpa_api.PLUGINS))
+    try:
+        billing = _TestRoute(plugin, index)
+    except ConfigError:
+        raise Refused(409, "testUnavailable") from None
+    view = access.local("/credentials/test-model", billing=billing)[0]
     check(_test_reply(view, index), 502, "unavailable")
     models = view.get("models")
     check(
@@ -359,7 +441,7 @@ def _account_read(access, f, data):
         # have outlived that account, its enabled state or its pool grant.
         check(data["ref"] in _accounts(access)[0], 409, "changed")
         _check_protection(access, f)
-        reply = access.local(prefix + "test", "POST", {"auth_index": index})[0]
+        reply = access.local("/credentials/test", "POST", {"auth_index": index}, billing=billing)[0]
         check(
             _test_reply(reply, index)
             and reply.get("model") == model
@@ -369,7 +451,7 @@ def _account_read(access, f, data):
             "unconfirmed",
         )
 
-    return access.test(data, model, send)
+    return access.test(data, model, send, binding=billing.identity)
 
 
 def _change_account(access, f, data):
@@ -380,7 +462,7 @@ def _change_account(access, f, data):
     path = cpa_api.CREDENTIALS
     expected = {}
     guard = access.guard
-    override = action == "accountStatus" and "guard" in access.allowed
+    override = action == "accountStatus" and "resume" in data
     protected = (
         contextlib.nullcontext()
         if override or not guard
@@ -388,7 +470,13 @@ def _change_account(access, f, data):
     )
     with protected:
         if override:
-            _check_protection(access, f, override=True)
+            _check_protection(access, f, data)
+        if action == "accountDelete" or data.get("disabled") is True:
+            from . import deck_routing
+
+            preview = deck_routing.removal(access, data)
+            if preview:
+                return preview
         if action == "accountDelete":
             response = access.local(path + "?" + urlencode({"name": name}), "DELETE")[0]
         elif action == "accountStatus":
@@ -397,14 +485,14 @@ def _change_account(access, f, data):
             expected["disabled"] = disabled
             response = access.local(path + "/status", "PATCH", {**target, **expected})[0]
             check(response.get("disabled") is disabled, 502, "unconfirmed")
+        elif action in ("routePriority", "routeWeight"):
+            field = "priority" if action == "routePriority" else "weight"
+            expected[field] = data[field]
+            response = access.local(path + "/fields", "PATCH", {"name": name, **expected})[0]
         else:
             check(text(data["note"], 256) and data["note"].strip() == data["note"])
-            check(type(data["priority"]) is int and -9999 <= data["priority"] <= 9999)
-            for field, default in (("note", ""), ("priority", 0)):
-                check(type(f.get(field, default)) is type(default))
-                if f.get(field, default) != data[field]:
-                    expected[field] = data[field]
-            check(expected)
+            check(text(f.get("note", ""), 256) and data["note"] != f.get("note", ""))
+            expected["note"] = data["note"]
             response = access.local(path + "/fields", "PATCH", {"name": name, **expected})[0]
         check(response.get("status") == "ok", 502, "unconfirmed")
         # Absence from the editable list alone is not proof of removal.
@@ -420,7 +508,7 @@ def _change_account(access, f, data):
             seen = matches[0]
             expected.update(target, provider=f["provider"], account_type="oauth", source="file")
             for field, value in expected.items():
-                actual = seen.get(field, {"priority": 0, "note": ""}.get(field))
+                actual = seen.get(field, {"priority": 0, "weight": 1, "note": ""}.get(field))
                 check(type(actual) is type(value) and actual == value, 502, "unconfirmed")
             if action == "accountStatus" and guard:
                 guard.operator_changed(access.cfg, [name], index)
@@ -448,7 +536,7 @@ def account_action(access, data):
 def validate(data, cfg, grants):
     action = data.get("action")
     check(isinstance(action, str) and action in _ACTIONS and data.get("pool") == cfg["id"])
-    grants = permissions.expand(grants)
+    grants = frozenset(permissions.expand(grants))
     required, fields = _ACTIONS[action]
     check(
         any(key in grants for key in required)
@@ -458,16 +546,27 @@ def validate(data, cfg, grants):
         "denied",
     )
     expected = {"pool", "action", *fields}
-    if action in TESTS and "ticket" in data:
+    if action == "accountStatus" and "resume" in data:
+        check(_RESUME <= grants, 403, "denied")
+        check(data.get("disabled") is False)
+        expected.add("resume")
+    if "ticket" in data and (action in TESTS or action in LAST_CHECK or action == "providerReveal"):
         expected.add("ticket")
+        check(text(data["ticket"], 48) and re.fullmatch("[a-f0-9]{48}", data["ticket"]))
     check(expected == data.keys())
+    if action.startswith("route"):
+        check("routeView" in grants, 403, "denied")
+    if action == "accountStatus":
+        check(type(data["disabled"]) is bool)
+        check(("accountStatus" if data["disabled"] else "accountEnable") in grants, 403, "denied")
+        check(data["disabled"] or "ticket" not in data)
     if action == "fastSet":
         check(type(data["enabled"]) is bool)
     if action == "providerEdit":
         check(data["key"] == "" or "providerReplace" in grants, 403, "denied")
         check(data["models"] is None or "providerModels" in grants, 403, "denied")
         check(data["key"] != "" or data["models"] is not None)
-    for key in ("version", "ref"):
+    for key in ("version", "ref", "resume"):
         if key in expected:
             check(text(data[key], 64) and re.fullmatch("[a-f0-9]{64}", data[key]))
     return action
@@ -496,13 +595,21 @@ def perform(access, data):
     protected = access.guard.ProtectedAccount if access.guard else ()
     action = validate(data, access.cfg, access.allowed)
     access.verify()
+    check(not access.shared or action not in WRITES, 403, "shared")
     try:
         if action in ("fast", "fastSet"):
             from . import fast_mode
 
             result = fast_mode.perform(access, data)
+        elif action.startswith("route"):
+            from . import deck_routing
+
+            result = deck_routing.perform(access, data)
         elif action.startswith("account"):
             result = account_action(access, data)
+        elif action == "providerDelete" and access.guard:
+            with access.guard.pool_lock(access.cfg["id"]):
+                result = deck_providers.perform(access, data)
         else:
             result = deck_providers.perform(access, data)
         access.verify()

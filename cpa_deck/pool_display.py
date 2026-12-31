@@ -67,7 +67,7 @@ class Choice(NamedTuple):
     revision: str
 
 
-def _choice(db, scope):
+def _choice(db, scope, default=True):
     if db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reset_notice_settings'"
     ).fetchone():
@@ -84,7 +84,7 @@ def _choice(db, scope):
                 raise ValueError("invalid display setting")
             return Choice(bool(row[0]), row[1])
     # Each option is available only within the site publication policy.
-    return Choice(True, "")
+    return Choice(default, "")
 
 
 class PoolSetting:
@@ -92,8 +92,10 @@ class PoolSetting:
 
     prefix = ""
 
-    def __init__(self, database=None):
+    def __init__(self, database=None, *, default=None, publications=None):
         self.database = database
+        self.default = default or (lambda scope: True)
+        self.publications = publications
         self.choices = {}
         self.salt = secrets.token_hex(16)
         self.lock = threading.Lock()
@@ -105,7 +107,7 @@ class PoolSetting:
                 return self.choices[scope]
         try:
             with self.database() as db:
-                saved = _choice(db, self.prefix + scope)
+                saved = _choice(db, self.prefix + scope, self.default(scope))
         except (sqlite3.Error, OSError, ValueError):
             return None
         with self.lock:
@@ -135,13 +137,14 @@ class PoolSetting:
         try:
             with self.database() as db:
                 db.execute("BEGIN IMMEDIATE")
-                old = _choice(db, self.prefix + scope)
+                old = _choice(db, self.prefix + scope, self.default(scope))
                 if body["version"] != self.control(scope, old, pool, binding)["version"]:
                     with self.lock:
                         self.choices[scope] = old
                     return 409
                 if not authorize():
                     return 403
+                updated = None
                 saved = old
                 if old.enabled != body["enabled"]:
                     saved = Choice(body["enabled"], secrets.token_hex(16))
@@ -154,6 +157,8 @@ class PoolSetting:
                         "INSERT OR REPLACE INTO reset_notice_settings VALUES(?,?,?)",
                         (self.prefix + scope, int(saved.enabled), saved.revision),
                     )
+                    if self.publications is not None:
+                        updated = self.publications.precision_changed(db, scope)
                     if not authorize():
                         db.rollback()
                         return 403
@@ -161,7 +166,12 @@ class PoolSetting:
                     # cached settings without waiting for SQLite or a slow filesystem.
                     with self.lock:
                         self.choices[scope] = None
-                db.commit()
+                if updated is not None:
+                    with self.publications.lock:
+                        db.commit()
+                        self.publications.pages[scope] = updated
+                else:
+                    db.commit()
                 with self.lock:
                     self.choices[scope] = saved
         except (sqlite3.Error, OSError, ValueError):

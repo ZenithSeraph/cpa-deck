@@ -70,33 +70,34 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 :is(.guard-switch,.fast-switch,.maintenance-switch,.notice-switch) i::after { content: ""; background: var(--text); width: 16px; height: 16px; border-radius: 50%; }
 :is(.guard-switch,.fast-switch,.maintenance-switch,.notice-switch)[aria-checked="true"] i { justify-content: flex-end; background: var(--text); }
 :is(.guard-switch,.fast-switch,.maintenance-switch,.notice-switch)[aria-checked="true"] i::after { background: var(--bg); }
-#poolDisplayDialog {
-  width: min(27rem, calc(100% - 24px)); max-height: calc(100dvh - 32px); margin: auto;
-  background: var(--panel); color: var(--text); padding: 20px; overflow: auto;
-  border: 1px solid var(--line-strong); border-radius: 14px; text-align: start;
+#poolDisplay .display-intro { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:12px; margin:2px 0 20px; }
+#poolDisplay .display-intro > div { flex:1 1 17rem; min-width:0; overflow-wrap:anywhere; }
+#poolDisplay .display-intro .btn { text-decoration:none; }
+#poolDisplay h2 { margin:0; font-size:19px; line-height:1.4; }
+#poolDisplay h3 { font-size:16px; margin:0; line-height:1.5; }
+#poolDisplay p, #poolDisplay small { display:block; margin:4px 0 0; font-size:14px; font-weight:400; line-height:1.5; color:var(--muted); overflow-wrap:anywhere; }
+#poolDisplay .display-layout { display:grid; grid-template-columns:minmax(0,1.8fr) minmax(15rem,1fr); align-items:start; gap:22px; }
+#poolDisplay .display-options, #poolDisplay .display-preview {
+  padding:clamp(16px,2vw,26px); background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px; min-width:0;
 }
-#poolDisplayDialog::backdrop { background: rgb(0 0 0 / .65); }
-#poolDisplayDialog header { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding-bottom: 16px; }
-#poolDisplayDialog header > div { min-width: 0; }
-#poolDisplayDialog h2 { margin: 0; font-size: 20px; line-height: 1.4; }
-#poolDisplayName, #poolNoticeStatus, #poolDisplayDialog small {
-  display: block; margin: 4px 0 0; font-size: 13px; font-weight: 400; line-height: 1.5;
-  color: var(--muted); overflow-wrap: anywhere;
+#poolDisplay .display-options section:not(:first-child) { padding-top:20px; margin-top:12px; border-top:1px solid var(--line); }
+#poolDisplay .display-preview { position:sticky; top:118px; }
+#poolDisplay .display-preview ul { list-style:none; display:flex; flex-wrap:wrap; gap:8px; margin:16px 0; padding:0; }
+#poolDisplay .display-preview li { padding:6px 10px; background:var(--bg); border:1px solid var(--line); border-radius:8px; overflow-wrap:anywhere; font-size:14px; }
+#poolDisplay #poolNoticeStatus { margin-top:16px; padding-top:12px; border-top:1px solid var(--line); }
+#poolDisplay .notice-switch { width:100%; min-height:48px; gap:18px; padding:12px 0; justify-content:space-between; text-align:start; }
+#poolDisplay .notice-switch span { min-width:0; overflow-wrap:anywhere; }
+#poolDisplay .notice-switch strong { font-size:15px; line-height:1.45; font-weight:550; }
+#poolDisplay .notice-switch:focus-visible { outline-offset:2px; }
+#poolDisplay .notice-switch i { flex:none; }
+#poolDisplay .notice-switch:is(:disabled,[aria-disabled="true"]) { cursor:wait; opacity:.7; }
+#poolDisplay .notice-switch:not([aria-checked]) i { visibility:hidden; }
+#poolDisplay #poolLimitGroup button:disabled[aria-checked] { cursor:not-allowed; }
+@media (max-width:1060px) {
+  #poolDisplay .display-layout { grid-template-columns:minmax(0,1fr); gap:16px; }
+  #poolDisplay .display-preview { position:static; grid-row:1; }
+  #poolDisplay .notice-switch { gap:12px; }
 }
-#poolDisplayClose { width: 44px; height: 44px; flex: none; padding: 0; }
-#poolDisplayDialog > div { border-top: 1px solid var(--line); }
-#poolDisplayDialog .notice-switch { width: 100%; gap: 18px; padding: 16px 0; justify-content: space-between; text-align: start; }
-#poolDisplayDialog .notice-switch span { min-width:0; overflow-wrap:anywhere; }
-#poolDisplayDialog .notice-switch strong { font-size: 15px; line-height:1.45; }
-#poolDisplayDialog .notice-switch:focus-visible { outline-offset: 2px; }
-@media (max-width: 380px) {
-  #poolDisplayDialog { padding: 16px; }
-  #poolDisplayDialog .notice-switch { gap: 12px; }
-}
-#poolDisplayDialog .notice-switch i { flex: none; }
-#poolDisplayDialog .notice-switch:is(:disabled,[aria-disabled="true"]) { cursor: wait; opacity: .7; }
-#poolDisplayDialog .notice-switch:not([aria-checked]) i { visibility: hidden; }
-#poolNoticeStatus { min-height: 3em; margin: 0; }
 .account-protection .guard-notice { flex-basis:100%; margin:0; }
 .account-protection [data-fast-slot] { min-width:0; overflow-wrap:anywhere; }
 .account-protection .fast-switch { color:var(--text); }
@@ -107,7 +108,7 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 .modal:has(#quotaGuardForm, .guard-result) { width: min(470px, 100%); }
 #quotaGuardForm { display: grid; gap: 16px; font-size: 14px; line-height: 1.65; }
 #quotaGuardForm label { display: flex; gap: 10px; cursor: pointer; align-items: flex-start; }
-#quotaGuardForm input { flex: none; width: 17px; height: 17px; min-height: 0; margin: 3px 0; accent-color: white; }
+#quotaGuardForm input { flex: none; width: 17px; height: 17px; min-height: 0; margin: 3px 0; accent-color: var(--text); }
 #quotaGuardForm small { display: block; font-size: 13px; color: var(--muted); }
 .guard-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .quota-account-details { border: 0; margin-top: 12px; padding: 0; }
@@ -130,7 +131,7 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 .usage-window-column-head strong, .usage-column-meta strong { font-size: 14px; }
 .usage-window-column-head span, .usage-window-sort, .usage-column-meta span,
 .usage-row-values small, .usage-money-note { font-size: 13px; }
-.usage-periods { background: #1a1a1a; border-radius: 10px; }
+.usage-periods { background: var(--selection); border-radius: 10px; }
 .usage-periods button { min-height: 34px; border-radius: 7px; font-size: 13px; padding-inline: 14px; flex: 1; white-space: nowrap; }
 .usage-column-meta strong { white-space: normal; overflow-wrap: anywhere; }
 .usage-window-column-head span, .usage-column-meta span { font-family: var(--font); }
@@ -146,18 +147,18 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
   margin-bottom: 16px; container-type: inline-size;
 }
-.member-filters { display: flex; flex: 1 1 21rem; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
-.member-filters:has(#memberRange:not([hidden])) { flex-basis: 29rem; }
+.member-filters { display: flex; flex: 1 1 15rem; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.member-filters:has(#memberRange:not([hidden])) { flex-basis: 21rem; }
 .member-actions { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; margin-inline-start: auto; max-width: 100%; }
 .member-actions:not(:has(> button:not([hidden]))) { display: none; }
 .member-toolbar label { position: relative; min-width: 0; }
 .member-search { flex: 1 1 164px; }
-.member-pool { flex: 0 0 clamp(120px, 14vw, 154px); }
+
 .member-toolbar .nav-icon { position: absolute; top: 50%; transform: translateY(-50%); pointer-events: none; }
 .member-search .nav-icon { left: 13px; color: var(--muted); }
-.member-pool .nav-icon { right: 12px; }
+
 .member-toolbar :is(input,select,.btn) {
-  min-height: 40px; border-radius: 8px; font-size: 14px; line-height: 20px;
+  min-height: 44px; border-radius: 8px; font-size: 14px; line-height: 20px;
 }
 .member-toolbar :is(input,select) {
   -webkit-appearance: none; appearance: none; display: block; width: 100%; min-width: 0;
@@ -170,7 +171,7 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 .member-actions .control-label { min-width: 0; text-wrap: balance; line-height: 1.35; }
 @container (max-width: 18rem) {
   .member-filters .member-search { flex-basis:100%; }
-  .member-toolbar .member-filters .member-pool { flex:1 1 0; }
+
 }
 @container (max-width: 36rem) {
   .member-actions:has(button:not([hidden]) ~ button:not([hidden]) ~ button:not([hidden])) {
@@ -184,7 +185,7 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 }
 @container (max-width: 30rem) {
   .member-filters:has(#memberRange:not([hidden])) .member-search { flex-basis: 100%; }
-  .member-filters:has(#memberRange:not([hidden])) :is(.member-pool,#memberRange) { flex: 1 1 0; }
+  .member-filters:has(#memberRange:not([hidden])) #memberRange { flex: 1 1 0; }
   .member-actions { width: 100%; }
   .member-actions .btn { padding-inline: 8px; gap: 6px; }
 }
@@ -219,7 +220,15 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 .limit-rows input { flex: none; width: 19px; height: 19px; min-height: 0; accent-color: var(--text); }
 .limit-rows > * + * { border-top: 1px solid var(--line); }
 .limit-rows small { display: block; margin-top: 3px; }
-.limit-rows > label > span { min-width:0; }
+.limit-rows > label > span { flex:1; min-width:0; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:3px 10px; }
+.limit-rows > label > span small { grid-column:1/-1; margin:0; line-height:1.6; }
+.limit-rows > label > span code { text-align:end; margin:0; max-width:24ch; }
+.limit-rows > label:has(input:checked) { background:var(--selection); }
+.limit-rows > label { padding-inline:10px; }
+@media(max-width:460px) {
+  .limit-rows > label > span { grid-template-columns:minmax(0,1fr); }
+  .limit-rows > label > span code { text-align:start; max-width:none; }
+}
 @media (max-width:510px) {
   .limit-footer span { flex-basis:100%; }
   .limit-footer .btn, .limit-tools .btn { min-height:44px; white-space:normal; }
@@ -375,6 +384,6 @@ body { background-image: none; font-size: 14px; line-height: 1.6; }
 .peer-panel .pending-key-list:empty { display: none; }
 #operationsView, [data-operations-pool] { scroll-margin-top: 108px; }
 @media (max-width: 540px) {
-  .member-pool { flex-basis: 112px; }
+
   .member-toolbar :is(input,select,.btn) { min-height: 44px; }
 }

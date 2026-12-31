@@ -110,6 +110,34 @@ const deckLocale = (() => {
   // Capture static markup once, before any account or model data has been rendered.
   const staticLabels = [];
   const languageControl = document.querySelector('[data-deck-language]');
+  const themeControl = document.querySelector('[data-deck-theme]');
+  if (themeControl) {
+    const key = 'cpa-deck-theme';
+    const preferred = window.matchMedia?.('(prefers-color-scheme: dark)');
+    function select(value) {
+      const choice = ['light','dark'].includes(value) ? value : 'system';
+      themeControl.value = choice;
+      document.documentElement.dataset.theme = choice === 'system'
+        ? (preferred?.matches ? 'dark' : 'light') : choice;
+      themeControl.closest('label').dataset.choice = choice;
+      themeControl.title = text('外观') + ' · ' + text(themeControl.selectedOptions[0].dataset.label);
+    }
+    for (const option of themeControl.options) option.dataset.label = option.textContent;
+    let initial;
+    try { initial = localStorage.getItem(key); } catch { /* Use the system setting. */ }
+    select(initial);
+    themeControl.addEventListener('change', () => {
+      select(themeControl.value);
+      try { localStorage.setItem(key, themeControl.value); } catch { /* Current tab only. */ }
+    });
+    preferred?.addEventListener?.('change', () => {
+      if (themeControl.value === 'system') select('system');
+    });
+    window.addEventListener('storage', event => {
+      if (event.key === key || event.key === null) select(event.newValue);
+    });
+    staticLabels.push(() => select(themeControl.value));
+  }
   const tree = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let node = tree.nextNode(); node; node = tree.nextNode()) {
     const key = node.data.trim();

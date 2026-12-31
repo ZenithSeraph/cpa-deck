@@ -6,13 +6,13 @@
 
 Share one pool with friends or give each research team its own CPA instance. The owner assigns pools and picks a starting role for each admin. Adjust individual actions or review a batch before saving. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
 
-**New in 0.15.0** · Show pool status on the public usage page and choose whether to share exact weekly quota. Each pool's admins can change this in **Display settings** within the site's publication policy.
+**New in 0.15.0** · Manage access, members and key budgets separately for each pool. Choose which details visitors can see, align budget resets and use native routing controls. **Before upgrading**, [review the reset of existing pool admin permissions](docs/UPGRADE_EN.md#steps-for-this-upgrade).
 
 **Upgrading from before 0.14.0?** [Check pool assignments](docs/UPGRADE_EN.md) first. All current admins, including those previously read-only, can add provider keys, connect upstream accounts and refresh quotas in assigned active pools where enabled.
 
 ![Pool overview with account quotas in the read-only demo](docs/images/console-en.png)
 
-*Earlier read-only demo. In the current navigation, use **Site admin** for site-wide tasks and **Public usage** for a shareable report.*
+*Earlier read-only demo. Use **Site admin** for site-wide tasks and **Public page settings** to review what visitors can see.*
 
 ## Try it on Linux
 
@@ -24,9 +24,9 @@ python3 -m venv .venv
 .venv/bin/python -m cpa_deck demo
 ```
 
-[Site admin](http://127.0.0.1:8741/?lang=en) · [Pool workspace](http://127.0.0.1:8741/pools/demo/?lang=en#members) · [Public usage](http://127.0.0.1:8741/demo/?lang=en)
+[Site admin](http://127.0.0.1:8741/?lang=en) · [Pool workspace](http://127.0.0.1:8741/pools/demo/?lang=en#members) · [View public page](http://127.0.0.1:8741/demo/?lang=en)
 
-On a deployed site, give every admin the **root of the admin hostname**. Deck opens the owner’s console, a single assigned pool or a pool selector. Share only links from **Public usage** with visitors. Keep the model client’s Base URL unchanged.
+On a deployed site, give every admin the **root of the admin hostname**. Deck opens the owner’s console, a single assigned pool or a pool selector. Share only links from **View public page** with visitors. Keep the model client’s Base URL unchanged.
 
 ## Deploy
 

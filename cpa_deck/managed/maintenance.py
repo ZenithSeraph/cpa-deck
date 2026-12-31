@@ -149,9 +149,12 @@ def exchange(cfg, payload):
 
 
 def targets(cfg, pools):
+    from . import restore_options
+
     items = exchange(cfg, dict(schema=1, op="status", pools=pools))["items"]
     ensure(type(items) is list and len(items) <= 2 * len(pools) + 1)
-    result = {}
+    result = restore_options.Targets()
+    now = int(time.time())
     for item in items:
         component, scope = item["component"], item["scope"]
         key = (component, scope)
@@ -244,7 +247,13 @@ def targets(cfg, pools):
         if item.get("snapshots") is True and getattr(cfg.features, "scheduled_updates", False):
             public["snapshots"] = True
         public["actions"] = allowed
-        public["expected"] = sha256(encode([public, pools, point, item["revision"]])).hexdigest()
+        binding = [public, pools, point, item["revision"]]
+        if "restorePoints" in item:
+            options, indexes, evidence = restore_options.parse(item, now)
+            public["restoreOptions"] = options
+            result.points[key] = indexes
+            binding.append(evidence)
+        public["expected"] = sha256(encode(binding)).hexdigest()
         result[key] = (public, item["revision"], point)
     return result
 
@@ -347,19 +356,67 @@ def public_job(job):
                 "skipped",
                 "updatesPaused",
                 "result",
+                "restoreVersion",
             )
             if k in job
         }
 
 
+def recent_jobs(cfg, pools):
+    """Project at most 50 local receipts, only on an explicit owner read."""
+    path = journal(cfg)
+    if not path.exists():
+        return []
+    trusted(path.parent, directory=True)
+    trusted(path, private=True)
+    records = []
+    now = time.time()
+    actions = (*ACTIONS, "verify", "schedule", "refresh", "enable_prices", "disable_prices")
+    statuses = ("queued", "running", "interrupted", "skipped", "failed", "succeeded")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        for (raw,) in db.execute("SELECT body FROM maintenance ORDER BY rowid DESC LIMIT 50"):
+            job = json.loads(raw, object_pairs_hook=unique)
+            if job.get("scope") not in ("all", *pools):
+                continue
+            ensure(
+                job.get("component") in ("deck", "cpa", "keeper", "billing", "prices")
+                and job.get("action") in actions
+                and job.get("status") in statuses
+                and type(job.get("created")) is int
+                and type(job.get("updated")) is int
+                and 0 < job["created"] <= job["updated"] <= 253402300799
+            )
+            fields = ("component", "scope", "action", "status", "created", "updated")
+            row = {field: job[field] for field in fields}
+            row["scheduled"] = job.get("scheduled") is True
+            if job.get("reason") in (*REASONS, "day_changed", "manual"):
+                row["reason"] = job["reason"]
+            if busy(job) and now - job["updated"] > 990:
+                row.update(status="interrupted", reason="failed")
+            if "restoreVersion" in job:
+                ensure(re.fullmatch(VERSION, job["restoreVersion"]))
+                row["restoreVersion"] = job["restoreVersion"]
+            if type(job.get("total")) is int and job["total"] >= 0:
+                row["total"] = job["total"]
+                for field in ("completed", "skipped"):
+                    row[field] = [slug for slug in job.get(field, []) if slug in pools]
+                if job.get("atPool") in pools:
+                    row["atPool"] = job["atPool"]
+            records.append(row)
+    return records
+
+
 def plan(cfg, pools, request, rows=None):
+    from . import restore_options
+
     key = (request["component"], request["scope"])
     rows = targets(cfg, pools) if rows is None else rows
     row, revision, point = rows.get(key, (None, None, None))
-    ensure(
-        row and request["action"] in row["actions"] and row["expected"] == request["expected"],
-        "changed",
-    )
+    ensure(row and row["expected"] == request["expected"], "changed")
+    row = restore_options.select(row, request)
+    if "restoreVersion" in request:
+        point = rows.points[key][request["restoreVersion"]]
+        return row, revision, point
     return row, revision, point if request["action"] == "rollback" else ""
 
 
@@ -371,6 +428,10 @@ def api(cfg, pools, actor, data, authorize):
     from . import batches
 
     ensure(cfg.features.maintenance and authorize(), "forbidden")
+    if data == {"read": "records"}:
+        records = recent_jobs(cfg, pools)
+        ensure(authorize(), "forbidden")
+        return 200, dict(ok=True, records=records)
     job = last(cfg)
     if getattr(cfg.features, "scheduled_updates", False):
         from . import daily
@@ -381,16 +442,30 @@ def api(cfg, pools, actor, data, authorize):
                 items=batches.summarize(daily.view(cfg, pools), pools),
                 job=public_job(job),
                 pools=pools,
+                recordsAvailable=True,
             )
         if data is not None and data.get("action") in daily.CONTROLS:
             return daily.control(cfg, pools, actor, data, authorize)
     if data is None:
         rows = [] if busy(job) else [row for row, _, _ in targets(cfg, pools).values()]
         return 200, dict(
-            ok=True, items=batches.summarize(rows, pools), job=public_job(job), pools=pools
+            ok=True,
+            items=batches.summarize(rows, pools),
+            job=public_job(job),
+            pools=pools,
+            recordsAvailable=True,
         )
     phase = data.get("phase")
     fields = {"action", "component", "scope", "expected"}
+    if "restoreVersion" in data:
+        ensure(
+            data.get("action") in ("verify", "rollback")
+            and data.get("component") in ("cpa", "keeper", "billing")
+            and type(data["restoreVersion"]) is str
+            and re.fullmatch(VERSION, data["restoreVersion"]),
+            "invalid",
+        )
+        fields.add("restoreVersion")
     ensure(
         phase in ("preview", "apply")
         and set(data) == fields | {"phase"} | ({"ticket"} if phase == "apply" else set())
@@ -400,7 +475,8 @@ def api(cfg, pools, actor, data, authorize):
     request = {k: data[k] for k in fields}
     ensure(
         (
-            (data["action"] in ACTIONS and data["component"] in ("cpa", "keeper", "billing"))
+            "restoreVersion" in data
+            or (data["action"] in ACTIONS and data["component"] in ("cpa", "keeper", "billing"))
             or (
                 data["component"] == "prices"
                 and data["action"] in ("refresh", "enable_prices", "disable_prices")
@@ -544,6 +620,8 @@ def execute(cfg, job, recheck=None):
 
 def execute_one(cfg, job, pools, rows, recheck=None, *, on_dispatch=None):
     before, revision, point = plan(cfg, pools, job, rows)
+    if "restoreVersion" in job:
+        ensure(not job.get("scheduled") and not recheck, "invalid")
     if recheck:
         ensure(before.get("snapshots" if job["action"] == "backup" else "automatic"), "changed")
         recheck()
@@ -587,6 +665,25 @@ def execute_one(cfg, job, pools, rows, recheck=None, *, on_dispatch=None):
         job["action"], before["current"]
     )
     ensure(after["current"] == expected, "changed")
+    if "restoreVersion" in job:
+        ensure(reply.get("id") == job["id"] and reply.get("point") == point, "review")
+    if job["action"] == "verify":
+        from . import restore_options
+
+        # Never trust a successful subprocess exit alone. A fresh, scoped
+        # verdict must be readable for the selected, unchanged recovery point.
+        key = job["component"], job["scope"]
+        version = job["restoreVersion"]
+        receipt = restore_options.option(after, version)
+        ensure(
+            receipt
+            and updated.points[key].get(version) == point
+            and receipt.get("checkedAt", 0) >= job["created"]
+            and reply.get("compatibility") == receipt["compatibility"]
+            and receipt["compatibility"] in ("passed", "incompatible", "read_write"),
+            "review",
+        )
+        ensure(receipt["compatibility"] == "passed", "incompatible")
     if job["action"] == "backup" or (job["action"] == "upgrade" and (recheck or "latest" in after)):
         latest = after.get("latest")
         if latest:

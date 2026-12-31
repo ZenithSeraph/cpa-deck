@@ -530,6 +530,9 @@ class QuotaTests(TestCase):
         self.assertEqual(q["cachedAccounts"], 2)
         self.assertFalse(q["freshness"]["ok"])
         self.assertEqual([w["sampleCount"] for w in q["windows"]], [2, 1])
+        self.assertEqual(q["weeklyEstimate"]["sampleCount"], 1)
+        self.assertTrue(q["weeklyEstimate"]["partial"])
+        self.assertEqual(q["weeklyEstimate"]["remainingPct"], 50)
 
     def test_latest_sample_wins_and_missing_members_are_not_in_other_plans(self):
         older = item("x", "plus", STAMP - 50, used=10)
@@ -561,19 +564,18 @@ class QuotaTests(TestCase):
         self.assertEqual(summary["cachedAccounts"], 0)
         self.assertFalse(summary["freshness"]["ok"])
 
-    def test_public_weekly_quota_needs_consent_and_three_accounts(self):
+    def test_public_weekly_quota_respects_consent_and_existing_minimum(self):
         p = Pool("spruce", "Spruce", 8317, "", public_slug="demo", public_name="Demo")
         entries = [item("a", used=20), item("b", used=30), item("c", used=40)]
         for allowed, n, visible in [(False, 3, False), (True, 2, False), (True, 3, True)]:
             q = quotas(set("abc"), entries[:n], STAMP)
             stack = publication(
-                replace(p, public_quota=allowed), {"available": False}, q, STAMP, {}
+                replace(p, public_quota=allowed), {"available": False}, q, STAMP, {}, minimum=3
             )["stacks"][0]
             self.assertEqual(stack["weeklyQuota"]["available"], visible)
             if visible:
-                groups = stack["weeklyQuota"]["groups"]
-                self.assertEqual(len(groups), 1)
-                self.assertEqual(groups[0]["remainingPct"], 70)
+                self.assertNotIn("groups", stack["weeklyQuota"])
+                self.assertEqual(stack["weeklyQuota"]["remainingPct"], 70)
                 self.assertNotIn("auth_index", json.dumps(stack))
 
     def test_keeper_manual_refresh_is_opt_in_checked_before_dispatch_and_never_retried(self):

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from cpa_deck import cpa_api
+from cpa_deck.billing_compat import SCOPED_BILLING
 from cpa_deck.demo import Examples, fixtures
 
 
@@ -23,8 +24,30 @@ class PoolTools:
         self.native = []
         self.probes = []
         self.generation = 0
+        self.release = "v8.1.40"
+        self.routing = {
+            "strategy": "round-robin",
+            "session-affinity": False,
+            "session-affinity-ttl": "1h",
+            "session-affinity-subagents": True,
+            "session-affinity-rebind-on": "any",
+            "session-affinity-rebind-on-models": [],
+        }
         self.payload = {"filter": [{"models": [{"name": "*"}], "params": ["service_tier"]}]}
         self.billing_settings = {"enabled": True, "codex_fast_mode_billing": True}
+        self.plugin = dict(
+            id="cpa-key-billing",
+            metadata=dict(version="v1.5.6"),
+            enabled=True,
+            effective_enabled=True,
+            registered=True,
+            runtime_generation=7,
+            artifact_sha256="c" * 64,
+            management_routes=[
+                dict(method=method, path=cpa_api.BILLING + "/credentials/" + suffix)
+                for method, suffix in (("GET", "test-model"), ("POST", "test"))
+            ],
+        )
         self.saved = []
         self.groups = {
             self.family: [
@@ -127,26 +150,51 @@ class PoolTools:
                 ("GET", "/v8/management/config"),
                 ("PUT", "/v8/management/config/requests/payload/filter"),
             }
+        if before_send is not None:
             before_send()
         assert upstream_port == 8317
         self.native.append((method, target.partition("?")[0]))
         args = json.loads(body) if body else {}
         cfg = "/v8/management/config"
         auth = cpa_api.CREDENTIALS
-        billing = cpa_api.BILLING + "/credentials/"
+        billing = SCOPED_BILLING + "/credentials/"
         result = {"status": "ok"}
         fields = {}
         path = urlsplit(target)
         query = parse_qs(path.query)
-        if method == "GET" and target == cfg:
+        if path.path.startswith(billing):
+            assert headers == {
+                "X-CPA-Plugin-Generation": str(self.plugin["runtime_generation"]),
+                "X-CPA-Plugin-SHA256": self.plugin["artifact_sha256"],
+            }
+        if method == "GET" and target == cpa_api.PLUGINS:
+            result = dict(plugins_enabled=True, plugins=[self.plugin])
+        elif method == "GET" and target == cfg:
             result = {
                 "config-version": 8,
+                "routing": self.routing,
                 "api-keys": self.groups,
                 "access": {"api-keys": [self.client]},
                 "requests": {"payload": self.payload},
                 "plugins": {"enabled": True, "configs": {"cpa-key-billing": self.billing_settings}},
             }
             fields["ETag"] = self.etag
+            fields["X-CPA-Version"] = self.release
+        elif method == "PATCH" and target == cfg:
+            if headers != {"If-Match": self.etag}:
+                return 412, {}, b"{}"
+            assert set(args) == {"routing"}
+            assert args["routing"].keys() <= {
+                "strategy",
+                "session-affinity",
+                "session-affinity-ttl",
+                "session-affinity-subagents",
+                "session-affinity-rebind-on",
+            }
+            self.routing.update(args["routing"])
+            self.generation += 1
+            fields["ETag"] = self.etag
+            result["config-version"] = 8
         elif method == "PUT" and target == cfg + "/requests/payload/filter":
             if headers != {"If-Match": self.etag}:
                 return 412, {}, b"{}"
@@ -160,6 +208,8 @@ class PoolTools:
                 return 412, {}, b"{}"
             self.groups[target.split("/")[-1]] = args
             self.generation += 1
+            fields["ETag"] = self.etag
+            result["config-version"] = 8
         elif method == "GET" and target == auth:
             result = {"files": self.files}
         elif method == "GET" and path.path == auth + "/models":
@@ -218,12 +268,20 @@ class PoolTools:
 
         original = Native.call
 
-        def send(client, path, method="GET", body=None, etag=None, *, report_size=None):
+        def send(
+            client, path, method="GET", body=None, etag=None, *, report_size=None, billing=None
+        ):
             if path.startswith(("/v8/management/config/access/", "/v8/management/oauth/")):
                 return original(client, path, method, body, etag)
-            if path.startswith(
-                ("/v8/management/config", cpa_api.CREDENTIALS, cpa_api.BILLING + "/credentials/")
-            ):
+            headers = {"If-Match": etag} if etag else {}
+            if billing is not None and path.startswith("/credentials/"):
+                path, headers = billing.request(method, path)
+            routes = (
+                "/v8/management/config",
+                cpa_api.CREDENTIALS,
+                SCOPED_BILLING + "/credentials/",
+            )
+            if path.startswith(routes) or path == cpa_api.PLUGINS:
                 assert client.pool.id == pool.id
                 status, headers, raw = self.exchange(
                     method,
@@ -231,7 +289,7 @@ class PoolTools:
                     json.dumps(body) if body is not None else "",
                     "application/json",
                     pool.secret,
-                    {"If-Match": etag} if etag else {},
+                    headers,
                     upstream_port=8317,
                 )
                 assert status == 200
@@ -239,7 +297,7 @@ class PoolTools:
                     assert path == "/v8/management/config" and method == "GET"
                     report_size(len(raw))
                 return json.loads(raw), headers
-            return original(client, path, method, body, etag)
+            return original(client, path, method, body, etag, billing=billing)
 
         with (
             patch.object(Native, "call", send),

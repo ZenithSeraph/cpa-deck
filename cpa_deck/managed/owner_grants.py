@@ -1,4 +1,4 @@
-"""Apply the Deck daily preset to currently active pool administrators only.
+"""Migrate active pre-v0.15 pool administrators to daily grants once.
 
 A separate local owner operation. Never invoked by startup, updates or timers.
 Only the caller supplies the existing owner id. The preview contains no identities.
@@ -36,7 +36,7 @@ def plan(accounts, owner, registry):
         if permissions.needs_review(row):
             skipped["review"] += 1
             continue
-        roles, _ = permissions.managed_access(row)
+        roles, stored = permissions._stored_access(row)
         pools = {slug for slug, role in roles.items() if role == "admin"}
         if not pools:
             skipped["unassigned"] += 1
@@ -44,19 +44,18 @@ def plan(accounts, owner, registry):
         if not roles.keys() <= assigned:
             skipped["review"] += 1
             continue
-        # v0.10 understands deckActions, but cannot use poolPolicy.
-        converted = "poolPolicy" in row
+        # v0.14 understands a global profile, but cannot use scoped grants.
+        converted = permissions.migrated(row)
         if not active & pools:
             rollback["suspendedConverted" if converted else "suspendedLegacy"] += 1
             skipped["inactive"] += 1
             continue
         rollback["converted" if converted else "legacy"] += 1
-        current = permissions.current_policy(row)
-        daily = permissions.edit_policy({"profile": "daily"}, current)
-        if converted and current == daily:
+        if converted:
             skipped["unchanged"] += 1
             continue
-        before = permissions.for_pool_admin(current["actions"])
+        daily = permissions.edit_policy({"profile": "daily"})
+        before = permissions.for_pool_admin(permissions.expand(stored))
         after = permissions.for_pool_admin(daily["actions"])
         updated[address] = with_policy(row, pools, daily)
         preview.append(

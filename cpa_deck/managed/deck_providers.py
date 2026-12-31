@@ -7,7 +7,7 @@ import re
 
 from .. import permissions
 from . import native_management as native, provider_checks as probes
-from .deck_upstream import CONFIG, Refused, check, config_snapshot, model_id, text
+from .deck_upstream import CONFIG, Refused, _confirm, check, config_snapshot, model_id, text
 
 _GROUP = "openai-compatibility"
 # The client selects an identifier, never a destination, header or request body.
@@ -556,7 +556,16 @@ def perform(access, data):
     if action == "providerReveal":
         key = current[-1]["api-key"]
         _check_key(access, key, doc)
+        preview = _confirm(data, "reveal", access.scope)
+        if preview:
+            return {"revealTicket": preview["ticket"]}
         return {"secret": key}
+    if action == "providerDelete":
+        from . import deck_routing
+
+        preview = deck_routing.removal(access, data, (doc, tag))
+        if preview:
+            return preview
     if action in ("providerAdd", "providerAppend", "providerDelete", "providerEdit"):
         return _change(access, data, doc, tag, current)
     return _probe(access, doc, tag, data, current)

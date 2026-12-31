@@ -113,6 +113,9 @@ class State:
             )
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE")
+            from .publication import SCHEMA as public_schema
+
+            db.execute(public_schema)
             if db.execute("SELECT 1 FROM owner").fetchone():
                 raise Problem("already-initialized")
             db.execute("INSERT INTO owner VALUES(?)", (owner,))
@@ -175,11 +178,13 @@ class State:
 
     @staticmethod
     def _restricted(db, actor=None):
-        tables = ("delegations", "pool_policies", "pool_policies_v2")
+        from .auth import unique
+
+        tables = ("delegations", "pool_policies", "pool_policies_v2", "pool_policies_v3")
         present = {
             row[0]
             for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?,?)", tables
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?,?,?)", tables
             )
         }
         for table in tables:
@@ -200,18 +205,22 @@ class State:
                 pools = json.loads(ids)
                 check(type(pools) is list and pools and all(type(p) is str for p in pools))
                 check(len(set(pools)) == len(pools))
-                value = json.loads(raw)
-                if table != "delegations":
+                value = json.loads(raw, object_pairs_hook=unique)
+                if table == "pool_policies_v3":
+                    check(permissions.valid_assignments(pools, value), "invalid pool assignments")
+                    yield address, pools, value, None
+                elif table != "delegations":
                     check(
-                        permissions.valid_policy(value)
+                        permissions.valid_policy(value, historical=True)
                         and ("fast" in value["actions"]) == (table == "pool_policies_v2"),
                         "invalid administrator policy",
                     )
-                    yield address, pools, value["actions"], value["profile"]
+                    yield address, pools, None, version(value)
                 else:
-                    yield address, pools, permissions.normalize(value, permissions.STANDALONE), None
+                    permissions.normalize(value, permissions.STANDALONE)
+                    yield address, pools, None, version(value)
 
-    def access(self, actor):
+    def access(self, actor, slug=None):
         """Read the role, operation grants and enabled pools in one short snapshot."""
         with self.db() as db:
             db.execute("BEGIN")
@@ -221,20 +230,28 @@ class State:
             allowed = {
                 row[0] for row in db.execute("SELECT pool FROM grants WHERE email=?", (actor,))
             }
-            rights = list(permissions.STANDALONE)
-            for _, ids, rights, _ in self._restricted(db, actor):
+            policies = None
+            for _, ids, policies, _ in self._restricted(db, actor):
                 if allowed:
                     raise Problem("forbidden", 403)
                 allowed = set(ids)
             allowed &= active
             if not allowed:
                 raise Problem("unassigned", 403)
-            return False, allowed, permissions.for_pool_admin(rights)
+            if slug is not None and slug not in allowed:
+                raise Problem("forbidden", 403)
+            policies = policies or permissions.daily_assignments(allowed)
+            rights = {
+                pid: permissions.for_pool_admin(policies[pid]["actions"]) for pid in sorted(allowed)
+            }
+            return False, allowed, permissions.PoolRights(rights, slug)
 
-    def role(self, actor, permission=None):
-        owner, allowed, rights = self.access(actor)
-        if permission and permission not in rights:
-            raise Problem("forbidden", 403)
+    def role(self, actor, permission=None, slug=None):
+        owner, allowed, rights = self.access(actor, slug)
+        if permission and not owner:
+            allowed = {pid for pid in allowed if permission in rights.by_pool[pid]}
+            if not allowed or slug is not None and slug not in allowed:
+                raise Problem("forbidden", 403)
         return owner, allowed
 
     def roster(self):
@@ -247,74 +264,67 @@ class State:
         admins = {}
         for row in db.execute("SELECT * FROM grants ORDER BY email,pool"):
             admins.setdefault(row["email"], []).append(row["pool"])
-        restricted = {}
-        profiles = {}
-        for addr, pools, rights, profile in self._restricted(db):
+        check(owner not in admins, "conflicting administrator grants")
+        legacy = dict.fromkeys(admins, "grants")
+        policies = {address: permissions.daily_assignments(ids) for address, ids in admins.items()}
+        for addr, pools, rows, old in self._restricted(db):
             check(addr != owner and addr not in admins, "conflicting administrator grants")
             admins[addr] = pools
-            restricted[addr] = rights
-            if profile:
-                profiles[addr] = profile
+            policies[addr] = rows or permissions.daily_assignments(pools)
+            if old:
+                legacy[addr] = old
         return {
             "owner": owner,
             "admins": admins,
-            "permissions": restricted,
-            "profiles": profiles,
+            "poolPolicies": policies,
+            "legacy": legacy,
             "names": {row[0]: [row[1], row[2]] for row in db.execute("SELECT * FROM admin_names")},
             "enabled": self._pool_states(db),
         }
 
     @staticmethod
-    def _store_grant(db, address, pools, rights, profile, policy=None):
+    def _store_grant(db, address, assignments, profile):
         db.execute("DELETE FROM grants WHERE email=?", (address,))
         db.execute("DELETE FROM admin_names WHERE email=?", (address,))
-        if pools:
-            db.execute(
-                "INSERT INTO admin_names VALUES(?,?,?)",
-                (address, *profile),
-            )
-        if pools and policy is not None:
-            # Older Deck versions cannot turn an unknown level into full access.
-            # Their own revoke/regrant retires it with the corresponding name.
-            check(permissions.valid_policy(policy))
-            # 0.11.1 validates every known policy at startup. Only store grants
-            # containing the new action separately. No eager database migration.
-            if "fast" in policy["actions"]:
-                table, trigger = "pool_policies_v2", "retire_pool_policy_v2"
-            else:
-                table, trigger = "pool_policies", "retire_pool_policy"
-            db.execute(
-                f"CREATE TABLE IF NOT EXISTS {table}("
-                "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
-            )
-            db.execute(
-                f"CREATE TRIGGER IF NOT EXISTS {trigger} "
-                "AFTER DELETE ON admin_names BEGIN "
-                f"DELETE FROM {table} WHERE email=OLD.email; END"
-            )
-            db.execute(
-                f"INSERT INTO {table} VALUES(?,?,?)",
-                (address, json.dumps(sorted(pools)), json.dumps(policy)),
-            )
-        elif pools and rights != list(permissions.STANDALONE):
-            # On rollback old Deck sees no grant. Its existing grant/revoke
-            # path always deletes the name first, retiring this assignment
-            # too, so it cannot reappear after a second upgrade.
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS delegations("
-                "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TRIGGER IF NOT EXISTS retire_delegation "
-                "AFTER DELETE ON admin_names BEGIN "
-                "DELETE FROM delegations WHERE email=OLD.email; END"
-            )
-            db.execute(
-                "INSERT INTO delegations VALUES(?,?,?)",
-                (address, json.dumps(sorted(pools)), json.dumps(rights)),
-            )
-        else:
-            db.executemany("INSERT INTO grants VALUES(?,?)", [(address, p) for p in pools])
+        if not assignments:
+            return
+        check(permissions.valid_assignments(assignments, assignments))
+        db.execute("INSERT INTO admin_names VALUES(?,?,?)", (address, *profile))
+        # Older readers cannot turn scoped permissions into broader access.
+        # Their revoke/regrant path also removes our row before reusing the name.
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS pool_policies_v3("
+            "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TRIGGER IF NOT EXISTS retire_pool_policy_v3 "
+            "AFTER DELETE ON admin_names BEGIN "
+            "DELETE FROM pool_policies_v3 WHERE email=OLD.email; END"
+        )
+        db.execute(
+            "INSERT INTO pool_policies_v3 VALUES(?,?,?)",
+            (address, json.dumps(sorted(assignments)), json.dumps(assignments)),
+        )
+
+    def _migrate_grants(self, db):
+        roster = self._roster(db)
+        changed = 0
+        for address in roster["legacy"]:
+            assignments = roster["poolPolicies"][address]
+            if any(roster["enabled"].get(pid) for pid in assignments):
+                name = roster["names"].get(address, ["", "池管理员"])
+                self._store_grant(db, address, assignments, name)
+                changed += 1
+        if changed:
+            # Confirm the old grant/retirement triggers worked before commit.
+            check(self._roster(db)["poolPolicies"] == roster["poolPolicies"])
+        return changed
+
+    def migrate_grants(self):
+        """Only at service startup. A check or read never rewrites the database."""
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._migrate_grants(db)
 
     def change(self, actor, command):
         # Caller holds the process-wide mutation lock. Recheck role under the write transaction.
@@ -327,18 +337,19 @@ class State:
             common = {"action", "request", "version"}
             action = command["action"]
 
-            def current_policy(address):
-                return {
-                    "profile": roster["profiles"].get(address, "legacy"),
-                    "actions": permissions.expand(
-                        roster["permissions"].get(address, permissions.STANDALONE)
-                    ),
-                }
-
             if action == "grant":
                 strict(
                     command,
-                    common | {"email", "pools", "alias", "fullname", "permissions", "profile"},
+                    common
+                    | {
+                        "email",
+                        "pools",
+                        "alias",
+                        "fullname",
+                        "permissions",
+                        "profile",
+                        "poolPolicies",
+                    },
                 )
                 address = email(command["email"])
                 check(address != actor)
@@ -348,28 +359,27 @@ class State:
                     and len(pools) == len(set(pools))
                     and set(pools) <= self.cfg.pools.keys()
                 )
-                previous = current_policy(address) if address in roster["admins"] else None
-                policy = None
-                rights = roster["permissions"].get(address, list(permissions.STANDALONE))
-                if pools and "profile" in command:
-                    policy = permissions.edit_policy(command, previous)
-                elif pools and address in roster["profiles"]:
-                    if "permissions" in command:
-                        raise Problem("changed")
-                    policy = previous
-                elif pools:
-                    rights = permissions.legacy_selection(
-                        command.get("permissions", rights),
-                        permissions.STANDALONE,
-                        previous["actions"] if previous else None,
+                previous = roster["poolPolicies"].get(address, {})
+                selected = [pid for pid in pools if roster["enabled"][pid]]
+                if (
+                    "permissions" in command
+                    and "profile" not in command
+                    and any(p["profile"] != "legacy" for p in previous.values())
+                ):
+                    raise Problem("changed")
+                assignments = permissions.edit_assignments(
+                    command, selected, previous, permissions.STANDALONE
+                )
+                if pools:
+                    check(all(roster["enabled"][pid] or pid in previous for pid in pools))
+                    assignments.update(
+                        {pid: p for pid, p in previous.items() if not roster["enabled"][pid]}
                     )
                 self._store_grant(
                     db,
                     address,
-                    pools,
-                    rights,
+                    assignments,
                     (command.get("alias"), command.get("fullname")),
-                    policy,
                 )
                 self.event(
                     db,
@@ -382,30 +392,11 @@ class State:
                 )
             elif action == "batch":
                 strict(command, common | permissions.BATCH_FIELDS | {"profile"})
-                current = {
-                    addr: roster["permissions"].get(addr, permissions.STANDALONE)
-                    for addr, ids in roster["admins"].items()
-                    if addr != actor and ids and set(ids) <= self.cfg.pools.keys()
-                }
-                if "profile" in command:
-                    changes = permissions.batch_policies(
-                        command, {e: current_policy(e) for e in current}
-                    )
-                else:
-                    if any(e in roster["profiles"] for e in permissions.targets(command, current)):
-                        raise Problem("changed")
-                    changes = permissions.batch_changes(command, current, permissions.STANDALONE)
-                for address, rights in changes.items():
-                    pools = roster["admins"][address]
+                active = {pid for pid, enabled in roster["enabled"].items() if enabled}
+                changes = permissions.batch_assignments(command, roster["poolPolicies"], active)
+                for address, assignments in changes.items():
                     profile = roster["names"].get(address, ["", "池管理员"])
-                    self._store_grant(
-                        db,
-                        address,
-                        pools,
-                        rights,
-                        profile,
-                        rights if "profile" in command else None,
-                    )
+                    self._store_grant(db, address, assignments, profile)
                 if changes:
                     self.event(db, command["request"], actor, "", action, ",".join(changes), "ok")
             elif action == "enable":
@@ -413,6 +404,8 @@ class State:
                 pid, value = command["pool"], command["enabled"]
                 check(pid in self.cfg.pools and type(value) is bool)
                 db.execute("INSERT OR REPLACE INTO pools VALUES(?,?)", (pid, int(value)))
+                if value:
+                    self._migrate_grants(db)
                 self.event(db, command["request"], actor, "", action, pid + " " + str(value), "ok")
             else:
                 raise Problem("invalid", 400)
@@ -454,6 +447,7 @@ class State:
         check_pending=True,
         retained=None,
         history=None,
+        linkable=None,
         observe=False,
         owner=False,
         include_edits=True,
@@ -512,11 +506,11 @@ class State:
                     profile["generatedName"] = True
                     unlinked.add(mid)
             returning = set()
-            if include_edits and (unlinked or (profiles and not owner)):
+            if include_edits and (unlinked or profiles):
                 for (mid,) in db.execute("SELECT mid FROM profiles WHERE pool<>?", (pool,)):
                     if mid in unlinked:
                         returning.add(mid)
-                    elif not owner and mid in profiles:
+                    elif mid in profiles:
                         profiles[mid]["canEditMember"] = False
             now = int(time.time())
             if history is not None and extras:
@@ -558,14 +552,25 @@ class State:
                     extras
                     and db.execute(
                         "SELECT 1 FROM former_keys WHERE pool=? AND at<? LIMIT 1",
-                        (pool, now - 3 * 86400),
+                        (pool, now - RETENTION),
                     ).fetchone()
                 ):
                     db.execute(
-                        "DELETE FROM former_keys WHERE pool=? AND at<?", (pool, now - 3 * 86400)
+                        "DELETE FROM former_keys WHERE pool=? AND at<?", (pool, now - RETENTION)
+                    )
+            if linkable is not None and not pending:
+                # A matching import ID in another pool never owns this key.
+                # Only this pool's saved or retired bindings can block a new link.
+                linkable.update(live.keys() - links.keys())
+                if linkable and extras:
+                    linkable.difference_update(
+                        kid
+                        for (kid,) in db.execute(
+                            "SELECT kid FROM former_keys WHERE pool=?", (pool,)
+                        )
                     )
         for mid in returning.intersection(profiles):
-            profiles[mid].update(linkRequired=True, canEditMember=owner)
+            profiles[mid].update(linkRequired=True, canEditMember=False)
         if retained is not None:
             # Copy after recognizing placeholders, including revoked imports.
             for mid, stamp in idle.items():
@@ -584,7 +589,9 @@ class State:
                     canEditMember=include_edits,
                 )
                 if mid in returning:
-                    profile.update(linkRequired=True, canEditMember=owner)
+                    profile.update(linkRequired=True, canEditMember=False)
+            if profile.get("generatedName"):
+                profile.update(unlinked=True, canEditMember=False)
             members[kid] = profile
         return members, pending
 
@@ -611,96 +618,99 @@ class State:
         }
 
     @classmethod
-    def _unique(cls, db, mid, alias, fullname, *, placeholder=False):
+    def _unique(cls, db, pid, mid, alias, fullname, *, placeholder=False):
         a, f = normalized(alias), normalized(fullname)
         generated = cls._placeholders(db) if f == "未命名" and not placeholder else set()
-        for pool, other, short, full in db.execute("SELECT pool,mid,alias,fullname FROM profiles"):
+        for pool, other, short, full in db.execute(
+            "SELECT pool,mid,alias,fullname FROM profiles WHERE pool=?", (pid,)
+        ):
             if other != mid and (
                 normalized(short) == a
                 or (not placeholder and (pool, other) not in generated and normalized(full) == f)
             ):
                 raise Problem("alias-in-use")
 
-    def _shareable_profiles(self, db, member=None):
-        """Use the same eligible sources for the owner picker and a new pool link."""
-        active = self._pool_states(db)
-        generated = None
-        choices = {}
-        query = "SELECT pool,mid,alias,fullname,revision FROM profiles"
-        if member is not None:
-            query += " WHERE mid=?"
-        for row in db.execute(query + " ORDER BY pool,mid", () if member is None else (member,)):
-            if not active.get(row["pool"]):
-                continue
-            mid = row["mid"]
-            if row["fullname"] == "未命名":
-                if generated is None:
-                    generated = {identity for _, identity in self._placeholders(db)}
-                if mid in generated:
-                    continue
-            if mid not in choices:
-                choices[mid] = dict(
-                    memberId=mid,
-                    alias=row["alias"],
-                    fullname=row["fullname"],
-                    version=row["revision"],
-                )
-            elif prior := choices[mid]:
-                # Do not choose a different name based on directory ordering.
-                if prior["alias"] != row["alias"] or prior["fullname"] != row["fullname"]:
-                    choices[mid] = None
-        return choices
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reserved_names'"
+        ).fetchone():
+            for kind, name in (("alias", a), ("fullname", f)):
+                if db.execute(
+                    "SELECT 1 FROM reserved_names WHERE pool=? AND digest=? AND expires>?",
+                    (pid, version([pid, kind, name]), int(time.time())),
+                ).fetchone():
+                    raise Problem("alias-in-use")
 
-    def proposal(self, choices, cmd, *, owner=False):
+    def proposal(self, choices, cmd):
         alias, fullname = label(cmd["alias"]), label(cmd["fullname"])
         mid = cmd["member"]
-        original = None
+        pool = cmd["pool"]
         with self.db() as db:
             db.execute("BEGIN")
-            placeholder = False
             if mid is not None:
-                # An active or retained profile in the target pool always wins.
-                current = None
-                for kid, profile in choices.items():
-                    if profile["memberId"] != mid:
-                        continue
-                    current = profile
-                    placeholder = current.get("generatedName") is True
-                    if not placeholder:
-                        break
-                    if imported_member_id(cmd["pool"], kid) == mid:
-                        original = kid
-                        break
-                if current is None:
-                    current = db.execute(
-                        "SELECT alias,fullname FROM profiles WHERE pool=? AND mid=?",
-                        (cmd["pool"], mid),
-                    ).fetchone()
-                    if current and current["fullname"] == "未命名":
-                        placeholder = (cmd["pool"], mid) in self._placeholders(db)
-                    if not current and owner:
-                        current = self._shareable_profiles(db, mid).get(mid)
-                if (
-                    not current
-                    or current["alias"].casefold() != alias.casefold()
-                    or current["fullname"] != fullname
-                ):
+                if any(m["memberId"] == mid for m in choices.values()):
+                    raise Problem("member-key")
+                current = db.execute(
+                    "SELECT alias,fullname FROM profiles WHERE pool=? AND mid=?", (pool, mid)
+                ).fetchone()
+                if not current or tuple(current) != (alias, fullname):
                     raise Problem("changed")
-                if (
-                    placeholder
-                    and db.execute(
-                        "SELECT 1 FROM profiles WHERE mid=? AND pool<>? LIMIT 1",
-                        (mid, cmd["pool"]),
-                    ).fetchone()
-                ):
-                    raise Problem("changed")
-            self._unique(db, mid, alias, fullname, placeholder=placeholder)
+            self._unique(db, pool, mid, alias, fullname)
         if mid is None:
             desired = normalized(alias)
             if any(normalized(m["alias"]) == desired for m in choices.values()):
                 raise Problem("alias-in-use")
             mid = "member-" + secrets.token_hex(16)
-        return mid, alias, fullname, original
+        return mid, alias, fullname, None
+
+    def previous_scopes(self, pool, mid):
+        """A known Deck revocation must match this exact period of inactivity."""
+        with self.db() as db:
+            db.execute("BEGIN")
+            if (
+                db.execute("SELECT 1 FROM members WHERE pool=? AND label=?", (pool, mid)).fetchone()
+                or not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_idle'"
+                ).fetchone()
+            ):
+                raise Problem("continuity")
+            rows = db.execute(
+                "SELECT hid,at,since FROM former_keys JOIN member_idle USING(pool,mid) "
+                "WHERE pool=? AND mid=? AND at>=?",
+                (pool, mid, int(time.time()) - RETENTION),
+            ).fetchall()
+            if not rows or not any(r["at"] == r["since"] for r in rows):
+                raise Problem("continuity")
+            return {r["hid"] for r in rows}
+
+    def link_member(self, actor, pool, cmd, profile):
+        """Only metadata changes. Never attach an already owned or reintroduced key."""
+        mid, alias, fullname, _ = profile
+        kid = cmd["keyId"]
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._pending(db, pool):
+                raise Problem("pool-held")
+            self._member_tables(db)
+            if db.execute(
+                "SELECT 1 FROM members WHERE pool=? AND kid=? "
+                "UNION ALL SELECT 1 FROM former_keys WHERE pool=? AND kid=?",
+                (pool, kid, pool, kid),
+            ).fetchone():
+                raise Problem("changed")
+            self._unique(db, pool, mid, alias, fullname)
+            if cmd.get("memberId"):
+                row = db.execute(
+                    "SELECT alias,fullname FROM profiles JOIN member_idle USING(pool,mid) "
+                    "WHERE pool=? AND mid=?",
+                    (pool, mid),
+                ).fetchone()
+                if not row or tuple(row) != (alias, fullname):
+                    raise Problem("changed")
+                db.execute("DELETE FROM member_idle WHERE pool=? AND mid=?", (pool, mid))
+            else:
+                db.execute("INSERT INTO profiles VALUES(?,?,?,?,1)", (pool, mid, alias, fullname))
+            db.execute("INSERT INTO members VALUES(?,?,?)", (pool, kid, mid))
+            self.event(db, cmd["request"], actor, pool, "link", kid, "ok")
 
     def update_member(self, actor, pool, read_keys, cmd):
         """Return only the pools whose displayed profile may have changed."""
@@ -755,66 +765,30 @@ class State:
             related = db.execute(
                 "SELECT pool,alias,fullname FROM profiles WHERE mid=? AND pool<>?", (mid, pool)
             ).fetchall()
-            if related and owner_address(db) != actor:
+            if related or current.get("generatedName"):
                 raise Problem("forbidden", 403)
-            generated = current.get("generatedName") is True
-            relink = bool(related) and generated
-            # Bind the intent and the local fields shown when the form opened.
-            # A recovery must never silently become a rename, or vice versa.
             expect(
                 cmd.get("expectedProfile"),
                 dict(
                     alias=current["alias"],
                     fullname=current["fullname"],
                     inactiveSince=current.get("inactiveSince"),
-                    generatedName=generated,
-                    linkRequired=relink,
+                    generatedName=False,
+                    linkRequired=False,
                 ),
             )
-            placeholder = fullname == "未命名" and generated
             if fullname == "未命名" and current["fullname"] != fullname:
                 # The original link may be gone after rotation. Do not infer
                 # provenance from a short-lived history of retired keys.
                 raise Problem("placeholder-name", 400)
-            if relink:
-                # Display aliases use uppercase. Match like the issue picker,
-                # then keep the original spelling, without rewriting siblings.
-                names = {(r["alias"], r["fullname"]) for r in related}
-                if (
-                    placeholder
-                    or len(names) != 1
-                    or related[0]["alias"].casefold() != alias.casefold()
-                    or related[0]["fullname"] != fullname
-                ):
-                    raise Problem("confirm-link", 400)
-                alias = related[0]["alias"]
-            self._unique(db, mid, alias, fullname, placeholder=placeholder)
+            self._unique(db, pool, mid, alias, fullname)
             db.execute(
                 "INSERT OR REPLACE INTO profiles VALUES(?,?,?,?,?)",
                 (pool, mid, alias, fullname, cmd["expectedVersion"] + 1),
             )
-            if related and not relink:
-                db.execute(
-                    "UPDATE profiles SET alias=?,fullname=?,revision=revision+1 WHERE mid=? AND pool<>?",
-                    (alias, fullname, mid, pool),
-                )
-            for kid, who in live.items():
-                if who["memberId"] == mid and who.get("generatedName"):
-                    db.execute("INSERT OR IGNORE INTO members VALUES(?,?,?)", (pool, kid, mid))
             self.event(db, cmd["request"], actor, pool, "rename", mid, "ok")
             db.execute("INSERT INTO confirmations VALUES(?,?)", (cmd["request"], digest))
-        return (pool,) if relink else (pool, *(r["pool"] for r in related))
-
-    def owner_choices(self, actor, local):
-        with self.db() as db:
-            db.execute("BEGIN")
-            if owner_address(db) != actor:
-                raise Problem("forbidden", 403)
-            choices = {m["memberId"]: m for m in local}
-            for mid, profile in self._shareable_profiles(db).items():
-                if profile:
-                    choices.setdefault(mid, profile)
-            return list(choices.values())
+        return (pool,)
 
     def remove_member(self, actor, pool, keys, cmd):
         from .native import key_id
@@ -831,11 +805,23 @@ class State:
                 if (links.get(kid) or imported_member_id(pool, kid)) == mid:
                     raise Problem("changed")
             row = db.execute(
-                "SELECT revision,since FROM profiles JOIN member_idle USING(pool,mid) WHERE pool=? AND mid=?",
+                "SELECT revision,since,alias,fullname FROM profiles "
+                "JOIN member_idle USING(pool,mid) WHERE pool=? AND mid=?",
                 (pool, mid),
             ).fetchone()
-            if not row or tuple(row) != (cmd["expectedVersion"], cmd["inactiveSince"]):
+            if not row or tuple(row)[:2] != (cmd["expectedVersion"], cmd["inactiveSince"]):
                 raise Problem("changed")
+            now = int(time.time())
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS reserved_names("
+                "pool TEXT,digest TEXT,expires INTEGER NOT NULL,PRIMARY KEY(pool,digest))"
+            )
+            db.execute("DELETE FROM reserved_names WHERE pool=? AND expires<=?", (pool, now))
+            for field in ("alias", "fullname"):
+                db.execute(
+                    "INSERT OR REPLACE INTO reserved_names VALUES(?,?,?)",
+                    (pool, version([pool, field, normalized(row[field])]), now + RETENTION),
+                )
             self._detach(db, pool, links, {mid})
             self.event(db, cmd["request"], actor, pool, "remove-member", mid, "ok")
 

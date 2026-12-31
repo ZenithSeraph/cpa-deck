@@ -14,10 +14,11 @@ from threading import RLock
 from .auth import unique
 from .ledger import history_id
 from .managed.codex_login import DEVICE_STARTS
+from . import budget_cycle
+from .billing_compat import BillingAPI, SCOPED_BILLING as BILLING, plan_settings
 from .config import check, strict
 from .cpa_api import (
     API_CALL,
-    BILLING,
     KEYS,
     PLUGINS,
     active_billing,
@@ -30,7 +31,7 @@ from .cpa_api import (
 )
 from .state import Problem, expect, version
 
-PERIODS = (86400, 604800, 2592000)
+PERIODS = tuple(budget_cycle.PERIODS.values())
 HEX = re.compile("[0-9a-f]{64}")
 MAX_RESPONSE = 2 * 1024 * 1024
 
@@ -98,7 +99,15 @@ def plan_binding(record, plans):
     """Ignore changing balances, but check the assigned limits and window anchors."""
     bound = record.get("plan_id") or ""
     plan = plans.get(bound) or {}
-    fields = ("id", "period_seconds", "amount", "cycle_anchor_at", "request_limit", "token_limit")
+    fields = (
+        "id",
+        "period_seconds",
+        "amount",
+        "amount_usd",
+        "cycle_anchor_at",
+        "request_limit",
+        "token_limit",
+    )
     windows = [[w.get(k) for k in fields] for w in plan.get("windows") or []]
     return version([bound, plan.get("currency"), plan.get("shared_quota", False), windows])
 
@@ -112,9 +121,12 @@ def cycle_time(value):
     return value
 
 
-def limit_version(directory_version, policy_version):
-    # The operator confirmed both the member and the current Billing policy.
-    return version([directory_version, policy_version]) if directory_version else None
+def limit_version(directory_version, policy_version, api=None):
+    # Bind the confirmation to the active plugin generation as well as its plan.
+    values = [directory_version, policy_version]
+    if api:
+        values.append(api.identity)
+    return version(values) if directory_version else None
 
 
 def budget(pool, key, records, plans, *, bindings=None, project=None):
@@ -130,17 +142,18 @@ def budget(pool, key, records, plans, *, bindings=None, project=None):
     if bindings is None:
         bindings = plan_members(records)
     owners = bindings.get(rid, [])
+    settings = plan_settings(plans.get(bound or rid))
     output = {
         "concurrency": concurrency,
         "amount": None,
         "period": None,
         "used": None,
         "binding": plan_binding(record, plans),
-        "version": version([pool.id, sid, concurrency, bound, plan, owners]),
+        "version": version([pool.id, sid, concurrency, bound, settings, owners]),
         "managed": False,
     }
     if project is not None:
-        output["projectedVersion"] = version([pool.id, sid, project, bound, plan, owners])
+        output["projectedVersion"] = version([pool.id, sid, project, bound, settings, owners])
     if (bound and bound != rid) or (bound and not plan) or any(s != sid for s in owners):
         return output
     if plan is not None:
@@ -161,11 +174,19 @@ def budget(pool, key, records, plans, *, bindings=None, project=None):
             or win.get("request_limit", 0) != 0
         ):
             return output
+        try:
+            anchor = budget_cycle.native(win)
+        except ValueError:
+            return output
         if bound:
+            if anchor is not None:
+                output["cycleAnchor"] = anchor
             output.update(amount=money(win["amount"]), period=win["period_seconds"])
             views = record.get("windows") or []
             if len(views) == 1 and views[0].get("id") == win["id"]:
                 view = views[0]
+                if not budget_cycle.consistent(view, win):
+                    return output
                 balances = [
                     d
                     for d in view.get("dimensions") or []
@@ -213,10 +234,13 @@ class Native:
         self.retry = 0
         self.lock = RLock()
 
-    def call(self, path, method="GET", body=None, etag=None, *, report_size=None):
+    def call(self, path, method="GET", body=None, etag=None, *, report_size=None, billing=None):
         headers = {"Authorization": "Bearer " + self.pool.secret}
         if etag:
             headers["If-Match"] = etag
+        if billing is not None:
+            path, extra = billing.request(method, path)
+            headers.update(extra)
         with self.lock:
             if self.retry > time.monotonic():
                 raise Problem("limited", 503)
@@ -225,7 +249,7 @@ class Native:
             try:
                 options = {"report_size": report_size} if report_size is not None else {}
                 data, fields = exchange(self.pool.port, path, headers, method, body, **options)
-                if path.startswith(BILLING + "/"):
+                if billing is not None or path.startswith(BILLING + "/"):
                     billing_reply(data)
                 return data, fields
             except Problem as err:
@@ -243,17 +267,29 @@ class Native:
             tag = response_etag(headers)
             return rows, tag if re.fullmatch(r'"[a-f0-9]{64}"', tag) else None
 
-    def policies(self):
+    def billing_health(self, api, *, require_budget=False):
         check(self.pool.billing)
         with reading("billing-unavailable"):
-            status = self.call(PLUGINS)[0]
-            if active_billing(status) is None:
+            plugin = active_billing(self.call(PLUGINS)[0])
+            if plugin is None:
                 raise Problem("billing-unavailable", 503)
-            records = index(self.call(BILLING + "/keys")[0]["keys"], "scope")
-            check(all(HEX.fullmatch(s) for s in records))
-            return records, index(self.call(BILLING + "/plans")[0]["plans"], "id")
+            capable = api.observe(plugin).budgets
+            if require_budget and not capable:
+                raise Problem("billing-cycle")
+            return dict(available=True, usdBudgets=capable)
 
-    def change(self, state, actor, cmd):
+    def policies(self, *, api=None, health=None, require_budget=False):
+        with reading("billing-unavailable"):
+            api = api or BillingAPI()
+            capability = self.billing_health(api, require_budget=require_budget)
+            if health is not None:
+                health.update(capability)
+            records = index(self.call("/keys", billing=api)[0]["keys"], "scope")
+            check(all(HEX.fullmatch(s) for s in records))
+            plans = index(self.call("/plans", billing=api)[0]["plans"], "id")
+            return records, plans
+
+    def change(self, state, actor, cmd, *, batch=False):
         pid = self.pool.id
         from . import issuance
 
@@ -269,13 +305,23 @@ class Native:
             "concurrency": {"kid", "concurrency"},
         }
         fields = common | extra[action]
-        strict(cmd, fields | ({"templateVersion", "override"} if issuing else set()), fields)
+        optional = {"templateVersion", "override"} if issuing else set()
+        if action == "budget":
+            optional.add("cycleAnchor")
+        strict(cmd, fields | optional, fields)
         if changing and not self.pool.keys_write:
             raise Problem("read-only", 403)
         if action in ("budget", "concurrency") and not self.pool.billing_write:
             raise Problem("read-only", 403)
         check(isinstance(cmd["version"], str) and HEX.fullmatch(cmd["version"]))
         with self.lock:
+            grant = state.access(actor, pid)
+            rights = grant[2]
+
+            def authorize():
+                if pid not in grant[1] or state.access(actor, pid) != grant:
+                    raise Problem("forbidden", 403)
+
             state.check_hold(actor, pid, cmd)
             keys, tag = self.keys()
             if not tag:
@@ -288,20 +334,36 @@ class Native:
                 expect(cmd["version"], directory_version)
             old_key = None
             offer = profile = provision = policy = None
+            api = BillingAPI()
             if action != "create":
                 old_key = next((k for k in keys if key_id(k) == cmd["kid"]), None)
                 if not old_key:
                     raise Problem("changed")
             preserved = {}
             if issuing:
-                offer = issuance.choose(pid, state.templates(pid), cmd, self.pool.billing_write)
+                prior = ()
                 if action == "create":
-                    profile = state.proposal(directory, cmd, owner=state.role(actor)[0])
+                    profile = state.proposal(directory, cmd)
+                    if cmd["member"] is not None:
+                        issuance.require(rights, "revoke")
+                        prior = state.previous_scopes(pid, profile[0])
                 else:
                     who = directory[cmd["kid"]]
                     if who.get("generatedName"):
                         raise Problem("changed")
+                    if sum(m["memberId"] == who["memberId"] for m in directory.values()) != 1:
+                        raise Problem("member-key")
                     profile = who["memberId"], who["alias"], who["fullname"], None
+                rows = state.templates(pid)
+                replacement = bool(old_key or prior)
+                policy = issuance.authorize_issue(pid, rows, cmd, rights, replacement=replacement)
+                if replacement:
+                    if self.pool.billing and not self.pool.billing_write:
+                        raise Problem("continuity")
+                    offer = policy
+                else:
+                    issue = dict(cmd, override=policy) if "override" in cmd else cmd
+                    offer = issuance.choose(pid, rows, issue, self.pool.billing_write)
                 key = "sk-" + secrets.token_urlsafe(32)
                 check(key_id(key) not in directory)
                 if self.pool.billing_write:
@@ -311,16 +373,22 @@ class Native:
                             keys,
                             key,
                             offer,
-                            self.policies,
-                            lambda path, body: self.call(BILLING + path, "POST", body)[0],
+                            lambda: self.policies(
+                                api=api, require_budget=offer["amount"] is not None
+                            ),
+                            lambda path, body: self.call(path, "POST", body, billing=api)[0],
+                            replace=old_key,
+                            prior=prior,
                         )
+                        api.issuance(offer)
             else:
                 key = old_key
                 if action == "revoke":
                     if len(keys) <= 1:
                         raise Problem("last-key")
                     if self.pool.billing_write:
-                        records, plans = self.policies()
+                        records, plans = self.policies(api=api)
+                        api.require("POST", "/keys/sync")
                         for existing in keys:
                             sid = scope(existing)
                             row = records.get(sid)
@@ -328,42 +396,49 @@ class Native:
                                 preserved[sid] = issuance.binding(row, plans)
             kid = key_id(key)
             if action in ("budget", "concurrency"):
-                policy = self.policy_edit(key, cmd, directory_version)
+                issuance.edit_rights(cmd, rights, batch=batch)
+                if batch:
+                    who = directory[kid]
+                    if (
+                        who.get("unlinked")
+                        or who.get("linkRequired")
+                        or sum(m["memberId"] == who["memberId"] for m in directory.values()) != 1
+                    ):
+                        raise Problem("changed")
+                policy = self.policy_edit(key, cmd, directory_version, api, rights)
+                with reading("billing-unavailable"):
+                    api.require(policy[1], policy[0])
                 expect(self.keys(), (keys, tag))
+            if provision:
+                provision.before_replace()
+            authorize()
             state.prepare(actor, pid, cmd, kid)
             writing_keys = False
             next_version = None
             try:
                 if changing:
-                    updated = keys + [key] if issuing else [k for k in keys if k != key]
+                    if action == "rotate":
+                        updated = [key if k == old_key else k for k in keys]
+                    else:
+                        updated = keys + [key] if issuing else [k for k in keys if k != key]
                     writing_keys = True
                     self.call(KEYS, "PUT", updated, tag)
                     writing_keys = False
                     after, after_tag = self.keys()
                     check(after == updated and after_tag and after_tag != tag)
                     if provision:
-                        provision.apply(updated, lambda: expect(self.keys(), (updated, after_tag)))
+
+                        def confirm():
+                            expect(self.keys(), (updated, after_tag))
+                            authorize()
+
+                        provision.apply(updated, confirm)
                     elif self.pool.billing_write:
-                        self.sync(after, after_tag, preserved)
-                    if action == "rotate":
-                        final = [k for k in updated if k != old_key]
-                        if provision:
-                            provision.before_retire(
-                                updated, lambda: expect(self.keys(), (updated, after_tag))
-                            )
-                        # Once issued, a stale second PUT is an unresolved pair.
-                        # Do not mark the whole operation as a no-write conflict.
-                        self.call(KEYS, "PUT", final, after_tag)
-                        saved, final_tag = self.keys()
-                        check(saved == final and final_tag and final_tag != after_tag)
-                        if provision:
-                            provision.retire(
-                                final, old_key, lambda: expect(self.keys(), (final, final_tag))
-                            )
+                        self.sync(after, after_tag, preserved, api)
                 elif policy:
                     path, method, body, verify = policy
-                    self.call(BILLING + path, method, body)
-                    records, plans = self.policies()
+                    self.call(path, method, body, billing=api)
+                    records, plans = self.policies(api=api)
                     next_version = verify(budget(self.pool, key, records, plans), plans)
                     check(self.keys() == (keys, tag))
                 retired = None
@@ -386,28 +461,31 @@ class Native:
                 return {"kid": kid, "nextVersion": next_version}
             return {"key": key, "kid": kid, "alias": profile[1]} if issuing else {"kid": kid}
 
-    def sync(self, keys, tag, preserved):
+    def sync(self, keys, tag, preserved, api):
         check(self.pool.billing_write and keys and tag)
         check(self.keys() == (keys, tag))
-        self.call(BILLING + "/keys/sync", "POST", {"keys": keys, "allow_empty": False})
-        records, plans = self.policies()
+        self.call("/keys/sync", "POST", {"keys": keys, "allow_empty": False}, billing=api)
+        records, plans = self.policies(api=api)
         live = billing_scopes(records)
         check(live == set(map(scope, keys)) and self.keys() == (keys, tag))
         for sid, previous in preserved.items():
             row = records[sid]
             check(previous == (row.get("concurrency_limit", 0), plan_binding(row, plans)))
 
-    def policy_edit(self, key, cmd, directory_version):
+    def policy_edit(self, key, cmd, directory_version, api, rights):
+        from . import issuance
+
         concurrent = cmd["action"] == "concurrency"
         value = cmd["concurrency"] if concurrent else None
         if concurrent:
             check(type(value) is int and 0 <= value <= 10000)
-        records, plans = self.policies()
+        health = {}
+        records, plans = self.policies(health=health, api=api)
         with reading("billing-unavailable"):
             current = budget(self.pool, key, records, plans, project=value)
         if not current or (cmd["action"] == "budget" and not current["managed"]):
             raise Problem("external-plan")
-        expect(limit_version(directory_version, current["version"]), cmd["version"])
+        expect(limit_version(directory_version, current["version"], api), cmd["version"])
         sid = scope(key)
         rid = "ops-key-" + (self.pool.billing_namespace or self.pool.id) + "-" + sid
         plan = plans.get(rid)
@@ -417,22 +495,31 @@ class Native:
                 check(row and row["concurrency"] == value and row["binding"] == current["binding"])
                 # A second edit may only follow the exact projected change.
                 if row["version"] == current["projectedVersion"]:
-                    return limit_version(directory_version, row["version"])
+                    return limit_version(directory_version, row["version"], api)
 
             return "/keys/concurrency", "POST", {"scope": sid, "concurrency_limit": value}, verify
 
         check(current["amount"] is None or current["used"] is not None)
         old = plan["windows"][0] if plan else None
-        # Unbinding stops the cycle, even though Billing keeps the plan.
-        # A new subscription starts on its first request. Only an amount
-        # change to an active window is allowed to carry its schedule over.
-        same_cycle = current["period"] is not None and current["period"] == cmd["period"]
+        # A detached plan has no active usage to carry. Billing may still
+        # canonicalize an equivalent new anchor to that plan's original UTC value.
+        try:
+            anchor, same_cycle = budget_cycle.resolve(
+                cmd, cmd["period"], current.get("cycleAnchor"), current["period"]
+            )
+        except ValueError:
+            raise Problem("changed") from None
+        if cmd["amount"] is not None:
+            issuance.cycle_rights(rights, same=same_cycle, previous=plan is not None, anchor=anchor)
+        if cmd["amount"] is not None and not health["usdBudgets"]:
+            raise Problem("billing-cycle")
 
         def verify_budget(row, new_plans):
             check(row and row["managed"] and row["amount"] == amount and row["period"] == period)
             check(row["concurrency"] == current["concurrency"])
             if amount is not None:
                 check(row["used"] is not None)
+                check(budget_cycle.equivalent(row.get("cycleAnchor"), anchor, period))
             if old and amount is not None:
                 saved = new_plans[rid]["windows"][0]
                 check(saved["id"] == old["id"])
@@ -451,6 +538,7 @@ class Native:
         amount, period = money(cmd["amount"]), cmd["period"]
         check(amount > 0 and type(period) is int and period in PERIODS)
         window = {"name": "USD", "amount": float(amount), "period_seconds": period}
+        budget_cycle.set_window(window, anchor)
         body = {"id": rid, "currency": "USD", "windows": [window], "scopes": [sid]}
         if old:
             window["id"] = old["id"]

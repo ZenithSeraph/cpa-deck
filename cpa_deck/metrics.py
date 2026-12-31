@@ -24,6 +24,7 @@ from .plans import (
     quota_window_seconds,
     shared_windows,
     subscription,
+    weekly_estimate,
 )
 
 
@@ -101,7 +102,7 @@ def management_usage(data, directory):
     )
 
 
-def publication(pool, data, quota, generated, directory):
+def publication(pool, data, quota, generated, directory, *, limits=None, minimum=1):
     # Never serialize the administrative stack. Slugs, labels and models require explicit opt-in.
     stack = dict(
         name=pool.public_name if publishable_label(pool.public_name, 48) else pool.public_slug,
@@ -113,17 +114,7 @@ def publication(pool, data, quota, generated, directory):
         modelUsage=[],
     )
     if pool.public_quota:
-        groups = []
-        for row in quota.get("windows", []):
-            if row["windowSeconds"] != 604800 or row["sampleCount"] < 3:
-                continue
-            groups.append(
-                {
-                    k: row[k]
-                    for k in ("plan", "planLabel", "sampleCount", "accountCount", "remainingPct")
-                }
-            )
-        stack["weeklyQuota"] = {"available": bool(groups), "groups": groups}
+        stack["weeklyQuota"] = weekly_estimate(quota, minimum)
     if data["available"]:
 
         def ranks(stats, hours):
@@ -146,7 +137,9 @@ def publication(pool, data, quota, generated, directory):
                         },
                     )
 
-            return people(eligible(), f"usage{hours}h", aliases=pool.public_aliases, pad=2)
+            return people(
+                eligible(), f"usage{hours}h", aliases=pool.public_aliases, pad=2, limits=limits
+            )
 
         # Preserve the complete totals when only part of the breakdown is eligible.
         stack["usageSummary"] = summarize(data["stats"].values())
@@ -221,7 +214,11 @@ def quotas(ids, items, now):
             available = w.get("limitReached") is not True and w.get("allowed") is not False
             exhausted |= not available or used >= 100
             allowed &= w.get("allowed") is True
-            windows[code, seconds].append(max(0, 100 - used) if available else 0)
+            # shared_windows already discarded conflicting durations. Preserve a
+            # verified short window for diagnostics even if the weekly sample
+            # was invalid. Ambiguous accounts never feed the weekly estimate.
+            if not conflict or seconds == 18000:
+                windows[code, seconds].append(max(0, 100 - used) if available else 0)
         if used_windows:
             times.append(stamp)
             if exhausted and not conflict:
@@ -244,7 +241,7 @@ def quotas(ids, items, now):
             )
         )
     oldest = min(times, default=None)
-    return dict(
+    result = dict(
         sourceAvailable=True,
         codexAccounts=len(ids),
         cachedAccounts=len(times),
@@ -268,6 +265,8 @@ def quotas(ids, items, now):
             label="有效" if times and len(times) == len(ids) else "缺失或过期",
         ),
     )
+    result["weeklyEstimate"] = weekly_estimate(result)
+    return result
 
 
 class Keeper:
@@ -386,7 +385,7 @@ class Keeper:
             return {"sourceAvailable": False}
 
 
-def collect(state, native, keeper):
+def collect(state, native, keeper, *, limit_fields=(), minimum=1):
     pool = native.pool
     now = datetime.now(timezone.utc)
     history = {}
@@ -450,6 +449,19 @@ def collect(state, native, keeper):
         stack["retainedRevision"] = version(
             [pool.id, {mid: [m["inactiveSince"], m["version"]] for mid, m in retained.items()}]
         )
+    if not pool.public_slug:
+        return stack, None
+    limits = None
+    if limit_fields and ok and not pending and data["available"] and keys and tag:
+        from .issuance import public_limits
+
+        try:
+            records, plans = native.policies()
+            if native.keys() == (keys, tag):
+                limits = public_limits(pool, keys, directory, records, plans, limit_fields)
+        except Exception:
+            # A missing or changing plan must not suppress other public information.
+            pass
     return stack, publication(
-        pool, data, quota, int(time.time()), known
-    ) if pool.public_slug else None
+        pool, data, quota, int(time.time()), known, limits=limits, minimum=minimum
+    )

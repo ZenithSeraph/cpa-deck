@@ -141,6 +141,10 @@ class ProtectionTests(TestCase):
         self.assertEqual(s.request(route, MEMBER, cmd).status_code, 409)
         cmd.update(action="disable-resume", expectedVersion=policy()["quotaGuard"]["version"])
         self.assertEqual(s.request(route, MEMBER, cmd).status_code, 403)
+        self.assertEqual(
+            s.request(route, MEMBER, dict(cmd, action="disable-wait")).status_code, 403
+        )
+        edit(s, "lead", "Set")
         self.assertFalse(
             s.data(route, MEMBER, dict(cmd, action="disable-wait"))["guard"]["enabled"]
         )

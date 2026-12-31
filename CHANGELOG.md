@@ -2,12 +2,15 @@
 
 ## 0.15.0
 
-- Show the same pool status in the console and on public usage pages. Model service and Codex capacity determine the label. Separate admin diagnostics still cover reporting and native tools.
-- Let every assigned pool admin and the owner turn off exact public weekly quota in **Display settings**. The server omits the plan breakdown, percentages and account counts while keeping the status visible.
-- Group reset notices and weekly quota controls in one dialog. Reserve space for reset notices, keep keyboard focus during saves and improve narrow navigation and permission forms.
-- Ask before opening a new sign-in when a background access check encounters a login redirect. Avoid automatic navigation while a user renews a session.
-- Support optional, local receipts for completed managed pool summary edits. Recording is off by default. It does not bypass an installer's integrity checks.
-- Read the [rollback guidance](docs/UPGRADE_EN.md) before switching back. Versions through 0.14.0 can show details hidden by the new per-pool control.
+- **Review [access before upgrading](docs/UPGRADE_EN.md#steps-for-this-upgrade).** Existing active pool admin assignments start on the new Daily preset, including former custom, read-only, Advanced and Lead assignments. Review each pool separately. The site owner keeps site access. Revoked accounts stay revoked.
+- Choose a single pool before managing members. Issue at most one CPA key per member in a pool. Keep earlier duplicates for review and stop rotation or reissue when spending and concurrency continuity cannot be verified.
+- Align [budget resets](docs/CONFIGURATION_EN.md#key-budget-cycles) across keys while keeping balances separate. Templates and individual keys can have different budgets. Changing the schedule can reset current spending. Billing history stays intact.
+- Use the pool's native routing settings where CPA supports them. Edit account priority, weight and session affinity with separate permissions. Check registered Billing routes and the plugin generation before sending supported requests through CPA v8.
+- Choose what to share under **Public page settings**. New pages start closed. Separate switches control status, quota, plan names, counts, usage, rankings and charges. Individual budget and concurrency figures require explicit disclosure. The server removes hidden fields from public responses.
+- Read a single estimated weekly quota bar weighted by supported plan capacity. Pool status reflects model service and Codex availability. The console keeps separate diagnostics for supporting services.
+- Choose light, dark or system appearance. Use a single pool selector and a narrower member detail view. A background login redirect waits for you to start a new sign-in.
+- Find updates, scheduled tasks and backups on separate tabs. Distinguish a verified backup from an eligible rollback. Managed sites can opt into local receipts for completed pool summary edits. Receipts default to off and never bypass installation checks.
+- Before returning to 0.14.0, [protect public data and admin access](docs/UPGRADE_EN.md#steps-for-this-upgrade), review member protections and convert aligned templates. Older clients may reveal hidden details or read a different set of permissions.
 
 ## 0.14.0
 

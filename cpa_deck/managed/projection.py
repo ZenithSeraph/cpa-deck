@@ -23,7 +23,7 @@ def publishable_label(value, limit):
     )
 
 
-def people(rows, field, *, aliases, pad=1):
+def people(rows, field, *, aliases, pad=1, limits=None):
     """Group within a single pool, model and window before numbering.
 
     The caller supplies verified links and projected counters. Keep identity
@@ -35,7 +35,7 @@ def people(rows, field, *, aliases, pad=1):
             continue
         groups.setdefault(member, []).append((alias, historical, usage))
     totals = []
-    for links in groups.values():
+    for member, links in groups.items():
         past = sum(1 for _, historical, _ in links if historical)
         preferred = next((name for name, old, _ in links if not old), links[0][0])
         total = links[0][2]
@@ -50,6 +50,8 @@ def people(rows, field, *, aliases, pad=1):
         row = {field: total}
         if past:
             row["history"] = "only" if past == len(links) else "some"
+        elif len(links) == 1 and limits and member in limits:
+            row["limits"] = limits[member]
         if aliases and publishable_label(preferred, 48):
             row["label"] = preferred.strip().upper()
         totals.append(row)
@@ -65,7 +67,7 @@ def people(rows, field, *, aliases, pad=1):
     return totals
 
 
-def rankings(value, available, policy, project):
+def rankings(value, available, policy, project, *, limits=None):
     def window(hours):
         if not available or not policy.ranking:
             return []
@@ -88,7 +90,7 @@ def rankings(value, available, policy, project):
                     project(row.get(field), hours),
                 )
 
-        return people(eligible(), field, aliases=policy.aliases)
+        return people(eligible(), field, aliases=policy.aliases, limits=limits)
 
     day = window(24)
     return {"keyUsage": day, "keyUsage24h": day, "keyUsage72h": window(72)}

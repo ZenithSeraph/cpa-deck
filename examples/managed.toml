@@ -57,7 +57,7 @@ models = false
 weekly = false
 ranking = false  # Includes historical usage, even for one member.
 aliases = false
-minimum = 3  # Weekly quota samples per plan only.
+# minimum = 1  # Optional minimum sample count per plan for weekly estimates.
 
 [gateway]
 wildcard = false

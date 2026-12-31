@@ -33,7 +33,7 @@ class IdentityTests(unittest.TestCase):
     def test_public_errors_keep_the_public_revision_and_omit_admin_write_metadata(self):
         from cpa_deck.assets import MANAGEMENT_UI, PUBLIC_UI
 
-        with site(public_slug="one", public_name="One") as s:
+        with site(legacy_public=True, public_slug="one", public_name="One") as s:
             route = "/ops-public-api/one/status"
             headers = {"Host": PUBLIC}
             missing = s.request("/ops-public-api/missing/status", None, headers=headers)
@@ -53,7 +53,7 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(denied.json()["uiRevision"], MANAGEMENT_UI)
 
     def test_crawler_guidance_is_read_only_and_public_host_only(self):
-        with site(public_slug="one", public_name="One") as s:
+        with site(legacy_public=True, public_slug="one", public_name="One") as s:
             path = "/robots.txt"
             headers = {"Host": PUBLIC}
             text = b"User-agent: *\nDisallow: /\n"
@@ -453,7 +453,7 @@ class PublicRefreshTests(unittest.TestCase):
 
     def test_public_weekly_choice_is_scoped_and_requires_no_optional_permission(self):
         with (
-            site(public_slug="one", public_name="One", public_quota=True) as s,
+            site(legacy_public=True, public_slug="one", public_name="One", public_quota=True) as s,
             patch("cpa_deck.reset_notice.HTTPSConnection") as transport,
         ):
             path = "/ops-pool-api/spruce/quota/weekly"
@@ -508,7 +508,7 @@ class PublicRefreshTests(unittest.TestCase):
         with (
             patch("cpa_deck.reset_notice._read", return_value=None) as fetch,
             patch("cpa_deck.reset_notice.ResetNotices.refresh_if_due") as trigger,
-            site(public_slug="one", public_name="One", tibosay=True) as s,
+            site(legacy_public=True, public_slug="one", public_name="One", tibosay=True) as s,
         ):
             a, b = s.a.number, s.b.number
             mine = "/ops-pool-api/spruce/status?compact=2&noticePool=" + a
@@ -674,6 +674,21 @@ class PublicRefreshTests(unittest.TestCase):
 
     def test_rename_keeps_anonymous_snapshot_and_replay_keeps_fresh_admin_data(self):
         service = self.service
+        directory = service.directory(self.a)
+        service.write(
+            OWNER,
+            None,
+            "members/link",
+            dict(
+                memberMode="new",
+                keyId=directory["keys"][0]["id"],
+                requestId=rid(),
+                configVersion=directory["configVersion"],
+                alias="first",
+                fullname="First Person",
+                pool=self.a.number,
+            ),
+        )
         before = service.snapshot(self.a)
         other = service.snapshot(self.b)
         public = service.public("one")
@@ -797,7 +812,7 @@ class PublicRefreshTests(unittest.TestCase):
         with (
             patch.dict(service.config.pools, {pool.id: pool}),
             patch.object(
-                service.state, "access", side_effect=lambda _: (False, {pool.id}, list(rights))
+                service.state, "access", side_effect=lambda *_: (False, {pool.id}, list(rights))
             ),
             patch("cpa_deck.service.collect", return_value=({"ok": True}, None)),
             patch("cpa_deck.service.banked.for_admin", return_value=balance) as directory,
@@ -871,7 +886,10 @@ class ScopeTests(unittest.TestCase):
                     "fullname": "Sample",
                     "global": False,
                     "pools": [s.a.number, s.b.number],
-                    "permissions": [],
+                    "poolPolicies": {
+                        s.a.number: dict(profile="daily", permissions=[]),
+                        s.b.number: dict(profile="advanced", permissions=["limits"]),
+                    },
                     "version": s.data("/ops-api/admins")["version"],
                 },
             )
@@ -882,6 +900,11 @@ class ScopeTests(unittest.TestCase):
                 changed["accessRevision"], s.data("/ops-access", MEMBER)["accessRevision"]
             )
             self.assertNotIn("permissions", changed)
+            access = s.data("/ops-access", MEMBER)
+            self.assertNotIn("limits", access["permissions"])
+            self.assertNotIn("limits", access["poolPermissions"][s.a.id])
+            self.assertIn("limits", access["poolPermissions"][s.b.id])
+            self.assertEqual(s.state.role(MEMBER, "limits"), (False, {s.b.id}))
             self.assertEqual(
                 s.data(endpoints[0], MEMBER)["accessRevision"], changed["accessRevision"]
             )
@@ -1296,6 +1319,8 @@ class ScopeTests(unittest.TestCase):
             body = dict(
                 action="Batch",
                 emails=[MEMBER, other],
+                poolTargets={MEMBER: [s.a.number], other: [s.a.number]},
+                profile="adjust",
                 add=["issue"],
                 remove=["revoke"],
                 version=form["version"],
@@ -1315,6 +1340,9 @@ class ScopeTests(unittest.TestCase):
                 dict(emails=[MEMBER, "unknown@example.com"]),
                 dict(emails=[MEMBER, None]),
                 dict(pools=[s.a.number]),
+                dict(poolTargets={MEMBER: [s.a.number]}),
+                dict(poolTargets={MEMBER: [s.a.number], other: [s.b.number]}),
+                dict(poolTargets={MEMBER: [], other: [s.a.number]}),
             ):
                 self.assertEqual(s.request(path, body={**body, **invalid}).status_code, 400)
             self.assertEqual(s.state.roster(), initial)
@@ -1327,14 +1355,16 @@ class ScopeTests(unittest.TestCase):
             after = s.state.roster()
             self.assertEqual(after["admins"], initial["admins"])
             self.assertEqual(after["names"], initial["names"])
-            self.assertEqual(after["permissions"][other], ["issue"])
-            self.assertNotIn("revoke", after["permissions"][MEMBER])
-            self.assertEqual(len(after["permissions"][MEMBER]), 5)
+            policies = after["poolPolicies"]
+            self.assertEqual(policies[other][s.a.id]["actions"], ["issue"])
+            self.assertNotIn("revoke", policies[MEMBER][s.a.id]["actions"])
+            self.assertEqual(policies[MEMBER][s.b.id], initial["poolPolicies"][MEMBER][s.b.id])
+            self.assertIn("revoke", policies[MEMBER][s.b.id]["actions"])
             s.data(
                 path,
                 body=dict(body, version=s.data(path)["version"], add=["revoke"], remove=["issue"]),
             )
-            self.assertEqual(s.state.roster()["permissions"][other], ["revoke"])
+            self.assertEqual(s.state.roster()["poolPolicies"][other][s.a.id]["actions"], ["revoke"])
             self.assertEqual(s.state.access(MEMBER)[1], {"spruce", "ocean"})
             self.assertEqual(s.state.access(other)[1], {"spruce"})
             current = s.data(path)["version"]
@@ -1351,20 +1381,25 @@ class ScopeTests(unittest.TestCase):
 
         fixed = {"providerAdd", "oauth", "refresh"}
         with site() as s:
+
+            def stored():
+                return s.state.roster()["poolPolicies"][MEMBER][s.a.id]["actions"]
+
             s.grant(permissions=[])
             original = s.state.roster()
             self.assertEqual(set(s.data("/ops-access", MEMBER)["permissions"]), fixed)
             self.assertEqual(s.state.roster(), original)
             path = "/ops-api/admins"
             s.grant(permissions=["oauth", "revoke"])
-            self.assertEqual(s.state.roster()["permissions"][MEMBER], ["revoke"])
+            self.assertEqual(stored(), ["revoke"])
             edit(s, "legacy", "Set", permissions=["issue"])
-            self.assertEqual(s.state.roster()["permissions"][MEMBER], ["issue"])
+            self.assertEqual(stored(), ["issue"])
             self.assertEqual(set(s.state.access(MEMBER)[2]), {"issue", *fixed})
             batch = dict(
                 action="Batch",
                 emails=[MEMBER],
                 profile="adjust",
+                poolTargets={MEMBER: [s.a.number]},
                 add=["limits"],
                 remove=[],
                 version=s.data(path)["version"],
@@ -1373,10 +1408,10 @@ class ScopeTests(unittest.TestCase):
                 self.assertEqual(s.request(path, body=dict(batch, remove=[key])).status_code, 400)
             s.data(path, body=batch)
             self.assertEqual(set(s.state.access(MEMBER)[2]), {"issue", "limits", *fixed})
-            self.assertEqual(s.state.roster()["permissions"][MEMBER], ["issue", "limits"])
+            self.assertEqual(stored(), ["issue", "limits"])
             edit(s, "advanced", "Set", permissions=[])
             basic = {"models", "test", "testSaved", "members"}
-            self.assertEqual(set(s.state.roster()["permissions"][MEMBER]), basic)
+            self.assertEqual(set(stored()), fixed | basic)
             self.assertEqual(set(s.state.access(MEMBER)[2]), fixed | basic)
 
     def test_advanced_upgrade_needs_an_explicit_choice(self):
@@ -1385,7 +1420,7 @@ class ScopeTests(unittest.TestCase):
         extra = {"deleteMember", "limits", "template"}
         self.assertTrue(extra.isdisjoint(permissions.DAILY))
         self.assertTrue(extra <= set(permissions.PRESETS["advanced"]))
-        self.assertEqual(len(permissions.PRESETS["advanced"]), 9)
+        self.assertEqual(len(permissions.PRESETS["advanced"]), 19)
         self.assertEqual(permissions.PRESETS["lead"], permissions.ACTIONS)
         with site() as s:
             path = "/ops-api/admins"
@@ -1408,6 +1443,7 @@ class ScopeTests(unittest.TestCase):
             preset = dict(
                 action="Batch",
                 emails=[MEMBER],
+                poolTargets={MEMBER: [s.a.number]},
                 profile="advanced",
                 add=[],
                 remove=[],
@@ -1418,9 +1454,17 @@ class ScopeTests(unittest.TestCase):
 
             def submit(**body):
                 s.data(path, body={**body, "version": s.data(path)["version"]})
-                return set(s.state.access(MEMBER)[2])
+                return set(s.state.access(MEMBER, s.a.id)[2])
 
             change = dict(cmd, action="Set", fullname="Renamed", pools=[s.a.number, s.b.number])
+            with self.assertRaises(ValueError):
+                permissions.edit_assignments(change, change["pools"], {}, permissions.STANDALONE)
+            change.pop("profile")
+            change.pop("permissions")
+            change["poolPolicies"] = {
+                s.a.number: dict(profile="advanced", permissions=old),
+                s.b.number: dict(profile="daily", permissions=list(permissions.DAILY)),
+            }
             self.assertEqual(submit(**change), expected)
             adjusted = dict(preset, profile="adjust", add=["fast"])
             self.assertEqual(submit(**adjusted), expected | {"fast"})
@@ -1429,7 +1473,13 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(s.state.access(MEMBER)[1], {"spruce", "ocean"})
 
             # The original 0.13 role already included limits. Reapplying adds just two.
-            original = dict(change, permissions=[*old, "limits"])
+            original = dict(
+                change,
+                poolPolicies={
+                    **change["poolPolicies"],
+                    s.a.number: dict(profile="advanced", permissions=[*old, "limits"]),
+                },
+            )
             kept = submit(**original)
             self.assertEqual(kept, expected | {"limits"})
             self.assertEqual(submit(**preset) - kept, {"deleteMember", "template"})
@@ -1467,14 +1517,20 @@ class ScopeTests(unittest.TestCase):
                 permissions.edit_policy({"profile": "advanced"})["actions"],
             )
             self.assertNotIn("limits", s.state.access(MEMBER)[2])
-            self.assertNotIn("accountStatus", s.state.access(other)[2])
+            self.assertIn("accountStatus", s.state.access(other)[2])
+            self.assertNotIn("accountEnable", s.state.access(other)[2])
             self.assertNotIn("keyView", s.state.access(other)[2])
             # Pre-profile readers only see the name. Regranting on a previous
             # release removes that name and retires the new-format policy.
             with s.state.db() as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM grants").fetchone()[0], 0)
             form = command(
-                "Batch", emails=[MEMBER, other], profile="adjust", add=["keyView"], remove=["issue"]
+                "Batch",
+                emails=[MEMBER, other],
+                poolTargets={MEMBER: [s.a.number], other: [s.a.number]},
+                profile="adjust",
+                add=["keyView"],
+                remove=["issue"],
             )
             for invalid in (
                 {"add": ["members"]},
@@ -1495,7 +1551,15 @@ class ScopeTests(unittest.TestCase):
             self.assertIn("limits", s.state.access(other)[2])
             self.assertNotIn("limits", s.state.access(MEMBER)[2])
             s.data(
-                endpoint, body=command("Batch", emails=[other], profile="daily", add=[], remove=[])
+                endpoint,
+                body=command(
+                    "Batch",
+                    emails=[other],
+                    poolTargets={other: [s.a.number]},
+                    profile="daily",
+                    add=[],
+                    remove=[],
+                ),
             )
             self.assertEqual(s.state.access(other)[2], permissions.edit_policy({})["actions"])
             policy = command(
@@ -1514,7 +1578,7 @@ class ScopeTests(unittest.TestCase):
             with s.state.db() as db:
                 db.execute("DELETE FROM admin_names WHERE email=?", (other,))
                 self.assertIsNone(
-                    db.execute("SELECT 1 FROM pool_policies WHERE email=?", (other,)).fetchone()
+                    db.execute("SELECT 1 FROM pool_policies_v3 WHERE email=?", (other,)).fetchone()
                 )
             self.assertEqual(s.request("/ops-access", other).status_code, 403)
             self.assertEqual(
@@ -1553,11 +1617,23 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(s.request(endpoint, body=command).status_code, 409)
             token = {"Cf-Access-Jwt-Assertion": s.issuer.assertion(MEMBER)}
             self.assertEqual(s.data("/ops-access", None, headers=token)["permissions"], fixed)
-            s.grant([s.a.number, s.b.number])  # previous clients omit the permission field
+            # A new scope starts at daily. The first pool retains the empty grant.
+            extend = dict(command, action="Set", version=s.data(endpoint)["version"])
+            del extend["permissions"]
+            s.data(
+                endpoint,
+                body=dict(extend, pools=[s.a.number, s.b.number]),
+            )
             self.assertEqual(s.state.access(MEMBER), (False, {"spruce", "ocean"}, fixed))
-            self.assertEqual(s.state.roster()["permissions"][MEMBER], [])
+            self.assertEqual(s.state.roster()["poolPolicies"][MEMBER][s.a.id]["actions"], [])
+            self.assertEqual(s.state.role(MEMBER, "issue"), (False, {s.b.id}))
+            self.assertEqual(
+                set(s.state.access(MEMBER, s.b.id)[2]), set(permissions.BASIC + permissions.DAILY)
+            )
             for pool in (s.a, s.b):
                 for verb in ("keys/create", "keys/delete", "keys/limits", "members/update"):
+                    if pool is s.b and verb in ("keys/create", "members/update"):
+                        continue
                     response = s.request(
                         "/ops-pool-api/" + pool.id + "/" + verb,
                         None,
@@ -1576,13 +1652,25 @@ class ScopeTests(unittest.TestCase):
                 )
             self.assertFalse(s.cpa.trace or s.other.trace)
             self.assertTrue(s.data("/ops-pool-api/spruce/keys?pool=" + s.a.number, MEMBER)["keys"])
-            command.update(action="Set", permissions=["issue"], version=s.data(endpoint)["version"])
+            command.update(
+                action="Set",
+                profile="legacy",
+                permissions=["issue"],
+                version=s.data(endpoint)["version"],
+            )
             s.data(endpoint, body=command)
             self.assertEqual(
                 s.data("/ops-access", None, headers=token)["permissions"], ["issue", *fixed]
             )
             self.assertEqual(s.request("/ops-pool-api/ocean/status", MEMBER).status_code, 403)
-            issued = s.data("/ops-pool-api/spruce/keys/create", MEMBER, body=s.create("new"))
+            from tests.test_issuance import LIMITS, change
+
+            revision = change(s, LIMITS)
+            issued = s.data(
+                "/ops-pool-api/spruce/keys/create",
+                MEMBER,
+                body=dict(s.create("new"), templateVersion=revision),
+            )
             self.assertTrue(issued["apiKey"])
             self.assertNotIn(issued["apiKey"], json.dumps(s.directory()))
             self.assertEqual(
@@ -1598,10 +1686,56 @@ class ScopeTests(unittest.TestCase):
                 # v0.6.13 grant/revoke removes admin_names in the same transaction.
                 db.execute("DELETE FROM admin_names WHERE email=?", (MEMBER,))
                 self.assertIsNone(
-                    db.execute("SELECT 1 FROM delegations WHERE email=?", (MEMBER,)).fetchone()
+                    db.execute("SELECT 1 FROM pool_policies_v3 WHERE email=?", (MEMBER,)).fetchone()
                 )
             self.assertEqual(s.request("/ops-access", None, headers=token).status_code, 403)
             s.state.validate()
+
+    def test_first_upgrade_replaces_exceptions_once_and_preserves_each_new_pool_grant(self):
+        from cpa_deck import permissions
+
+        with site() as s:
+            previous = dict(profile="lead", actions=["fast", "keyView", *permissions.BASIC])
+            with s.state.db() as db:
+                db.execute(
+                    "CREATE TABLE pool_policies_v2("
+                    "email TEXT PRIMARY KEY, pools TEXT NOT NULL, permissions TEXT NOT NULL)"
+                )
+                db.execute(
+                    "CREATE TRIGGER retire_pool_policy_v2 AFTER DELETE ON admin_names "
+                    "BEGIN DELETE FROM pool_policies_v2 WHERE email=OLD.email; END"
+                )
+                db.execute("INSERT INTO admin_names VALUES(?,?,?)", (MEMBER, "M", "Sample"))
+                db.execute(
+                    "INSERT INTO pool_policies_v2 VALUES(?,?,?)",
+                    (MEMBER, json.dumps([s.a.id, s.b.id]), json.dumps(previous)),
+                )
+            expected = set(permissions.BASIC + permissions.DAILY)
+            self.assertEqual(set(s.state.access(MEMBER)[2]), expected)
+            self.assertEqual(s.state.migrate_grants(), 1)
+            self.assertEqual(s.state.migrate_grants(), 0)
+            self.assertEqual(s.state.roster()["names"][MEMBER], ["M", "Sample"])
+            path = "/ops-api/admins"
+            body = dict(
+                action="Set",
+                email=MEMBER,
+                pools=[s.a.number, s.b.number],
+                poolPolicies={
+                    s.a.number: dict(profile="advanced", permissions=["limits"]),
+                    s.b.number: dict(profile="daily", permissions=["issue"]),
+                },
+                version=s.data(path)["version"],
+                **{"global": False},
+            )
+            s.data(path, body=body)
+            self.assertEqual(s.state.migrate_grants(), 0)
+            self.assertEqual(s.state.role(MEMBER, "limits"), (False, {s.a.id}))
+            self.assertEqual(s.state.role(MEMBER, "issue"), (False, {s.b.id}))
+            self.assertEqual(set(s.state.access(MEMBER)[2]), set(permissions.BASIC))
+            self.assertTrue(s.state.access(OWNER)[0])
+            with s.state.db() as db:
+                for table in ("grants", "pool_policies_v2"):
+                    self.assertIsNone(db.execute(f"SELECT 1 FROM {table}").fetchone())
 
     def test_add_admin_cannot_replace_existing_grants(self):
         with site() as s:
@@ -1931,8 +2065,17 @@ class JournalTests(unittest.TestCase):
             self.assertNotIn("receipt-33", str(private))
             self.assertIn("receipt-1134", str(private))
 
-            s.grant([s.b.number])
             read = service.state.recent_by_pool
+            s.grant([s.b.number])
+            self.assertEqual(service.read(MEMBER, s.b.id, "operations", {})["events"], private)
+
+            def restrict_after_snapshot(*args):
+                result = read(*args)
+                s.grant([s.b.number], permissions=["concurrency"])
+                return result
+
+            with patch.object(service.state, "recent_by_pool", restrict_after_snapshot):
+                self.assertEqual(service.read(MEMBER, s.b.id, "operations", {})["events"], [])
 
             def revoke_after_snapshot(*args):
                 result = read(*args)
@@ -1946,6 +2089,9 @@ class JournalTests(unittest.TestCase):
 
     def test_member_retry_and_backup(self):
         with site() as s:
+            s.data(
+                "/ops-api/members/link", body=dict(s.create(), keyId=s.directory()["keys"][0]["id"])
+            )
             m = s.directory()["members"][0]
             update = dict(
                 memberId=m["memberId"],
@@ -1974,7 +2120,9 @@ class JournalTests(unittest.TestCase):
                 s.state.backup(path)
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute("SELECT revision FROM profiles").fetchone()[0], 2)
-                self.assertEqual(db.execute("SELECT email FROM grants").fetchone()[0], MEMBER)
+                self.assertEqual(
+                    db.execute("SELECT email FROM pool_policies_v3").fetchone()[0], MEMBER
+                )
             db.close()
             self.assertNotIn(s.cpa.keys[0].encode(), path.read_bytes())
             self.assertNotIn(s.cpa.secret.encode(), path.read_bytes())

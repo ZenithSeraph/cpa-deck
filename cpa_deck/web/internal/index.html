@@ -5,7 +5,7 @@
   <meta name="deck-zone" content="">
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="color-scheme" content="light dark" />
   <link rel="icon" href="data:,">
   <title>CPA Deck · 管理控制台</title>
   <script>
@@ -38,8 +38,10 @@
           <label class="pool-switch">当前号池<select id="workspacePool" disabled aria-label="切换号池"><option>载入中</option></select></label>
           <a href="#pools" data-workspace-view="pools"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V19a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2Z"/></svg>号池概览</a>
           <a href="#members" data-workspace-view="members"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><circle cx="8.5" cy="7" r="3.8"/><path d="M2 20v-1.5A4.5 4.5 0 0 1 6.5 14H10"/><circle cx="18.5" cy="12" r="3.3"/><path d="m16.2 14.4-6.4 6.4m2.2-2.2 2 2m.5-4.5 1.5 1.5"/></svg>成员与密钥</a>
+          <a href="#pools" id="upstreamShortcut" aria-haspopup="dialog" hidden><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/></svg>上游管理</a>
           <a href="#usage" data-workspace-view="usage"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 4v14a2 2 0 0 0 2 2h16M7 14l4-5 4 3 6-8"/></svg>用量统计</a>
-          <a id="publicConsole" hidden target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M3 12h18 M12 3q-8 9 0 18 8-9 0-18"/></svg>用量查询 <span>↗</span></a>
+          <a href="#display" id="poolDisplayButton" data-workspace-view="display" hidden><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>公开页设置</a>
+          <a id="publicConsole" hidden target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M3 12h18 M12 3q-8 9 0 18 8-9 0-18"/></svg>查看公开页 <span>↗</span></a>
           <details class="workspace-tools" id="officialTools" hidden>
             <summary><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>原生管理面板</summary>
             <div>
@@ -59,6 +61,14 @@
           <a href="#guide" data-workspace-view="guide"><svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/></svg>使用指南</a>
         </nav>
         <div class="workspace-account">
+          <label class="theme-choice">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <g data-scheme="system"><rect x="2.5" y="3.5" width="19" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></g>
+              <g data-scheme="light"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/></g>
+              <path data-scheme="dark" d="M20.5 14a9 9 0 0 1-10.7-11A9 9 0 1 0 20.5 14Z"/>
+            </svg>
+            <select data-deck-theme aria-label="外观"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+          </label>
           <p class="workspace-scope" id="workspaceScope"></p>
           <a class="portal-login-help" id="opsLoginHelp" hidden title="门户右上角 Account → Account，管理本人的验证器和通行密钥" target="_blank" rel="noopener noreferrer"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="5"/><path d="m12 11 9-9m-5 5 3 3m-1-6 3 3"/></svg>登录安全<span aria-hidden="true">↗</span></a>
           <a class="portal-logout" href="/cdn-cgi/access/logout"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M9 12h12m-5-5 5 5-5 5"/></svg>退出登录</a>
@@ -70,12 +80,6 @@
       <p class="codex-reset-notice" id="codexResetNotice" role="status" hidden></p>
       <div class="top-controls">
         <div class="top-actions">
-          <button type="button" class="btn" id="poolDisplayButton" aria-haspopup="dialog" aria-controls="poolDisplayDialog" aria-label="显示设置" title="显示设置" hidden>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>
-            </svg>
-            <span>显示设置</span>
-          </button>
           <button type="button" class="deck-language" data-deck-language lang="en" aria-label="Switch to English" title="Switch to English">EN</button>
           <button class="btn" type="button" id="refreshBtn" aria-label="刷新号池概览" title="刷新号池概览" aria-busy="false">
             <svg width="16" height="16" class="control-icon" data-icon="refresh-cw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -85,30 +89,38 @@
         </div>
       </div>
     </header>
-    <dialog id="poolDisplayDialog" aria-labelledby="poolDisplayTitle" aria-describedby="poolDisplayName">
-      <header>
-        <div>
-          <h2 id="poolDisplayTitle">显示设置</h2>
-          <p id="poolDisplayName" dir="auto"></p>
+    <section data-workspace-section="display" id="poolDisplay" class="workspace-view" aria-labelledby="overviewTitle" hidden>
+      <div class="display-intro">
+        <div><h2 id="poolDisplayName" dir="auto"></h2><p id="poolDisplayState"></p></div>
+        <a id="poolDisplayVisit" class="btn btn-ghost" target="_blank" rel="noopener noreferrer" hidden>打开公开页 <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="display-layout">
+        <div class="display-options">
+          <section id="poolPageGroup" hidden></section>
+          <div id="poolWeeklySetting" hidden>
+            <button type="button" id="poolWeeklyToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolWeeklyTitle" aria-describedby="poolWeeklyHint" disabled>
+              <span><strong id="poolWeeklyTitle">公开精确周额度</strong><small id="poolWeeklyHint">显示本池预计剩余百分比。仅有一个账号时，可能反映该账号的实际额度。</small></span>
+              <i aria-hidden="true"></i>
+            </button>
+          </div>
+          <div id="poolNoticeSetting" hidden>
+            <button type="button" id="poolNoticeToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolNoticeTitle" aria-describedby="poolNoticeHint" disabled>
+              <span><strong id="poolNoticeTitle">Codex 额外重置预告</strong><small id="poolNoticeHint">同步控制本池管理端和已开放的公开页。</small></span>
+              <i aria-hidden="true"></i>
+            </button>
+          </div>
+          <section id="poolDetailsGroup" hidden></section>
+          <section id="poolUsageGroup" hidden></section>
+          <section id="poolLimitGroup" hidden></section>
         </div>
-        <button type="button" class="btn" id="poolDisplayClose" aria-label="关闭" autofocus>
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-        </button>
-      </header>
-      <div id="poolWeeklySetting" hidden>
-        <button type="button" id="poolWeeklyToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolWeeklyTitle" aria-describedby="poolWeeklyHint" disabled>
-          <span><strong id="poolWeeklyTitle">公开精确周额度</strong><small id="poolWeeklyHint">关闭后，公开页只显示号池状态。管理端仍可查看详细额度。</small></span>
-          <i aria-hidden="true"></i>
-        </button>
+        <aside class="display-preview">
+          <h3>访客预览</h3>
+          <p>仅预览你有权管理的展示项目。已开放时，可打开公开页查看实际效果。</p>
+          <ul id="poolDisplayPreview"></ul>
+          <p id="poolNoticeStatus" role="status"></p>
+        </aside>
       </div>
-      <div id="poolNoticeSetting" hidden>
-        <button type="button" id="poolNoticeToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolNoticeTitle" aria-describedby="poolNoticeHint" disabled>
-          <span><strong id="poolNoticeTitle">Codex 额外重置预告</strong><small id="poolNoticeHint">同步控制本池管理端和已启用的公开用量页。</small></span>
-          <i aria-hidden="true"></i>
-        </button>
-      </div>
-      <p role="status" id="poolNoticeStatus"></p>
-    </dialog>
+    </section>
     <section class="panel operations-panel" id="operationsPanel" aria-labelledby="operationsTitle" hidden>
       <div class="panel-header"><div><h2 id="operationsTitle">操作记录</h2></div><span class="operations-status" id="operationsStatus" role="status">正在读取记录…</span></div>
       <div class="operations-body">
@@ -122,8 +134,10 @@
     <section data-workspace-section="guide" id="guideView" class="workspace-view" aria-labelledby="overviewTitle" hidden></section>
 
     <section data-workspace-section="maintenance" id="maintenance-view" class="workspace-view admin-page" hidden>
+      <div id="maintenance-nav"></div>
       <p id="maintenance-status" class="admin-message" role="status">正在读取组件状态…</p>
       <div id="maintenance-list"></div>
+      <dialog id="maintenance-records" aria-labelledby="maintenance-records-title"></dialog>
       <dialog id="maintenance-dialog" aria-labelledby="maintenance-title">
         <h2 id="maintenance-title"></h2>
         <p id="maintenance-target"></p>
@@ -235,10 +249,6 @@
             <span class="sr-only">搜索成员与密钥</span>
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
             <input id="peerSearch" type="search" placeholder="搜索成员或尾号" title="按简称、姓名或 Key 尾号查找，无需粘贴完整 Key" autocomplete="off" spellcheck="false" maxlength="160">
-          </label>
-          <label class="member-pool" data-global-view>
-            <select id="peerPoolFilter" aria-label="成员号池筛选"></select>
-            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </label>
           <select id="memberRange" aria-label="显示成员范围" hidden></select>
         </div>

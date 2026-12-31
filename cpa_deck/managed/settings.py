@@ -90,7 +90,7 @@ class Public:
     weekly: bool = False
     ranking: bool = False
     aliases: bool = False
-    minimum: int = 3
+    minimum: int = 1
 
     def includes(self, slug):
         return self.all_pools or slug in self.pools
@@ -148,6 +148,7 @@ class Config:
     public: Public
     gateway: Gateway
     source: str
+    public_minimum_explicit: bool = False
 
     def command(self, action, *args):
         return [
@@ -428,7 +429,7 @@ def parse(raw: bytes, source: str) -> Config:
         )
     unique = [value for value in vars(paths).values() if value]
     require(len(set(unique)) == len(unique), "managed paths must be distinct")
-    return Config(site, paths, ft, public, gateway, source)
+    return Config(site, paths, ft, public, gateway, source, "minimum" in body.get("public", {}))
 
 
 def load(path: str) -> Config:

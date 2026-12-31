@@ -1,6 +1,7 @@
 """Member metadata contract inside the existing key metadata transaction."""
 
 import copy
+import hashlib
 import re
 import secrets
 import time
@@ -69,9 +70,20 @@ class NameConflict(ValueError):
         return {"ok": False, "code": "alias-in-use", "error": str(self)}
 
 
-def check_names(meta, short, full, *, except_id=None):
-    """The same profile may span pools. A name never establishes that link."""
+def _reservation(pool, field, value):
+    return hashlib.sha256(f"{pool}\0{field}\0{normalized(value)}".encode()).hexdigest()
+
+
+def check_names(meta, short, full, *, pool_id=None, except_id=None):
+    """Check only members of the target pool, including the retention window."""
+    local = set(linked_ids(meta, pool_id)) if pool_id is not None else None
+    reserved = meta.get("_reservedNames", {}).get(str(pool_id), {})
+    for field, value in (("alias", short), ("fullname", full)):
+        if reserved.get(_reservation(pool_id, field, value), 0) > int(time.time()):
+            raise NameConflict
     for mid, row in meta.get("_members", {}).items():
+        if local is not None and mid not in local:
+            continue
         if not isinstance(row, dict):
             raise ValueError("Member metadata requires reconciliation")
         if mid == except_id or row.get("deletedAt"):
@@ -90,6 +102,7 @@ def selection(
     alias_value=None,
     fullname_value=None,
     visible_ids=None,
+    pool_id=None,
     proposed=None,
 ):
     """Never select or combine people by alias or fullname."""
@@ -112,6 +125,7 @@ def selection(
         meta,
         alias_text,
         full,
+        pool_id=pool_id,
         except_id=proposed.get("memberId") if isinstance(proposed, dict) else None,
     )
     if proposed is not None:
@@ -138,14 +152,28 @@ def selection(
     }
 
 
-def install(meta, member):
+def install(meta, member, *, pool_id=None):
     registry = meta.setdefault("_members", {})
     previous = registry.get(member["memberId"])
     if previous is None:
-        check_names(meta, member["alias"], member["fullname"], except_id=member["memberId"])
+        check_names(
+            meta,
+            member["alias"],
+            member["fullname"],
+            pool_id=pool_id,
+            except_id=member["memberId"],
+        )
     if previous is not None and previous != member:
         raise ValueError("Member metadata changed concurrently")
     registry[member["memberId"]] = copy.deepcopy(member)
+
+
+def can_link(note):
+    """A hidden prior identity is not an unassigned native key."""
+    return isinstance(note, dict) and all(
+        note.get(field) is None
+        for field in ("memberId", "memberVersion", "deletedAt", "removedAt", "retiredByDeck")
+    )
 
 
 def link_id(note):
@@ -172,19 +200,48 @@ def seen(meta, pool_id, mid):
     idle_ids(meta, pool_id).pop(mid, None)
 
 
+def prior_scopes(meta, pool_id, mid):
+    """Reject undocumented retirements, including keys removed outside Deck."""
+    since = idle_ids(meta, pool_id).get(mid)
+    rows = [
+        note
+        for note in meta.get(str(pool_id), {}).values()
+        if note.get("memberId") == mid
+        and not note.get("removedAt")
+        and (note.get("deletedAt") or 0) >= int(time.time()) - RETENTION
+    ]
+    if (
+        not since
+        or not any(note["deletedAt"] == since for note in rows)
+        or any(not note.get("historyId") or note.get("retiredByDeck") is not True for note in rows)
+    ):
+        return None
+    return {note["historyId"] for note in rows}
+
+
 def retired(meta, pool_id, kid, history_id, now):
     """Record only verified revocations. Hold membership for thirty days."""
     notes = meta.setdefault(str(pool_id), {})
     note = notes.setdefault(kid, {})
     mid = link_id(note)
-    note.update(deletedAt=now, historyId=history_id)
+    # A history ID can already exist at issuance. Inactivity observed later
+    # by reconcile() alone is not proof of a confirmed revocation.
+    note.update(deletedAt=now, historyId=history_id, retiredByDeck=True)
     if active_member(meta, mid) and not any(link_id(row) == mid for row in notes.values()):
         meta.setdefault("_idleMembers", {}).setdefault(str(pool_id), {})[mid] = now
 
 
 def disconnect(meta, pool_id, mid, now):
     """Remove a pool link, retaining the historical public label for its window."""
+    member = active_member(meta, mid)
     _disconnect_many(meta, pool_id, {mid}, now)
+    if member:
+        reserved = meta.setdefault("_reservedNames", {}).setdefault(str(pool_id), {})
+        for digest in list(reserved):
+            if reserved[digest] <= now:
+                reserved.pop(digest)
+        for field in ("alias", "fullname"):
+            reserved[_reservation(pool_id, field, member[field])] = now + RETENTION
 
 
 def _disconnect_many(meta, pool_id, mids, now):

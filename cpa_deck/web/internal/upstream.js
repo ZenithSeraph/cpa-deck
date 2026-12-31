@@ -75,6 +75,11 @@ const reasons = {
   model: deckT("没有可确认的测试模型。请先核对本池模型配置。"),
   pending: deckT("本池有待核对的 Key 操作，请先核实。"),
   protected: deckT("该账号正受自动暂停保护。"),
+  last: deckT("无法确认还有其他可用上游。此操作需要最后上游权限。"),
+  unsupported: deckT("无法确认当前 CPA 支持此项设置。请保留原值，并在原生面板核对。"),
+  testUnavailable: deckT("当前 CPA 或 Billing 未提供完整的账号测试接口。请检查组件版本和插件状态。"),
+  strict: deckT("本池已有严格绑定或模型例外，请在 CPA 核对此项设置。"),
+  exclusion: deckT("此变更会排除或恢复上游，需要额外授权。"),
   shared: deckT("涉及共用模型或自定义配置，请由总管理员处理。"),
   refused: deckT("供应商未接受请求。请核对密钥和所选模型。"),
   noCatalog: deckT("该接口未提供模型目录。"),
@@ -85,7 +90,7 @@ const reasons = {
   unavailable: deckT("暂时无法读取，请核对权限和服务状态。"),
 };
 
-export function show({root, active, slug, pool, tool, key, fastSlot}) {
+export function show({root, active, slug, pool, tool, key, fastSlot, adding=false}) {
   const feedback = el('p', {role:'status', class:'tool-feedback'});
   const body = el('div', {class:'tool-content'});
   const originalTitle = els.modalTitle?.textContent;
@@ -144,7 +149,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
     try {
       const response = await request(action,data);
       const result = response.data?.result;
-      if (!response.ok || !response.data?.ok || !result) {
+      if (response.status !== 200 || !response.ok || response.data?.ok !== true || !result) {
         correctable = ['invalid','key','name'].includes(result?.reason) ||
           (action === 'test' && ['refused','throttled'].includes(result?.reason));
         error = reasons[result?.reason] || (response.status === 403 ? reasons.denied :
@@ -185,13 +190,19 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
   }
   function change(action, data, description, detail, danger=false) {
     const draft = danger ? null : body.firstElementChild;
-    review(description,detail,danger?deckT("确认删除"):deckT("确认保存"),()=>{
-      void send(action, data, result=>{
+    const commit = values => {
+      if (!active() || document.hidden || modalMutationPending) return;
+      void send(action, values, result=>{
+        if (result.lastTicket && !values.ticket && !result.changed && deckAllows('lastUpstream')) {
+          return review(description,deckT("无法确认还有其他可用上游。继续可能让本池停止服务。"),
+            deckT("仍要继续"),()=>commit({...data,ticket:result.lastTicket}),true);
+        }
         if (result.changed !== true) return outcome(reasons.unconfirmed);
         outcome(deckT("已保存并核对当前状态。"));
         void load(true);
       },true,draft);
-    },danger);
+    };
+    review(description,detail,danger?deckT("确认删除"):deckT("确认保存"),()=>commit(data),danger);
   }
   function test(action, args, who, current=null) {
     const draft = action === 'test' ? body.firstElementChild : null;
@@ -236,8 +247,8 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
     window.addEventListener('pagehide',conceal);
     observe.observe(els.modalBody,{childList:true,subtree:true});
   }
-  const canList = () => tool === 'accounts' ||
-    ['models','testSaved',...providerActions].some(deckAllows);
+  const canList = () => tool !== 'providers' ||
+    ['models','testSaved',...providerActions].some(grant => deckAllows(grant));
   // Read the policy only for an authorized open directory. No periodic reads
   // and no shared cache between operators or pools.
   let fastRead = 0;
@@ -293,6 +304,190 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
     return el('div',{class:'tool-record'},el('div',{}, el('strong',{},title),hint(subtitle)),
       controls.length ? line(...controls) : null);
   }
+  function routing(state) {
+    const {version,mode,routes,affinity} = state;
+    if (!Array.isArray(routes) || !affinity || !/^[a-f0-9]{64}$/.test(version))
+      return outcome(reasons.unavailable);
+    const edit = name => state.writable === true && deckAllows(name);
+    const weighted = 'weighted-round-robin';
+    const modes = {
+      'round-robin':deckT("均衡轮询"),
+      [weighted]:deckT("按权重分配"),
+      'fill-first':deckT("优先填满"),
+    };
+    const choice = (name, title, entries, value) => {
+      const node = el('select',{name,'aria-label':title},
+        ...Object.entries(entries).map(([v,t])=>el('option',{value:v},t)));
+      node.value = value;
+      return node;
+    };
+    const pane = el('div',{class:'tool-form tool-directory routing'});
+    const part = (title, summary, ...actions) => {
+      const section = el('section',{class:'route-section'},detail(title,summary,actions.filter(Boolean)));
+      pane.append(section);
+      return section;
+    };
+    const note = deckT("设置作用于本池 CPA。已有会话可能继续沿用原账号，配置重载也可能影响绑定。");
+    const levels = new Set(routes.filter(r=>!r.disabled).map(r=>r.priority));
+    const policy = choice('strategy',deckT("分配方式"),modes,mode);
+    const impact = next => state.exclusions && (next === weighted) !== (mode === weighted);
+    const explanation = hint('');
+    const changeMode = control('mode-review',deckT("核对修改"),()=>{
+      const next = policy.value;
+      if (!edit('routeMode') || !modes[next] || next === mode || (impact(next) && !edit('routeExclude'))) return;
+      const detail = el('div',{class:'tool-form'},hint(note),hint(explanation.textContent));
+      if (impact(next)) {
+        const affected = routes.filter(row=>row.weight <= 0);
+        if (affected.length) detail.append(modelList(affected.map(row=>row.name),null,true));
+      }
+      change('routeMode',{version,mode:next},modes[mode]+' → '+modes[next],detail);
+    },'btn-primary');
+    const modeSection = part(deckT("分配方式"),deckT("本池所有服务 · 新请求"),
+      edit('routeMode') ? policy : el('strong',{},modes[mode] || deckT("未知")),
+      edit('routeMode') && changeMode);
+    modeSection.append(explanation);
+    policy.onchange = () => {
+      const next = policy.value, notices = [];
+      if (!state.writable) notices.push(reasons.unsupported);
+      if (next === weighted) notices.push(deckT("同模型、同优先级的候选按相对权重分配。权重为零的上游不参与。"));
+      if (next === 'fill-first') notices.push(deckT("优先使用排在前面的可用上游，具体顺序由 CPA 决定。"));
+      if (next === 'round-robin') notices.push(deckT("在符合条件的同级上游间轮流分配。"));
+      if (levels.size > 1) notices.push(deckT("当前有多个优先级，低优先级上游可能收不到新请求。"));
+      if (impact(next)) notices.push(!edit('routeExclude') ? reasons.exclusion : next === weighted
+        ? deckT("切换后，非正权重会排除上游，包括原生面板的自定义项。")
+        : deckT("切换后，之前被权重排除的上游可重新参与。"));
+      explanation.textContent = notices.join(' ');
+      changeMode.disabled = !modes[next] || next === mode || (impact(next) && !edit('routeExclude'));
+      changeMode.hidden = next === mode;
+    };
+    policy.onchange();
+    function editNumber(row, field) {
+      const priority = field === 'priority';
+      const title = priority ? deckT("优先级") : deckT("权重");
+      const current = row[field];
+      const number = input(field,{type:'number',value:current,step:1,required:'',
+        min:priority ? -9999 : edit('routeExclude') ? 0 : 1,max:priority ? 9999 : 1000000});
+      const help = priority ? deckT("数值越大通常越优先。设为相同数值后才会在同一级分配。")
+        : deckT("正数代表相对权重。已有会话、模型条件和冷却可能改变实际比例。");
+      const trigger = document.activeElement;
+      const save = control('route-review',deckT("核对修改"),()=>{
+        if (!number.reportValidity()) return;
+        const value = number.valueAsNumber;
+        if (value === current) { feedback.textContent = deckT("没有更改。"); return; }
+        const summary = el('div',{class:'tool-form'},line(title,`${current} → ${value}`),hint(note));
+        if (!priority && (value <= 0 || current <= 0)) {
+          if (!edit('routeExclude')) return;
+          summary.append(hint(value <= 0 ? deckT("此上游将不再参与按权重分配。") : deckT("此上游将恢复参与按权重分配。")));
+        }
+        change(priority ? 'routePriority' : 'routeWeight',{version,ref:row.ref,[field]:value},row.name,summary);
+      },'btn-primary');
+      render(el('div',{class:'tool-form'},el('strong',{},row.name),label(title,number),hint(help),
+        !priority && edit('routeExclude') ? hint(deckT("设为 0 可排除这条上游，改回正数可恢复。")) : null,
+        line(back(()=>render(pane,trigger)),save)));
+    }
+    function rowView(row) {
+      const flags = [row.provider];
+      if (row.disabled) flags.push(deckT("已停用"));
+      else if (row.blocked) flags.push(deckT("暂不可用"));
+      if (mode === weighted && row.weight <= 0) flags.push(deckT("已按权重排除"));
+      if (row.groupPriority) flags.push(deckT("全组共用优先级"));
+      const controls = [];
+      function field(key, title, enabled) {
+        const text = title + ' ' + row[key];
+        controls.push(enabled && !row.protected ? control('route-'+key,text,()=>editNumber(row,key)) : el('span',{},text));
+      }
+      field('priority',deckT("优先级"),edit('routePriority') && !row.groupPriority);
+      if (mode === weighted) field('weight',deckT("权重"),edit('routeWeight') && (row.weight > 0 || edit('routeExclude')));
+      return detail(row.name,flags.join(' · '),controls);
+    }
+    const list = el('div',{class:'route-list',hidden:''});
+    const toggle = control('route-list',deckT("查看分配"),()=>{
+      list.hidden = !list.hidden;
+      toggle.setAttribute('aria-expanded',String(!list.hidden));
+      toggle.textContent = list.hidden ? deckT("查看分配") : deckT("收起");
+      if (list.hidden || list.childElementCount) return;
+      const filter = input('route-filter',{type:'search',placeholder:deckT("筛选上游、供应商或已配置模型"),'aria-label':deckT("筛选上游、供应商或已配置模型")});
+      const records = el('div',{}), count = el('small',{role:'status'});
+      const sources = state.catalogs?.map(ids=>ids.join(' ').toLowerCase()) || [];
+      const searchable = routes.map(r=>[r.name,r.provider].join(' ').toLowerCase());
+      function draw() {
+        const needle = filter.value.trim().toLowerCase();
+        const match = sources.map(names=>names.includes(needle));
+        const found = needle ? routes.filter((r,i)=>searchable[i].includes(needle) || match[r.catalog]) : routes;
+        let shown = 0;
+        records.replaceChildren();
+        const more = control('more-routes',deckT("显示更多"),()=>append(true));
+        function append(focus=false) {
+          more.remove();
+          const page = found.slice(shown,shown+pageSize).map(rowView);
+          records.append(...page);
+          shown += page.length;
+          count.textContent = deckT("已显示 {0} / {1} 项",shown,found.length);
+          if (shown < found.length) records.append(more);
+          if (focus && page.length) { page[0].tabIndex = -1; focusRecord(page[0]); }
+        }
+        append();
+      }
+      filter.oninput = draw;
+      if (routes.length > 5) list.append(filter);
+      list.append(count,records,hint(deckT("显示已配置的上游。筛选仅影响此列表，不测试实时可用性。")));
+      draw();
+    });
+    toggle.setAttribute('aria-expanded','false');
+    const group = part(deckT("上游分配"),routes.length ? deckT("{0} 项 · {1} 个启用中的优先级",routes.length,levels.size)
+      : deckT("暂无可显示的记录。"),routes.length && toggle);
+    if (state.skipped) group.append(hint(deckT("部分自定义配置仅可在 CPA 核对。")));
+    group.append(list);
+    const allowed = edit('routeAffinity') && !state.strict && typeof affinity.enabled === 'boolean';
+    const affinityTitle = deckT("同一会话尽量同号");
+    const on = deckT("开启"), off = deckT("关闭");
+    const switcher = control('affinity',affinity.enabled ? off : on,()=>change('routeAffinity',
+      {version,changes:{enabled:!affinity.enabled}},affinityTitle+' · '+(affinity.enabled ? off : on),note));
+    const status = typeof affinity.enabled === 'boolean' ? affinity.enabled ? on : off : deckT("未知");
+    const session = part(affinityTitle,[status,affinity.enabled && affinity.ttl].filter(Boolean).join(' · '),allowed && !state.strict && switcher);
+    if (state.strict) session.append(hint(reasons.strict));
+    if (affinity.enabled) {
+      const details = el('details',{class:'route-session'},el('summary',{},deckT("会话详情")));
+      const fields = el('div',{class:'tool-form'});
+      const readers = {};
+      const changes = {};
+      function addField(key,title,node,format) {
+        if (affinity[key] == null) return;
+        fields.append(allowed ? label(title,node) : line(title,format(affinity[key])));
+        readers[key] = {title,node,format};
+      }
+      const time = input('ttl',{value:affinity.ttl || '',maxlength:48,required:''});
+      addField('ttl',deckT("保持时长"),time,value=>value);
+      if (affinity.ttl) fields.append(hint(deckT("连续命中会续期。修改时使用正整数及 s、m 或 h，例如 30m。")));
+      const yesno = {true:on,false:off};
+      const sub = deckT("同模型子任务跟随");
+      addField('subagents',sub,choice('subagents',sub,yesno,affinity.subagents),v=>yesno[v]);
+      const policyTitle = deckT("故障后换号");
+      const options = {any:deckT("允许切换"),quota:deckT("按原因切换")};
+      addField('rebind',policyTitle,choice('rebind',policyTitle,options,affinity.rebind),v=>options[v]);
+      if (affinity.rebind) fields.append(hint(deckT("按原因切换时，临时故障可借用其他账号，后续仍尽量沿用原账号。")));
+      if (allowed && Object.keys(readers).length) fields.append(line(control('session-review',deckT("核对修改"),()=>{
+        const summary = el('div',{class:'tool-form'});
+        for (const [key,{title,node,format}] of Object.entries(readers)) {
+          const value = key === 'subagents' ? node.value === 'true' : node.value;
+          if (value === affinity[key]) { delete changes[key]; continue; }
+          if (key === 'ttl' && !/^[1-9][0-9]{0,5}[smh]$/.test(value)) {
+            feedback.textContent = deckT("请输入有效时长，例如 30m。");
+            node.focus();
+            return;
+          }
+          changes[key] = value;
+          summary.append(line(title,format(affinity[key])+' → '+format(value)));
+        }
+        if (!Object.keys(changes).length) { feedback.textContent = deckT("没有更改。"); return; }
+        summary.append(hint(note));
+        change('routeAffinity',{version,changes:{...changes}},affinityTitle,summary);
+      },'btn-primary')));
+      if (fields.childElementCount) { details.append(fields); session.append(details); }
+      session.append(hint(deckT("仅对 CPA 能识别的会话生效，换模型或供应商时可能换号。")));
+    }
+    render(pane);
+  }
   function modelsForAccount(row) {
     void send('accountModels',{ref:row.ref},result=>render(el('div',{class:'tool-form'},
       el('strong',{}, row.name),
@@ -301,21 +496,22 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
   }
   function accountEditor(row) {
     const note = input('note',{value:row.note, maxlength:256});
-    const priority = input('priority',{value:row.priority,type:'number',min:-9999,max:9999,required:''});
     render(el('div',{class:'tool-form'}, el('strong',{},row.name),
-      label(deckT("备注"),note),label(deckT("优先级"),priority),
+      label(deckT("备注"),note),
       line(back(),control('edit-review',deckT("核对修改"),()=>{
-        if (!priority.reportValidity()) return;
-        const values = {note:note.value.trim(),priority:priority.valueAsNumber,ref:row.ref};
-        if (values.note === row.note && values.priority === row.priority) {
+        const values = {note:note.value.trim(),ref:row.ref};
+        if (values.note === row.note) {
           feedback.textContent = deckT("没有更改。");
           return;
         }
-        change('accountEdit',values,row.name,deckT("优先级 {0} → {1}，备注将更新为「{2}」。",
-          row.priority, values.priority, values.note || deckT("空")));
+        change('accountEdit',values,row.name,deckT("备注将更新为「{0}」。",values.note || deckT("空")));
       },'btn-primary'))));
   }
-  const accountState = item => item.protected ? deckT("已自动暂停") : item.disabled ? deckT("已停用") : deckT("已启用");
+  const accountState = item => {
+    if (!item.protected) return item.disabled ? deckT("已停用") : deckT("已启用");
+    return !item.disabled || (!item.resume && canSetQuotaGuard(poolById(pool),true))
+      ? deckT("保护状态待核对") : deckT("已自动暂停");
+  };
   function accountRow(item) {
     const controls = [];
     const {ref,disabled,name} = item;
@@ -323,13 +519,15 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
     if (deckAllows('models')) controls.push(control('account-models',deckT("模型"),()=>modelsForAccount(item)));
     if (deckAllows('testSaved') && deckFeature('billing') && (!deckOptions.standalone || deckPool(pool)?.billing) && !disabled && !item.protected)
       controls.push(control('account-test',deckT("测试"),()=>test('accountTest',{ref},name)));
-    if (deckAllows('accountEdit') && !item.protected && typeof item.priority === 'number')
+    if (deckAllows('accountEdit') && !item.protected && typeof item.note === 'string')
       controls.push(control('account-edit',deckT("编辑"),()=>accountEditor(item)));
-    if (deckAllows('accountStatus')) {
-      if (!item.protected || (deckAllows('guard') && deckFeature('quota_guard') && disabled)) {
+    if (deckAllows(disabled ? 'accountEnable' : 'accountStatus')) {
+      if (!item.protected || (item.resume && disabled && canSetQuotaGuard(poolById(pool),true))) {
         const verb = disabled ? deckT("启用") : deckT("停用");
-        controls.push(control('account-status',verb,()=>change('accountStatus',{ref,disabled:!disabled},
-          verb + ' · ' + name,item.protected ? deckT("此操作将覆盖本账号的自动暂停，恢复接收请求。")
+        const data = {ref,disabled:!disabled};
+        if (item.protected) data.resume=item.resume;
+        controls.push(control('account-status',verb,()=>change('accountStatus',data,
+          verb + ' · ' + name,item.protected ? deckT("此操作将覆盖本账号的自动暂停，额度用尽后继续请求可能消耗 credit。")
             : disabled ? deckT("此账号将重新参与本池请求分配。") : deckT("本池将停止向这个账号分配请求。"))));
       }
     }
@@ -663,7 +861,13 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
       actions.push(control('provider-append',deckT("同组加 Key"),()=>providerEditor(rows,item,true)));
     }
     if (deckAllows('providerReveal'))
-      actions.push(control('provider-reveal',deckT("查看完整 Key"),()=>void send('providerReveal',{ref:item.ref},result=>displaySecret(result,rowTitle(item)))));
+      actions.push(control('provider-reveal',deckT("查看完整 Key"),()=>void send('providerReveal',{ref:item.ref},preview=>{
+        if (!preview.revealTicket || preview.secret) return outcome(reasons.unavailable);
+        review(rowTitle(item),deckT("完整密钥会在屏幕上显示 30 秒。请确认周围环境安全。"),deckT("确认查看"),()=>{
+          if (!document.hidden && deckAllows('providerReveal')) void send('providerReveal',
+            {ref:item.ref,ticket:preview.revealTicket},result=>displaySecret(result,rowTitle(item)));
+        });
+      })));
     if (deckAllows('providerDelete'))
       actions.push(control('provider-delete',deckT("删除"),()=>change('providerDelete',{ref:item.ref},rowTitle(item),
         item.count === 1 ? deckT("将删除本组最后一把 Key 及其供应商组。")
@@ -719,16 +923,18 @@ export function show({root, active, slug, pool, tool, key, fastSlot}) {
   let filterText = '', expanded = pageSize, origin = null;
   function inventory() {
     const providers = tool === 'providers';
-    if (fastSlot && !busy) {
-      void showFast();
-      if (!canListAccounts(pool)) {
-        render(el('div',{class:'tool-directory'}));
-        return;
-      }
-      if (!body.firstElementChild) body.append(el('div',{class:'tool-directory'}));
+    if (tool === 'protection') {
+      render(el('div',{class:'tool-directory'}));
+      if (fastSlot && !busy) void showFast();
+      return;
     }
+    if (tool === 'routeView') return void send(tool, {}, routing);
     if (!canList()) return providerEditor({});
     void send(tool,{},result=>{
+      if (providers && adding) {
+        adding = false;
+        return providerEditor(result);
+      }
       const rows = result[tool];
       if (providers && result.modelGroups) {
         for (const row of rows) {
