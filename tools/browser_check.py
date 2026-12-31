@@ -1809,6 +1809,7 @@ def inspect_pool_headings(page, address, names):
     page.locator("#createCpaKey").click()
     expect(page.locator("#keyCreatePool")).to_have_count(0)
     expect(page.locator("#modalSubtitle")).to_have_text("Spruce")
+    expect(page.locator("#keyCreateForm")).to_be_visible()
     page.keyboard.press("Escape")
 
     # Probe the text baseline on both sides of the mobile navigation breakpoint.
@@ -2051,6 +2052,8 @@ def open_upstream(page, section):
 
 def inspect_managed_language(browser, save=False):
     """Exercise the actual static export with a synthetic managed profile."""
+    from cpa_deck.issuance import template
+
     errors = []
     with local_server(demo, factory=True) as address, TemporaryDirectory() as target:
         with redirect_stdout(StringIO()):
@@ -2562,8 +2565,6 @@ def inspect_managed_language(browser, save=False):
                 query = parse_qs(parts.query, keep_blank_values=True)
                 sample = query.copy()
                 if path.endswith("/keys/template"):
-                    from cpa_deck.issuance import template
-
                     pool = query["pool"][0]
                     return route.fulfill(json=dict(ok=True, pool=pool, **template(pool, {})))
                 if path.endswith("/status"):
@@ -2631,7 +2632,12 @@ def inspect_managed_language(browser, save=False):
                         data["capabilities"] = {"standalone": True}
                 for pool in data.get("pools", []):
                     pool["name"] = names[pool["slug"]]
+                if path.endswith(("/keys", "/keys/limits")):
+                    # Directory and limits must refer to the same pool configuration.
+                    assert data["pool"] == query["pool"][0]
+                    data["configVersion"] = f"{int(data['pool']):064x}"
                 if path.endswith("/keys"):
+                    data["templateVersion"] = template(data["pool"], {})["templateVersion"]
                     # A managed portal leaves operator-provided names verbatim.
                     for person in [*data["keys"], *data["members"]]:
                         person["fullname"] = "Example " + person["alias"]
@@ -2653,7 +2659,10 @@ def inspect_managed_language(browser, save=False):
                     # One unrelated balance is unreadable. The plugin still
                     # serves verified rows for the other members of this pool.
                     data.update(
-                        ok=False, available=False, currency="USD", pluginHealth={"available": True}
+                        ok=False,
+                        available=False,
+                        currency="USD",
+                        pluginHealth={"available": True, "usdBudgets": True},
                     )
                     data["keys"].append(dict(keyId="f" * 18, state="unavailable", version=None))
                 if path.endswith("/status"):
@@ -2918,8 +2927,22 @@ def inspect_managed_language(browser, save=False):
         page.keyboard.press("Escape")
         service = page.locator(".service-details:visible").first
         service.locator(":scope > summary").click()
-        expect(service.locator(".service-part")).to_have_count(3)
-        service.locator(".service-part").last.locator("summary").click()
+        parts = service.locator(".service-part")
+        groups = [
+            ("CPA", ["unit", "tcp", "api"]),
+            (
+                "Management and connection checks",
+                ["api-guard", "websocket", "management-page", "management-guard"],
+            ),
+            ("Usage Keeper", ["keeper", "usage-page"]),
+            ("Keeper → CPA", ["relay-unit", "relay-port"]),
+        ]
+        expect(parts).to_have_count(len(groups))
+        for index, (title, labels) in enumerate(groups):
+            part = parts.nth(index)
+            expect(part.locator("summary > span:first-of-type")).to_have_text(title)
+            expect(part.locator(".map-checks strong")).to_have_text(labels)
+        parts.last.locator("summary").click()
         expect(service.locator(".relay-help")).to_be_visible()
         for width in (320, 390, 1280):
             page.set_viewport_size(dict(width=width, height=830))
@@ -3200,6 +3223,7 @@ def inspect_managed_language(browser, save=False):
         maintenance_tab(page, "schedule")
         expect(deck.locator(".maintenance-issue")).to_have_count(0)
         expect(deck.locator(".maintenance-plan")).to_contain_text("Manual")
+        expect(deck_switch).to_have_value("disable_daily")
         expect(deck.locator(".maintenance-more")).not_to_contain_text("Next run")
         expect(deck_switch).to_be_disabled()
         deck.locator(".maintenance-adjust").click()
