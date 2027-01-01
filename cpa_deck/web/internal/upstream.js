@@ -1001,7 +1001,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead})
     const caption = creating || append ? deckT("上游 Key")
       : models.readOnly ? deckT("新 Key") : deckT("新 Key（留空保留原值）");
     const keyField = canEnterKey ? label(el('span',{class:'provider-caption'},caption,info),key) : null;
-    const fields = creating ? el('div',{class:'provider-source'},label(deckT("供应商"),select),heading)
+    const fields = creating ? el('div',{class:'provider-source'},label(deckT("选择供应商"),select),heading)
       : el('div',{class:'provider-identity'},el('strong',{},rowTitle(item)),
         channel(current()) !== item.name ? el('small',{},channel(current())) : null, canEnterKey ? null : info);
     const routing = forwarding ? el('div',{class:'provider-models'},

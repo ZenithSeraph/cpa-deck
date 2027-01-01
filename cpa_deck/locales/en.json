@@ -2406,7 +2406,7 @@
     "移除模型 {0} 个": "Remove {0} model[s]",
     "调整后的模型顺序": "New model order",
     "保存会影响本池请求分配。": "Saving will affect how this pool routes requests.",
-    "供应商": "Provider",
+    "选择供应商": "Choose provider",
     "新 Key（留空保留原值）": "New key (leave blank to keep the current key)",
     "下游可用模型": "Models for clients",
     "测试已保存凭据": "Test saved credential",
