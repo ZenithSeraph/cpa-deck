@@ -60,12 +60,12 @@ Add one `[[pools]]` table per pool. Configure 1–32 pools with at least one ena
 | `history_start`, `retention_days` | Set together with `ledger`. Use an RFC 3339 timestamp with offset and 1–3650 days. These describe coverage without deleting data. Omit both when coverage is unknown. |
 | `keeper_port`, `keeper_file`, `keeper_db` | Set all three to read the Usage Keeper cache using the local port, existing password file and read-only SQLite database. |
 | `keeper_refresh` | Default false. Requires all three Keeper options. When enabled, any active admin of this pool and the site owner can request a manual Codex quota refresh. Keeper updates its cache separately. This leaves scheduling unchanged. |
-| `quota_guard` | Default false. Requires `upstream` and `keeper_refresh`. Open **Pool overview → Upstream settings** and enable [Auto-pause & resume](MAINTENANCE_EN.md#auto-pause--resume) to start scheduled Codex quota checks. |
+| `quota_guard` | Default false. Requires `upstream` and `keeper_refresh`. In the sidebar, open **Manage upstreams → Protection and forwarding** and enable [Auto-pause & resume](MAINTENANCE_EN.md#auto-pause--resume) to start scheduled Codex quota checks. |
 | `keeper_base_path` | Optional Keeper `APP_BASE_PATH`, e.g. `"/usage"`. Defaults to the root. Omit the host, `/api/v1` suffix and query string. Without an eligible Codex account, Deck reads the database without attempting a Keeper login. |
 
 **Pool grants** are configured separately in **Admin permissions**. These switches control feature availability. Choosing Advanced admin in one pool leaves that person's other assignments unchanged. In-app diagnostics and pool profile editing require managed mode. See [Assign and check a pool](ACCESS_EN.md#4-assign-and-check-a-pool).
 
-**Disabling a pool** hides it and blocks access through Deck. Existing CPA clients, panels and plugins continue running. Deck retains assignments and resumes the saved per-pool grants when you enable it again. After an upgrade to 0.15.0, legacy admins assigned exclusively to disabled pools transition to Daily admin on reactivation. To retire a pool permanently, revoke its grants, reconcile pending changes and then remove its configuration. Do not reuse the ID.
+**Disabling a pool** hides it and blocks access through Deck. Existing CPA clients, panels and plugins continue running. Deck retains assignments and resumes the saved per-pool grants when you enable it again. After an upgrade to 0.15.x, legacy admins assigned exclusively to disabled pools transition to Daily admin on reactivation. To retire a pool permanently, revoke its grants, reconcile pending changes and then remove its configuration. Do not reuse the ID.
 
 ## Existing credentials
 
@@ -103,7 +103,7 @@ public_ranking = false
 - A ledger supplies pool totals for requests, failures, tokens and historical charges. `public_models` limits the named breakdowns. Totals still include all models. The summary, models, rankings and charges have separate switches. Hiding charges orders the rankings by request count.
 - When shown, **Pool status** uses the same criteria on both pages. Standalone mode uses available quota samples. A ready account gives **Codex likely available**. If every account has a current sample showing a limit, the status is **Codex quota limited**. Insufficient evidence gives **Unknown status**. Access to the management API alone cannot confirm model availability.
 - `public_quota = true` allows separate choices for estimated weekly quota, account counts and plan names. **Show exact weekly quota** displays one weighted percentage. All three choices start off for new pools. Existing public pools retain the old sample floor until the first change to the weekly switch. A single eligible account can then determine the percentage.
-- `public_ranking = true` publishes rankings by member within each pool, period and model, even for one member. Attributable usage of revoked keys remains visible as historical usage within the window. Unmatched records count toward totals only.
+- `public_ranking = true` allows pools to publish usage rankings. When enabled, rankings group usage by member within each pool, period and model, even for one member. Attributable usage of revoked keys remains visible as historical usage within the window. Unmatched records count toward totals only.
 - `public_aliases = true` requires rankings. It permits published aliases, including historical ones. Leave it off for temporary numbers.
 - The public response omits full names, account identities, raw keys, key identifiers, management links and private diagnostics. Check the aliases for private information. Even anonymized totals can reveal individual behavior in a small group.
 
@@ -113,7 +113,7 @@ Deck multiplies the weekly percentage left on each eligible account by its estim
 
 An exhausted week contributes zero. Missing, expired or conflicting samples and tiers with no known weight are skipped. The bar marks partial coverage and shows no percentage without a usable weekly window. A five-hour limit is assessed separately.
 
-Open **Public page settings** in the sidebar. New pools preselect the allowed status and usage sections. Review the preview first. The owner or an admin with **Enable or disable the public page** can then allow anonymous access. Closing the page or hiding rankings also clears member limit disclosures. Review and enable them individually after reopening.
+Open **Public page settings** in the sidebar. New pools preselect the allowed status and usage sections. Review the preview first. The owner or an admin with **Enable or disable the public page** can then allow anonymous access. Turning off **Usage ranking** hides individual usage. Totals, model breakdowns and costs keep their own visibility settings. Closing the page or hiding rankings clears member limit disclosures. Review and enable them individually after reopening.
 
 In a signed-out window, open `https://usage.example.com/demo/?lang=en` using your hostname. Visitors read usage and quota snapshots without triggering model requests or quota refreshes. With extra reset notices enabled, a status read can start a shared server-side forecast lookup. Expect 503 until the first snapshot or when it is older than 120 seconds. Check that both `/ops-access` and `/admin/app.js` return 404 on the public host. On that host, `/<team>/` may show only an enabled public page.
 

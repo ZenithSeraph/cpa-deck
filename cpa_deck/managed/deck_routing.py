@@ -134,8 +134,17 @@ class Snapshot:
         self.exclusions |= self._native_exclusions()
         self._accounts(access)
         self._providers(access, files)
+        # A compact edit vector is positional. Bind the displayed order and
+        # pause state as well as the config tag, credentials, actor and pool.
+        self.release = access.config_release
         self.version = access.ref(
-            "routing", self.tag, access.config_release, sorted(self.rows), sorted(self.live)
+            "routing",
+            self.tag,
+            self.release,
+            [(ref, row["blocked"], row.get("protected")) for ref, row in self.rows.items()],
+            sorted(self.live),
+            self.exclusions,
+            self.skipped,
         )
 
     def _native_exclusions(self):
@@ -278,7 +287,7 @@ def _save(access, state, path, method, body):
     )
     current, tag = providers._snapshot(access)
     check(tag == saved and current.get("config-version") == 8, 502, "unconfirmed")
-    return current
+    return current, tag
 
 
 def _save_policy(access, state, data):
@@ -287,6 +296,9 @@ def _save_policy(access, state, data):
     else:
         mode = data["mode"]
         check(mode in MODES and mode != state.mode)
+        if mode == WEIGHTED:
+            # No activation under stale or partially prepared native weights.
+            check(not _plan(access, state, data), 409, "changed")
         if (mode == WEIGHTED) != (state.mode == WEIGHTED) and state.exclusions:
             check("routeExclude" in access.allowed, 403, "exclusion")
             if mode == WEIGHTED:
@@ -298,9 +310,19 @@ def _save_policy(access, state, data):
         else:
             check("ticket" not in data)
         changes = {"strategy": mode}
-    current = _save(access, state, api.CONFIG, "PATCH", {"routing": changes})
+    current, tag = _save(access, state, api.CONFIG, "PATCH", {"routing": changes})
     expected = {**state.persisted, **changes}
     check(native._same_setting(expected, current.get("routing")), 502, "unconfirmed")
+    if changes.get("strategy") == WEIGHTED:
+        # A config ETag cannot attest to credentials stored outside of config.
+        # Reuse the read-back config and check the actual list once more.
+        try:
+            after = Snapshot(access, (current, tag))
+            check(after.exclusions == state.exclusions)
+            check(native._same_setting(current.get("api-keys"), state.doc.get("api-keys")))
+            _verify_rows(state, after)
+        except Exception:
+            raise api.Refused(502, "unconfirmed") from None
     return {"changed": True}
 
 
@@ -318,7 +340,7 @@ def _save_provider(access, state, ref, field, value):
     check(not providers._group_problem(family, group, kind), 403, "shared")
     check(providers._direct_entry(family, group["keys"][j]), 403, "shared")
     native._check_provider_bindings(state.doc["api-keys"], {family: rows})
-    current = _save(access, state, api.CONFIG + "/api-keys/" + family, "PUT", rows)
+    current, tag = _save(access, state, api.CONFIG + "/api-keys/" + family, "PUT", rows)
     saved = current.get("api-keys", {}).get(family) or []
     check(
         native._same_setting(providers._comparable(rows), providers._comparable(saved))
@@ -326,7 +348,7 @@ def _save_provider(access, state, ref, field, value):
         502,
         "unconfirmed",
     )
-    return {"changed": True}
+    return tag
 
 
 def _save_value(access, state, data):
@@ -336,7 +358,9 @@ def _save_value(access, state, data):
     field = "priority" if data["action"] == "routePriority" else "weight"
     value = data[field]
     check(type(value) is int and value != row[field])
+    check(not row.get("protected"), 403, "protected")
     if field == "priority":
+        check(state.mode != "fill-first" or not row["disabled"], 403, "shared")
         check(-9999 <= value <= 9999)
     else:
         check(state.mode == WEIGHTED and 0 <= value <= 1_000_000)
@@ -350,7 +374,83 @@ def _save_value(access, state, data):
             check("ticket" not in data)
     if ref in state.accounts:
         return api._change_account(access, state.accounts[ref], data)
-    return _save_provider(access, state, ref, field, value)
+    _save_provider(access, state, ref, field, value)
+    return {"changed": True}
+
+
+def _plan(access, state, data):
+    """Validate the whole proposal before dispatching even the first change."""
+    order = data["action"] == "routeOrder"
+    field = "priority" if order else "weight"
+    values = data["priorities" if order else "weights"]
+    check(type(values) is list and len(values) == len(state.rows))
+    check(state.mode == "fill-first" if order else state.mode != WEIGHTED, 409, "changed")
+    if not order and state.exclusions:
+        check("routeExclude" in access.allowed, 403, "exclusion")
+    changes = []
+    for row, value in zip(state.rows.values(), values):
+        check(type(value) is int)
+        if row.get("protected") or (order and (row.get("groupPriority") or row["disabled"])):
+            check(row[field] == value, 403, "protected" if row.get("protected") else "shared")
+            continue
+        if order:
+            if value != row[field]:
+                check(-9999 <= value <= 9999)
+        else:
+            check(0 <= value <= 1_000_000)
+            if value == 0 or row[field] <= 0:
+                check("routeExclude" in access.allowed, 403, "exclusion")
+        if row[field] != value:
+            changes.append((row["ref"], field, value))
+    return changes
+
+
+def _verify_rows(state, after, ref=None, field=None, value=None):
+    # A config write changes every provider ref. Compare actual account
+    # identities even when the actor sees only anonymous display labels.
+    check(after.release == state.release and after.skipped == state.skipped)
+    check(len(after.rows) == len(state.rows))
+    for before, saved in zip(state.rows.values(), after.rows.values()):
+        key, new_key = before["ref"], saved["ref"]
+        expected = {**before, "ref": new_key}
+        if key == ref:
+            expected[field] = value
+        check(expected == saved and (key in state.live) == (new_key in after.live))
+        if key in state.accounts:
+            if key != ref:
+                check(key == new_key)
+            else:
+                old, new = state.accounts[key], after.accounts[new_key]
+                check(all(old.get(k) == new.get(k) for k in ("name", "auth_index", "id")))
+        else:
+            check(state.providers[key][:3] == after.providers[new_key][:3])
+
+
+def _step(access, state, data):
+    # Native credentials and the routing config have separate write contracts.
+    # One explicit confirmation writes one row. Never loop or retry a write.
+    changes = _plan(access, state, data)
+    check(changes)
+    ref, field, value = changes[0]
+    tag = state.tag
+    if ref in state.accounts:
+        action = "routePriority" if field == "priority" else "routeWeight"
+        api._change_account(access, state.accounts[ref], {"action": action, field: value})
+    else:
+        tag = _save_provider(access, state, ref, field, value)
+    try:
+        after = Snapshot(access)
+        check(
+            after.tag == tag
+            and after.version != state.version
+            and native._same_setting(after.persisted, state.persisted)
+        )
+        _verify_rows(state, after, ref, field, value)
+        check(len(_plan(access, after, data)) == len(changes) - 1)
+    except Exception:
+        # The native write may have been committed. Do not offer another step.
+        raise api.Refused(502, "unconfirmed") from None
+    return {"changed": True, "version": after.version}
 
 
 def perform(access, data):
@@ -362,6 +462,8 @@ def perform(access, data):
             return state.project()
         check(state.version == data["version"], 409, "changed")
         check(state.writable, 409, "unsupported")
+        if data["action"] in ("routePrepare", "routeOrder"):
+            return _step(access, state, data)
         if data["action"] in ("routeMode", "routeAffinity"):
             return _save_policy(access, state, data)
         return _save_value(access, state, data)

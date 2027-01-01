@@ -18,6 +18,92 @@ const input = (name, extra={}) => el('input',{name, autocomplete:'off', spellche
 const control = (name, title, click, style='') =>
   el('button', {type:'button',class:'btn btn-sm ' + (style || 'btn-ghost'), 'data-tool-action':name, click}, title);
 
+// Translate the visible order into native priorities. Keep existing gaps and
+// choose the direction that rewrites fewer entries. Fixed rows never move.
+function orderedPriorities(routes, order) {
+  const original = routes.map(r=>r.priority);
+  const forward = original.slice(), backward = original.slice();
+  const end = order.length-1;
+  let high = 9999, low = -9999, down = 0, up = 0;
+  for (let i=0;i<=end;i++) {
+    const a = order[i], b = order[end-i];
+    forward[a] = Math.max(-9999+end-i,Math.min(high,original[a]));
+    backward[b] = Math.min(9999-end+i,Math.max(low,original[b]));
+    high = forward[a]-1;
+    low = backward[b]+1;
+    if (forward[a] !== original[a]) down++;
+    if (backward[b] !== original[b]) up++;
+  }
+  return down < up ? forward : backward;
+}
+
+function sortableRoutes(items, changed) {
+  const list = el('ol',{class:'route-order'});
+  const notice = el('small',{'aria-live':'polite'});
+  const rows = items.map(({name,summary},i)=>{
+    const handle = el('span',{class:'route-grip','aria-hidden':'true'},'⠿');
+    const up = control('route-up','↑',()=>move(row,-1));
+    const down = control('route-down','↓',()=>move(row,1));
+    up.setAttribute('aria-label',deckT("上移 {0}",name));
+    down.setAttribute('aria-label',deckT("下移 {0}",name));
+    const row = el('li',{'data-order-index':i},handle,
+      el('div',{},name,el('small',{},summary)),up,down);
+    list.append(row);
+    return row;
+  });
+  let drag;
+  function update(row) {
+    const order = Array.from(list.children,r=>Number(r.dataset.orderIndex));
+    order.forEach((index,i)=>{
+      const item = rows[index];
+      item.children[2].disabled = i === 0;
+      item.children[3].disabled = i === order.length-1;
+    });
+    if (row) notice.textContent = deckT("第 {0} / {1} 项",order.indexOf(Number(row.dataset.orderIndex))+1,order.length);
+    changed(order);
+  }
+  function move(row, delta) {
+    if (drag) return;
+    const other = delta < 0 ? row.previousElementSibling : row.nextElementSibling;
+    if (!other) return;
+    if (delta < 0) other.before(row); else other.after(row);
+    update(row);
+    const button = row.children[delta < 0 ? 2 : 3];
+    (button.disabled ? row.children[delta < 0 ? 3 : 2] : button).focus({preventScroll:true});
+    row.scrollIntoView({block:'nearest'});
+  }
+  list.onpointerdown = event=>{
+    if (drag || !event.isPrimary || event.button !== 0 || !event.target.closest('.route-grip')) return;
+    const row = event.target.closest('li');
+    list.setPointerCapture(event.pointerId);
+    drag = {row,id:event.pointerId,anchor:row.nextElementSibling};
+    row.classList.add('moving');
+  };
+  list.onpointermove = event=>{
+    if (event.pointerId !== drag?.id) return;
+    const {row} = drag;
+    const bounds = els.modalBody.getBoundingClientRect();
+    if (event.clientY < bounds.top+64) els.modalBody.scrollTop -= 14;
+    if (event.clientY > bounds.bottom-40) els.modalBody.scrollTop += 14;
+    const target = document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-order-index]');
+    if (!target || target === row || target.parentElement !== list) return;
+    const rect = target.getBoundingClientRect();
+    if (row.offsetTop < target.offsetTop) {
+      if (event.clientY >= rect.top + rect.height/2) target.after(row);
+    } else if (event.clientY < rect.top + rect.height/2) target.before(row);
+  };
+  list.onpointerup = list.onlostpointercapture = list.onpointercancel = event=>{
+    if (event.pointerId !== drag?.id) return;
+    const {row,anchor} = drag;
+    drag = null;
+    if (event.type !== 'pointerup') list.insertBefore(row,anchor);
+    row.classList.remove('moving');
+    update(row);
+  };
+  update();
+  return el('div',{},list,notice);
+}
+
 function modelList(items, choose, preview=false, mark=null) {
   const output = el('div', {class:'tool-models'});
   const query = input('filterModels', {type:'search', placeholder:deckT("筛选模型"), 'aria-label':deckT("筛选模型")});
@@ -90,7 +176,10 @@ const reasons = {
   unavailable: deckT("暂时无法读取，请核对权限和服务状态。"),
 };
 
-export function show({root, active, slug, pool, tool, key, fastSlot, adding=false}) {
+export function show({root, active, slug, pool, tool, key, fastSlot, firstRead}) {
+  // A tab opened before an upgrade may load this module for the first time.
+  // Its existing loader can ask for a reload before dispatching any request.
+  if (typeof requestPoolTool !== 'function') throw new Error('Reload the updated console');
   const feedback = el('p', {role:'status', class:'tool-feedback'});
   const body = el('div', {class:'tool-content'});
   const originalTitle = els.modalTitle?.textContent;
@@ -106,35 +195,42 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
   function render(node, target=null) {
     if (!active()) return;
     sequence++;
+    root.removeAttribute('aria-busy');
     feedback.textContent = '';
     if (tool === 'providers' && els.modalTitle)
       els.modalTitle.textContent = node.dataset?.providerTitle || originalTitle;
     body.replaceChildren(node);
     if (target && (node.contains(target) || (fastSlot && fastSlot.contains(target)))) return focusRecord(target);
     els.modalBody.scrollTop = 0;
+    if (node.classList.contains('tool-directory')) {
+      // A search field receiving focus on arrival opens the mobile keyboard.
+      const tab = els.modalBody.querySelector('.tool-tabs [aria-pressed=true]:not(:only-child)');
+      (tab || els.modalClose).focus({preventScroll:true});
+      return;
+    }
     const field = node.querySelector(':is(input,textarea,select,button,summary.provider-heading):not(:disabled,[readonly],[hidden] *)');
     (field || els.modalClose).focus({preventScroll:true});
   }
   // Destructive actions and tests always review the exact selection. The
   // browser never substitutes a fresh ref, a new ticket or another pool.
-  function review(title, detail, action, accept, danger=false) {
+  function review(title, detail, action, accept, danger=false, cancel=null) {
     if (!active() || busy) return;
     const previous = body.firstElementChild;
     const trigger = document.activeElement;
     const row = el('div',{class:'tool-review'},
       el('strong',{},title), typeof detail === 'string' ? hint(detail) : detail,
       line(control('cancel',deckT("取消"),()=>{
-        if (!busy) render(previous,trigger);
+        if (!busy) cancel ? cancel() : render(previous,trigger);
       }), control('confirm',action,()=>{ if (!busy && row.isConnected) accept(); },danger?'tool-danger':'btn-primary')));
     render(row);
   }
   function request(action, data) {
-    const reveal = action === 'reveal';
-    const path = '/ops-pool-api/' + slug + (reveal ? '/keys/reveal' : '/upstream');
-    const payload = reveal ? {pool,...data} : {pool,action,...data};
-    return fetchWithTimeout(path,{
-      method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(payload),
-    }, 20000);
+    if (firstRead && action === tool) {
+      const read = firstRead;
+      firstRead = null;
+      return read;
+    }
+    return requestPoolTool(slug,pool,action,data);
   }
   async function send(action, data, complete, write=false, draft=null, current=null) {
     if (busy || !active()) return;
@@ -143,7 +239,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
     busy = true;
     body.inert = true;
     if (fastSlot) fastSlot.inert = true;
-    feedback.textContent = deckT("正在处理…");
+    feedback.textContent = root.hasAttribute('aria-busy') ? deckT("正在读取…") : deckT("正在处理…");
     if (write) modalMutationPending = els.modalClose.disabled = true;
     let answer, error, correctable;
     try {
@@ -171,7 +267,17 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
     if (!write && body.contains(trigger) && document.activeElement === document.body)
       trigger.focus({preventScroll:true});
     if (error) {
-      if (write) return outcome(error, correctable ? draft : null);
+      if (write) {
+        if (action === 'routeOrder' || action === 'routePrepare')
+          return outcome(error + ' ' + deckT("已停止。已保存的设置会保留，请返回列表核对。"));
+        return outcome(error, correctable ? draft : null);
+      }
+      if (root.hasAttribute('aria-busy') && action === tool) {
+        render(el('div',{class:'tool-directory'},hint(error),
+          line(control('retry-list',deckT("重试读取"),inventory))));
+        return;
+      }
+      root.removeAttribute('aria-busy');
       feedback.textContent = error;
       return;
     }
@@ -186,23 +292,24 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
       feedback.textContent = text;
     },'btn-primary');
     render(el('div',{class:'tool-form'}, el('p',{role:'status'},text),
-      line(tool !== 'key' && canList() ? back() : null, control('close',deckT("关闭"),closeModal),resume)));
+      line(tool !== 'key' && (tool === 'protection' || canList()) ? back() : null,
+        control('close',deckT("关闭"),closeModal),resume)));
   }
-  function change(action, data, description, detail, danger=false) {
-    const draft = danger ? null : body.firstElementChild;
+  function change(action, data, description, detail, danger=false, cancel=null) {
+    const draft = danger || cancel ? null : body.firstElementChild;
     const commit = values => {
       if (!active() || document.hidden || modalMutationPending) return;
       void send(action, values, result=>{
         if (result.lastTicket && !values.ticket && !result.changed && deckAllows('lastUpstream')) {
           return review(description,deckT("无法确认还有其他可用上游。继续可能让本池停止服务。"),
-            deckT("仍要继续"),()=>commit({...data,ticket:result.lastTicket}),true);
+            deckT("仍要继续"),()=>commit({...data,ticket:result.lastTicket}),true,cancel);
         }
         if (result.changed !== true) return outcome(reasons.unconfirmed);
         outcome(deckT("已保存并核对当前状态。"));
         void load(true);
       },true,draft);
     };
-    review(description,detail,danger?deckT("确认删除"):deckT("确认保存"),()=>commit(data),danger);
+    review(description,detail,danger?deckT("确认删除"):deckT("确认保存"),()=>commit(data),danger,cancel);
   }
   function test(action, args, who, current=null) {
     const draft = action === 'test' ? body.firstElementChild : null;
@@ -247,8 +354,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
     window.addEventListener('pagehide',conceal);
     observe.observe(els.modalBody,{childList:true,subtree:true});
   }
-  const canList = () => tool !== 'providers' ||
-    ['models','testSaved',...providerActions].some(grant => deckAllows(grant));
+  const canList = () => mayReadPoolDirectory(pool,tool);
   // Read the policy only for an authorized open directory. No periodic reads
   // and no shared cache between operators or pools.
   let fastRead = 0;
@@ -329,12 +435,83 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
     };
     const note = deckT("设置作用于本池 CPA。已有会话可能继续沿用原账号，配置重载也可能影响绑定。");
     const levels = new Set(routes.filter(r=>!r.disabled).map(r=>r.priority));
+    if (mode !== weighted && !edit('routeWeight')) delete modes[weighted];
     const policy = choice('strategy',deckT("分配方式"),modes,mode);
     const impact = next => state.exclusions && (next === weighted) !== (mode === weighted);
     const explanation = hint('');
+    const draft = el('div',{class:'route-weights'});
+    let fields = [];
+    const flags = row => {
+      const parts = [row.provider];
+      if (row.protected) parts.push(deckT("已自动暂停"));
+      else if (row.disabled) parts.push(deckT("已停用"));
+      else if (row.blocked) parts.push(deckT("暂不可用"));
+      if (mode === weighted && row.weight <= 0) parts.push(deckT("已按权重排除"));
+      if (row.groupPriority) parts.push(deckT("全组共用优先级"));
+      return parts.join(' · ');
+    };
+    function weightFields() {
+      draft.append(hint(deckT("请重新填写各项权重。比例只在同模型、同优先级的可用上游之间生效。")));
+      if (edit('routeExclude')) draft.append(hint(deckT("设为 0 可排除这条上游，改回正数可恢复。")));
+      if (state.skipped) draft.append(hint(deckT("部分自定义配置仅可在 CPA 核对。")));
+      fields = routes.map(row => {
+        const field = row.protected ? null : input('new-weight',{type:'number',inputmode:'numeric',
+          placeholder:deckT("权重"),min:edit('routeExclude') ? 0 : 1,max:1000000,step:1,required:''});
+        const name = el('span',{},row.name,el('small',{},flags(row)+' · '+deckT("优先级")+' '+row.priority));
+        draft.append(el(field ? 'label' : 'div',{class:'route-weight'},name,
+          field || el('span',{},deckT("权重")+' '+row.weight)));
+        return field;
+      });
+    }
+    // CPA saves credentials separately from the routing strategy. A click
+    // authorizes one native change, never the next row or the strategy switch.
+    function reviewPlan(field, values) {
+      const order = field === 'priority';
+      if (JSON.stringify(values).length > 65000) return outcome(reasons.unsupported);
+      const changed = routes.map((row,i)=>i).filter(i=>values[i] !== routes[i][field]);
+      const caption = order ? deckT("优先级") : deckT("权重");
+      const proposal = order ? {priorities:values} : {weights:values};
+      function next(index, revision) {
+        if (index === changed.length) {
+          if (order) {
+            outcome(deckT("已保存并核对当前状态。"));
+            void load(true);
+            return;
+          }
+          const summary = el('div',{class:'tool-form'},hint(note),hint(explanation.textContent));
+          if (routes.length) summary.append(modelList(routes.map((r,i)=>r.name+' · '+caption+' '+values[i]),null,true));
+          if (values.some(n=>n <= 0)) summary.append(hint(deckT("权重为 0 的上游将不参与分配。")));
+          change('routeMode',{version:revision,mode:weighted,...proposal},modes[mode]+' → '+modes[weighted],
+            summary,false,index ? inventory : null);
+          return;
+        }
+        const i = changed[index], row = routes[i];
+        const description = deckT("第 {0} / {1} 项",index+1,changed.length);
+        const summary = el('div',{class:'tool-form'},el('strong',{},row.name),
+          line(caption,`${row[field]} → ${values[i]}`),
+          hint(order ? deckT("每次只保存一项，立即生效。优先级会沿用到其他模式，停止后保留已保存项。")
+            : deckT("每次只保存一项。全部核对后再切换模式，停止后保留已保存的权重。")));
+        if (!order && !values[i]) summary.append(hint(deckT("此上游将不再参与按权重分配。")));
+        if (!index && changed.length > 1) summary.append(modelList(changed.map(j=>
+          `${routes[j].name} · ${routes[j][field]} → ${values[j]}`),null,true));
+        review(description,summary,deckT("保存此项"),()=>{
+          if (document.hidden || modalMutationPending) return;
+          void send(order ? 'routeOrder' : 'routePrepare',{version:revision,...proposal},result=>{
+            if (result.changed !== true || !/^[a-f0-9]{64}$/.test(result.version) || result.version === revision)
+              return outcome(reasons.unconfirmed);
+            next(index+1,result.version);
+          },true);
+        },false,index ? inventory : null);
+      }
+      next(0,version);
+    }
     const changeMode = control('mode-review',deckT("核对修改"),()=>{
       const next = policy.value;
       if (!edit('routeMode') || !modes[next] || next === mode || (impact(next) && !edit('routeExclude'))) return;
+      if (next === weighted) {
+        if (fields.length !== routes.length || fields.some(field=>field && !field.reportValidity())) return;
+        return reviewPlan('weight',fields.map((field,i)=>field ? field.valueAsNumber : routes[i].weight));
+      }
       const detail = el('div',{class:'tool-form'},hint(note),hint(explanation.textContent));
       if (impact(next)) {
         const affected = routes.filter(row=>row.weight <= 0);
@@ -343,24 +520,27 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
       change('routeMode',{version,mode:next},modes[mode]+' → '+modes[next],detail);
     },'btn-primary');
     const modeSection = part(deckT("分配方式"),deckT("本池所有服务 · 新请求"),
-      edit('routeMode') ? policy : el('strong',{},modes[mode] || deckT("未知")),
-      edit('routeMode') && changeMode);
-    modeSection.append(explanation);
+      edit('routeMode') ? policy : el('strong',{},modes[mode] || deckT("未知")));
+    modeSection.append(explanation,draft);
+    if (edit('routeMode')) modeSection.append(line(changeMode));
     policy.onchange = () => {
       const next = policy.value, notices = [];
+      fields = [];
+      draft.replaceChildren();
+      group.hidden = session.hidden = edit('routeMode') && !!modes[next] && next !== mode;
       if (!state.writable) notices.push(reasons.unsupported);
-      if (next === weighted) notices.push(deckT("同模型、同优先级的候选按相对权重分配。权重为零的上游不参与。"));
-      if (next === 'fill-first') notices.push(deckT("优先使用排在前面的可用上游，具体顺序由 CPA 决定。"));
+      if (next === weighted && mode === weighted) notices.push(deckT("同模型、同优先级的候选按相对权重分配。权重为零的上游不参与。"));
+      if (next === 'fill-first') notices.push(deckT("先用优先级最高的可用上游。同级顺序由 CPA 决定。"));
       if (next === 'round-robin') notices.push(deckT("在符合条件的同级上游间轮流分配。"));
-      if (levels.size > 1) notices.push(deckT("当前有多个优先级，低优先级上游可能收不到新请求。"));
+      if (next !== 'fill-first' && levels.size > 1) notices.push(deckT("当前有多个优先级，低优先级上游可能收不到新请求。"));
       if (impact(next)) notices.push(!edit('routeExclude') ? reasons.exclusion : next === weighted
         ? deckT("切换后，非正权重会排除上游，包括原生面板的自定义项。")
         : deckT("切换后，之前被权重排除的上游可重新参与。"));
       explanation.textContent = notices.join(' ');
       changeMode.disabled = !modes[next] || next === mode || (impact(next) && !edit('routeExclude'));
       changeMode.hidden = next === mode;
+      if (next === weighted && !changeMode.disabled) weightFields();
     };
-    policy.onchange();
     function editNumber(row, field) {
       const priority = field === 'priority';
       const title = priority ? deckT("优先级") : deckT("权重");
@@ -386,20 +566,37 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
         line(back(()=>render(pane,trigger)),save)));
     }
     function rowView(row) {
-      const flags = [row.provider];
-      if (row.disabled) flags.push(deckT("已停用"));
-      else if (row.blocked) flags.push(deckT("暂不可用"));
-      if (mode === weighted && row.weight <= 0) flags.push(deckT("已按权重排除"));
-      if (row.groupPriority) flags.push(deckT("全组共用优先级"));
       const controls = [];
       function field(key, title, enabled) {
         const text = title + ' ' + row[key];
         controls.push(enabled && !row.protected ? control('route-'+key,text,()=>editNumber(row,key)) : el('span',{},text));
       }
-      field('priority',deckT("优先级"),edit('routePriority') && !row.groupPriority);
+      field('priority',deckT("优先级"),edit('routePriority') && !row.groupPriority && mode !== 'fill-first');
       if (mode === weighted) field('weight',deckT("权重"),edit('routeWeight') && (row.weight > 0 || edit('routeExclude')));
-      return detail(row.name,flags.join(' · '),controls);
+      return detail(row.name,flags(row),controls);
     }
+    const display = mode === 'fill-first' ? routes.slice().sort((a,b)=>b.priority-a.priority) : routes;
+    const movable = mode === 'fill-first' && edit('routePriority') ? display.filter(row=>
+      !row.disabled && !row.protected && !row.groupPriority) : [];
+    function reorder() {
+      const positions = new Map(routes.map((row,i)=>[row,i]));
+      let order;
+      const save = control('order-review',deckT("核对修改"),()=>{
+        if (!save.disabled) reviewPlan('priority',orderedPriorities(routes,order));
+      },'btn-primary');
+      const items = movable.map(row=>({name:row.name,summary:flags(row)+' · '+deckT("优先级")+' '+row.priority}));
+      const editor = sortableRoutes(items,indices=>{
+        save.disabled = indices.every((n,i)=>n === i);
+        order = indices.map(n=>positions.get(movable[n]));
+      });
+      render(el('div',{class:'tool-form'},el('strong',{},deckT("优先填满顺序")),
+        hint(deckT("拖动左侧手柄或用箭头排序。保存时按从上到下的顺序设置不同的优先级。")),
+        movable.length < routes.length || state.skipped ?
+          hint(deckT("已停用、受保护、共用优先级及自定义项保持原值，实际分配时可能穿插其中。")) : null,
+        editor,line(back(()=>render(pane,sort)),save)));
+    }
+    const sort = movable.length > 1 && movable.length <= 19999
+      ? control('route-sort',deckT("调整顺序"),reorder,'btn-primary') : null;
     const list = el('div',{class:'route-list',hidden:''});
     const toggle = control('route-list',deckT("查看分配"),()=>{
       list.hidden = !list.hidden;
@@ -409,11 +606,11 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
       const filter = input('route-filter',{type:'search',placeholder:deckT("筛选上游、供应商或已配置模型"),'aria-label':deckT("筛选上游、供应商或已配置模型")});
       const records = el('div',{}), count = el('small',{role:'status'});
       const sources = state.catalogs?.map(ids=>ids.join(' ').toLowerCase()) || [];
-      const searchable = routes.map(r=>[r.name,r.provider].join(' ').toLowerCase());
+      const searchable = display.map(r=>[r.name,r.provider].join(' ').toLowerCase());
       function draw() {
         const needle = filter.value.trim().toLowerCase();
         const match = sources.map(names=>names.includes(needle));
-        const found = needle ? routes.filter((r,i)=>searchable[i].includes(needle) || match[r.catalog]) : routes;
+        const found = needle ? display.filter((r,i)=>searchable[i].includes(needle) || match[r.catalog]) : display;
         let shown = 0;
         records.replaceChildren();
         const more = control('more-routes',deckT("显示更多"),()=>append(true));
@@ -435,7 +632,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
     });
     toggle.setAttribute('aria-expanded','false');
     const group = part(deckT("上游分配"),routes.length ? deckT("{0} 项 · {1} 个启用中的优先级",routes.length,levels.size)
-      : deckT("暂无可显示的记录。"),routes.length && toggle);
+      : deckT("暂无可显示的记录。"),routes.length && toggle,sort);
     if (state.skipped) group.append(hint(deckT("部分自定义配置仅可在 CPA 核对。")));
     group.append(list);
     const allowed = edit('routeAffinity') && !state.strict && typeof affinity.enabled === 'boolean';
@@ -486,6 +683,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
       if (fields.childElementCount) { details.append(fields); session.append(details); }
       session.append(hint(deckT("仅对 CPA 能识别的会话生效，换模型或供应商时可能换号。")));
     }
+    policy.onchange();
     render(pane);
   }
   function modelsForAccount(row) {
@@ -928,13 +1126,10 @@ export function show({root, active, slug, pool, tool, key, fastSlot, adding=fals
       if (fastSlot && !busy) void showFast();
       return;
     }
+    if (!busy && canList()) root.setAttribute('aria-busy','true');
     if (tool === 'routeView') return void send(tool, {}, routing);
     if (!canList()) return providerEditor({});
     void send(tool,{},result=>{
-      if (providers && adding) {
-        adding = false;
-        return providerEditor(result);
-      }
       const rows = result[tool];
       if (providers && result.modelGroups) {
         for (const row of rows) {

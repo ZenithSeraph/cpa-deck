@@ -8,7 +8,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 ## Supported integrations
 
-| Component | Requirements for 0.15.0 |
+| Component | Requirements for 0.15.1 |
 | --- | --- |
 | Deck | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/docs/management-api-v8.md) | Deck uses the built-in v8 management API. Client key writes require a strong ETag, `If-Match` and readback. Billing limits, key synchronization, account tests and managed pricing tasks require scoped plugin routes and runtime generation checks, available since CPA 8.1.29. Editing routing requires a stable CPA 8.x release from 8.1.31 onward. |
@@ -70,7 +70,7 @@ Deploy both complete directories together. Retain the previous pair. Protect adm
 
 ## API contract
 
-The application and its two UI protocols are versioned independently. In 0.15.0 the admin and public pages both use `3.0.0-portal`. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/publication.py) and [synthetic fixtures](../cpa_deck/demo.py).
+The application and its two UI protocols are versioned independently. In 0.15.1 the admin and public pages both use `3.0.0-portal`. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/publication.py) and [synthetic fixtures](../cpa_deck/demo.py).
 
 **Fast compatibility** Version 0.12.0 added the `fast` grant. Tests with CPA 8.1.38 covered strong version checks, conflicts and readback for `PUT /v8/management/config/requests/payload/filter`. The UI checks the capabilities returned by the server and the pool assignment.
 
@@ -97,11 +97,13 @@ The application and its two UI protocols are versioned independently. In 0.15.0 
 | `POST quota/refresh` | Request a Codex quota refresh through Keeper. Standalone requires `keeper_refresh`. Acceptance does not confirm completion. |
 | `POST quota/guard` | Standalone requires `quota_guard` and the pool prefix. Enabling protection requires `guard`, disabling it requires `guardDisable`. Immediate recovery on disabling also requires `accountEnable` and `resumePaused`. |
 | `GET/POST /ops-api/maintenance` | Owner only. Both profiles can update Deck with a bound local updater. Managed installations can also enable maintenance for CPA, Keeper and Billing. |
-| `/<code>/` and `/ops-public-api/<code>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack with an optional `poolStatus` in 0.15.0. When the pool hides detailed quota, omit `weeklyQuota` and clear any previous values. Optional `plans`, `accountCount`, `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
+| `/<code>/` and `/ops-public-api/<code>/status?compact=1` | Public host only, GET. Expect `public=true` and one stack with an optional `poolStatus` since 0.15.0. When the pool hides detailed quota, omit `weeklyQuota` and clear any previous values. Optional `plans`, `accountCount`, `weeklyQuota`, `usageSummary`, `modelUsage`, `keyUsage24h` and `keyUsage72h`. Legacy `keyUsage` remains supported. |
 
 Standalone reports `capabilities.standalone=true` and pool-level `links`, `billing`, `limits`, `writable`, `bankedReset`, `codexLogin`, `upstream`, `keeperRefresh` and `quotaGuard`. Combine these flags with the current operator’s permissions. A pool admin needs confirmed standalone mode or the `deckWorkspace` capability. If neither is available, return to the admin root to recheck access. Managed features can add host metrics, events, pricing, lifecycle tasks, diagnostics and a native proxy. Standalone has no privileged host API.
 
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
+
+**Routing in 0.15.1.** Read the current `routeView` and keep its row order. To enter weighted mode, supply a fresh `weights` array with `routeMode`. Use `routePrepare` to confirm each changed weight before switching. In fill-first mode, `routeOrder` takes a `priorities` array. Each edit updates one row and returns a new version. Reload after a conflict or uncertain result. Never replay a write automatically.
 
 From 0.15.0, pool admins read their current grants from `poolPermissions` in `GET /ops-access`, keyed by internal pool slug. Top-level `permissions` contains only the grants shared by all of their active pools. Select the correct entry on every pool change. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
 
@@ -124,7 +126,7 @@ Managed clients use `compact=2&modelRows=summary` for per-model rankings. Each r
 
 ## Verification boundaries
 
-- **0.15.0 source review** covered plugin routes in CPA 8.1.29, 8.1.41 and 8.1.43, routing settings in 8.1.31 and 8.1.43, plan formats in Billing 1.4.12, 1.4.13 and 1.5.6, and authentication and quota endpoints in Keeper 2.3.1. The new scoped calls and aligned cycles still need isolated checks with the actual components.
+- **0.15.0 source review** covered plugin routes in CPA 8.1.29, 8.1.41 and 8.1.43, routing settings in 8.1.31 and 8.1.43, plan formats in Billing 1.4.12, 1.4.13 and 1.5.6, and authentication and quota endpoints in Keeper 2.3.1. The 0.15.0 Linux CI run verified scoped calls and aligned cycles in isolation with CPA 8.1.31 and Billing 1.5.6. Verify other combinations separately.
 - **0.14.0 isolated tests** used actual CPA 8.1.31 and Billing 1.5.6 binaries with synthetic accounts and data to check key synchronization, budgets and concurrency. They also covered Keeper quota cache access. The earlier reference version for Keeper login, cache access and logout was 2.2.3.
 
 For 0.13.0, isolated Nginx checks with signed test identities cover the previous, current and wizard-specific admin gateways. Model selection and member interfaces were checked with simulated data. Verify browser redirects, Access sign-in and permissions on the target deployment before rollout.

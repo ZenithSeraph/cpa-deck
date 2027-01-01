@@ -47,6 +47,8 @@ _ACTIONS = {
     "routeAffinity": ("routeAffinity", ("version", "changes")),
     "routePriority": ("routePriority", ("version", "ref", "priority")),
     "routeWeight": ("routeWeight", ("version", "ref", "weight")),
+    "routePrepare": ("routeWeight", ("version", "weights")),
+    "routeOrder": ("routePriority", ("version", "priorities")),
 }
 WRITES = frozenset(
     (
@@ -62,6 +64,8 @@ WRITES = frozenset(
         "routeAffinity",
         "routePriority",
         "routeWeight",
+        "routePrepare",
+        "routeOrder",
     )
 )
 TESTS = frozenset(("test", "savedTest", "accountTest"))
@@ -546,6 +550,10 @@ def validate(data, cfg, grants):
         "denied",
     )
     expected = {"pool", "action", *fields}
+    if action == "routeMode" and data.get("mode") == "weighted-round-robin":
+        expected.add("weights")
+    if "weights" in expected:
+        check({"routeMode", "routeWeight"} <= grants, 403, "denied")
     if action == "accountStatus" and "resume" in data:
         check(_RESUME <= grants, 403, "denied")
         check(data.get("disabled") is False)

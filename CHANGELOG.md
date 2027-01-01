@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.1
+
+- Switch pools in the sidebar. The overview focuses on the current pool, its quota and service health. Open **Manage upstreams** for accounts, provider keys, request routing and protection. The dialog opens while its contents load.
+- Keep round-robin free of weight controls. Enter weights afresh before switching to weighted routing. Drag or use the move buttons in fill-first mode to set native priorities. CPA still chooses eligible upstreams and resolves ties.
+- Review each native write separately. A changed credential list, stale version or uncertain read-back stops the sequence. Earlier confirmed changes stay in CPA if you stop.
+- Improve narrow layouts for navigation, long account names, usage filters, member rankings and public settings. Clarify what turning off the public leaderboard hides.
+- Reload any open admin tabs after upgrading. Saved 0.15.0 pool grants, public preferences and budget templates stay in place. From 0.14.0 or earlier, [review the access migration first](docs/UPGRADE_EN.md#steps-for-this-upgrade).
+
 ## 0.15.0
 
 - **Review [access before upgrading](docs/UPGRADE_EN.md#steps-for-this-upgrade).** Existing active pool admin assignments start on the new Daily preset, including former custom, read-only, Advanced and Lead assignments. Review each pool separately. The site owner keeps site access. Revoked accounts stay revoked.

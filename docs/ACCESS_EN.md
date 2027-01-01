@@ -87,7 +87,7 @@ Follow the [launcher steps](GUIDE_EN.md#1-establish-a-trusted-entry) on the serv
 
 **Edit the existing admin route** after setup succeeds. Preserve Access and the Host header. Leave backend port `18741` private. For a manually built portal use its configured port in the [managed guide](MANAGED_EN.md). Never run two portals on the same listener.
 
-Open `https://deck.example.com/?lang=en`. Check **Global admin**, your current pool and its shortcuts. Repeat in a signed-out window to check the Access challenge. The old setup URL must no longer offer an installer.
+Open `https://deck.example.com/?lang=en`. Check **Global admin** and the selected pool. If you manage multiple pools, switch using **Current pool** in the sidebar. Repeat in a signed-out window to check the Access challenge. The old setup URL must no longer offer an installer.
 
 **Bookmark only the admin site’s root `/`.** Deck chooses the page after sign-in. Use that same root while a managed site is [migrating its gateway](MANAGED_EN.md#migrate-the-admin-entry).
 
@@ -97,7 +97,7 @@ Open `https://deck.example.com/?lang=en`. Check **Global admin**, your current p
 | Select a pool `/pools/` | Lists the enabled pools assigned to the current admin |
 | Pool workspace `/pools/<internal-slug>/` | Both roles use the same URL. Each sees actions granted for this pool. |
 
-**Prepare the pool.** Skip this step if an upstream already works. In **Pool overview**, choose [Add upstream account](MANAGED_EN.md#upstream-sign-in) or [Provider keys](MANAGED_EN.md#provider-keys). For standalone sites, [configure the pool](CONFIGURATION_EN.md#pool-settings). Provider keys require `upstream`. Codex sign-in requires `codex_login`. To sign in to other providers, enable both. Keep sign-in links, callbacks and device codes private.
+**Prepare the pool.** Skip this step if an upstream already works. Open **Manage upstreams** in the sidebar and add an account under [Upstream accounts](MANAGED_EN.md#upstream-sign-in) or a key under [Provider keys](MANAGED_EN.md#provider-keys). For standalone sites, [configure the pool](CONFIGURATION_EN.md#pool-settings). Provider keys require `upstream`. Codex sign-in requires `codex_login`. To sign in to other providers, enable both. Keep sign-in links, callbacks and device codes private.
 
 You can copy the address even if the local page fails to load. If parameters are missing or the URL belongs to another sign-in, paste the full address from this attempt in the original dialog. If submission is unconfirmed, check the account in CPA before starting over. Never resend or share the callback.
 
@@ -120,7 +120,7 @@ Open **Public page settings** in the sidebar. The site controls which fields can
 
 **Every active admin** can add provider keys, connect upstream accounts and refresh account quotas for their assigned active pools, subject to site and pool settings. These actions have no individual switches. An admin can create a provider group or append a key to an existing group and see masked suffixes and model information. Refreshing quotas can trigger existing credit protection. Manually redeeming a reset still needs a separate grant.
 
-**Review assignments before first upgrading to 0.15.0.** Existing active pool admins start at the new Daily preset in each pool, including formerly read-only admins, advanced admins, leads and people with custom grants. Earlier additions and exceptions no longer apply. Revoke assignments in advance if issuing keys or running tests is inappropriate. The owner can grant extra rights per pool after the switch. See [upgrade and rollback](UPGRADE_EN.md#permissions-and-configuration-during-upgrades).
+**Review assignments before first upgrading to 0.15.x.** Existing active pool admins start at the new Daily preset in each pool, including formerly read-only admins, advanced admins, leads and people with custom grants. Earlier additions and exceptions no longer apply. Revoke assignments in advance if issuing keys or running tests is inappropriate. The owner can grant extra rights per pool after the switch. See [upgrade and rollback](UPGRADE_EN.md#permissions-and-configuration-during-upgrades).
 
 **All three presets** also include viewing pool status, members, masked keys and recorded usage and costs by person and key. A masked key helps identify an entry but cannot authenticate requests. Admins can edit local names and aliases, list models and test a supplied key or saved credential. Listing models generates no content. A confirmed test sends one potentially billable request.
 
@@ -225,7 +225,7 @@ Expect a JSON model list. A sign-in page usually means the client was given the 
 
 ## 6. Decide whether to share usage
 
-Skip this step for private groups. Use a **separate usage hostname** and select each pool to publish. Open **View public page** for that pool. In a signed-out window, check the link, such as `https://usage.example.com/demo/`, and what it shows. Share only that link with visitors. Keep admin usage reports, background API paths and the model client’s Base URL separate.
+Skip this step for private groups. Use a **separate usage hostname** and select each pool to publish. If you can edit its settings, choose **Public page settings → Open public page** in the sidebar. Otherwise, choose **View public page** in the sidebar. In a signed-out window, check the link, such as `https://usage.example.com/demo/`, and what it shows. Share only that link with visitors. Keep admin usage reports, background API paths and the model client’s Base URL separate.
 
 Even totals can reveal activity. If rankings are enabled, one person may appear alone. If public names are enabled, historical usage within the window can still show the original public name.
 

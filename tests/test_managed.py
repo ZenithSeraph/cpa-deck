@@ -4317,6 +4317,9 @@ class AccessTests(unittest.TestCase):
                 action="routeMode", version=body["result"]["version"], mode="weighted-round-robin"
             )
             old = deepcopy(tools.routing)
+            self.assertEqual(self.deck_command(change)[0], 400)
+            self.assertEqual(self.deck_command(dict(change, weights=[1, 1, 4]))[0], 409)
+            change["weights"] = [1, 1, 1]
             self.assertEqual(self.deck_command(change, slug="ocean")[0], 403)
             self.assertFalse(tools.generation)
             self.assertEqual(self.deck_command(change)[0], 200)
@@ -4339,6 +4342,109 @@ class AccessTests(unittest.TestCase):
             exclude.update(version=current["version"], ref=current["routes"][0]["ref"])
             self.assertEqual(self.deck_command(exclude)[0], 200)
             self.assertEqual(tools.files[0]["weight"], 0)
+
+    def test_deck_route_order_binds_each_step_to_this_pool_actor_and_current_order(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.preset("single", "advanced", "routeView", "routePriority")
+            tools.routing["strategy"] = "fill-first"
+            view = dict(action="routeView")
+            old = self.deck_command(view)[1]["result"]
+            order = dict(action="routeOrder", version=old["version"], priorities=[1, 2, 3])
+            self.assertEqual(self.deck_command(order, slug="ocean")[0], 403)
+            self.assertEqual(self.deck_command(order, user="owner")[0], 409)
+            tools.files.reverse()
+            self.assertEqual(self.deck_command(order)[0], 409)
+            self.assertFalse(any(method != "GET" for method, _ in tools.native))
+            tools.files.reverse()
+            original = deepcopy(tools.groups)
+            status, body = self.deck_command(order)
+            self.assertEqual(status, 200)
+            current = self.deck_command(view)[1]["result"]
+            self.assertEqual(body["result"], {"changed": True, "version": current["version"]})
+            self.assertEqual([row["priority"] for row in current["routes"]], [1, 2, 0])
+            self.assertEqual(tools.groups, original)
+            self.assertEqual(self.deck_command(order)[0], 409)
+            order["version"] = current["version"]
+            status, body = self.deck_command(order)
+            self.assertEqual(status, 200)
+            current = self.deck_command(view)[1]["result"]
+            self.assertEqual(body["result"], {"changed": True, "version": current["version"]})
+            self.assertEqual([row["priority"] for row in current["routes"]], [1, 2, 3])
+            original[tools.family][0]["priority"] = 3
+            self.assertEqual(tools.groups, original)
+            self.assertEqual([m for m, _ in tools.native if m != "GET"], ["PATCH", "PUT"])
+            self.assertEqual(tools.routing["strategy"], "fill-first")
+
+    def test_deck_weight_preparation_cannot_override_a_pause_or_activate_the_last_exclusion(self):
+        from cpa_deck.managed import codex_quota_guard as guard
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.preset(
+                "single", "advanced", "routeView", "routeWeight", "routeMode", "routeExclude"
+            )
+            tools.groups.clear()
+            paused = tools.files[1]
+            paused["disabled"] = True
+            view = dict(action="routeView")
+            before = self.deck_command(view)[1]["result"]
+            identity = dict(identity=paused["auth_index"], file_name=paused["name"])
+            guard._record(tools.target, identity, [604800], int(time.time()))
+            self.addCleanup(guard._forget, tools.target["id"], paused["auth_index"])
+            current = self.deck_command(view)[1]["result"]
+            self.assertTrue(current["routes"][1]["protected"])
+            prepare = dict(action="routePrepare", version=before["version"], weights=[0, 1])
+            self.assertEqual(self.deck_command(prepare)[0], 409)
+            prepare["version"] = current["version"]
+            self.assertEqual(self.deck_command(dict(prepare, weights=[0, 2]))[0], 403)
+            self.assertFalse(any(method != "GET" for method, _ in tools.native))
+            status, body = self.deck_command(prepare)
+            self.assertEqual(status, 200)
+            self.assertEqual(tools.files[0]["weight"], 0)
+            self.assertNotIn("weight", paused)
+            switch = dict(
+                action="routeMode",
+                mode="weighted-round-robin",
+                weights=[0, 1],
+                version=body["result"]["version"],
+            )
+            status, body = self.deck_command(switch)
+            self.assertEqual(status, 403)
+            self.assertEqual(body["result"], {"reason": "last"})
+            self.preset("single", "lead")
+            self.assertEqual(self.deck_command(switch)[0], 409)
+            switch["version"] = self.deck_command(view)[1]["result"]["version"]
+            status, body = self.deck_command(switch)
+            self.assertEqual(status, 200)
+            self.assertEqual(set(body["result"]), {"lastTicket"})
+            self.assertEqual(tools.routing["strategy"], "round-robin")
+            switch["ticket"] = body["result"]["lastTicket"]
+            self.assertEqual(self.deck_command(dict(switch, weights=[2, 1]))[0], 409)
+            self.assertEqual(self.deck_command(switch)[0], 200)
+            self.assertEqual(self.deck_command(switch)[0], 409)
+            self.assertEqual(tools.routing["strategy"], "weighted-round-robin")
+            self.assertEqual([m for m, _ in tools.native if m != "GET"], ["PATCH", "PATCH"])
+            self.assertIn(paused["auth_index"], guard.pauses(tools.target))
+
+    def test_deck_weight_preparation_never_continues_after_an_unconfirmed_write(self):
+        from tests.pool_tools import PoolTools
+
+        with PoolTools().running(server) as tools:
+            self.preset("single", "advanced")
+            view = self.deck_command(dict(action="routeView"))[1]["result"]
+            prepare = dict(action="routePrepare", weights=[4, 3, 2], version=view["version"])
+            self.assertEqual(self.deck_command(prepare, slug="ocean")[0], 403)
+            self.assertEqual(self.deck_command(prepare, user="owner")[0], 409)
+            tools.mismatch = True
+            status, body = self.deck_command(prepare)
+            self.assertEqual(status, 502)
+            self.assertEqual(body["result"], {"reason": "unconfirmed"})
+            self.assertEqual([row.get("weight") for row in tools.files], [4, None])
+            self.assertFalse(tools.generation)
+            self.assertEqual(tools.routing["strategy"], "round-robin")
+            self.assertEqual([m for m, _ in tools.native if m != "GET"], ["PATCH"])
 
     def test_account_test_rejects_plugin_drift_and_ambiguous_routes_before_post(self):
         from tests.pool_tools import PoolTools

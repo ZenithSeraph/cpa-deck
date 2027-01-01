@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.15.0.tar.gz
-cd cpa-deck-0.15.0
+tar -xzf cpa-deck-0.15.1.tar.gz
+cd cpa-deck-0.15.1
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.15.0-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.15.0-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.15.0
+  --wheel ../cpa_deck-0.15.1-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.15.1-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.15.1
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.15.0`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.15.1`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -181,7 +181,7 @@ Recheck and restart Deck after changes under `[features]`. Review the gateway an
 
 In **Pool overview**, the Advanced preset allows viewing this pool's sanitized API check results. The Lead preset also allows running checks. Viewing history makes no model requests. Running checks requires confirmation by the owner or an admin with both **View API check results** and **Run API checks**. Deck reads the catalog with the first client key in the pool. If the catalog is valid and lists the configured model, Deck may send one request each for a regular answer, a streamed answer and a tool call. These requests can use that key’s budget and upstream quota. Check usage if the outcome is uncertain. Older results retain their original checks.
 
-Pool admins can have [independent grants](ACCESS_EN.md#4-assign-and-check-a-pool) in several enabled pools. Version 0.15.0 applies the new Daily preset to active legacy assignments. The owner can [preview and persist the migration](UPGRADE_EN.md#permissions-and-configuration-during-upgrades) separately. The server checks the feature, pool and action on each request.
+Pool admins can have [independent grants](ACCESS_EN.md#4-assign-and-check-a-pool) in several enabled pools. Deck 0.15.x applies the new Daily preset to active legacy assignments. The owner can [preview and persist the migration](UPGRADE_EN.md#permissions-and-configuration-during-upgrades) separately. The server checks the feature, pool and action on each request.
 
 **Lifecycle prerequisites** include a verified reference pool, trusted plugin and panel files, and a JSON-formatted Keeper `compose.yaml` with `services.keeper.image` pinned to an installed `sha256` image ID. Check Docker Compose, `systemd-run`, `socat`, Nginx, ports, private work paths and names `<slug>.service`, `<slug>-relay.service` and `cpa-usage-keeper-<port>`. New pools receive independent secrets. `gateway.disable_fast` and `filter_image_tools` set new-pool defaults. Existing per-pool settings are retained. Operations check registry versions, gateway changes and concurrent jobs. Applying a change can reload Nginx. Leave this off without a full test host.
 
@@ -209,13 +209,13 @@ Pages and reset notices follow the confirmed [maintenance time zone](SCHEDULES_E
 
 New pools get independent random CPA and Keeper management secrets. Only the owner can open the CPA, Billing and Keeper panels and their proxies. Pool admins open the admin root `/` and work in Deck. Keep management ports private. Standalone links require authentication on the target site.
 
-- In **Pool overview**, copy the base URL beside the pool name. Open **Upstream settings** for **Auto-pause & resume**. Turning protection on and off requires separate grants. When turning it off, wait for quota recovery or obtain both the account re-enable and immediate recovery grants. Only pool leads can receive the latter. Manually disabled accounts stay disabled.
-- [Allow Fast](MAINTENANCE_EN.md#allow-fast) is in **Upstream settings**. The gateway option `disable_fast` sets the starting policy for newly provisioned pools only. Changing a pool in Deck leaves that default and Billing untouched.
+- In **Pool overview**, copy the base URL beside the pool name. In the sidebar, open **Manage upstreams → Protection and forwarding** for **Auto-pause & resume**. Turning protection on and off requires separate grants. When turning it off, wait for quota recovery or obtain both the account re-enable and immediate recovery grants. Only pool leads can receive the latter. Manually disabled accounts stay disabled.
+- [Allow Fast](MAINTENANCE_EN.md#allow-fast) is also under **Protection and forwarding**. The gateway option `disable_fast` sets the starting policy for newly provisioned pools only. Changing a pool in Deck leaves that default and Billing untouched.
 - The relay connects Keeper's container to local CPA. Restarting it may briefly interrupt sync. Model requests go directly to the pool's CPA.
 
 ### Upstream sign-in
 
-Under **Pool overview → Add upstream account**, check the pool, choose a provider and continue. Enable `native` and `native_write` and their dependencies. Once enabled, the owner and every active admin assigned to the pool can add upstream accounts. On standalone sites, enable `codex_login` for Codex. Also enable [`upstream`](CONFIGURATION_EN.md#pool-settings) in the same pool to select from all services below.
+In the sidebar, open **Manage upstreams → Upstream accounts**. Check the pool, select **Add upstream account** and choose a provider. Enable `native` and `native_write` and their dependencies. Once enabled, the owner and every active admin assigned to the pool can add upstream accounts. On standalone sites with only `codex_login` enabled, the button reads **Add Codex account**. Also enable [`upstream`](CONFIGURATION_EN.md#pool-settings) in the same pool to select from all services below.
 
 | Method | CPA providers | How to finish |
 | --- | --- | --- |
@@ -230,7 +230,7 @@ Deck allows one sign-in at a time per pool. After a reload or disconnect, the sa
 
 ### Provider keys
 
-1. In the target pool open **Pool overview → Provider keys → Add provider**. Choose the provider and check its endpoint. Keep the suggested group name if applicable. Switching providers clears the entered key and models.
+1. Select the pool and open **Manage upstreams → Provider keys → Add provider** in the sidebar. Choose the provider and check its endpoint. Keep the suggested group name if applicable. Switching providers clears the entered key and models.
 2. Enter the **Provider key** and click **Fetch models**. Under **Models for clients**, select the models to offer. Click a model again to deselect it. Fetching the list sends no inference request and selects nothing. If the catalog is empty or unavailable, use **Enter manually** to type model IDs.
 3. **Test an entered key** is optional. Choose **Test field only** before clicking a model, or enter the test model directly. Only **Test → Run test** sends a short model request that may incur charges. Testing leaves the client selection unchanged.
 4. Click **Save**, review the endpoint, group and model changes, then **Save changes**.
@@ -256,7 +256,7 @@ All three presets allow fetching models and testing an entered key or a saved cr
 
 - All active admins can add provider keys in assigned pools where enabled. Set initial models on creation or append a key to an existing group. Replacing, revealing, deleting and editing existing models each require a [separate permission](ACCESS_EN.md#4-assign-and-check-a-pool).
 - Deck uses fixed HTTPS destinations. Custom endpoints, proxies, special headers and shared routing may require the native console. The owner can open the pool's CPA provider page from the notice when connected. Otherwise check the pool's CPA configuration. Provider checks ignore environment proxies and never follow redirects or retry automatically.
-- In **Upstream settings**, view an account's models, run a test or manage its note, priority, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected.
+- In **Manage upstreams → Upstream accounts**, view an account's models, run a test or manage its note, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected. To change priority or strategy, select [Request routing](MAINTENANCE_EN.md#upstreams-and-request-routing) in the same dialog.
 - Reload after a configuration conflict. Check the current state before repeating any unconfirmed save or test. These forms target CPA v8 and compatible plugins. Verification uses simulated upstreams and cannot establish live availability.
 
 ### Edit a pool
@@ -275,7 +275,7 @@ Under `[public]` choose either `pools = ["spruce"]` or `all_pools = true`. The l
 
 The public page reuses service checks from the last two minutes and existing quota data. It does not probe models. Individual issues with the native admin page, WebSocket setup, usage page, Keeper or relay appear in admin diagnostics. Maintenance and upgrades retain their own checks. Ports, diagnostic details and account identities stay private.
 
-Open **Public page settings** in the sidebar. Choose status, exact weekly quota, counts, plans and usage independently within the site policy. New pools start with quota, counts and plans hidden. Review the preview before opening a page and verify the result in a signed-out window. Closing the page or hiding rankings clears member limit disclosures.
+If you can edit **Public page settings**, open them in the sidebar. Choose status, exact weekly quota, counts, plans and usage independently within the site policy. New pools start with quota, counts and plans hidden. Review the preview before publishing, then select **Open public page** and check the result in a signed-out window. Without settings permission, select **View public page** in the sidebar. Hiding rankings hides individual usage. Totals, model breakdowns and costs keep their own visibility settings. Closing the page or hiding rankings clears member limit disclosures.
 
 `minimum` defaults to 1. An explicit value filters weekly samples by plan and limits the counts and plan names shown. Without an explicit value, existing public pools retain the old floor of three samples until an admin first changes the exact weekly quota switch. Rankings combine each member's keys within a pool, separately per model and per 24-hour or 72-hour window. Previously linked usage remains marked as historical after key revocation or member removal. Enabled aliases also apply to historical rows. Review the audience first, since even one member can appear.
 
@@ -307,7 +307,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.15.0",
+  "venv": "/opt/cpa-deck/managed-releases/0.15.1",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

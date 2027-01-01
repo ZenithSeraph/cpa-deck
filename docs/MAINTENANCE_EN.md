@@ -25,32 +25,37 @@ Before submitting, Deck records a unique digest, operator identifier and outcome
 
 ## Upstreams and request routing
 
-Open **Pool overview → Manage upstreams** to work with accounts, provider keys, request routing or protection and forwarding. The pool’s features and your permissions determine which sections appear. Check the pool before confirming. An upstream test may incur charges. Reading a model list is a separate operation. Revealing a provider key requires separate permission and confirmation. Replacing it keeps the previous value hidden.
+Check **Current pool** and open **Manage upstreams** in the sidebar. In the same dialog, use **Upstream accounts** to add an account, **Provider keys** to add a key, and **Request routing** or **Protection and forwarding** to adjust policies. On mobile the tabs read **Accounts**, **Keys**, **Routing** and **Safety**. The pool’s features and your permissions determine which tabs appear.
+
+An upstream test may incur charges. Reading a model list is a separate operation. Revealing a provider key requires separate permission and confirmation. Replacing it keeps the previous value hidden.
 
 Deck uses the [CPA v8 management API](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/docs/management-api-v8.md) and [native routing configuration](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/config.example.yaml). Opening routing reads the configuration and credential list. CPA manages request selection and session bindings. Editing requires a recognized stable v8 release at least as recent as v8.1.31, a valid configuration revision and a supported strategy. Deck restricts writes on shared instances.
 
-- **Strategy**. Round robin and weighted round robin distribute requests among eligible peers at the same priority. Fill first uses the first available upstream in CPA's order. A strategy change affects services on this instance. Model availability, cooldown and session affinity can change the actual distribution.
-- **Upstreams**. Larger priorities usually take precedence. Nonpositive weights exclude upstreams in weighted mode. Excluding or restoring an upstream, including by changing the strategy, requires additional permission. Use CPA for groups that share one priority across several keys. When Deck cannot confirm another available route, disabling, deleting or excluding a route requires permission to interrupt the last upstream and a separate confirmation.
+Changing strategy affects services on this instance. CPA considers model support, availability (including cooldown) and session affinity before applying native priorities. Larger numbers usually take precedence.
+
+- **Round robin** rotates among available upstreams at the same priority and hides weights.
+- **Weighted round robin** applies relative weights only among available upstreams for the same model at the same priority. Each time you switch to it, enter an integer from `1` to `1000000` for every editable entry. Protected entries are locked. Entries outside your control retain their values. Set a weight to `0` to exclude an upstream or restore a positive value to include it again. Either action requires extra permission, even when caused by a strategy change.
+- **Fill first** uses the highest-priority available upstream. CPA breaks ties. After switching, select **Reorder** and drag the handles or use the up and down arrows. Each saved priority takes effect immediately in CPA and applies to other strategies too. Disabled or protected entries, keys sharing a provider group’s priority and unmanaged custom entries keep their original priorities.
 - **Session affinity**. Configure how long CPA keeps a binding, how same-model subtasks follow it and when failures cause a switch. Enter a positive integer followed by `s`, `m` or `h`. Deck preserves strict bindings and per-model exceptions. The client’s session information and CPA’s availability checks affect whether a binding can be reused.
 
-Deck checks native state before and after the change. If a revision conflicts or the result is uncertain, reopen the pool and verify its state before trying again.
+Each confirmation saves one change. When switching to weighted routing, confirm each changed weight. Confirm the strategy only after all weights match on readback. If you stop during setup, the current strategy remains active and saved weights persist. Deck does not submit the next entry automatically. If a revision conflicts or the result is uncertain, reopen the pool and verify its state first. When Deck cannot confirm another available route, disabling, deleting or excluding a route requires permission to interrupt the last upstream and a separate confirmation.
 
 ## Auto-pause & resume
 
-Find **Auto-pause & resume** under **Pool overview → Manage upstreams → Protection & forwarding**.
+In the sidebar, open **Manage upstreams → Protection and forwarding** and select **Auto-pause & resume**.
 
 - **Standalone**. Connect Keeper, enable `upstream`, `keeper_refresh` and `quota_guard` in the [pool configuration](CONFIGURATION_EN.md), then restart Deck. The switch starts off. After you turn it on, the existing scheduler checks Codex quota through Keeper about every 15 minutes. When you turn it off, checks continue while a recovery is pending. Before removing the options, switch off the policy and resolve all pending pauses.
 - **Managed**. Enable `quota_refresh` and `quota_guard`. Pools without a saved choice start with protection on. Saved choices persist.
 
 Enabling and disabling credit protection require separate permissions. Deck pauses a Codex account when its shared quota runs out and resumes it after confirmed recovery. When turning this off, you can wait for recovery. Immediate restoration is available to the owner and to pool leads authorized to disable protection, enable accounts and resume paused accounts. Continued requests can consume credits. Refresh and confirm again if the policy or paused set has changed.
 
-Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts. Automatic recovery requires a confirmed disable, a credential version recorded on readback and a matching version at recovery. After an interrupted write, check **Upstream settings**. A nearby timestamp alone cannot establish that Deck disabled the account.
+Deck skips automatic transitions for an account when identities are ambiguous, refresh results conflict, the observation time is unclear or shared quota windows disagree. It still checks the other accounts. Automatic recovery requires a confirmed disable, a credential version recorded on readback and a matching version at recovery. After an interrupted write, check **Manage upstreams → Protection and forwarding**. A nearby timestamp alone cannot establish that Deck disabled the account.
 
 Manual CPA status changes take precedence. Manually disabling and enabling accounts require separate permissions. Resuming an individual automatically paused account also requires the immediate restoration permissions. On acknowledgment, Deck clears the corresponding automatic pause. It never automatically enables a manually disabled account. Leaving auto-pause on can pause an account again if a subsequent check confirms exhaustion. This feature never spends a banked reset or changes a member’s budget.
 
 ## Allow Fast
 
-Open **Pool overview → Manage upstreams → Protection & forwarding → Allow Fast**. Check the pool name and billing note, then confirm. The owner and anyone with **Manage Fast** can use it. Enable `upstream` on standalone or `native` and `native_write` on managed. This control is independent of automatic account pausing.
+In the sidebar, open **Manage upstreams → Protection and forwarding → Allow Fast**. Check the pool name and billing note, then confirm. The owner and anyone with **Manage Fast** can use it. Enable `upstream` on standalone or `native` and `native_write` on managed. This control is independent of automatic account pausing.
 
 - **On** lets clients request a service tier. It does not force Fast or guarantee faster responses.
 - **Off** uses CPA's all-model filter to strip `service_tier`, including tiers other than Fast. Targeted tier rules or conflicting overrides appear as **Custom rules**. Ask the owner to review them in CPA.

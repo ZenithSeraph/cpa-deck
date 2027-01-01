@@ -144,12 +144,13 @@ def inspect_navigation(page, width):
         page.keyboard.press("Escape")
         expect(toggle).to_be_focused()
         expect(toggle).to_have_attribute("aria-expanded", "false")
-    first = page.locator(".pool-tile").first
-    expect(page.locator("button.pool-tile, .pool-tile[aria-pressed]")).to_have_count(0)
+    expect(page.locator("#overviewGrid, .pool-tile, .pool-tools")).to_have_count(0)
     selection = page.locator("#workspacePool")
+    expect(selection).to_have_count(1)
     before = selection.input_value()
-    first.click()
-    expect(selection).to_have_value(before)
+    expect(page.locator(".stack-row:visible .stack-title h3")).to_have_text(
+        selection.locator("option:checked").text_content()
+    )
     assert page.evaluate("""() => {
       const stacks = lastPayload.cliproxyStacks;
       const before = [...els.stackList.children];
@@ -163,6 +164,7 @@ def inspect_navigation(page, width):
         !els.stackList.children[1].querySelector('.stack-status.bad') &&
         !document.getAnimations().some(a=>a.playState==='running');
     }""")
+    expect(selection).to_have_value(before)
     if width in (390, 1440):
         page.emulate_media(reduced_motion="no-preference")
         page.wait_for_function("() => viewMotion.matches")
@@ -1098,6 +1100,23 @@ def inspect_deferred_rankings(page):
           panel().textContent.includes(missing.label) || panel().textContent.includes('Sample idle') ||
           !list().querySelector('[data-usage-user="Member 0"] .usage-requests').textContent.trim().startsWith('1 '))
         throw Error('incorrect per-member expansion');
+      const member = list().querySelector('[data-usage-user="Member 0"]');
+      const details = member.querySelector('.usage-keys');
+      const summary = details.querySelector('summary');
+      const values = member.querySelector('.usage-row-values');
+      if (!summary.getAttribute('aria-label')?.includes('Member 0') ||
+          !summary.querySelector('svg') ||
+          details.open || values.children.length !== 3) throw Error('missing key disclosure');
+      summary.click();
+      const item = details.querySelector('li');
+      if (!details.open || !item.offsetHeight || item.children.length !== 3 ||
+          [member,values,item].some(node=>node.scrollWidth>node.clientWidth+1))
+        throw Error('key breakdown does not fit');
+      const control = summary.getBoundingClientRect(), figures = values.getBoundingClientRect();
+      if (control.top < figures.bottom-1 && control.bottom > figures.top+1 &&
+          control.left < figures.right-1 && control.right > figures.left+1)
+        throw Error('key count overlaps usage values');
+      summary.click();
       panel().querySelector('.usage-explainer').open = true;
       list().scrollTop = 83;
       const scroll = list().scrollTop;
@@ -1124,8 +1143,7 @@ def inspect_demo_roles(page, address, lang):
     preview = guide.locator(".guide-preview > a")
     chooser = page.locator("#workspacePool")
     expect(chooser.locator("option")).to_have_count(3)
-    if page.locator("#navToggle").is_visible():
-        page.locator("#navToggle").click()
+    open_workspace_menu(page)
     chooser.select_option("ocean")
     expect(preview.first).to_have_attribute("href", f"/pools/ocean/?lang={lang}#members")
     expect(preview.last).to_have_attribute("href", f"/ocean/?lang={lang}")
@@ -1832,34 +1850,29 @@ def inspect_pool_headings(page, address, names):
     prefix = "NorthwestComputationalResearchDivision"
     names.update(demo=prefix + "A", ocean=prefix + "B", ridge="Aster Long Name Research Group")
     page.evaluate(refresh)
+    expect(choice.locator("option")).to_have_count(3)
+    heading = page.locator(".stack-row:visible .stack-title h3")
     for width in (320, 541, 861, 1024):
         page.set_viewport_size(dict(width=width, height=720))
+        expect(page.locator("#overviewGrid, .pool-tile")).to_have_count(0)
+        expect(heading).to_have_text(prefix + "A")
         fits(page)
-        assert page.evaluate("""() => {
-          const cards = [...document.querySelectorAll('.pool-tile')];
-          const row = cards[0].querySelector('.tile-value').getBoundingClientRect().top;
-          return cards.length === 3 && cards.every(card => {
-            const box = card.getBoundingClientRect();
-            const name = card.querySelector('.tile-name').getBoundingClientRect();
-            const y = card.querySelector('.tile-value').getBoundingClientRect().top;
-            return name.left >= box.left && name.right <= box.right && Math.abs(y - row) <= 1;
-          });
-        }"""), width
     page.set_viewport_size(dict(width=320, height=720))
-    for index, suffix in enumerate(("A", "B")):
-        card = page.locator(".pool-tile").nth(index)
-        page.locator("#navToggle").click()
-        choice.select_option(index=index)
+    for slug, suffix in (("ocean", "B"), ("demo", "A")):
+        open_workspace_menu(page)
+        choice.select_option(slug)
+        expect(page.locator("#navToggle")).to_have_attribute("aria-expanded", "false")
+        expect(choice).to_have_value(slug)
+        expect(heading).to_have_text(prefix + suffix)
         expect(label).to_have_text(prefix + suffix)
-        for el in (label, card.locator(".tile-name")):
-            assert el.evaluate("""element => {
-              const end = element.querySelector('.pool-abbrev')?.lastChild;
-              if (!end || end.nodeType !== Node.TEXT_NODE) return false;
-              const r = document.createRange();
-              r.selectNodeContents(end);
-              const box = r.getBoundingClientRect();
-              return box.width > 0 && box.right <= element.getBoundingClientRect().right + 1;
-            }""")
+        assert label.evaluate("""element => {
+          const end = element.querySelector('.pool-abbrev')?.lastChild;
+          if (!end || end.nodeType !== Node.TEXT_NODE) return false;
+          const r = document.createRange();
+          r.selectNodeContents(end);
+          const box = r.getBoundingClientRect();
+          return box.width > 0 && box.right <= element.getBoundingClientRect().right + 1;
+        }""")
     for slug, suffix in (("ocean", "B"), ("demo", "A")):
         page.evaluate("slug => workspaceNavigate('members',slug)", slug)
         page.locator("#createCpaKey").click()
@@ -1887,12 +1900,28 @@ def check_admin_nav_spacing(page):
           return rows.length >= 3 && rows.slice(1).every((row, i) =>
             Math.abs(row.left - rows[i].left) < 1 && Math.abs(row.top - rows[i].bottom - gap) < 1);
         }""")
+        check_menu_controls(page)
     page.set_viewport_size(original)
-    page.locator("#navToggle").click()
+    open_workspace_menu(page)
     expect(guide).to_be_visible()
     expect(guide).to_have_css("margin-top", "0px")
+    check_menu_controls(page)
     page.keyboard.press("Escape")
     expect(nav).to_be_hidden()
+
+
+def check_menu_controls(page):
+    assert page.locator("#workspaceLinks").evaluate("""links => {
+      const theme = links.querySelector('.workspace-account .theme-choice');
+      const logout = links.querySelector('.portal-logout');
+      const field = theme.querySelector('select');
+      const themeIcon = theme.querySelector('svg').getBoundingClientRect();
+      const logoutIcon = logout.querySelector('svg').getBoundingClientRect();
+      return field.offsetWidth > 0 && field.options.length === 3 &&
+        Math.abs(themeIcon.left - logoutIcon.left) <= 1 &&
+        theme.scrollWidth <= theme.clientWidth + 1 &&
+        links.scrollWidth <= links.clientWidth + 1;
+    }"""), page.viewport_size
 
 
 def check_model_rows(page):
@@ -2038,8 +2067,14 @@ def check_service_action(page):
     }""")
 
 
-def open_upstream(page, section):
-    page.locator("[data-pool-tool=manage]:visible").first.click()
+def open_workspace_menu(page):
+    toggle = page.locator("#navToggle")
+    if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+
+
+def switch_upstream(page, section):
     directory = page.locator(".pool-tool .tool-directory")
     expect(directory).to_be_attached()
     tab = page.locator(f".tool-tabs [data-pool-tool={section}]")
@@ -2047,7 +2082,31 @@ def open_upstream(page, section):
     if tab.get_attribute("aria-pressed") != "true":
         tab.click()
     expect(tab).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".tool-tabs [aria-pressed=true]")).to_have_count(1)
     expect(directory).to_be_attached()
+    if page.locator(".tool-tabs [data-pool-tool]").count() > 1:
+        expect(tab).to_be_focused()
+
+
+def open_upstream(page, section):
+    shortcut = page.locator("#upstreamShortcut")
+    expect(page.locator("#upstreamShortcut:not([hidden])")).to_have_count(1)
+    open_workspace_menu(page)
+    expect(shortcut).to_be_visible()
+    expect(shortcut).to_have_attribute("aria-haspopup", "dialog")
+    retired = ".pool-tools, [data-pool-tool=manage], [data-pool-tool=add]"
+    expect(page.locator(f"{retired}, [data-codex-pool]")).to_have_count(0)
+    shortcut.click()
+    expect(page.locator("#navToggle")).to_have_attribute("aria-expanded", "false")
+    switch_upstream(page, section)
+
+
+def upstream_login(page):
+    open_upstream(page, "accounts")
+    button = page.locator("[data-codex-pool]")
+    expect(button).to_be_visible()
+    expect(button).to_have_attribute("data-codex-pool", page.evaluate("workspacePool"))
+    return button
 
 
 def inspect_managed_language(browser, save=False):
@@ -2628,6 +2687,9 @@ def inspect_managed_language(browser, save=False):
                         data["capabilities"]["features"].update(
                             maintenance=False, administrators=False, lifecycle=False
                         )
+                        if mode == "directory-only":
+                            data.pop("poolPermissions", None)
+                            data["permissions"] = ["models"]
                     if mode == "standalone":
                         data["capabilities"] = {"standalone": True}
                 for pool in data.get("pools", []):
@@ -2839,9 +2901,11 @@ def inspect_managed_language(browser, save=False):
         expect(page.locator("#nativeBilling .nav-icon")).to_have_count(1)
         check_model_rows(page)
         check_admin_nav_spacing(page)
-        expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text("Codex · 0/2")
+        expect(page.locator(".stack-row:visible .quota-capacity.warn")).to_contain_text(
+            "Estimated availability · 0 of 2 accounts"
+        )
         check_diagnostic_confirmation(page, diagnostic_requests, english=True)
-        expect(page.locator(".pool-tile[data-condition=warn]").first).to_contain_text(
+        expect(page.locator(".stack-row:visible .stack-status.warn")).to_have_text(
             "Codex quota limited"
         )
         expect(page.locator("#nativeBilling")).to_have_attribute(
@@ -2905,15 +2969,15 @@ def inspect_managed_language(browser, save=False):
         expect(endpoint).to_have_count(0)
         expect(page.locator(".guard-notice:visible")).to_contain_text("unavailable")
         page.keyboard.press("Escape")
-        expect(page.locator("[data-codex-pool]:visible")).to_be_visible()
+        upstream_login(page)
         fits(page)
+        page.keyboard.press("Escape")
         page.evaluate("workspaceNavigate('pools', 'demo')")
         open_accounts()
         expect(switch).to_be_checked()
         page.keyboard.press("Escape")
         assert guard_calls == []
-        add = page.locator("[data-codex-pool]:visible").first
-        add.click()
+        upstream_login(page).click()
         form = page.locator(".codex-connect")
         expect(form.locator("a")).to_have_attribute("rel", "noopener noreferrer")
         english_ui(page)
@@ -3450,7 +3514,7 @@ def inspect_managed_language(browser, save=False):
         mode = "scoped"
         page.goto(address + "/pools/demo/?lang=en")
         expect(page.locator("#maintenance-link")).to_be_hidden()
-        page.locator("[data-codex-pool]:visible").first.click()
+        upstream_login(page).click()
         with page.expect_response("**/codex/connect"):
             page.locator(".codex-connect form button[type=button]").click()
         assert codex_steps[-2:] == ["start", "cancel"]
@@ -3464,11 +3528,18 @@ def inspect_managed_language(browser, save=False):
         form.locator("[type=submit]").click()
         expect(form).to_be_hidden()
         assert guard_calls == [dict(action="disable-resume", expectedVersion="sample", pool="8001")]
+        mode = "directory-only"
+        page.goto(address + "/pools/demo/?lang=en")
+        open_upstream(page, "accounts")
+        expect(page.locator("[data-codex-pool]")).to_have_count(0)
+        page.keyboard.press("Escape")
+        assert codex_steps[-2:] == ["start", "cancel"]
         mode = "standalone"
         page.goto(address + "/pools/demo/?lang=en&fresh=1")
         scoped = page.locator(".quota-account-details:visible").first
         scoped.locator("summary").click()
         expect(page.locator(".guard-switch")).to_have_count(0)
+        expect(page.locator("#upstreamShortcut[hidden]")).to_have_count(1)
         expect(page.locator("[data-codex-pool]")).to_have_count(0)
         expect(page.locator("#maintenance-link")).to_be_hidden()
         scoped.locator(".native-only .account-reset").click()
@@ -3531,7 +3602,7 @@ def connect_codex(page, server, english, errors, *, issue):
     from tests.test_journeys import authorize_account
 
     server.cpa.oauth = authorize_account
-    page.locator("[data-codex-pool]:visible").first.click()
+    upstream_login(page).click()
     form = page.locator(".codex-connect")
     expect(form.locator("a")).to_have_attribute("rel", "noopener noreferrer")
     field = form.locator("input")
@@ -3606,7 +3677,7 @@ def inspect_sign_in_recovery(browser):
 
             tab.route("**" + path, intercept)
             tab.goto(ORIGIN + "/pools/spruce/?lang=en")
-            tab.locator("[data-codex-pool]:visible").first.click()
+            upstream_login(tab).click()
             form = tab.locator(".codex-connect")
             form.locator("input").fill(CALLBACK)
             form.locator("[type=submit]").click()
@@ -4295,7 +4366,10 @@ def inspect_personal_permissions(browser, save=False):
                 expect(tab.locator("[data-member-key-delete]")).to_have_count(0)
                 if tab is first:
                     expect(tab.locator("[data-member-edit]")).to_have_count(0)
-                expect(tab.locator("[data-codex-pool]:visible")).to_have_count(0)
+                expect(tab.locator("[data-codex-pool]")).to_have_count(0)
+                expect(tab.locator("#upstreamShortcut:not([hidden])")).to_have_count(
+                    int(tab is first)
+                )
                 # The second connection remains site-level read-only.
                 if grants and tab is first:
                     expect(tab.locator("#createCpaKey")).to_be_enabled()
@@ -5004,12 +5078,15 @@ def inspect_pool_entry(browser):
         expect(pools).to_have_value("spruce")
         expect(page.locator("#guideView")).to_be_visible()
         expect(page.locator("#guideView")).not_to_contain_text("发放个人 Key")
-        page.locator("#upstreamShortcut").click()
+        upstream_login(page)
+        expect(page.locator("#modalSubtitle")).to_have_text(
+            pools.locator("option:checked").text_content()
+        )
         expect(page.locator(".pool-tool")).to_be_visible()
         page.keyboard.press("Escape")
         expect(page.locator(".pool-tool")).to_be_hidden()
         expect(page.locator("#workspaceBack")).to_be_hidden()
-        expect(page.locator("[data-pool-tool=manage]")).to_be_visible()
+        expect(page.locator("#upstreamShortcut")).to_be_focused()
         for name in ("nativeKeeper", "nativeConsole", "nativeBilling"):
             expect(page.locator("#" + name)).to_be_hidden()
         assert all(status == 200 for _, _, status in calls), calls
@@ -5145,7 +5222,6 @@ def inspect_pool_rights(browser):
 
     with portal(browser) as (page, path, test, api, calls, errors):
         overview = {
-            "oauth": "[data-pool-tool=add]",
             "refresh": "[data-quota-refresh]",
             "reset": "[data-reset-account]",
         }
@@ -5157,8 +5233,9 @@ def inspect_pool_rights(browser):
             "limits": "[data-member-key-budget]",
         }
         provider_grants = {"providers", "models", "test", "testSaved"}
-        account_grants = {"accounts", "models", "testSaved", "deleteAccounts", "guard"}
-        assert set(DELEGATED) == overview.keys() | members.keys() | provider_grants | account_grants
+        account_grants = {"accounts", "models", "testSaved", "deleteAccounts"}
+        tool_grants = provider_grants | account_grants | {"guard", "oauth"}
+        assert set(DELEGATED) == overview.keys() | members.keys() | tool_grants
 
         def verify(selectors, selected):
             visible = {
@@ -5166,8 +5243,12 @@ def inspect_pool_rights(browser):
             }
             assert visible == selected & selectors.keys(), (selected, visible)
 
+        reads = []
+
         def account_reads(route):
-            assert route.request.post_data_json["action"] in ("accounts", "providers")
+            action = route.request.post_data_json["action"]
+            assert action in ("accounts", "providers")
+            reads.append(action)
             route.fallback()
 
         page.route("**/upstream", account_reads)
@@ -5175,6 +5256,7 @@ def inspect_pool_rights(browser):
             # Finish the previous page before changing the test identity. A
             # pending limits read can otherwise cause its own access reload.
             page.goto("about:blank")
+            reads.clear()
             selected = set(grants) | set(POOL_DEFAULTS)
             test.restrict("single", *grants)
             page.goto(path)
@@ -5185,11 +5267,12 @@ def inspect_pool_rights(browser):
                 expect(page.locator("[data-reset-account]").first).to_be_visible()
             verify(overview, selected)
             expect(page.locator("[data-quota-guard]")).to_have_count(0)
-            open_upstream(page, "protection" if "guard" in selected else "providers")
+            upstream_login(page)
+            assert reads == (["accounts"] if selected & account_grants else []), selected
+            switch_upstream(page, "protection" if "guard" in selected else "providers")
+            expect(page.locator("[data-codex-pool]")).to_have_count(0)
             expect(page.locator(".tool-tabs [data-pool-tool=providers]")).to_have_count(1)
-            expect(page.locator(".tool-tabs [data-pool-tool=accounts]")).to_have_count(
-                int(bool(selected & (account_grants - {"guard"})))
-            )
+            expect(page.locator(".tool-tabs [data-pool-tool=accounts]")).to_have_count(1)
             expect(page.locator(".tool-tabs [data-pool-tool=protection]")).to_have_count(
                 int("guard" in selected)
             )
@@ -5470,9 +5553,7 @@ def inspect_managed_logins(browser):
             page.set_viewport_size({"width": width, "height": 780})
             test.restrict("single")
             page.goto(url)
-            start = page.locator("[data-pool-tool=add]:visible")
-            expect(start).to_be_visible()
-            expect(page.locator("[data-pool-tool=manage]")).to_be_visible()
+            expect(page.locator("#upstreamShortcut:not([hidden])")).to_have_count(1)
             expect(page.locator("[data-pool-tool=accounts]")).to_have_count(0)
             panel = page.locator(".codex-connect")
 
@@ -5480,8 +5561,10 @@ def inspect_managed_logins(browser):
 
             def select_service(provider):
                 before = call.call_count
+                start = upstream_login(page)
+                expect(page.locator(".pool-tool .tool-directory")).to_be_empty()
+                assert not any("upstream" in path for _, path, _ in calls)
                 start.click()
-                page.locator("[data-codex-pool]:visible").click()
                 expect(panel.locator("option")).to_have_count(10)
                 picker = panel.locator("select")
                 picker.select_option("google-ultra")
@@ -5502,6 +5585,8 @@ def inspect_managed_logins(browser):
             expect(panel.locator("a,code,input")).to_have_count(0)
             call.assert_called_once()
             page.locator("#modalClose").click()
+            opener = page.locator("#navToggle" if width <= 860 else "#upstreamShortcut")
+            expect(opener).to_be_focused()
 
             def choose(provider):
                 before = call.call_count
@@ -5570,9 +5655,7 @@ def inspect_managed_logins(browser):
                 choose(provider)
                 before = call.call_count
                 page.reload()
-                start.click()
-                page.locator("[data-codex-pool]:visible").click()
-                panel.locator("select").select_option(provider)
+                select_service(provider)
                 panel.locator("[type=submit]").click()
                 expect(panel).to_contain_text("already started" if english else "已有同一服务")
                 expect(panel.locator("code,a,input")).to_have_count(0)
@@ -5592,7 +5675,9 @@ def inspect_managed_logins(browser):
             test.accounts["single@example.com"]["enabled"] = False
             assert not page.evaluate("verifyManagementAccess()")
             expect(panel).to_have_count(0)
-            expect(start).to_have_count(0)
+            expect(page.locator("[data-codex-pool], .tool-tabs")).to_have_count(0)
+            expect(page.locator("#upstreamShortcut")).to_be_hidden()
+            assert not any("upstream" in path for _, path, _ in calls)
             assert not errors, errors
 
 
@@ -5606,7 +5691,6 @@ def inspect_pool_tools(browser):
 
     with portal(browser) as (page, path, test, api, calls, errors):
         modal = page.locator(".pool-tool")
-        manage = page.locator("[data-pool-tool=manage]")
 
         def control(name):
             return modal.locator(f"[data-tool-action={name}]")
@@ -5659,10 +5743,11 @@ def inspect_pool_tools(browser):
             url = path + ("?lang=en" if english else "")
             page.set_viewport_size(dict(width=390, height=812))
             grant()
-            expect(manage).to_be_visible()
-            expect(page.locator("[data-pool-tool=add]:visible")).to_be_visible()
-            open_upstream(page, "providers")
-            expect(page.locator(".tool-tabs [data-pool-tool=accounts]")).to_have_count(0)
+            upstream_login(page)
+            expect(page.locator(".pool-tool .tool-directory")).to_be_empty()
+            switch_upstream(page, "providers")
+            expect(page.locator(".tool-tabs [data-pool-tool=accounts]")).to_have_count(1)
+            expect(page.locator("[data-codex-pool]")).to_have_count(0)
             opened("provider-add")
             expect(control("provider-append").first).to_have_count(1)
             for name in ("edit", "test", "models", "delete", "reveal"):
@@ -5678,7 +5763,7 @@ def inspect_pool_tools(browser):
                 expect(page.locator(f"[data-member-key-{selector}]")).to_have_count(0)
             before = len(calls)
             grant(*editable, live=True)
-            expect(manage).to_be_visible()
+            expect(page.locator("#upstreamShortcut:not([hidden])")).to_have_count(1)
             assert not any("upstream" in item[1] for item in calls[before:])
             count = len(api.probes)
             open_upstream(page, "providers")
@@ -5980,17 +6065,71 @@ def inspect_pool_tools(browser):
             choose("route-list")
             opened("route-priority")
             expect(control("route-priority")).to_have_count(7)
+            expect(control("route-weight")).to_have_count(0)
+            expect(control("route-sort")).to_have_count(0)
             for width in (320, 768, 1280):
                 page.set_viewport_size(dict(width=width, height=780))
                 opened("route-priority")
             if lang == "en":
                 english_ui(page)
+            weights = modal.locator("[name=new-weight]")
             strategy.select_option("weighted-round-robin")
+            expect(weights).to_have_count(7)
+            expect(weights.first).to_have_value("")
+            weights.first.fill("3")
+            choose("mode-review")
+            expect(control("confirm")).to_have_count(0)
+            strategy.select_option("round-robin")
+            expect(weights).to_have_count(0)
+            strategy.select_option("weighted-round-robin")
+            expect(weights.first).to_have_value("")
+            page.set_viewport_size(dict(width=320, height=780))
+            opened("mode-review")
+            for field in weights.all():
+                field.fill("1")
+            if lang == "en":
+                english_ui(page)
             choose("mode-review")
             opened("confirm")
             choose("cancel")
             assert api.routing["strategy"] == "round-robin"
+            weights.first.fill("2")
+            choose("mode-review")
+            expect(modal.locator(".tool-review > strong")).not_to_contain_text("→")
+            choose("confirm")
+            expect(modal.locator(".tool-review > strong")).to_contain_text("→")
+            assert api.files[0]["weight"] == 2
+            assert api.routing["strategy"] == "round-robin"
+            choose("cancel")
+            expect(strategy).to_have_value("round-robin")
+            expect(weights).to_have_count(0)
             close()
+            del api.files[0]["weight"]
+            api.routing["strategy"] = "fill-first"
+            open_upstream(page, "routeView")
+            expect(strategy).to_have_value("fill-first")
+            choose("route-sort")
+            opened("route-down")
+            expect(control("order-review")).to_be_disabled()
+            rows = modal.locator(".route-order li")
+            expect(rows.first).to_have_attribute("data-order-index", "0")
+            choose("route-down")
+            expect(rows.nth(1)).to_have_attribute("data-order-index", "0")
+            expect(control("order-review")).to_be_enabled()
+            if lang == "en":
+                english_ui(page)
+            choose("order-review")
+            opened("confirm")
+            choose("cancel")
+            expect(rows.nth(1)).to_have_attribute("data-order-index", "0")
+            grip = rows.nth(1).locator(".route-grip")
+            grip.drag_to(rows.first.locator(".route-grip"), target_position={"x": 8, "y": 4})
+            expect(rows.first).to_have_attribute("data-order-index", "0")
+            expect(control("order-review")).to_be_disabled()
+            assert [item["priority"] for item in api.files] == [1, 1]
+            close()
+            api.routing["strategy"] = "round-robin"
+            page.set_viewport_size(dict(width=1280, height=780))
             open_upstream(page, "providers")
             expand_action(control("provider-edit").first)
             opened("provider-edit")
@@ -7248,7 +7387,8 @@ def inspect_existing(browser):
         server.grant()
         page = authenticated(browser, server, MEMBER, 320, errors)
         page.goto(url)
-        expect(page.locator("[data-codex-pool]")).to_be_visible()
+        upstream_login(page)
+        page.keyboard.press("Escape")
         expect(page.locator(".quota-summary")).to_contain_text("temporarily unavailable")
         expect(page.locator("body")).to_contain_text("Billing ledger is temporarily unavailable")
         page.goto(url + "#usage")
@@ -7330,18 +7470,32 @@ def exercise(browser, english=False, save=False):
         page = authenticated(browser, server, OWNER, 1440, errors)
         page.goto(ORIGIN + "/admin/" + suffix)
         link = page.locator("#nativeBilling")
-        expect(page.locator("[data-codex-pool]")).to_be_visible()
-        inspect_renewal(page, page.locator("[data-codex-pool]"))
+        start = upstream_login(page)
+        expect(page.locator(".tool-tabs [data-pool-tool]")).to_have_count(1)
+        expect(start).to_be_focused()
+        inspect_renewal(page, start)
+        page.keyboard.press("Escape")
+        expect(page.locator("#upstreamShortcut")).to_be_focused()
         expect(link).to_have_attribute("href", BILLING_LINK)
         expect(link).to_have_attribute("rel", "noopener noreferrer")
         page.select_option("#workspacePool", "ocean")
         expect(link).to_be_hidden()
-        expect(page.locator("[data-codex-pool]:visible")).to_have_count(0)
+        expect(page.locator("#upstreamShortcut[hidden]")).to_have_count(1)
+        expect(page.locator("[data-codex-pool]")).to_have_count(0)
         expect(link).not_to_have_attribute("href", BILLING_LINK)
         expect(page.locator("#nativeKeeper")).to_have_attribute(
             "href", "https://metrics.example.com/"
         )
         page.select_option("#workspacePool", "spruce")
+        page.goto(ORIGIN + "/admin/#registry")
+        # A cold site-management view has a pool directory but no status yet.
+        page.reload()
+        expect(page.locator("#registry-list")).to_be_visible()
+        assert page.evaluate("lastPayload === null")
+        upstream_login(page)
+        expect(page.locator("#modalTitle")).to_be_visible()
+        assert page.evaluate("!!poolById(workspacePool)")
+        page.keyboard.press("Escape")
         page.goto(ORIGIN + "/admin/#registry")
         disable, enable = ("Disable", "Enable") if english else ("停用", "恢复")
         for action, after in ((disable, enable), (enable, disable)):
@@ -7728,6 +7882,7 @@ def inspect_pool_profiles(browser):
             if level != "daily":
                 page.click("#modalClose")
                 open_upstream(page, "accounts")
+            expect(page.locator("[data-codex-pool]")).to_be_visible()
             expect(action("account-models")).to_have_count(2)
             expect(action("account-test")).to_have_count(2)
             expect(action("account-edit")).to_have_count(0 if level == "daily" else 2)
@@ -7789,13 +7944,27 @@ def inspect_notice_and_controls(browser):
                 }"""), (lang, width)
                 fits(page)
             page.set_viewport_size(dict(width=320, height=740))
-            if not opener.is_visible():
-                page.locator("#navToggle").click()
+            open_workspace_menu(page)
             expect(opener).to_be_visible()
             assert opener.evaluate("el => el.getBoundingClientRect().width >= 44")
             opener.click()
+            expect(page.locator("#navToggle")).to_have_attribute("aria-expanded", "false")
             expect(page.locator("#poolDisplay")).to_be_visible()
             expect(page.locator("#poolDisplayPreview li").first).to_be_visible()
+            intro = page.locator("#poolDisplay .display-intro")
+            expect(intro.locator("#poolDisplayName")).to_have_text("Spruce")
+            expect(intro.locator("#poolDisplayState")).to_have_text(
+                "The public page is available to anyone."
+                if lang == "en"
+                else "公开页已开放，任何访客都可以查看。"
+            )
+            visit = intro.locator("#poolDisplayVisit")
+            expect(visit).to_be_visible()
+            public_url = page.locator("#publicConsole").get_attribute("href")
+            assert public_url and urlsplit(public_url).path == "/one/"
+            expect(visit).to_have_attribute("href", public_url)
+            expect(visit).to_have_attribute("rel", "noopener noreferrer")
+            expect(intro.locator("#poolNoticeStatus[role=status]")).to_have_count(1)
             expect(page.locator("[data-public-field=status]")).to_be_visible()
             for key in ("page", "amount", "remaining", "concurrency"):
                 expect(page.locator(f"[data-public-field={key}]")).to_have_count(0)
@@ -7803,8 +7972,13 @@ def inspect_notice_and_controls(browser):
                 page.set_viewport_size(dict(width=width, height=740))
                 fits(page)
                 assert page.locator("#poolDisplay").evaluate("""el => {
-                  const items = [...el.querySelectorAll('button:not([hidden]), li')];
-                  return items.every(item => item.scrollWidth <= item.clientWidth + 1);
+                  const selector = 'button:not([hidden]), li, .display-intro, a';
+                  const items = [...el.querySelectorAll(selector)];
+                  const box = id => el.querySelector('#poolDisplay' + id).getBoundingClientRect();
+                  const title = box('Name'), visit = box('Visit'), state = box('State');
+                  return title.right <= visit.left + 1 &&
+                    Math.max(title.bottom, visit.bottom) <= state.top + 1 &&
+                    items.every(item => item.scrollWidth <= item.clientWidth + 1);
                 }"""), (lang, width)
             page.set_viewport_size(dict(width=320, height=740))
         weekly = page.locator("#poolWeeklyToggle")

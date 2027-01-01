@@ -1,23 +1,18 @@
 /* The common dashboard stays small. Only an open pool tool loads these rules. */
-.modal:has(.pool-tool) { width:min(740px,100%); }
-.modal:has(.pool-tool :is(.provider-editor,.provider-directory)) { width:min(600px,100%); }
-.modal:has(.pool-tool .tool-review, .pool-tool input[readonly]) { width:min(520px,100%); }
-.tool-tabs {
-  display:flex; align-items:stretch; flex-wrap:wrap; gap:4px;
-  border-bottom:1px solid var(--line); padding-bottom:12px; margin-bottom:12px;
-}
-.tool-tabs .btn { min-height:36px; border-color:transparent; white-space:normal; }
-.tool-tabs .btn[aria-pressed=true] { background:var(--panel-soft); border-color:var(--line-strong); }
-.tool-tabs:has(> :only-child),.tool-tabs:has(~ .pool-tool .tool-content > :not(.tool-directory)) { display:none; }
+.modal:not(:has(.tool-tabs)):has(.pool-tool input[readonly]) { width:min(520px,100%); }
 .pool-tool { min-width:0; color:var(--text); font-size:14px; line-height:1.55; overflow-wrap:anywhere; }
 .pool-tool :is(p,small) { margin:0; }
 .pool-tool :is(small,.tool-hint) { color:var(--muted); font-size:13px; }
 .pool-tool .tool-feedback { color:var(--caution); }
-.pool-tool .tool-feedback:not(:empty) {
+.pool-tool:not([aria-busy]) .tool-feedback:not(:empty) {
   position:sticky; bottom:0; margin-top:10px; padding:8px 0;
   border-top:1px solid var(--line); background:var(--panel);
 }
-.tool-form,.tool-review,.tool-record,.tool-models,.tool-form label { display:grid; gap:12px; min-width:0; }
+.pool-tool[aria-busy] .tool-feedback { color:var(--muted); }
+.tool-form,.tool-review,.tool-record,.tool-models,.tool-form label {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:12px; min-width:0;
+}
+.pool-tool :is(.tool-record,.tool-form,.tool-directory,.tool-results,.tool-line) > * { min-width:0; }
 .tool-native { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; justify-content:space-between; padding:12px 0; border-top:1px solid var(--line); }
 .tool-native a { text-decoration:none; }
 .account-protection:has(+ .pool-tool .tool-content > :not(.tool-directory)) { display:none; }
@@ -38,7 +33,7 @@
 .pool-tool .tool-line > input { flex:1 1 130px; width:130px; }
 .tool-record { gap:10px; padding-block:15px; border-block-end:1px solid var(--line); }
 .tool-record:last-child { border:0; padding-bottom:0; }
-.tool-record strong { font-size:15px; font-weight:550; }
+.tool-record strong { font-size:15px; font-weight:550; overflow-wrap:anywhere; word-break:normal; }
 .tool-record .tool-line { gap:6px; }
 @media (min-width:680px) {
   .tool-record { grid-template-columns:minmax(0,1fr) fit-content(66%); align-items:center; padding-block:12px; }
@@ -50,6 +45,27 @@
 .route-section:last-child { border:0; padding-bottom:0; }
 .route-section > .tool-record { padding-top:0; padding-bottom:8px; border:0; }
 .route-section .tool-line select { flex:1 1 135px; width:auto; max-width:100%; }
+.route-section > .tool-line { margin-top:10px; }
+.route-section > .tool-line:has(> [hidden]:only-child),.route-section > .route-weights:empty { display:none; }
+.route-weights { margin-block:10px; }
+.route-weights > .tool-hint { margin-bottom:6px; }
+.route-weights .route-weight,.route-order li {
+  display:grid; gap:10px; align-items:center; padding-block:10px;
+  border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums;
+}
+.route-weights .route-weight { grid-template-columns:minmax(0,1fr) min(7.5rem,42%); }
+.route-weight small,.route-order small { display:block; margin-top:3px; font-weight:400; }
+.route-weight input { text-align:end; }
+.route-order { padding:0; margin:0; list-style:none; }
+.route-order li { grid-template-columns:32px minmax(0,1fr) repeat(2,40px); gap:6px; }
+.route-order .btn { padding:0; min-height:40px; font-size:18px; }
+.route-order .moving { background:var(--panel-soft); box-shadow:inset 0 0 0 1px var(--line-strong); border-radius:8px; }
+.route-grip {
+  display:grid; place-items:center; align-self:stretch; min-height:44px;
+  font-size:22px; color:var(--muted); cursor:grab; touch-action:none;
+  -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
+}
+.route-order .moving .route-grip { cursor:grabbing; color:var(--text); }
 .route-list:not([hidden]) { display:grid; gap:8px; margin-top:8px; }
 .route-list .tool-line { font-variant-numeric:tabular-nums; }
 .route-session { margin-bottom:8px; }
@@ -59,7 +75,6 @@
 .tool-options :is(.btn,code) { font-size:13px; padding:6px 8px; text-align:start; }
 .tool-options code { border-radius:6px; color:var(--text); background:var(--panel-soft); }
 .tool-review .tool-line { margin-top:8px; }
-.modal-body:has(.provider-directory) { padding-block:12px; }
 .tool-directory.provider-directory { gap:8px; }
 .provider-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .provider-toolbar input { flex:1 1 0; }
@@ -136,9 +151,9 @@ summary.provider-heading::after {
   .provider-editor summary small { grid-column:3; }
 }
 @media (max-width:560px) {
-  .tool-tabs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .tool-tabs .btn { min-height:42px; padding-inline:6px; }
-  .tool-tabs > :last-child:nth-child(odd) { grid-column:1 / -1; }
+  .tool-results .tool-record:not(.provider-record) .tool-line { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,4rem),1fr)); }
+  .portal-console .tool-record .btn.btn-sm { min-height:42px; padding-inline:6px; line-height:1.3; }
+  .tool-record .tool-hint { margin-top:3px; }
   .provider-heading { column-gap:8px; row-gap:4px; padding-block:12px; }
   .provider-name { grid-column:1 / 3; }
   .provider-count { grid-row:2; max-width:10em; }

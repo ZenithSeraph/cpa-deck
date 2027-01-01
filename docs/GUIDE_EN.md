@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.15.0.tar.gz &&
-cd cpa-deck-0.15.0 &&
+tar -xzf cpa-deck-0.15.1.tar.gz &&
+cd cpa-deck-0.15.1 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -92,7 +92,7 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 ## 3. Verify and use Deck
 
 1. Sign in as the owner at the root of the admin hostname, for example `https://deck.example.com/?lang=en`. Check **Site admin**, your current pool and **Quick start**. Signed-out visitors must reach Access first. Open **Sign-in security**, check your own sign-in methods, then select CPA Deck in the team portal to return.
-2. Open **Pool overview**. To sign in to an upstream account, choose [Add upstream account](MANAGED_EN.md#upstream-sign-in). For [provider keys](MANAGED_EN.md#provider-keys), select an endpoint, enter the key and click **Fetch models**. Choose **Models for clients**, review and save. In standalone mode, enable the corresponding [pool settings](CONFIGURATION_EN.md#pool-settings).
+2. If you manage multiple pools, switch using **Current pool** in the sidebar. On mobile, open the menu first. **Pool overview** shows only the selected pool. Open **Manage upstreams** in the sidebar. Add an account under [Upstream accounts](MANAGED_EN.md#upstream-sign-in) or open [Provider keys](MANAGED_EN.md#provider-keys), select an endpoint, enter the key and click **Fetch models**. Choose **Models for clients**, review and save. In standalone mode, enable the corresponding [pool settings](CONFIGURATION_EN.md#pool-settings).
 
    If the callback page fails to load during sign-in, paste the full local callback URL into the original dialog. Enter a device code only on the provider’s site.
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.
@@ -106,7 +106,7 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 
 **Compare usage.** For more than 40 rows, search the full list by display name or jump to a range. Switching between 24 and 72 hours keeps a name search. Public numbers can refer to different people in a new report, so switching periods clears a number search. Totals and shares still cover the entire period for the selected model. If that model disappears from the latest data, the page keeps your selection and filter. Choose **All models** to see overall figures.
 
-The public page may show only totals. “Individual usage is not shown” means the period has recorded requests. If records are incomplete, check again after the next update.
+Turning off **Usage ranking** on the public page hides individual usage and clears the settings for sharing member limits. Totals, model breakdowns and costs keep their own visibility settings. “Individual usage is not shown” means the period has recorded requests. If records are incomplete, check again after the next update.
 
 **Latency and errors.** In **Usage**, select a pool, model and 24 or 72 hours, then open **Stream timing**. P50 and P95 use valid positive server measurements from successful streams. The time window follows Billing’s recording time. Responses can precede ledger commits. For errors before billing, see [CPA request history](MANAGED_EN.md#request-history).
 

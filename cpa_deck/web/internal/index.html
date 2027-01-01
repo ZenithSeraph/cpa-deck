@@ -91,8 +91,10 @@
     </header>
     <section data-workspace-section="display" id="poolDisplay" class="workspace-view" aria-labelledby="overviewTitle" hidden>
       <div class="display-intro">
-        <div><h2 id="poolDisplayName" dir="auto"></h2><p id="poolDisplayState"></p></div>
+        <h2 id="poolDisplayName" dir="auto"></h2>
         <a id="poolDisplayVisit" class="btn btn-ghost" target="_blank" rel="noopener noreferrer" hidden>打开公开页 <span aria-hidden="true">↗</span></a>
+        <p id="poolDisplayState"></p>
+        <p id="poolNoticeStatus" role="status"></p>
       </div>
       <div class="display-layout">
         <div class="display-options">
@@ -115,9 +117,8 @@
         </div>
         <aside class="display-preview">
           <h3>访客预览</h3>
-          <p>仅预览你有权管理的展示项目。已开放时，可打开公开页查看实际效果。</p>
+          <p>仅列出你有权管理的已选项目。</p>
           <ul id="poolDisplayPreview"></ul>
-          <p id="poolNoticeStatus" role="status"></p>
         </aside>
       </div>
     </section>
@@ -264,7 +265,6 @@
 
     <section class="dashboard-grid workspace-view" id="poolsView" data-workspace-section="pools">
       <main class="primary-column">
-        <div class="overview-grid" id="overviewGrid"><div class="loading-state">正在读取号池…</div></div>
         <section class="panel">
           <div class="panel-header sr-only">
             <div>
