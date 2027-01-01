@@ -39,17 +39,20 @@ COPY = {
     "failed": "安装未完成",
 }
 STYLE = """
-*{box-sizing:border-box} body{margin:0;background:#0c0f11;color:#edf0ef;font:16px/1.6 system-ui,sans-serif}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;background:#0c0f11;color:#edf0ef;font:16px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
 main{margin:clamp(24px,8vh,100px) auto;padding:0 22px;max-width:640px}
 header,li{display:flex;align-items:center;justify-content:space-between;gap:12px}
-header{color:#bdc7c8;font-weight:600}
+header{color:#bdc7c8;font-weight:600;flex-wrap:wrap}header a{display:inline-flex;align-items:center;min-height:44px}
 .wordmark{display:inline-flex;align-items:center;gap:9px;font-size:20px;letter-spacing:-.03em;color:#fff;font-weight:700}a{color:#8fd6c3}h1{font-size:clamp(25px,5vw,36px);line-height:1.25;
 margin:42px 0 10px;letter-spacing:-.02em}p{margin:12px 0;color:#b8c1c4}
 strong{overflow-wrap:anywhere}ul{padding:2px 18px;margin:28px 0;background:#151a1d;border-radius:14px}
 li{min-height:52px;border-bottom:1px solid #2c3539}li:last-child{border:0}span{font-variant-numeric:tabular-nums;color:#bcc7cc}
-label{display:flex;gap:10px;align-items:baseline;margin:26px 0 18px}input{accent-color:#8fd6c3}
-button{width:100%;min-height:48px;font:inherit;font-weight:600;color:#081a16;background:#97d9c8;
+label{display:flex;gap:10px;align-items:flex-start;margin:24px 0 16px}input{accent-color:#8fd6c3}
+input[type=checkbox]{flex:none;width:18px;height:18px;margin:4px 0 0}
+button{width:100%;min-height:48px;padding:10px 14px;font:inherit;font-weight:600;color:#081a16;background:#97d9c8;
 cursor:pointer;border:0;border-radius:10px}button:hover{background:#b4e9dc}
+@media(max-width:480px){main{margin:24px auto;padding:0 16px}h1{margin-top:18px}}
 :focus-visible{outline:3px solid #c7fdee;outline-offset:4px}
 """
 

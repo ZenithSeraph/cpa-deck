@@ -24,8 +24,8 @@ Verify the source tarball, wheel and `SHA256SUMS` from [one release](https://git
 
 ```bash
 sha256sum --check SHA256SUMS &&
-tar -xzf cpa-deck-0.15.3.tar.gz &&
-cd cpa-deck-0.15.3 &&
+tar -xzf cpa-deck-0.15.4.tar.gz &&
+cd cpa-deck-0.15.4 &&
 python3 -I -B tools/first_run.py
 ```
 
@@ -92,7 +92,7 @@ Switch the Tunnel to `http://127.0.0.1:18743`. Preserve Access and Host. Keep ba
 ## 3. Verify and use Deck
 
 1. Sign in as the owner at the root of the admin hostname, for example `https://deck.example.com/?lang=en`. Check **Site admin**, your current pool and **Quick start**. Signed-out visitors must reach Access first. Open **Sign-in security**, check your own sign-in methods, then select CPA Deck in the team portal to return.
-2. If you manage multiple pools, switch using **Current pool** in the sidebar. On mobile, open the menu first. **Pool overview** shows only the selected pool. Open **Manage upstreams** in the sidebar. Add an account under [Upstream accounts](MANAGED_EN.md#upstream-sign-in) or open [Provider keys](MANAGED_EN.md#provider-keys), select an endpoint, enter the key and click **Fetch models**. Choose **Models for clients**, review and save. In standalone mode, enable the corresponding [pool settings](CONFIGURATION_EN.md#pool-settings).
+2. Site owners managing multiple pools can use **Current pool** in the sidebar or tap the pool name in the phone header. **Pool overview** shows only the selected pool. Open **Manage upstreams** in the sidebar. Add an account under [Upstream accounts](MANAGED_EN.md#upstream-sign-in) or open [Provider keys](MANAGED_EN.md#provider-keys), select an endpoint, enter the key and click **Fetch models**. Choose **Models for clients**, review and save. In standalone mode, enable the corresponding [pool settings](CONFIGURATION_EN.md#pool-settings).
 
    If the callback page fails to load during sign-in, paste the full local callback URL into the original dialog. Enter a device code only on the provider’s site.
 3. [Delegate a pool and issue a key](ACCESS_EN.md#4-assign-and-check-a-pool) with the required write permissions. Verify the budget, concurrency limit and [client settings](ACCESS_EN.md#5-test-the-client) before delivery.

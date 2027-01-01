@@ -55,15 +55,15 @@ Verify the publisher, version, source archive, wheel and checksum list from the 
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.15.3.tar.gz
-cd cpa-deck-0.15.3
+tar -xzf cpa-deck-0.15.4.tar.gz
+cd cpa-deck-0.15.4
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.15.3-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.15.3-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.15.3
+  --wheel ../cpa_deck-0.15.4-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.15.4-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.15.4
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -86,7 +86,7 @@ deck_managed pools
 deck_managed check
 ```
 
-Expect `Managed checks passed 0.15.3`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
+Expect `Managed checks passed 0.15.4`. The strict check reads the registry, unique owner, grants, proofs, operation schema, pending writes, pause records and local files for active pools. It does not log in upstream or start and stop accounts. Preserve `quota_guard` and `quota_refresh` when there are existing pauses. Investigate discrepancies without clearing records.
 
 For older releases or extra files, see [offline installation checks](OFFLINE_EN.md).
 
@@ -256,7 +256,7 @@ All three presets allow fetching models and testing an entered key or a saved cr
 
 - All active admins can add provider keys in assigned pools where enabled. Set initial models on creation or append a key to an existing group. Replacing, revealing, deleting and editing existing models each require a [separate permission](ACCESS_EN.md#4-assign-and-check-a-pool).
 - Deck uses fixed HTTPS destinations. Custom endpoints, proxies, special headers and shared routing may require the native console. The owner can open the pool's CPA provider page from the notice when connected. Otherwise check the pool's CPA configuration. Provider checks ignore environment proxies and never follow redirects or retry automatically.
-- In **Manage upstreams → Upstream accounts**, view an account's models, run a test or manage its note, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected. To change priority or strategy, select [Request routing](MAINTENANCE_EN.md#upstreams-and-request-routing) in the same dialog.
+- In **Manage upstreams → Upstream accounts**, view an account's models, run a test or manage its note, enabled state and removal as permitted. Only uniquely identified file-backed OAuth accounts qualify. Manually enabling or disabling an automatically paused account also requires credit protection permission. It cannot be tested or deleted while protected. To change priority or strategy, select [Request routing](MAINTENANCE_EN.md#upstreams-and-request-routing) on the same page.
 - Reload after a configuration conflict. Check the current state before repeating any unconfirmed save or test. These forms target CPA v8 and compatible plugins. Verification uses simulated upstreams and cannot establish live availability.
 
 ### Edit a pool
@@ -307,7 +307,7 @@ Install the [registry entry point](../deploy/compat/pool_registry.py) and [probe
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.15.3",
+  "venv": "/opt/cpa-deck/managed-releases/0.15.4",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

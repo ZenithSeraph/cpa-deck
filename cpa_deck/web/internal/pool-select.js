@@ -47,7 +47,9 @@ async function loadAccess() {
         location.replace(link.href);
         return;
       }
-      const action = document.createElement('span'); action.textContent = deckT("进入工作区 →");
+      const action = document.createElement('span');
+      action.setAttribute('aria-hidden', 'true');
+      action.textContent = '→';
       link.append(heading, action); list.append(link);
     }
     if (data.role === 'full-admin') {

@@ -224,6 +224,7 @@ def _test_pool(endpoint, slug="spruce"):
         endpoint.port,
         endpoint.secret,
         keys_write=True,
+        upstream=True,
         billing=True,
         billing_write=True,
         billing_namespace="8317" if slug == "spruce" else "8402",
@@ -367,6 +368,24 @@ def _exercise_budget(endpoint, other, pool, peer, call, profile):
     assert _balances(other) == peer_before
 
 
+def _exercise_session_affinity(call, pool):
+    path = "/ops-pool-api/spruce/upstream"
+
+    def submit(action, **options):
+        status, reply = call(path, dict(pool=pool, action=action, **options))
+        assert status == 200 and reply["ok"], f"unexpected response to {action}: {status}"
+        return reply["result"]
+
+    original = submit("routeView")
+    assert original["writable"] and original["affinity"]["enabled"] is False
+    draft = dict(enabled=True, ttl="30m", subagents=False, rebind="quota")
+    assert submit("routeAffinity", version=original["version"], changes=draft)["changed"]
+    after = submit("routeView")
+    assert after["affinity"] == draft and after["mode"] == original["mode"]
+    assert submit("routeAffinity", version=after["version"], changes={"enabled": False})["changed"]
+    assert submit("routeView")["affinity"] == draft | {"enabled": False}
+
+
 def exercise_standalone(endpoint, other):
     from tests import support
     from tests.test_issuance import edit
@@ -393,6 +412,8 @@ def exercise_standalone(endpoint, other):
 
     with support.running(site):
         _exercise_budget(endpoint, other, site.a.number, site.b.number, call, profile)
+        _exercise_session_affinity(call, site.a.number)
+        print("Verified session affinity and options in one conditional CPA update", flush=True)
 
 
 def exercise_managed(endpoint, other):

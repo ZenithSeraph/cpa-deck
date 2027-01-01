@@ -333,7 +333,7 @@ function renderUsage(stack, change = '') {
   }
   updateMarkup(els.content, `${overview}
     <div class="usage-table-head"><h2>${deckT("使用者用量")}</h2>${shareColumn && !empty ? `<span title="${escapeHtml(label)} · ${escapeHtml(modelLabel)}">${deckT("{0}金额占比", recorded ? deckT("记账") : deckT("已计价"))}</span>` : ''}</div>
-    ${numbered ? `<p class="rank-note">${deckT("编号只在当前榜单内有效，刷新或换时段后可能代表其他人。")}</p>` : ''}
+    ${numbered ? `<p class="rank-note">${deckT("刷新或切换时段后，同一编号可能对应其他人。")}</p>` : ''}
     ${empty ? `<p class="empty">${empty}</p>`
       : `${paged ? usageRanking.controls() : ''}<div class="usage-table-wrap" data-rank-table><table class="usage-table${shareColumn ? '' : ' no-share'}"><thead><tr><th scope="col">${deckT("使用者")}</th><th scope="col">${deckT("请求")}</th><th scope="col">${hasAmount ? deckT("{0}（USD）", amountLabel) : 'Tokens'}</th>${shareColumn ? `<th scope="col">${deckT("金额占比")}</th>` : ''}</tr></thead><tbody data-rank-rows>${rows}</tbody></table></div>${paged ? usageRanking.navigation() : ''}`}`);
   usageRanking.retain(previous, els.content);

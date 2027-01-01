@@ -1,4 +1,4 @@
-// Loaded only when an authorized user opens a pool tool. Each dialog owns its
+// Loaded only when an authorized user opens a pool tool. Each view owns its
 // requests and form fields. No secrets or confirmation tickets in page storage.
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -82,9 +82,8 @@ function sortableRoutes(items, changed) {
   list.onpointermove = event=>{
     if (event.pointerId !== drag?.id) return;
     const {row} = drag;
-    const bounds = els.modalBody.getBoundingClientRect();
-    if (event.clientY < bounds.top+64) els.modalBody.scrollTop -= 14;
-    if (event.clientY > bounds.bottom-40) els.modalBody.scrollTop += 14;
+    if (event.clientY < 112) window.scrollBy(0,-14);
+    if (event.clientY > window.innerHeight-40) window.scrollBy(0,14);
     const target = document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-order-index]');
     if (!target || target === row || target.parentElement !== list) return;
     const rect = target.getBoundingClientRect();
@@ -176,19 +175,23 @@ const reasons = {
   unavailable: deckT("暂时无法读取，请核对权限和服务状态。"),
 };
 
+export const workspacePage = true;
 export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, showProtection}) {
   // A tab opened before an upgrade may load this module for the first time.
   // Its existing loader can ask for a reload before dispatching any request.
-  if (typeof requestPoolTool !== 'function') throw new Error('Reload the updated console');
+  if (typeof requestPoolTool !== 'function' || (tool !== 'key' && root.parentElement?.id !== 'upstreamView'))
+    throw new Error('Reload the updated console');
   const feedback = el('p', {role:'status', class:'tool-feedback'});
   const body = el('div', {class:'tool-content'});
-  const originalTitle = els.modalTitle?.textContent;
+  const inline = tool !== 'key';
+  const host = root.parentElement;
+  const selectedTab = () => host.querySelector('.tool-tabs [aria-pressed=true]:not(:only-child)');
   root.replaceChildren(body, feedback);
   let busy = false;
   let sequence = 0;
   function focusRecord(target) {
     const row = target.closest('.tool-record');
-    const visible = row && row.offsetHeight <= els.modalBody.clientHeight ? row : target;
+    const visible = row && row.offsetHeight <= window.innerHeight - 120 ? row : target;
     visible.scrollIntoView({block:'center',behavior:'instant'});
     target.focus({preventScroll:true});
   }
@@ -197,19 +200,24 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     sequence++;
     root.removeAttribute('aria-busy');
     feedback.textContent = '';
-    if (tool === 'providers' && els.modalTitle)
-      els.modalTitle.textContent = node.dataset?.providerTitle || originalTitle;
+    const entering = !body.firstElementChild;
+    const directory = node.classList.contains('tool-directory');
     body.replaceChildren(node);
+    if (inline) {
+      host.toggleAttribute('data-editing',!directory || node.hasAttribute('data-draft'));
+      updateRefreshButton();
+    }
     if (target && (node.contains(target) || (fastSlot && fastSlot.contains(target)))) return focusRecord(target);
-    els.modalBody.scrollTop = 0;
-    if (node.classList.contains('tool-directory')) {
-      // A search field receiving focus on arrival opens the mobile keyboard.
-      const tab = els.modalBody.querySelector('.tool-tabs [aria-pressed=true]:not(:only-child)');
-      (tab || els.modalClose).focus({preventScroll:true});
+    // Loading a directory must not steal focus or open a mobile keyboard.
+    if (inline && entering) return;
+    if (inline) window.scrollTo({top:0,behavior:'instant'});
+    else els.modalBody.scrollTop = 0;
+    if (directory) {
+      (selectedTab() || document.getElementById('overviewTitle')).focus({preventScroll:true});
       return;
     }
     const field = node.querySelector(':is(input,textarea,select,button,summary.provider-heading):not(:disabled,[readonly],[hidden] *)');
-    (field || els.modalClose).focus({preventScroll:true});
+    (field || (inline ? document.getElementById('overviewTitle') : els.modalClose)).focus({preventScroll:true});
   }
   // Destructive actions and tests always review the exact selection. The
   // browser never substitutes a fresh ref, a new ticket or another pool.
@@ -234,6 +242,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
   }
   async function send(action, data, complete, write=false, draft=null, current=null) {
     if (busy || !active()) return;
+    const epoch = managementAccessEpoch;
     const turn = sequence;
     const trigger = document.activeElement;
     busy = true;
@@ -241,6 +250,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     if (fastSlot) fastSlot.inert = true;
     feedback.textContent = root.hasAttribute('aria-busy') ? deckT("正在读取…") : deckT("正在处理…");
     if (write) modalMutationPending = els.modalClose.disabled = true;
+    if (inline) updateRefreshButton();
     let answer, error, correctable;
     try {
       const response = await request(action,data);
@@ -260,7 +270,8 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
       busy = false;
       body.inert = false;
       if (fastSlot) fastSlot.inert = false;
-      if (write && root.isConnected) modalMutationPending = els.modalClose.disabled = false;
+      if (write && epoch === managementAccessEpoch) modalMutationPending = els.modalClose.disabled = false;
+      if (inline && active()) updateRefreshButton();
     }
     if (!active() || sequence !== turn || (current && !current())) return;
     feedback.textContent = '';
@@ -285,15 +296,14 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
   }
   const back = (go=inventory) => control('back',deckT("返回列表"),go);
   function outcome(text, draft=null) {
-    // Only the still-open dialog can return to a draft. Do not keep the
+    // Only the still-open view can return to a draft. Do not keep the
     // previous confirmation or its one-use ticket when returning to the form.
     const resume = draft && control('resume-fill',deckT("返回填写"),()=>{
       render(draft);
       feedback.textContent = text;
     },'btn-primary');
-    render(el('div',{class:'tool-form'}, el('p',{role:'status'},text),
-      line(tool !== 'key' && (tool === 'protection' || canList()) ? back() : null,
-        control('close',deckT("关闭"),closeModal),resume)));
+    render(el('div',{class:'tool-form tool-result'}, el('p',{role:'status'},text),
+      line(inline ? back() : control('close',deckT("关闭"),closeModal),resume)));
   }
   function change(action, data, description, detail, danger=false, cancel=null) {
     const draft = danger || cancel ? null : body.firstElementChild;
@@ -336,7 +346,10 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     });
     const conceal = () => {
       code.value = '';
-      if (active() && code.isConnected) closeModal();
+      if (active() && code.isConnected) {
+        if (inline) outcome(deckT("Key 已隐藏。"));
+        else closeModal();
+      }
     };
     render(el('div',{class:'tool-form'},title ? el('strong',{},title) : null,hint(deckT("请妥善保管。离开此页或 30 秒后自动隐藏。")),
       code,line(copy,control('conceal',deckT("隐藏"),conceal))));
@@ -352,7 +365,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     const hide = () => { if (document.hidden) conceal(); };
     document.addEventListener('visibilitychange',hide);
     window.addEventListener('pagehide',conceal);
-    observe.observe(els.modalBody,{childList:true,subtree:true});
+    observe.observe(host,{childList:true,subtree:true});
   }
   const canList = () => mayReadPoolDirectory(pool,tool);
   // Read the policy only for an authorized open directory. No periodic reads
@@ -559,6 +572,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
       changeMode.hidden = next === mode;
       if (next === weighted && !changeMode.disabled) weightFields();
       if (next === 'fill-first' && (next === mode || !changeMode.disabled)) orderFields();
+      trackDraft();
     };
     function editNumber(row, field) {
       const priority = field === 'priority';
@@ -630,6 +644,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
         draft.append(sortableRoutes(items,indices=>{
           orderDraft = indices.every((n,i)=>n === i) ? null : indices.map(n=>movable[n]);
           save.disabled = !orderDraft;
+          trackDraft();
         }));
         if (!pending) draft.append(line(save));
       };
@@ -685,50 +700,90 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     const allowed = edit('routeAffinity') && !state.strict && typeof affinity.enabled === 'boolean';
     const affinityTitle = deckT("同一会话尽量同号");
     const on = deckT("开启"), off = deckT("关闭");
-    const switcher = control('affinity',affinity.enabled ? off : on,()=>change('routeAffinity',
-      {version,changes:{enabled:!affinity.enabled}},affinityTitle+' · '+(affinity.enabled ? off : on),note));
-    const status = typeof affinity.enabled === 'boolean' ? affinity.enabled ? on : off : deckT("未知");
-    const session = part(affinityTitle,[status,affinity.enabled && affinity.ttl].filter(Boolean).join(' · '),allowed && !state.strict && switcher);
+    let enabled = affinity.enabled;
+    const switcher = allowed && el('button',{type:'button',class:'guard-switch',role:'switch',
+      'data-tool-action':'affinity','aria-label':affinityTitle,'aria-controls':'session-options',
+      click:()=>{ enabled = !enabled; reflect(); }},el('i',{'aria-hidden':'true'}));
+    const session = part(affinityTitle,allowed ? '' : typeof enabled !== 'boolean' ? deckT("未知") : enabled ? on : off,switcher);
+    session.classList.add('session-settings');
     if (state.strict) session.append(hint(reasons.strict));
-    if (affinity.enabled) {
-      const details = el('details',{class:'route-session'},el('summary',{},deckT("会话详情")));
-      const fields = el('div',{class:'tool-form'});
-      const readers = {};
-      const changes = {};
+    const readers = {};
+    const optionsPane = el('div',{id:'session-options',class:'route-session tool-form'});
+    if (enabled || allowed) {
       function addField(key,title,node,format) {
         if (affinity[key] == null) return;
-        fields.append(allowed ? label(title,node) : line(title,format(affinity[key])));
+        optionsPane.append(allowed ? label(title,node) : line(title,format(affinity[key])));
         readers[key] = {title,node,format};
       }
       const time = input('ttl',{value:affinity.ttl || '',maxlength:48,required:''});
       addField('ttl',deckT("保持时长"),time,value=>value);
-      if (affinity.ttl) fields.append(hint(deckT("连续命中会续期。修改时使用正整数及 s、m 或 h，例如 30m。")));
+      if (allowed && affinity.ttl) optionsPane.append(hint(deckT("连续命中会续期。修改时使用正整数及 s、m 或 h，例如 30m。")));
       const yesno = {true:on,false:off};
       const sub = deckT("同模型子任务跟随");
       addField('subagents',sub,choice('subagents',sub,yesno,affinity.subagents),v=>yesno[v]);
       const policyTitle = deckT("故障后换号");
       const options = {any:deckT("允许切换"),quota:deckT("按原因切换")};
       addField('rebind',policyTitle,choice('rebind',policyTitle,options,affinity.rebind),v=>options[v]);
-      if (affinity.rebind) fields.append(hint(deckT("按原因切换时，临时故障可借用其他账号，后续仍尽量沿用原账号。")));
-      if (allowed && Object.keys(readers).length) fields.append(line(control('session-review',deckT("核对修改"),()=>{
-        const summary = el('div',{class:'tool-form'});
-        for (const [key,{title,node,format}] of Object.entries(readers)) {
-          const value = key === 'subagents' ? node.value === 'true' : node.value;
-          if (value === affinity[key]) { delete changes[key]; continue; }
-          if (key === 'ttl' && !/^[1-9][0-9]{0,5}[smh]$/.test(value)) {
-            feedback.textContent = deckT("请输入有效时长，例如 30m。");
-            node.focus();
-            return;
-          }
-          changes[key] = value;
-          summary.append(line(title,format(affinity[key])+' → '+format(value)));
+      if (affinity.rebind) optionsPane.append(hint(deckT("按原因切换时，临时故障可借用其他账号，后续仍尽量沿用原账号。")));
+      optionsPane.append(hint(deckT("仅对 CPA 能识别的会话生效，换模型或供应商时可能换号。")));
+      session.append(optionsPane);
+    }
+    function sessionChanges() {
+      const changes = {};
+      if (enabled !== affinity.enabled) changes.enabled = enabled;
+      if (enabled) for (const [key,{node}] of Object.entries(readers)) {
+        const value = key === 'subagents' ? node.value === 'true' : node.value;
+        if (value !== affinity[key]) changes[key] = value;
+      }
+      return changes;
+    }
+    function reviewSession() {
+      const changes = sessionChanges();
+      if (!Object.keys(changes).length) return;
+      const summary = el('div',{class:'tool-form'});
+      for (const [key,value] of Object.entries(changes)) {
+        if (key === 'enabled') {
+          summary.append(line(affinityTitle,value ? off+' → '+on : on+' → '+off));
+          continue;
         }
-        if (!Object.keys(changes).length) { feedback.textContent = deckT("没有更改。"); return; }
-        summary.append(hint(note));
-        change('routeAffinity',{version,changes:{...changes}},affinityTitle,summary);
-      },'btn-primary')));
-      if (fields.childElementCount) { details.append(fields); session.append(details); }
-      session.append(hint(deckT("仅对 CPA 能识别的会话生效，换模型或供应商时可能换号。")));
+        const {node,title,format} = readers[key];
+        if (key === 'ttl' && !/^[1-9][0-9]{0,5}[smh]$/.test(value)) {
+          feedback.textContent = deckT("请输入有效时长，例如 30m。");
+          node.focus();
+          return;
+        }
+        summary.append(line(title,format(affinity[key])+' → '+format(value)));
+      }
+      summary.append(hint(note));
+      change('routeAffinity',{version,changes},affinityTitle,summary);
+    }
+    const pending = hint(deckT("尚未保存"));
+    const sessionActions = line(pending,control('session-reset',deckT("取消"),()=>{
+      enabled = affinity.enabled;
+      for (const [key,{node}] of Object.entries(readers)) node.value = affinity[key];
+      reflect();
+      switcher.focus();
+    }),control('session-review',deckT("核对修改"),reviewSession,'btn-primary'));
+    function trackDraft() {
+      const sessionDirty = allowed && !sessionActions.hidden;
+      const dirty = sessionDirty || !changeMode.hidden || !!orderDraft;
+      pane.toggleAttribute('data-draft',dirty);
+      if (pane.isConnected) {
+        host.toggleAttribute('data-editing',dirty);
+        updateRefreshButton();
+      }
+    }
+    function reflect() {
+      switcher.setAttribute('aria-checked',String(enabled));
+      optionsPane.hidden = !enabled;
+      sessionActions.hidden = !Object.keys(sessionChanges()).length;
+      trackDraft();
+      feedback.textContent = '';
+    }
+    if (allowed) {
+      optionsPane.oninput = optionsPane.onchange = reflect;
+      session.append(sessionActions);
+      reflect();
     }
     policy.onchange();
     render(pane);
@@ -1057,7 +1112,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     const retained = item && !append && models.readOnly && item.models.length ? el('details',{class:'provider-retained'},
       el('summary',{},deckT("当前模型（只读）")),models) : null;
     if (retained) models.setAttribute('aria-label',deckT("当前模型（只读）"));
-    render(el('div',{class:'tool-form provider-editor','data-provider-title':editorTitle},
+    render(el('div',{class:'tool-form provider-editor'},el('h2',{},editorTitle),
       fields, append ? hint(deckT("保留原 Key，新 Key 沿用组默认模型。")) : null,
       keyField, routing, retained,
       !forwarding && fetchModels ? el('div',{class:'provider-picker'},fetchModels,picker) : null,
@@ -1171,7 +1226,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     // One loading state for the whole tab. Join the in-flight Deck read if
     // present and request Fast only when permitted. Never force a quota refresh.
     const turn = ++sequence;
-    const panel = els.modalBody.querySelector('.account-protection');
+    const panel = host.querySelector('.account-protection');
     if (panel) panel.hidden = true;
     root.setAttribute('aria-busy','true');
     body.replaceChildren();

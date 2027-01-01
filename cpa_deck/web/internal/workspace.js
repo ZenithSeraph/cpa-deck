@@ -1,9 +1,12 @@
 /* Navigation follows the pool list returned by the verified Access session. */
-const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),display:deckT("公开页设置"),members:deckT("成员与密钥"),guide:deckT("使用指南"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("更新与维护")};
+const workspaceNames = {pools:deckT("号池概览"),usage:deckT("用量统计"),upstream:deckT("上游管理"),display:deckT("公开页设置"),members:deckT("成员与密钥"),guide:deckT("使用指南"),host:deckT("服务器状态"),registry:deckT("号池管理"),admins:deckT("管理员权限"),maintenance:deckT("更新与维护")};
 const legacyViews = {overview:'pools',history:'pools',operations:'pools'};
 let workspaceView = 'pools';
 let workspacePool = scopedPoolId || readPreference('opsPool', '');
 const poolSelect = document.getElementById('workspacePool');
+const poolPicker = poolSelect.parentElement;
+const quickPool = document.querySelector('.quick-pool');
+const mobileRail = matchMedia('(max-width: 860px)');
 const operationsView = document.getElementById('operationsView');
 const hostView = document.getElementById('hostView');
 const poolsView = document.getElementById('poolsView');
@@ -67,12 +70,26 @@ function refreshPoolLabel() {
     name = poolDefinitions[scopedPoolSlug || poolSlugById[workspacePool]]?.name || '';
   }
   setMarkup(document.getElementById('navPool'), compactPoolName(name));
+  // Reparent the original native picker. Selection, access checks and the
+  // actual option list stay identical across orientation changes.
+  const quick = mobileRail.matches && !scopedAdmin && !deckOptions.demo && !!name && !poolSelect.disabled;
+  const parent = quick ? quickPool : poolPicker;
+  if (poolSelect.parentElement !== parent) parent.append(poolSelect);
+  poolPicker.hidden = quick;
+}
+function setPoolLink(node, target, visible=true) {
+  if (!node) return;
+  if (!target) {
+    node.removeAttribute('href');
+  } else if (node.getAttribute('href') !== target) node.setAttribute('href',target);
+  const hidden = !target || !visible;
+  if (node.hidden !== hidden) node.hidden = hidden;
 }
 function refreshPoolLinks() {
   const slug = poolSlugById[workspacePool];
   const currentPool = !managementAccessBlocked && slug && poolDefinitions[slug];
   if (currentPool) {
-    poolSelect.value = slug;
+    if (poolSelect.value !== slug) poolSelect.value = slug;
     if (poolSelect.dataset.lastPool !== slug) {
       poolSelect.dataset.lastPool = slug;
       window.changeMemberPool?.();
@@ -88,8 +105,8 @@ function refreshPoolLinks() {
   const upstream = document.getElementById('upstreamShortcut');
   if (upstream) upstream.hidden = !valid ||
     !upstreamTabs.some(([name]) => mayOpenPoolTool(workspacePool, name));
-  if (visit) { visit.hidden = true; visit.removeAttribute('href'); }
   if (!valid) {
+    setPoolLink(visit,null);
     tools.hidden = external.hidden = true;
     tools.open = false;
     external.removeAttribute('href');
@@ -97,47 +114,44 @@ function refreshPoolLinks() {
     tools.querySelectorAll('a').forEach(link => link.removeAttribute('href'));
     return;
   }
-  if (poolSelect.dataset.linkedPool !== slug) tools.open = false;
-  poolSelect.dataset.linkedPool = slug;
+  if (poolSelect.dataset.linkedPool !== slug) {
+    tools.open = false;
+    poolSelect.dataset.linkedPool = slug;
+  }
   const published = deckOptions.demo || !deckOptions.publicPools?.includes(slug) ||
     (typeof poolNotices !== 'undefined' && poolNotices.published(workspacePool));
+  const paths = {};
   if (deckOptions.standalone) {
     const links = poolDefinitions[slug].links;
     const targets = {nativeConsole:'CPAMC', nativeKeeper:'Keeper', nativeBilling:'Billing', publicConsole:'Public'};
     for (const [id,name] of Object.entries(targets)) {
-      const node = document.getElementById(id);
-      node.removeAttribute('href');
-      node.hidden = true;
+      paths[id] = null;
       if (!links[name] || (name === 'Public' ? !published : !isPortalOwner)) continue;
-      const url = new URL(links[name],location.origin);
+      let url;
+      try { url = new URL(links[name],location.origin); } catch { continue; }
       if (url.username || url.password || url.search ||
           (url.protocol !== 'https:' && !(deckOptions.demo && name === 'Public' && url.origin === location.origin))) continue;
-      node.href = name === 'Public' ? deckLocale.link(url.href) : url.href;
-      node.hidden = false;
+      paths[id] = url.href;
     }
   } else {
     const native = isPortalOwner && deckFeature('native');
     const panel = `/pool-native/${slug}/management.html`;
     const origin = document.querySelector('meta[name="deck-public"]')?.content;
     const showPublic = published && origin && (!deckOptions.managed || deckOptions.publicPools?.includes(slug));
-    const paths = {
+    Object.assign(paths,{
       nativeConsole: native && panel,
       nativeKeeper: native && `/ops-pool-api/${slug}/keeper-native/`,
       nativeBilling: native && deckOptions.managed && panel + '#/plugin-pages/cpa-key-billing/0',
       publicConsole: showPublic && origin + '/' + (poolDefinitions[slug].code || slug) + '/',
-    };
-    for (const [id, path] of Object.entries(paths)) {
-      const link = document.getElementById(id);
-      link.hidden = !path;
-      if (path) link.href = id === 'publicConsole' ? deckLocale.link(path) : path;
-      else link.removeAttribute('href');
-    }
+    });
   }
-  if (visit && settings && !settings.hidden && !external.hidden && external.hasAttribute('href')) {
-    visit.href = external.href;
-    visit.hidden = false;
-    external.hidden = true;
+  for (const [id, path] of Object.entries(paths)) {
+    if (id !== 'publicConsole') setPoolLink(document.getElementById(id),path);
   }
+  const url = paths.publicConsole && deckLocale.link(paths.publicConsole);
+  const inSettings = visit && settings && !settings.hidden;
+  setPoolLink(visit,inSettings && url);
+  setPoolLink(external,url,!inSettings);
   tools.hidden = !tools.querySelector('a[href]');
   if (tools.hidden) tools.open = false;
 }
@@ -276,7 +290,7 @@ function renderGuide() {
     deckT("兼容 OpenAI 的客户端"), `Base URL  ${address}`,
     deckT("模型请使用本池可用的模型 ID。API Key 会单独发送，无需登录 Deck。")
   ].join('\n');
-  const handoff = instructions ? `<p>${deckT("选择兼容 OpenAI 的客户端，填入下方地址。模型填本池提供的确切名称，API Key 单独发送。")}</p>
+  const handoff = instructions ? `<p>${deckT("在兼容 OpenAI 的客户端填写以下地址和本池模型 ID。API Key 单独发送。")}</p>
     <div class="guide-address"><span>Base URL</span><code dir="ltr">${escapeHtml(address)}</code></div>
     <div class="guide-copy"><button class="btn btn-sm" type="button" data-copy="${escapeHtml(instructions)}">${controlContent('copy', deckT("复制接入说明"))}</button>
     <small>${deckT("不含 Key")}</small></div>` :
@@ -298,15 +312,19 @@ function setRefreshBusy(source, busy) {
 }
 function refreshSource() {
   if (window.isAdminView()) return 'admins';
+  if (workspaceView === 'upstream' && activeUpstream) return 'upstream';
   return workspaceView === 'members' && lastPayload && els.syncStatus.hidden ? 'members' : 'status';
 }
 function updateRefreshButton() {
-  const busy = refreshing.has(refreshSource());
-  els.refreshBtn.disabled = busy;
+  const source = refreshSource();
+  const busy = refreshing.has(source) || (source === 'upstream' &&
+    (!!upstreamView.querySelector('.pool-tool[aria-busy]') || modalMutationPending));
+  els.refreshBtn.disabled = busy || (source === 'upstream' && upstreamView.hasAttribute('data-editing'));
   els.refreshBtn.setAttribute('aria-busy', String(busy));
 }
 els.refreshBtn.addEventListener('click', () => {
   const source = refreshSource();
+  if (source === 'upstream') return refreshUpstream();
   if (source === 'members') return void refreshSelectedDirectory();
   if (source === 'admins') return void loadAdmins();
   void load(true);
@@ -328,6 +346,11 @@ async function loadAdmins() {
   }
 }
 function workspaceApplyView() {
+  if (workspaceView === 'upstream' && httpsAccess && !managementAccessBlocked &&
+      workspacePool && !upstreamTabs.some(([tool]) => mayOpenPoolTool(workspacePool,tool))) {
+    workspaceView = 'pools';
+    history.replaceState(null,'','#pools');
+  }
   const business = workspaceView === 'pools' || workspaceView === 'usage';
   const host = workspaceView === 'host' && !scopedAdmin;
   for (const node of document.querySelectorAll('[data-workspace-section]')) {
@@ -335,7 +358,7 @@ function workspaceApplyView() {
   }
   const showCount = workspaceView === 'members' && lastPayload && !els.syncStatus.classList.contains('bad');
   els.syncStatus.hidden = window.isAdminView() || Boolean(showCount) ||
-    (workspaceView === 'guide' && !els.syncStatus.classList.contains('bad') && lastPayload !== null);
+    (['guide','upstream'].includes(workspaceView) && !els.syncStatus.classList.contains('bad') && lastPayload !== null);
   document.getElementById('peerStatus').hidden = !showCount;
   const label = deckT("刷新{0}", workspaceNames[workspaceView]);
   els.refreshBtn.title = label;
@@ -353,12 +376,18 @@ function workspaceApplyView() {
   if (document.title !== tabTitle) document.title = tabTitle;
   const title = document.getElementById('overviewTitle');
   if (title.textContent !== workspaceNames[workspaceView]) title.textContent = workspaceNames[workspaceView];
-  for (const node of els.stackList.querySelectorAll('.stack-row')) node.hidden = node.id !== `pool-${workspacePool}`;
-  for (const node of els.stackList.querySelectorAll('[data-pool-content]')) node.hidden = node.dataset.poolContent !== workspaceView;
-  for (const details of els.stackList.querySelectorAll('[data-quota-pool][open]')) updateQuotaAccounts(details);
-  if (workspaceView === 'usage') showUsagePanel(workspacePool);
-  for (const node of document.querySelectorAll('[data-operations-pool]')) node.hidden = node.dataset.operationsPool !== workspacePool;
+  renderCurrentSnapshot();
+  if (business) {
+    for (const node of els.stackList.querySelectorAll('.stack-row')) node.hidden = node.id !== `pool-${workspacePool}`;
+    for (const node of els.stackList.querySelectorAll('[data-pool-content]')) node.hidden = node.dataset.poolContent !== workspaceView;
+    if (workspaceView === 'usage') showUsagePanel(workspacePool);
+    else {
+      for (const details of els.stackList.querySelectorAll('.stack-row:not([hidden]) [data-quota-pool][open]')) updateQuotaAccounts(details);
+      for (const node of operationsView.querySelectorAll('[data-operations-pool]')) node.hidden = node.dataset.operationsPool !== workspacePool;
+    }
+  }
   refreshPoolLinks();
+  syncUpstreamView();
   if (workspaceView === 'guide') renderGuide();
   if (pendingSection && workspaceView === 'pools' && lastPayload) {
     const target = pendingSection === 'history' ? els.operationsPanel : operationsView;
@@ -383,13 +412,15 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
   const previousView = workspaceView, previousPool = workspacePool;
   if (pool) workspaceSelectPool(pool);
   if (view === 'display' && httpsAccess && !poolNotices.available(workspacePool)) view = 'pools';
+  if (view === 'upstream' && httpsAccess && !upstreamTabs.some(([tool]) => mayOpenPoolTool(workspacePool,tool))) view = 'pools';
   if (previousView === 'usage' && (view !== 'usage' || previousPool !== workspacePool)) {
     if (els.modalBody.querySelector('[data-stream-timing]')) closeModal();
     releaseUsagePanel(previousPool);
   }
-  if (codexFlow && (view !== 'pools' || codexFlow.pool !== workspacePool)) closeModal();
+  if (codexFlow && (view !== 'upstream' || codexFlow.pool !== workspacePool)) closeModal();
   if ((view !== previousView || previousPool !== workspacePool) &&
-      els.modalBody.querySelector('.pool-tool, #quotaGuardForm, .reset-confirm, .reset-notice')) closeModal();
+      ((previousView === 'upstream' && els.modalBackdrop.classList.contains('open')) ||
+       els.modalBody.querySelector('.pool-tool, #quotaGuardForm, .reset-confirm, .reset-notice'))) closeModal();
   pendingSection = section;
   const leavingAdmin = window.isAdminView() && !window.isAdminView(view);
   if (window.isAdminView() && workspaceView !== view) {
@@ -405,13 +436,14 @@ window.workspaceNavigate = function (view, pool, updateHash = true) {
   if (window.isAdminView() && httpsAccess) {
     void loadAdmins();
   } else if (operationsPayload && (view === 'pools' || view === 'host')) {
-    renderOperations(operationsPayload);
+    renderOperationHistory(operationsPayload);
   }
   if (updateHash) history.replaceState(null, '', '#' + view);
   if (view === 'members' && lastPayload) window.activateMembers?.(previousView !== view);
   const fromMenu = rail.classList.contains('is-open') && rail.contains(document.activeElement);
+  const fromLink = document.activeElement?.matches('[data-workspace-view]');
   setMenu(false);
-  if (fromMenu) document.getElementById('overviewTitle').focus({preventScroll:true});
+  if (fromMenu || fromLink) document.getElementById('overviewTitle').focus({preventScroll:true});
   if (!section) {
     window.scrollTo({top:0,behavior:'auto'});
     if (previousView !== view || previousPool !== workspacePool) {
@@ -449,7 +481,7 @@ window.workspaceRender = function () {
   if (workspaceView === 'members' && !memberKeyDirectory.size && !directoryPromise) window.activateMembers?.();
   else window.refreshMemberUsage?.();
 };
-window.workspaceRender.pages = true;
+window.workspaceRender.pages = 'upstream';
 poolSelect.addEventListener('change', () => {
   const slug = poolSelect.value;
   if (!Object.hasOwn(poolDefinitions,slug) || modalMutationPending) return refreshPoolLinks();
@@ -467,13 +499,6 @@ function workspaceFromHash() {
   if (hash.startsWith('pool-')) window.workspaceNavigate('pools',hash.slice(5),false);
   else window.workspaceNavigate(hash,null,false);
 }
-document.getElementById('upstreamShortcut')?.addEventListener('click', event => {
-  if (event.currentTarget.hidden || modalMutationPending || managementAccessBlocked) return;
-  if (workspaceView !== 'pools') window.workspaceNavigate('pools');
-  else setMenu(false);
-  if (menuToggle.offsetWidth) menuToggle.focus({preventScroll:true});
-  void openPoolTool(workspacePool, 'manage');
-});
 document.addEventListener('click', event => {
   const link = event.target.closest('.shell a[href^="#"]');
   if (link && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
@@ -497,9 +522,12 @@ rail.addEventListener('keydown', event => {
     menuToggle.focus();
   }
 });
-matchMedia('(max-width: 860px)').addEventListener('change', () => setMenu(false));
+mobileRail.addEventListener('change', () => {
+  setMenu(false);
+  if (!managementAccessBlocked) refreshPoolLabel();
+});
 window.addEventListener('hashchange',workspaceFromHash);
-if (typeof deckPages !== 'undefined') {
+if (typeof deckPages !== 'undefined' && typeof renderCurrentSnapshot === 'function' && quickPool) {
   workspaceFromHash();
   if (lastPayload) window.workspaceRender();
 }

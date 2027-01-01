@@ -68,7 +68,9 @@ def _affinity_patch(settings, edits):
     check("enabled" in current and edits.keys() <= current.keys(), 409, "unsupported")
     check(not _strict(settings), 409, "strict")
     if "enabled" in edits:
-        check(len(edits) == 1)
+        # The enable draft and its options share one conditional native PATCH.
+        # Turning affinity off must leave the saved options untouched.
+        check(len(edits) == 1 or edits["enabled"] is True)
     else:
         check(current["enabled"], 409, "changed")
     for key, value in edits.items():

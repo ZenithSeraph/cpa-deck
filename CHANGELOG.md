@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.4
+
+- Open **Manage upstreams** as a workspace page. Select session affinity to review duration, subagent behavior and failover together before saving to CPA. Disabling affinity retains the saved options.
+- Switch pools from the phone header as a site owner. Appearance now sits beside language and refresh. The console defers rendering hidden views and continues tracking active jobs.
+- Show member names and limits in public page settings only when a ranking can use them. Disabling the ranking revokes public limits. Amounts can still appear in summaries and model totals.
+- Align buttons, icons, selectors and form fields on phones and desktops. Long labels wrap within their own controls. Member details pair each value with its label on narrow screens.
+- Keep public ranking columns aligned when the page shows tokens without a cost share. Shorten repeated hints in the pool selector, setup and admin screens while keeping access, cost and key handling warnings.
+- Reload open tabs after upgrading. Saved permissions, public settings and routing stay in place. From 0.14.0 or earlier, [review the access migration first](docs/UPGRADE_EN.md#steps-for-this-upgrade).
+
 ## 0.15.3
 
 - Read pool status, quota and service checks in consistent rows. Longer status text wraps without moving the disclosure arrows. Request counts and time ranges stay beside the metrics when space allows.

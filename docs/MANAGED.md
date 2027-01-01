@@ -8,7 +8,7 @@
 
 **新主机请先走[首池安装向导](SETUP.md)**，不要手工创建注册表。已接入 CPA、Billing 和 Keeper 的主机从下方第 1 节开始。只需连接现有 CPA、发 Key 或展示用量时，优先选[独立模式](INSTALL.md)。
 
-托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.15.3 和 [示例配置](../examples/managed.toml) 为准。
+托管模式与独立模式共用发行包和前端。托管服务**以 root 运行**，使用独立的配置和状态。所有附加功能默认关闭，开启前先核对权限、上游版本和备份。一个池只能由一套管理服务写入。下列操作以 0.15.4 和 [示例配置](../examples/managed.toml) 为准。
 
 ## 1. 先确认主机布局
 
@@ -57,15 +57,15 @@
 
 ```bash
 sha256sum --check SHA256SUMS
-tar -xzf cpa-deck-0.15.3.tar.gz
-cd cpa-deck-0.15.3
+tar -xzf cpa-deck-0.15.4.tar.gz
+cd cpa-deck-0.15.4
 python3 -m venv .venv
 .venv/bin/python -m pip download --only-binary=:all: --require-hashes \
   -r requirements-managed.txt -d wheelhouse
 python3 -I -S -B tools/verify_release.py wheelhouse --checksums ../SHA256SUMS \
-  --wheel ../cpa_deck-0.15.3-py3-none-any.whl --managed &&
-sudo bash deploy/stage.sh ../cpa_deck-0.15.3-py3-none-any.whl wheelhouse --managed
-VENV=/opt/cpa-deck/managed-releases/0.15.3
+  --wheel ../cpa_deck-0.15.4-py3-none-any.whl --managed &&
+sudo bash deploy/stage.sh ../cpa_deck-0.15.4-py3-none-any.whl wheelhouse --managed
+VENV=/opt/cpa-deck/managed-releases/0.15.4
 CONFIG=/etc/cpa-deck/managed.toml
 deck_managed() { sudo "$VENV/bin/python" -I -B -m cpa_deck.managed --config "$CONFIG" "$@"; }
 ```
@@ -88,7 +88,7 @@ deck_managed pools
 deck_managed check
 ```
 
-`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.15.3`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
+`check` 检查注册表、唯一所有者、角色、证明、操作库结构、未决操作、暂停记录和启用池的本地文件。它不登录上游，不执行停启。成功应显示 `Managed checks passed 0.15.4`。已有暂停记录时先保留 `quota_guard` 和 `quota_refresh`，不能为通过检查而清空记录。
 
 旧版离线包及自选配套文件的核验见 [离线安装材料](OFFLINE.md)。
 
@@ -258,7 +258,7 @@ DeepSeek 的 Chat Completions 和 Codex（Responses）是两个入口。新增�
 
 - 所有在任管理员都能在支持此功能的所管池内新增供应商 Key，建组时可设置初始模型，也可向已有组追加 Key。更换、查看明文、删除和修改已有模型分别需要[相应权限](ACCESS.md#4-分配和验收池权限)。
 - Deck 只接受预设供应商和固定 HTTPS 地址。自定义地址、代理、特殊请求头或共享路由可能需要原面板。总管理员可从提示进入本池的 CPA 供应商页。未接入原面板时请检查本池 CPA 配置。供应商检查不会跟随重定向、使用环境代理或自动重试。
-- 在**上游管理 → 上游账号**可以查看所选账号的模型，按权限测试、改备注、启停或删除。只处理能唯一匹配的 OAuth 文件账号。自动暂停的账号需另获保护权限才能手动启停，不能直接删除或测试。调整优先级和分配方式请切换到同一对话框的[请求调度](MAINTENANCE.md#上游与请求调度)。
+- 在**上游管理 → 上游账号**可以查看所选账号的模型，按权限测试、改备注、启停或删除。只处理能唯一匹配的 OAuth 文件账号。自动暂停的账号需另获保护权限才能手动启停，不能直接删除或测试。调整优先级和分配方式请切换到同一页的[请求调度](MAINTENANCE.md#上游与请求调度)。
 - 若提示配置已变化，重新加载后核对。保存或测试结果未确认时，先查现状，不要直接重发。以上范围按 CPA v8 和兼容插件设计，使用模拟上游验证，不承诺具体供应商或模型可用。
 
 ### 编辑号池
@@ -309,7 +309,7 @@ DeepSeek 的 Chat Completions 和 Codex（Responses）是两个入口。新增�
 
 ```json
 {
-  "venv": "/opt/cpa-deck/managed-releases/0.15.3",
+  "venv": "/opt/cpa-deck/managed-releases/0.15.4",
   "config": "/etc/cpa-deck/managed.toml"
 }
 ```

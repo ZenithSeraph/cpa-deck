@@ -94,9 +94,20 @@ jobs:
           python -I -S -B tools/verify_release.py .work/wheelhouse --wheel dist/*.whl --checksums dist/SHA256SUMS --managed --json
       - name: Test Chinese and English browser workflows
         if: matrix.python == '3.13'
+        env:
+          DECK_LAYOUT_REVIEW: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[layout]') && format('{0}/deck-layout', runner.temp) || '' }}
         run: |
           python -m playwright install --with-deps chromium
           python tools/browser_check.py
+      - name: Collect synthetic layout samples
+        if: ${{ !cancelled() && matrix.python == '3.13' && github.event_name == 'push' && contains(github.event.head_commit.message, '[layout]') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layout-review
+          path: ${{ runner.temp }}/deck-layout/*.png
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
       - name: Verify native CPA and Billing on isolated loopback
         if: matrix.python == '3.12' && github.event_name == 'push'
         timeout-minutes: 4

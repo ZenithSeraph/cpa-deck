@@ -36,7 +36,7 @@ details{margin:12px 0}summary{cursor:pointer;color:#d8ddde;padding:6px 0}
 fieldset{min-width:0;border:0;padding:0;margin:26px 0}legend{font-size:19px;font-weight:650;padding:0}
 small{display:block;line-height:1.5;font-size:14px;color:#b3b5b6;margin-top:4px}
 fieldset label{margin:0;padding:12px 0;align-items:flex-start;cursor:pointer}
-input[type=checkbox]{width:18px;height:18px;margin:4px 0 0}label span{color:inherit}
+label span{color:inherit}
 .permissions,.schedules{margin-top:10px}.permissions label,.clock-row{border-top:1px solid #323435}
 .maintenance-opt:has(input:not(:checked)) + .schedules{display:none}
 .schedules>small{margin:12px 0}
@@ -45,15 +45,16 @@ input[type=checkbox]{width:18px;height:18px;margin:4px 0 0}label span{color:inhe
 .addons h2{font-size:17px;margin:0 0 6px}.addons p{margin:6px 0 0;font-size:15px}
 .addons .addon{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 12px;
 border-top:1px solid #303436;margin-top:12px;padding-top:12px}
-.addon label{margin:0;align-items:center;font-weight:640;cursor:pointer;min-height:36px}
-.addon input[type=checkbox]{margin:0}.addon a,.upstream a{display:inline-flex;align-items:center;min-height:36px;font-size:14px;text-underline-offset:3px}
+.addon label{margin:0;align-items:center;font-weight:600;cursor:pointer;min-height:44px}
+.addon input[type=checkbox],.clock-row input[type=checkbox]{margin:0}
+.addon a,.upstream a{display:inline-flex;align-items:center;min-height:44px;font-size:14px;text-underline-offset:3px}
 .addon small{grid-column:1/-1;margin:0 0 0 28px}.upstream{display:flex;gap:0 16px;flex-wrap:wrap}
 .addons:has(:checked)>.needs-reads{display:block}.needs-reads{display:none;padding-top:12px}
 .clock-row{display:grid;grid-template-columns:minmax(108px,1fr) auto auto minmax(118px,auto);align-items:center;gap:8px 16px;padding:14px 0}
-.clock-row label,.clock-row .field{margin:0;padding:0;font-size:15px;gap:7px}
+.clock-row label,.clock-row .field{margin:0;padding:0;font-size:15px;gap:8px;align-items:center;min-height:44px;min-width:0}
 .clock-row .field{color:#c1c5c5;font-size:14px}
 .clock-row input[type=time]{min-width:0;max-width:100%;color-scheme:dark;font-size:16px;padding:6px}
-.field select,.field input{color-scheme:dark;min-width:0}
+.field select,.field input{color-scheme:dark;min-width:0;min-height:44px}
 .field input[aria-invalid]{border-color:#ffb8a0}
 .field small.time-error{display:block;color:#ffb8a0;font-size:14px;max-width:16ch}
 .field small{margin-top:6px}.deck-plan .field{margin:12px 0}
@@ -69,14 +70,13 @@ border-top:1px solid #303436;margin-top:12px;padding-top:12px}
 .next li::marker{color:#97d9c8;font-weight:650}
 [role=alert]:not(:empty){display:block;margin:16px 0;color:#ffcf91}
 @media(max-width:480px){
-  main{margin:22px auto;padding:0 16px}h1{margin-top:18px}
   .route,.addons{padding:15px}.route strong{font-size:18px}
   .route small,.field small,.prep p{font-size:14px}
   .field{margin:16px 0}fieldset{margin:22px 0}
 }
 
 .field select{display:block;width:100%;margin-top:6px;padding:10px 12px;color:#fff;background:#151a1d;border:1px solid #495354;border-radius:8px;font:inherit}
-li span{overflow-wrap:anywhere;text-align:right}.back{font-size:15px}input[type=checkbox]{flex-shrink:0}
+li span{overflow-wrap:anywhere;text-align:right}.back{font-size:15px}
 @media(max-width:660px){
   .clock-row{grid-template-columns:1fr 1fr;gap:12px 8px}.clock-row .field{grid-area:1/2}
   .clock-row input[type=time]{padding-inline:2px}.clock-row label{font-size:14px}

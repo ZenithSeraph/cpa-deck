@@ -998,16 +998,6 @@ function drawRoster(required) {
   if (!editable && !deckOptions.demo) {
     intro.textContent = deckT("管理员名单只读。请在托管配置中开启管理员分配。");
   }
-  const prior = document.getElementById('admin-migration');
-  if (!deckOptions.demo && state.scopedPermissions && state.accounts.some(row => eligibleAdmin(row) && row.pools.length)) {
-    if (!prior) {
-      const note = label(deckT("从旧版升级到 0.15 时，原在任池管理员统一转为日常管理员。请逐池复核权限，升级后保存的授权不受影响。"), 'p');
-      note.id = 'admin-migration';
-      intro.closest('header').after(note);
-    }
-  } else {
-    prior?.remove();
-  }
   const poolNames = new Map(state.pools.map(pool => [pool.id, poolLabel(pool)]));
   const actionsByKey = new Map(catalogue().map(action => [action.key, action]));
   directoryGrant?.remove();
@@ -1079,7 +1069,6 @@ function drawRoster(required) {
 
 function resetRoster() {
   batchButton.hidden = true;
-  document.getElementById('admin-migration')?.remove();
   state = current = editorVersion = null;
   list.replaceChildren();
   directoryGrant?.remove();
@@ -1885,7 +1874,7 @@ function showSchedule(item, clock) {
     at.setAttribute('aria-label',full);
     const next = nextTime(clock,id);
     at.title = next ? full+' · '+deckT("下次执行 {0}",next) : full;
-    when.append(at);
+    when.append(label(deckT("计划时间"),'span','maintenance-when-label'),at);
   }
   if (deck) {
     if (needsTime && clock && item.actions.includes('schedule')) {
@@ -2086,13 +2075,14 @@ function maintenanceRow(item,opened,clock) {
   if (id!=='prices') name.append(version);
   const more = label('', 'div','maintenance-more');
   more.id = 'maintenance-' + key;
-  const toggle = button(deckT("管理"), () => expand(more.hidden));
+  const heading = backupView && id==='deck' ? deckT("回退指南") : deckT("管理");
+  const toggle = button(heading, () => expand(more.hidden));
   toggle.setAttribute('aria-controls', more.id);
   toggle.classList.add('maintenance-toggle');
   function expand(show) {
     more.hidden = !show;
     toggle.setAttribute('aria-expanded',String(show));
-    toggle.textContent = show ? deckT("收起") : deckT("管理");
+    toggle.textContent = show ? deckT("收起") : heading;
     toggle.setAttribute('aria-label', toggle.textContent + ' · ' + targetTitle(item));
   }
   expand(opened.has(key));
@@ -2110,8 +2100,9 @@ function maintenanceRow(item,opened,clock) {
     return row;
   }
   if (backupView && id==='deck') {
-    main.append(name,label(deckT("仅支持服务器端恢复"),'span','maintenance-time'),controls);
-    more.append(label(deckT("请按升级指南恢复 Deck 程序，先核对公开范围、授权和配置。保留当前名单和账本。"),'p'),
+    main.append(name,label(deckT("在服务器上回退"),'span','maintenance-time'),controls);
+    more.append(label(deckT("回退 Deck 会中断管理页面。请在服务器上按升级指南恢复程序和页面，保留当前名单和账本。"),'p'),
+      label(deckT("重新开放访问前，请核对旧版的权限、公开范围和预算周期。"),'p'),
       label(deckLocale.tag.startsWith('en') ? 'docs/UPGRADE_EN.md' : 'docs/UPGRADE.md','code'));
     row.append(main,more);
     return row;

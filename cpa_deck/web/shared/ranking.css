@@ -1,7 +1,18 @@
+/* Keep the outside edge of the period switch level with the model picker. */
+.usage-periods {
+  display:inline-flex; align-items:stretch; gap:2px; padding:3px;
+  border:1px solid var(--line); border-radius:10px; max-width:100%;
+}
+.usage-periods button {
+  flex:1 1 0; min-height:calc(var(--control-height) - 8px);
+  padding:4px 12px; border-radius:7px; font:550 var(--control-text)/20px var(--font);
+  white-space:nowrap;
+}
 .usage-model-filter { position:relative; }
 .usage-model-filter select {
-  appearance:none; padding-inline:12px 36px; min-height:40px; line-height:1.35;
-  text-overflow:ellipsis; cursor:pointer; font-weight:500;
+  appearance:none; padding:6px 36px 6px 12px; min-height:var(--control-height);
+  text-overflow:ellipsis; cursor:pointer; font:500 var(--field-text)/20px var(--font);
+  border-radius:8px;
 }
 .usage-model-filter::after {
   content:''; position:absolute; pointer-events:none; inset-inline-end:15px; top:50%;
@@ -15,24 +26,30 @@
   .usage-model-filter::after { display:none; }
 }
 .rank-tools, .rank-pages {
-  display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-block:12px;
-  font-size:14px; font-variant-numeric:tabular-nums; color:var(--muted);
+  display:flex; align-items:center; flex-wrap:wrap; gap:var(--tool-gap); margin-block:var(--row-gap);
+  font-size:var(--note-text); font-variant-numeric:tabular-nums; color:var(--muted);
 }
 .rank-tools { scroll-margin-top:84px; }
 .rank-tools input, .rank-tools select, .rank-pages button {
-  min-width:0; min-height:38px; padding:6px 10px; font:inherit; color:var(--text);
-  border:1px solid var(--line); border-radius:9px; background:var(--panel);
+  min-width:0; max-width:100%; min-height:var(--control-height); padding:6px 10px;
+  font:400 var(--field-text)/20px var(--font); color:var(--text);
+  border:1px solid var(--line); border-radius:8px; background:var(--panel);
 }
 .rank-tools input { flex:1 1 10rem; max-width:26rem; }
 .rank-tools output { margin-inline-start:auto; }
-.rank-tools small { flex-basis:100%; font-size:13px; line-height:1.45; }
+.rank-tools small { flex-basis:100%; font-size:inherit; line-height:1.5; }
 .rank-tools input::placeholder { color:var(--muted); }
 .rank-tools select, .rank-pages button { cursor:pointer; }
-.rank-pages { justify-content:center; gap:16px; margin-bottom:0; }
+.rank-pages {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); text-align:center;
+  margin:16px auto 0; max-width:24rem;
+}
+.rank-pages button { align-self:stretch; font:550 var(--control-text)/20px var(--font); overflow-wrap:anywhere; }
 .rank-pages button:disabled { color:var(--muted); opacity:.5; cursor:default; }
 .rank-pages button:enabled:hover { border-color:var(--muted); }
 @media(max-width:600px) {
-  .rank-tools input { flex-basis:100%; max-width:none; font-size:16px; }
+  .usage-periods button { min-width:0; padding-inline:6px; white-space:normal; overflow-wrap:anywhere; }
+  .rank-tools input { flex-basis:100%; max-width:none; }
   .rank-tools output { margin-inline:0 auto; }
-  .rank-pages { gap:8px; }
+  .rank-pages button { padding-inline:4px; }
 }

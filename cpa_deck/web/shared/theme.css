@@ -1,5 +1,11 @@
 /* Shared by all three pages. The OS preference is the default on first visit. */
 :root {
+  --control-height:40px;
+  --control-text:15px;
+  --field-text:15px;
+  --tool-gap:8px;
+  --row-gap:12px;
+  --note-text:14px;
   --rail:#000;
   --tool-border:#38383a;
   --tool-text:#dedee0;
@@ -7,6 +13,10 @@
   --button-hover:#ddd;
   --button-pressed:#bbb;
 }
+@media (max-width:860px), (pointer:coarse) {
+  :root { --control-height:44px; --field-text:16px; }
+}
+html { -webkit-text-size-adjust:100%; text-size-adjust:100%; }
 :root[data-theme=light] {
   color-scheme:light;
   --bg:#f7f8fa;
@@ -33,17 +43,27 @@
   --error:#ac2828;
 }
 :root[data-theme=dark] { color-scheme:dark; }
-.theme-choice {
-  display:flex;
-  position:relative;
-  min-width:40px;
-  min-height:40px;
+/* The chooser, public header and workspace use the same tools. */
+.theme-choice, .deck-language, :is(.public-controls,.top-actions) #refreshBtn {
+  display:inline-flex;
+  flex:none;
+  min-width:var(--control-height);
+  min-height:var(--control-height);
   align-items:center;
   justify-content:center;
   border:1px solid var(--tool-border);
   border-radius:9px;
+  background:transparent;
   color:var(--tool-text);
 }
+.theme-choice { position:relative; }
+.deck-language, :is(.public-controls,.top-actions) #refreshBtn {
+  width:var(--control-height); height:var(--control-height); padding:0;
+  font:600 14px/1 var(--font); cursor:pointer; touch-action:manipulation;
+}
+.deck-language:focus-visible { outline:2px solid var(--text); outline-offset:3px; }
+:is(.public-controls,.top-actions) #refreshBtn:disabled { cursor:progress; }
+.public-controls, .topbar .top-actions { display:flex; align-items:center; gap:var(--tool-gap); flex:none; }
 .theme-choice svg { flex:none; pointer-events:none; }
 .theme-choice [data-scheme] { display:none; }
 .theme-choice:is([data-choice=system],:not([data-choice])) [data-scheme=system],
@@ -61,37 +81,13 @@
   font-size:16px;
 }
 .theme-choice:focus-within { outline:2px solid var(--text); outline-offset:3px; }
-.workspace-account .theme-choice {
-  grid-column:1/-1;
-  justify-content:flex-start;
-  gap:10px;
-  padding-inline-start:12px;
-  margin-bottom:4px;
-  border:0;
-}
-.workspace-account .theme-choice select {
-  position:static;
-  width:100%;
-  max-width:100%;
-  font:inherit;
-  opacity:1;
-  background:transparent;
-  color:var(--muted);
-  border:0;
-  border-radius:6px;
-  padding:8px 4px 8px 0;
-}
-.workspace-account .theme-choice option { color:var(--text); background:var(--panel); }
-.workspace-account .theme-choice select:focus { outline:0; }
 @media (hover:hover) {
-  .theme-choice:hover { background:var(--control-hover); color:var(--text); }
-}
-@media (pointer:coarse) {
-  .theme-choice { min-width:44px; min-height:44px; }
-  .workspace-account .theme-choice select { font-size:16px; }
+  .theme-choice:hover, .deck-language:hover, :is(.public-controls,.top-actions) #refreshBtn:enabled:hover {
+    background:var(--control-hover); color:var(--text);
+  }
 }
 @media (prefers-reduced-motion:no-preference) {
-  .theme-choice, .notice-switch, .workspace-account a {
+  .theme-choice, .deck-language, .notice-switch, .workspace-account a {
     transition:color .14s ease, background-color .14s ease;
   }
 }

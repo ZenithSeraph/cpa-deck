@@ -282,6 +282,21 @@ class RoutingTests(TestCase):
         self.send("routeAffinity", 409, version=state["version"], changes=dict(enabled=False))
         self.assertEqual(self.native.generation, 2)
 
+    def test_affinity_activation_is_one_conditional_patch_with_only_supported_options(self):
+        state = self.send()
+        self.send("routeAffinity", 409, version=state["version"], changes={"ttl": "5m"})
+        draft = dict(enabled=True, ttl="15m", subagents=False, rebind="quota")
+        for invalid in (dict(ttl="0s"), dict(subagents=0), dict(rebind="other")):
+            self.send("routeAffinity", 400, version=state["version"], changes=draft | invalid)
+        self.assertEqual(self.writes(), [])
+        self.send("routeAffinity", version=state["version"], changes=draft)
+        self.assertEqual(self.writes(), [("PATCH", api.CONFIG)])
+        self.assertEqual(self.send()["affinity"], draft)
+        self.send("routeAffinity", 409, version=state["version"], changes=draft)
+        self.change("routeAffinity", changes=dict(enabled=False))
+        self.assertEqual(self.send()["affinity"], draft | {"enabled": False})
+        self.assertEqual(self.writes(), [("PATCH", api.CONFIG)] * 2)
+
     def test_unknown_contract_and_group_priority_remain_read_only(self):
         for release in ("", "v8.1.30", "v8.1.40-dev", "v9.0.0"):
             self.native.release = release
