@@ -485,8 +485,10 @@ function applyPortalAccess({entries, publicHttps}, allowRegistry) {
   if (alreadyVerified && JSON.stringify(poolDefinitions) === JSON.stringify(entries)) return;
   document.getElementById('opsAdministratorsLink').hidden = scopedAdmin || !httpsAccess;
   if (alreadyVerified) {
+    // verifyManagementAccess has already rejected a different actor, grant or
+    // active upstream pool. A change to another pool must not detach a pending
+    // save or its editor while we rebuild the all-pool snapshot.
     lastPayload = operationsPayload = null;
-    clearUpstreamView();
     poolNotices.clear();
     usagePositions.clear();
     usagePeriods.clear();
@@ -1403,7 +1405,7 @@ function syncUpstreamView() {
     }
     clearUpstreamView();
   }
-  if (!poolById(workspacePool) || !httpsAccess || document.hidden) {
+  if (!poolById(workspacePool) || !httpsAccess || statusPaused()) {
     upstreamView.textContent = els.syncStatus.classList.contains('bad')
       ? deckT("暂时无法载入操作，请刷新页面。") : deckT("正在读取…");
     return;
@@ -4926,6 +4928,9 @@ async function readStatus(force = false) {
         zoneOnly = true;
       } else {
         poolNotices.receive(data, notice);
+        // A first snapshot can finish in a hidden tab. On verified return the
+        // snapshot may be unchanged even though the directory never opened.
+        if (workspaceView === 'upstream' && !activeUpstream) syncUpstreamView();
         window.resumeMemberLimits?.('deferred');
         if (data.operations) renderOperations(data.operations, read);
         else if (!operationsTimer && (pendingDiagnostics.size ||

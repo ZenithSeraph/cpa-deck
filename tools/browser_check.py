@@ -5298,6 +5298,59 @@ def inspect_new_admin(browser, *, managed):
     assert not errors, errors
 
 
+def check_upstream_return(page, test, api):
+    """A cached return still opens the directory. A peer rename keeps the active editor."""
+    page.wait_for_function("() => !!lastPayload?.snapshotId && !!workspacePool")
+    assert page.evaluate("""async () => {
+        await loadPromise;
+        const previous = lastPayload;
+        Object.defineProperty(document, 'hidden', {configurable:true, value:true});
+        try {
+          workspaceNavigate('upstream', 'spruce');
+          if (activeUpstream) return false;
+        } finally { delete document.hidden; }
+        await refreshVisibleView({type:'visibilitychange'});
+        return lastPayload === previous && activeUpstream?.slug === 'spruce';
+    }""")
+    panel = page.locator("#upstreamView")
+    panel.locator("[data-tool-action=account-edit]").first.click()
+    note = panel.locator("[name=note]")
+    note.fill("Example update")
+    code, access = test.request("/ops-access", test.headers("owner"))
+    assert code == 200
+    peer = next(pool for pool in access["pools"] if pool["slug"] == "ocean")
+    peer["name"] = "Example Coast"
+    page.route("**/ops-access", lambda route: route.fulfill(json=access), times=1)
+    assert page.evaluate("verifyManagementAccess()")
+    assert page.evaluate("poolDefinitions.ocean.name === 'Example Coast'")
+    expect(note).to_have_value("Example update")
+    panel.locator("[data-tool-action=edit-review]").click()
+    # Hold only the result of the real fixture write. Access now returns the
+    # original name for the other pool while the first pool is still saving.
+    page.evaluate("""() => {
+        const request = requestPoolTool;
+        window.requestPoolTool = async (...args) => {
+          const reply = await request(...args);
+          if (args[2] === 'accountEdit') {
+            window.requestPoolTool = request;
+            await new Promise(resolve => window.releaseEdit = resolve);
+          }
+          return reply;
+        };
+    }""")
+    start = len(api.native)
+    panel.locator("[data-tool-action=confirm]").click()
+    page.wait_for_function("() => !!window.releaseEdit && modalMutationPending")
+    assert page.evaluate("verifyManagementAccess()")
+    assert page.evaluate("poolDefinitions.ocean.name !== 'Example Coast'")
+    page.evaluate("window.releaseEdit()")
+    expect(panel.locator(".tool-result")).to_be_visible()
+    assert [method for method, _ in api.native[start:] if method != "GET"] == ["PATCH"]
+    assert sum(row["note"] == "Example update" for row in api.files) == 1
+    page.evaluate("() => loadPromise")
+    expect(panel.locator(".tool-result")).to_be_visible()
+
+
 def inspect_pool_entry(browser):
     """Use the chooser, delegate navigation and owner form with a synthetic Access identity."""
     from copy import deepcopy
@@ -5382,6 +5435,7 @@ def inspect_pool_entry(browser):
         page.wait_for_url("**/admin/?lang=en*")
         expect(page.locator("#opsAdministratorsLink")).to_be_visible()
         expect(page.locator("#workspaceBack")).to_be_hidden()
+        check_upstream_return(page, test, api)
         assert not errors and not api.probes and all(code == 200 for _, _, code in calls), calls
     with (
         portal(browser, "owner") as (page, path, test, api, calls, errors),
