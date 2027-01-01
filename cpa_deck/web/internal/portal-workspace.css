@@ -842,7 +842,7 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 /* These dimensions are available before the optional tool bundle arrives. */
 #upstreamView { align-self:start; }
 #upstreamView .pool-tool { min-width:0; }
-#upstreamView .tool-form:not(.tool-directory), #upstreamView .tool-review, #upstreamView .account-protection {
+#upstreamView .tool-form:not(.tool-directory), #upstreamView .tool-review {
   max-width:48rem;
 }
 #upstreamView .provider-editor h2 { margin:0; font:600 18px/1.45 var(--font); }

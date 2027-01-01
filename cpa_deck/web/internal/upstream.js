@@ -699,7 +699,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     group.append(list);
     const allowed = edit('routeAffinity') && !state.strict && typeof affinity.enabled === 'boolean';
     const affinityTitle = deckT("同一会话尽量同号");
-    const on = deckT("开启"), off = deckT("关闭");
+    const on = deckT("已开启"), off = deckT("已关闭");
     let enabled = affinity.enabled;
     const switcher = allowed && el('button',{type:'button',class:'guard-switch',role:'switch',
       'data-tool-action':'affinity','aria-label':affinityTitle,'aria-controls':'session-options',

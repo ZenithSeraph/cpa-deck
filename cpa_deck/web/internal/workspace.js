@@ -376,7 +376,7 @@ function workspaceApplyView() {
   if (document.title !== tabTitle) document.title = tabTitle;
   const title = document.getElementById('overviewTitle');
   if (title.textContent !== workspaceNames[workspaceView]) title.textContent = workspaceNames[workspaceView];
-  renderCurrentSnapshot();
+  const restore = renderCurrentSnapshot();
   if (business) {
     for (const node of els.stackList.querySelectorAll('.stack-row')) node.hidden = node.id !== `pool-${workspacePool}`;
     for (const node of els.stackList.querySelectorAll('[data-pool-content]')) node.hidden = node.dataset.poolContent !== workspaceView;
@@ -387,6 +387,9 @@ function workspaceApplyView() {
   }
   // Inactive disclosures keep their filters, never their rendered account rows.
   for (const details of els.stackList.querySelectorAll('[data-quota-pool][open]')) updateQuotaAccounts(details);
+  // A refresh can replace only the rows, or the whole card. Resolve the
+  // original account by its pool and reference after both are in place.
+  if (restore && document.activeElement === document.body) restore()?.focus({preventScroll:true});
   refreshPoolLinks();
   syncUpstreamView();
   if (workspaceView === 'guide') renderGuide();

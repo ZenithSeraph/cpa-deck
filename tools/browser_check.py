@@ -151,7 +151,9 @@ def check_token_columns(page):
 def layout_sample(page, name):
     """Opt-in viewport samples from synthetic views, separate from the documentation."""
     width = page.viewport_size["width"]
-    if not os.getenv("DECK_LAYOUT_REVIEW") or width not in (360, 390, 1280, 1366, 1440):
+    if not os.getenv("DECK_LAYOUT_REVIEW"):
+        return
+    if name != "permissions-focus" and width not in (360, 390, 1280, 1366, 1440):
         return
     lang = page.locator("html").get_attribute("lang")
     assert lang in ("zh-CN", "en-US", "zh-Hans", "en")
@@ -3182,6 +3184,8 @@ def inspect_managed_language(browser, save=False):
         toggle = page.locator("#upstreamView .account-protection").get_by_role("switch")
         expect(toggle).to_have_text("账号自动启停")
         expect(toggle).to_have_attribute("title", re.compile("Codex.*额度.*恢复"))
+        expect(toggle).to_have_attribute("aria-describedby", "guard-description")
+        expect(page.locator("#guard-description")).to_contain_text("Codex")
         layout_sample(page, "protection")
         page.set_viewport_size(dict(width=320, height=820))
         fits(page)
@@ -5791,7 +5795,9 @@ def inspect_pool_return(browser):
           Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden});
           window.fetchWithTimeout = async (url,options) => {
             if (url.endsWith('/quota/reset')) {
-              phases.push(JSON.parse(options.body).phase);
+              const request = JSON.parse(options.body);
+              if (request.ref !== String(2).padStart(64,'0')) throw Error('wrong reset request');
+              phases.push(request.phase);
               return {ok:true,data:{resetStatus:'preview',resetAvailable:1,resetTicket:'example'}};
             }
             if (!url.includes('/status?')) throw Error('unexpected request');
@@ -5836,6 +5842,13 @@ def inspect_pool_return(browser):
             accounts = [2,1,3];
             await update();
             if (document.activeElement !== target(2)) throw Error('wrong account after reordering');
+            accounts = [1,3];
+            await update();
+            if (target(2) || document.activeElement !== document.querySelector('.quota-account-details summary'))
+              throw Error('focus followed another account after removal');
+            accounts = [2,1,3];
+            await update();
+            target(2).focus();
             target(2).click();
             await frame();
             if (!document.getElementById('reset-apply')) throw Error('no preview');
@@ -6480,6 +6493,9 @@ def inspect_pool_tools(browser):
             expect(ttl).to_have_value("1h")
             ttl.fill("30m")
             details.locator("[name=subagents]").select_option("false")
+            expect(details.locator("[name=subagents] option:checked")).to_have_text(
+                "Off" if lang == "en" else "已关闭"
+            )
             details.locator("[name=rebind]").select_option("quota")
             for width in (390, 1280):
                 page.set_viewport_size(dict(width=width, height=780))

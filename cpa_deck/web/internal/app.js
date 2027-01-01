@@ -1468,8 +1468,7 @@ async function openPoolTool(pool, tool, key) {
       activeUpstream.credit = () => {
         const latest = poolById(pool);
         credit.hidden = !latest || !showQuotaGuard(latest);
-        setMarkup(credit,credit.hidden ? '' : `${renderQuotaGuard(latest)}${guardNotice(latest)}
-          <p class="tool-hint">${deckT("Credit 保护仅适用于 Codex。额度恢复后，系统会自动启用之前自动暂停的账号。")}</p>`);
+        setMarkup(credit,credit.hidden ? '' : renderQuotaGuard(latest) + guardNotice(latest));
       };
       activeUpstream.credit();
     }
@@ -2107,6 +2106,11 @@ function canSetQuotaGuard(stack, resume=false) {
     Boolean(stack.quotaGuard.version) && stack.quotaSummary?.refresh?.enabled !== false;
 }
 
+function guardHint(enabled) {
+  return enabled ? deckT("Codex 账号通用额度用尽时暂停，确认恢复后自动启用。")
+    : deckT("关闭时，Codex 账号额度用尽后仍可请求，可能消耗 credit。");
+}
+
 function renderQuotaGuard(stack) {
   if (!showQuotaGuard(stack)) return '';
   const guard = stack.quotaGuard;
@@ -2117,10 +2121,9 @@ function renderQuotaGuard(stack) {
       : guard.enabled ? deckT("已开启") : deckT("已关闭");
     return `<span class="guard-state">${label} · ${state}</span>`;
   }
-  const hint = guard.enabled ? deckT("Codex 账号通用额度用尽时暂停，确认恢复后自动启用。")
-    : deckT("关闭时，Codex 账号额度用尽后仍可请求，可能消耗 credit。");
   return `<button type="button" class="guard-switch" role="switch" aria-checked="${guard.enabled}"
-    aria-label="${escapeHtml(deckT("{0} 账号自动启停", stack.name))}" title="${escapeHtml(hint)}"
+    aria-label="${escapeHtml(deckT("{0} 账号自动启停", stack.name))}" title="${escapeHtml(guardHint(guard.enabled))}"
+    aria-describedby="guard-description"
     data-quota-guard="${escapeHtml(stack.id)}">${label}<i aria-hidden="true"></i></button>`;
 }
 
@@ -2132,11 +2135,12 @@ function guardNotice(stack) {
   const text = stopped ? deckT("自动刷新已关闭，请核对账号状态。")
     : typeof guard?.enabled !== 'boolean' ? deckT("暂时无法读取自动启停设置。")
     : guard.failed ? deckT("自动暂停或恢复未完成，请核对账号状态。")
-    : paused ? deckT("已暂停 {0} 个账号，额度恢复后自动启用。", fmtNumber(paused))
+    : paused ? deckT("已暂停 {0} 个 Codex 账号，额度恢复后自动启用。", fmtNumber(paused))
     : '';
+  if (!text) return `<p id="guard-description" class="tool-hint">${guardHint(guard.enabled)}</p>`;
   const resume = canSetQuotaGuard(stack, true) && !guard.enabled && guard.paused > 0;
-  return text ? `<div class="guard-notice">${text}${resume ? `<button class="btn btn-ghost btn-sm" type="button"
-    data-guard-resume data-quota-guard="${escapeHtml(stack.id)}">${deckT("立即恢复已暂停账号")}</button>` : ''}</div>` : '';
+  return `<div class="guard-notice"><span id="guard-description">${text}</span>${resume ? `<button class="btn btn-ghost btn-sm" type="button"
+    data-guard-resume data-quota-guard="${escapeHtml(stack.id)}">${deckT("立即恢复已暂停账号")}</button>` : ''}</div>`;
 }
 
 function poolEndpoint(stack) {
@@ -4894,7 +4898,7 @@ function renderCurrentSnapshot() {
   }
   list.querySelectorAll('details[data-detail-id]').forEach(item => { item.open = openDetails.has(item.dataset.detailId); });
   stacksDirty = false;
-  if (restore && document.activeElement === document.body) restore()?.focus({preventScroll:true});
+  return restore;
 }
 
 async function readStatus(force = false) {
