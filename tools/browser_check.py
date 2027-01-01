@@ -6180,6 +6180,39 @@ def inspect_pool_tools(browser):
             expect(control("order-review")).to_be_disabled()
             assert [item["priority"] for item in api.files] == [1, 1]
             close()
+            # A fully sortable pool still needs model search and paging,
+            # even before the operator mounts a large order editor.
+            files, groups = api.files, api.groups
+            api.groups = {api.family: groups[api.family]}
+            api.files = [
+                dict(
+                    files[0],
+                    name=f"route-{i}.json",
+                    id=f"route-{i}.json",
+                    auth_index=f"{i:016x}",
+                )
+                for i in range(101)
+            ]
+            open_upstream(page, "routeView")
+            opened("route-sort")
+            expect(rows).to_have_count(0)
+            choose("route-list")
+            records = modal.locator(".route-list .tool-record")
+            expect(records).to_have_count(40)
+            choose("more-routes")
+            expect(records).to_have_count(80)
+            query = modal.locator("[name=route-filter]")
+            query.fill("route-100.json")
+            expect(records).to_have_count(1)
+            query.fill(api.model)
+            expect(records).to_have_count(len(api.groups[api.family]))
+            expect(records.first).to_contain_text("Example North")
+            choose("route-sort")
+            expect(rows).to_have_count(101 + len(api.groups[api.family]))
+            expect(query).to_have_value(api.model)
+            expect(control("order-review")).to_be_disabled()
+            close()
+            api.files, api.groups = files, groups
             api.routing["strategy"] = "round-robin"
             page.set_viewport_size(dict(width=1280, height=780))
             open_upstream(page, "providers")

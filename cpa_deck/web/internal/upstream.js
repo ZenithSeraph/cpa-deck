@@ -595,6 +595,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
       return detail(row.name,flags(row),controls);
     }
     const display = mode === 'fill-first' ? routes.slice().sort((a,b)=>b.priority-a.priority) : routes;
+    const filterable = routes.length > 5;
     function orderFields() {
       const pending = mode !== 'fill-first';
       const movable = routes.map((row,i)=>i).filter(i=>{
@@ -614,7 +615,9 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
         if (pending) draft.append(modelList(routes.map(row=>row.name+' · '+flags(row)+' · '+deckT("优先级")+' '+row.priority),null,true));
         return;
       }
-      group.hidden = pending || !fixed;
+      // The order editor has no model search or paging. Only omit a
+      // duplicate list when every route is already visible and movable.
+      group.hidden = pending || (!fixed && !filterable);
       draft.append(el('strong',{},deckT("优先填满顺序")),
         hint(deckT("拖动左侧手柄或用箭头排序。保存时按从上到下的顺序设置不同的优先级。")));
       if (pending) draft.append(hint(deckT("先切换分配方式，顺序需另行确认。切换后会立即按原优先级分配。")));
@@ -670,7 +673,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
         append();
       }
       filter.oninput = draw;
-      if (routes.length > 5) list.append(filter);
+      if (filterable) list.append(filter);
       list.append(count,records,hint(deckT("显示已配置的上游。筛选仅影响此列表，不测试实时可用性。")));
       draw();
     });
