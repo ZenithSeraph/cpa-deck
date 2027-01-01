@@ -6033,17 +6033,19 @@ def inspect_pool_tools(browser):
         original_account = test.accounts["single@example.com"]
         api.official_groups()
 
-        def profile(name):
+        def profile(name, locale):
             page.goto("about:blank")
             test.accounts["single@example.com"] = original_account
             test.preset("single", name)
             page.goto(url)
             page.wait_for_function("() => !!lastPayload && !!workspacePool")
+            expect(page.locator("html")).to_have_attribute("lang", locale)
 
         api.groups["vertex"] = [{"keys": [{"api-key": "fixture-vertex"}]}]
-        for lang in ("zh", "en"):
-            url = path + ("?lang=en" if lang == "en" else "")
-            profile("daily")
+        for lang, locale in (("zh", "zh-CN"), ("en", "en-US")):
+            # The preceding checks leave English selected in this browser.
+            url = f"{path}?lang={lang}"
+            profile("daily", locale)
             open_upstream(page, "providers")
             expect(page.locator(".tool-tabs [data-pool-tool=routeView]")).to_have_count(0)
             opened("provider-add")
@@ -6087,7 +6089,7 @@ def inspect_pool_tools(browser):
             expect(control("confirm")).to_have_count(0)
             expect(modal.locator("[name=models]")).to_be_visible()
             close()
-            profile("lead")
+            profile("lead", locale)
             open_upstream(page, "routeView")
             strategy = modal.locator("select[name=strategy]")
             expect(strategy).to_have_value("round-robin")
