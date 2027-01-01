@@ -1196,7 +1196,9 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead})
         }
         appendRows();
         if (!found.length && (words || !result.skipped)) items.append(hint(words ? deckT("没有符合条件的记录。") : deckT("暂无可显示的记录。")));
-        return target;
+        // A replaced record must not focus a different key at the same index.
+        // Only return visits have an anchor. Keep the keyboard closed on entry.
+        return target || (anchor && searchable ? filter : null);
       }
       filter.oninput = () => {
         expanded = pageSize;
