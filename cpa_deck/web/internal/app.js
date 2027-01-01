@@ -4720,9 +4720,14 @@ const poolNotices = (() => {
     name.textContent = deckPool(read.pool)?.name || '';
     renderPreview(unavailable);
     const uncertain = settings().find(item => item.uncertain);
-    feedback.textContent = uncertain ? (uncertain.current
-      ? deckT("上次提交结果未知，当前显示最新设置。") : deckT("未确认设置结果，请刷新后核对。"))
-      : unavailable ? deckT("暂时无法读取部分设置，请刷新后重试。") : deckT("更改自动保存。");
+    if (unavailable) {
+      feedback.textContent = uncertain ? deckT("上次保存结果未知，部分设置无法读取。请刷新后核对。")
+        : deckT("暂时无法读取部分设置，请刷新后重试。");
+    } else {
+      feedback.textContent = uncertain ? (uncertain.current
+        ? deckT("上次提交结果未知，当前显示最新设置。") : deckT("未确认设置结果，请刷新后核对。"))
+        : deckT("更改自动保存。");
+    }
     deckResetNotice.update(notice.current?.enabled ? data.codexReset : null, read.started);
   }
   async function toggle(item) {

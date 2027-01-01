@@ -38,6 +38,7 @@
     "{0} 的 Codex 额外重置预告": "Extra Codex reset notice for {0}",
     "设置已变化，正在重新读取…": "The setting changed. Checking again…",
     "上次提交结果未知，当前显示最新设置。": "Last save unconfirmed. Showing the current setting.",
+    "上次保存结果未知，部分设置无法读取。请刷新后核对。": "Last save unconfirmed. Some settings are unavailable. Refresh to check.",
     "预计 {0} 前": "Expected by {0}",
     "含历史": "Includes history",
     "当前窗口{0}为零，暂无占比": "{0} is zero for this period. Share is unavailable.",
