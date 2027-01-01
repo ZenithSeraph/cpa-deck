@@ -275,16 +275,17 @@ input::placeholder,textarea::placeholder { color: var(--muted); opacity: 1; }
 }
 
 #operationsView .model-compatibility { background: none; border: 0; border-top: 1px solid var(--line); border-radius: 0; margin: 16px 0 0; padding: 20px 0; }
-#operationsView .compatibility-head .eyebrow { color: var(--text); font-size: 15px; font-weight: 600; }
-#operationsView .compatibility-head h4 { color: var(--muted); margin: 4px 0 0; }
-#operationsView .service-details > summary { padding: 12px 0; min-height: 48px; cursor: pointer; color: var(--text); }
+#operationsView .compatibility-head .eyebrow { color:var(--text); font-size:17px; font-weight:600; letter-spacing:normal; text-transform:none; }
+#operationsView .compatibility-head h4 { color:var(--muted); font:400 15px/1.5 var(--font); }
 #operationsView #operationsPanel { padding: 18px 0 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; box-shadow: none; background: transparent; }
 #operationsView #operationsPanel .panel-header { margin-bottom: 0; }
 #operationsView #operationsPanel .operations-body { padding: 0; }
 #operationsView #operationJobs:not(:empty) { margin-top: 14px; }
 #operationsView .operation-history { margin: 0; padding: 8px 0 0; border: 0; }
-#operationsView #operationsTitle { font-size: 15px; }
-#operationsView .operation-history > summary { color: var(--text); font-size: 14px; }
+#operationsView #operationsTitle { font-size:17px; line-height:1.5; font-weight:600; }
+#operationsView .operation-history > summary { color:var(--text); font-size:16px; font-weight:500; line-height:1.5; min-height:48px; }
+#operationsView .operation-history > summary span { margin-inline-start:auto; font-size:15px; font-weight:400; }
+#operationsView .operation-history > summary .control-icon { margin-left:0; }
 
 @media (hover:hover) and (pointer:fine) {
 }
@@ -320,12 +321,18 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   margin-top:24px;
   padding-top:22px;
 }
-.pool-health > h3 { margin:0 0 14px; color:var(--text); font-size:17px; line-height:1.45; font-weight:600; }
+.portal-console .pool-health { padding-top:16px; margin-top:8px; }
+.pool-health > h3 { margin:0 0 4px; color:var(--text); font-size:17px; line-height:1.5; font-weight:600; }
+.pool-health > .deck-notes { margin-top:0; }
 .portal-console .deck-usage div { padding:0; border:0; }
-.signal-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr)); gap:20px; }
-.signal { display:grid; align-content:start; gap:6px; min-width:0; overflow-wrap:anywhere; }
-.signal strong { font-size:22px; font-weight:600; line-height:1.35; letter-spacing:-.01em; }
-.signal span { color:var(--muted); line-height:1.5; font-size:14px; }
+.signal {
+  display:grid; grid-template-columns:minmax(0,1fr) fit-content(48%); align-items:baseline;
+  gap:12px; min-width:0; min-height:48px; padding-block:12px; overflow-wrap:anywhere;
+  font-size:16px; font-weight:500; line-height:1.5; color:var(--text);
+}
+.signal-name { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 10px; }
+.signal-context { color:var(--muted); font-size:15px; font-weight:400; }
+.signal strong { font:inherit; font-weight:600; text-align:end; font-variant-numeric:tabular-nums; }
 .signal.bad strong { color:var(--error); }
 .signal.warn strong { color:var(--caution); }
 .deck-notes { min-width:0; margin-top:12px; color:var(--muted); font-size:14px; line-height:1.65; }
@@ -370,7 +377,7 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   .member-key-usage,.member-key-budget,.member-person-note,.member-key-column-head,.resource-msg,.telemetry-item span,
   .host-detail-heading span,.member-key-value code,.admin-message,.admin-header p,.admin-help p,.registry-note,
   .usage-column-meta,.usage-row-values,.usage-requests,.usage-amount,.usage-rate,.quota-account-row,.alert-row p,
-  .quota-account-details summary,.quota-facts dt,.quota-facts dd,.service-details summary,.member-key-pool-head) {
+  .quota-facts dt,.quota-facts dd,.service-part summary,.member-key-pool-head) {
   font-size:14px; line-height:1.6; overflow-wrap:anywhere;
 }
 .portal-console :is(.operation-event time,.operation-event div > span,.operation-id,.member-key-budget em,
@@ -480,16 +487,7 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .portal-console .operation-job-title { display:grid; gap:3px; }
 .portal-console .operation-steps strong { font-size:14px; }
 @media(max-width:700px),(min-width:861px) and (max-width:1040px),(min-width:1200px) {
-  .signal-grid { display:grid; grid-template-columns:1fr; gap:0; }
-  .signal { grid-template-columns:1fr auto; gap:3px 12px; align-items:center; padding:12px 0; }
-  .signal + .signal { border-top:1px solid var(--line); }
-  .signal strong { grid-row:1/3; grid-column:2; font-size:18px; max-width:9em; text-align:right; }
-  .signal span:first-child { font-size:15px; font-weight:550; color:var(--text); }
-  .signal span:last-child { font-size:14px; }
-  .portal-console .pool-health { padding-top:16px; margin-top:14px; }
-  .pool-health > h3 { margin-bottom:2px; }
   .deck-notes > summary { min-height:44px; }
-  .portal-console .pool-health .deck-notes { margin-top:0; }
 }
 @media(max-width:700px),(min-width:861px) and (max-width:1040px) {
   .portal-console :is(.usage-column-meta,.usage-row-values) { row-gap:5px; }
@@ -502,11 +500,10 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   .portal-console .deck-usage { grid-template-columns:1fr; gap:20px; }
   .portal-console .deck-usage div { grid-template-columns:1fr auto; align-items:center; gap:6px; }
   .portal-console .deck-usage small { grid-column:1/-1; }
-  .signal strong { max-width:7em; }
 }
 
 /* Keep the current pool, the current view and exceptions visible at every width. */
-.portal-console { font-variant-numeric:tabular-nums; }
+.portal-console { font-variant-numeric:tabular-nums; -webkit-text-size-adjust:100%; text-size-adjust:100%; }
 .portal-console .topbar #overviewTitle { outline:none; }
 .portal-console :is(.workspace-scope,.nav-section,.pool-switch > span) { font-size:13px; }
 .workspace-account a { font-size:15px; min-height:44px; }
@@ -526,20 +523,22 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .portal-console .quota-source { margin:0; }
 .portal-console .quota-summary-head { display:grid; grid-template-columns:minmax(0,1fr) auto; }
 .portal-console .quota-summary-head .quota-tools:has(> [hidden]:only-child) { display:none; }
-.portal-console :is(.quota-source,.quota-account-details) > summary,
-.portal-console .pool-health > details > summary {
-  width:100%; justify-content:space-between; min-height:48px; gap:10px;
-  overflow-wrap:anywhere; font-size:15px; line-height:1.5; color:var(--muted);
+/* Let the status wrap as a unit while the disclosure icon stays at the edge. */
+.portal-console summary.pool-fold {
+  display:flex; align-items:center; gap:10px; width:100%; min-height:48px; padding:12px 0;
+  font-size:16px; font-weight:500; line-height:1.5; color:var(--text); cursor:pointer;
+  overflow-wrap:anywhere; list-style:none;
 }
-.portal-console :is(.quota-source,.quota-account-details) > summary {
-  display:grid; grid-template-columns:auto minmax(0,1fr) auto; padding-block:8px;
+.pool-fold .fold-content {
+  flex:1; min-width:0; display:flex; flex-wrap:wrap; justify-content:space-between;
+  gap:2px 10px; align-items:baseline;
 }
-.portal-console :is(.quota-source,.quota-account-details) > summary > span:nth-child(2) { text-align:end; }
-.portal-console .quota-account-details > summary > span:first-child { font-size:16px; font-weight:600; color:var(--text); }
-.portal-console .quota-account-details { border-top:1px solid var(--line); margin:0; }
+.pool-fold .fold-status { font-size:15px; font-weight:400; color:var(--muted); }
+.portal-console summary.pool-fold > .control-icon { flex:none; width:16px; height:16px; margin:0; }
+.portal-console .quota-account-details { border-top:1px solid var(--line); margin:0; padding-top:0; }
 .portal-console .quota-summary { padding-block:16px 0; min-width:0; }
 .portal-console .quota-summary p { font-size:15px; }
-.portal-console .quota-summary .quota-source p { font-size:14px; padding-bottom:10px; }
+.portal-console .quota-summary .quota-source p { padding-bottom:10px; }
 .portal-console .empty-quota { padding-bottom:12px; }
 .portal-console .quota-summary.has-plans .quota-summary-head { margin-bottom:0; }
 .portal-console .quota-summary.has-plans .quota-bars { margin-block:8px 0; }
@@ -559,10 +558,8 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .portal-console .weekly-track progress::-webkit-progress-bar { background:transparent; }
 .portal-console .weekly-track progress::-webkit-progress-value { background:var(--fill); }
 .portal-console .weekly-track progress::-moz-progress-bar { background:var(--fill); }
-.portal-console .quota-bars :is(small,p) { margin:0; font-size:14px; line-height:1.5; color:var(--muted); }
-.portal-console .signal-grid { gap:8px 28px; }
-.portal-console .signal strong { line-height:1.3; }
-.portal-console .deck-notes:not([open]) > summary { color:var(--muted); }
+.portal-console .quota-bars :is(small,p) { margin:0; font-size:15px; line-height:1.5; color:var(--muted); }
+.portal-console .deck-notes:not([open]) > summary:not(.pool-fold) { color:var(--muted); }
 .portal-console :is(.deck-notes,.service-details,.quota-account-details,.operation-history) > summary:hover { color:var(--accent); }
 .portal-console :is(.member-person-identity strong,.usage-column-meta > strong) { font-size:16px; }
 .portal-console :is(.member-key-usage,.member-key-budget,.member-key-value,.quota-account-row) { line-height:1.65; }
@@ -586,11 +583,6 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   .portal-console .workspace-nav :is(a,button,.workspace-tools summary),.workspace-account a { font-size:16px; }
   .portal-console .member-search input { font-size:16px; }
 }
-@media(max-width:700px),(min-width:861px) and (max-width:1040px),(min-width:1200px) {
-  .portal-console .signal-grid { gap:0; }
-  .portal-console .signal { padding-block:10px; }
-  .portal-console .signal strong { font-size:19px; }
-}
 @media(min-width:1200px) {
   .portal-console [data-pool-content="pools"]:has(> .quota-summary):has(> .pool-health) {
     --pool-gap:clamp(24px,2.5vw,40px);
@@ -603,18 +595,8 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
     padding:0 0 0 var(--pool-gap); margin:22px 0 16px;
   }
   .portal-console [data-pool-content="pools"] > :is(.quota-account-details,.quota-status-line,.deck-usage) { grid-column:1/-1; }
-  .portal-console .quota-account-details > summary { min-height:58px; }
 }
 @media(max-width:540px) {
-  .portal-console :is(.quota-account-details,.quota-source) > summary {
-    grid-template-columns:minmax(0,1fr) auto; column-gap:12px; row-gap:2px;
-  }
-  .portal-console :is(.quota-account-details,.quota-source) > summary > span:nth-child(2) {
-    grid-column:1; text-align:start; font-size:14px;
-  }
-  .portal-console :is(.quota-account-details,.quota-source) > summary > svg {
-    grid-area:1/2/3/3; align-self:center;
-  }
   .portal-console .workspace-rail { gap:8px; }
   .portal-console .workspace-rail .brand { gap:6px; }
   .portal-console .workspace-rail .brand.demo-brand span { line-height:1.3; white-space:normal; font-size:12px; }
@@ -766,14 +748,14 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   .portal-console .native-only .account-reset { justify-self:start; }
 }
 #operationsView .compatibility-head > div { display:flex; align-items:baseline; flex-wrap:wrap; gap:3px 12px; }
+#operationsView .compatibility-head > div > * { min-width:0; max-width:100%; overflow-wrap:anywhere; }
 #operationsView .compatibility-head :is(.eyebrow,h4) { margin:0; line-height:1.5; }
 #operationsView .compatibility-head { align-items:center; }
-#operationsView .compatibility-source { margin:6px 0; }
-#operationsView .model-compatibility .deck-notes { margin-top:4px; }
-#operationsView .model-compatibility { margin-top:10px; padding:16px 0 12px; }
-#operationsView .service-count { margin-inline-start:auto; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums; }
+#operationsView .compatibility-source { margin:6px 0; font-size:15px; line-height:1.5; }
+#operationsView .model-compatibility .deck-notes { margin-top:0; }
+#operationsView .model-compatibility { margin-top:8px; padding:16px 0 6px; }
+#operationsView .service-count { margin-inline-start:auto; color:var(--muted); font-size:15px; font-variant-numeric:tabular-nums; }
 #operationsView .service-count.bad { color:var(--error); }
-#operationsView .service-count + .control-icon { margin-left:0; }
 #operationsView .service-details .stack-meta { color:var(--muted); margin:0; font-size:14px; }
 #operationsView .service-details { container-type:inline-size; }
 #operationsView .service-count.warn { color:var(--warning,var(--muted)); }
@@ -802,7 +784,9 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   #operationsView .service-part > button.btn { margin-top:11px; padding:6px 9px; min-width:0; min-height:40px; }
   #operationsView .service-part details:not(:only-child) summary { margin-inline-end:7.8em; }
   #operationsView .service-part button .control-icon { display:none; }
-  #operationsView .service-details > summary { gap:6px; flex-wrap:wrap; }
+}
+@media(max-width:540px) {
+  #operationsView .compatibility-head > div { flex-direction:column; align-items:flex-start; gap:2px; }
 }
 #operationsView .map-checks li { display:grid; grid-template-columns:1.3em minmax(0,1fr); gap:10px; padding-block:7px; align-items:baseline; font-size:14px; line-height:1.55; }
 #operationsView .map-checks li > div { display:grid; grid-template-columns:minmax(128px,1fr) minmax(0,2.5fr); align-items:baseline; gap:3px 12px; overflow-wrap:anywhere; }
@@ -812,7 +796,9 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 }
 .reset-confirm p { line-height:1.65; }
 .portal-console .quota-tools,.codex-connect form > div { display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:flex-end; }
-.portal-console .quota-tools > button.btn { margin:0; }
+.portal-console .quota-tools > button.btn.btn-sm, #operationsView .compatibility-head .btn {
+  margin:0; min-height:44px; font-size:15px; font-weight:500; line-height:1.4; white-space:normal;
+}
 .codex-connect { display:grid; gap:16px; line-height:1.65; }
 .codex-connect a.btn { justify-self:start; text-decoration:none; }
 .codex-connect p { margin:0; font-size:15px; color:var(--muted); }

@@ -6,7 +6,7 @@
 
 Share one pool with friends or give each research team its own CPA instance. The owner assigns pools and picks a starting role for each admin. Adjust individual actions or review a batch before saving. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
 
-**New in 0.15.2** · See remaining quota and service health together. Open quota details for cache and schedule times. In **Manage upstreams**, choose **Fill first** to preview and reorder upstreams before saving. **Coming from 0.14.0 or earlier?** [Review the change to pool admin permissions](docs/UPGRADE_EN.md#steps-for-this-upgrade).
+**New in 0.15.3** · Compare quota and health in aligned rows on phones and desktops. Public page settings group related switches and show the consequences of hiding member limits when you confirm a change. **Coming from 0.14.0 or earlier?** [Review the change to pool admin permissions](docs/UPGRADE_EN.md#steps-for-this-upgrade).
 
 **Upgrading from before 0.14.0?** [Check pool assignments](docs/UPGRADE_EN.md) first. All current admins, including those previously read-only, can add provider keys, connect upstream accounts and refresh quotas in assigned active pools where enabled.
 

@@ -1245,6 +1245,12 @@ function actionButton(actionKey, label, small = false) {
   </button>`;
 }
 
+function poolDisclosure(label, detailHtml = '') {
+  return `<summary class="pool-fold"><span class="fold-content"><span>${escapeHtml(label)}</span>${
+    detailHtml ? `<span class="fold-status">${detailHtml}</span>` : ''
+  }</span>${controlIcon('chevron-down')}</summary>`;
+}
+
 function serviceCount(checks, brief = false) {
   if (!checks.length) return '';
   const passed = fmtNumber(checks.filter(c => c.ok === true).length);
@@ -1296,7 +1302,7 @@ function servicePanel(stack) {
   const remaining = actions.filter(key => !buttons.has(key)).map(key => actionButton(key, actionMap.get(key).title, true)).join('');
   const slug = stack.publicSlug || poolSlugById[String(stack.id)] || '';
   return `<details class="service-details" data-detail-id="service-${id}">
-      <summary><span>${actions.length ? deckT("服务检查与操作") : deckT("服务检查")}</span>${serviceCount(checks)}${controlIcon('chevron-down')}</summary>
+      ${poolDisclosure(actions.length ? deckT("服务检查与操作") : deckT("服务检查"), serviceCount(checks))}
       ${slug && slug.toLowerCase() !== String(stack.name).toLowerCase() ? `<div class="stack-meta">${escapeHtml(stack.name)} · ${escapeHtml(slug)}</div>` : ''}
       ${body}${serviceCheckList(checks.filter(check => !rendered.has(check)))}
       ${remaining ? `<div class="stack-actions">${remaining}</div>` : ''}
@@ -1927,7 +1933,7 @@ function renderQuotaAccounts(stack, quota, accounts = visibleQuotaAccounts(stack
   </div>`;
   const summary = availability || escapeHtml(deckT("{0} 个账号", fmtNumber(accounts.length)));
   return `<details class="quota-account-details" data-quota-pool="${escapeHtml(stack.id)}" data-detail-id="quota-${escapeHtml(stack.id)}">
-    <summary><span>${deckT("账号额度详情")}</span><span>${summary}</span>${controlIcon('chevron-down')}</summary>
+    ${poolDisclosure(deckT("账号额度详情"), summary)}
     ${notice}${filters}<div class="quota-account-list"></div>
   </details>`;
 }
@@ -2256,7 +2262,7 @@ function renderQuotaSummary(stack) {
   const scope = quota.weeklyEstimate?.available
     ? deckT("周额度按套餐折算，仅统计 Codex OAuth 账号。") : deckT("各套餐内的 Codex OAuth 账号，不含 API Key 供应商");
   const source = `<details class="deck-notes quota-source" data-detail-id="source-${escapeHtml(stack.id)}">
-    <summary><span>${deckT("额度数据")}</span><span class="${incomplete ? 'quota-exception' : ''}">${escapeHtml(stamp)}</span>${controlIcon('chevron-down')}</summary>
+    ${poolDisclosure(deckT("额度数据"), incomplete ? `<span class="quota-exception">${escapeHtml(stamp)}</span>` : escapeHtml(stamp))}
     <dl class="quota-facts">${facts.map(([label,value]) =>
     `<div><dt>${escapeHtml(label)}</dt><dd>${value.map(v => `<span>${escapeHtml(v)}</span>`).join('')}</dd></div>`).join('')}</dl>
     <p>${scope}</p></details>`;
@@ -3900,7 +3906,20 @@ function renderCompatibility(stack) {
   const noHistory = card.historyAvailable === false ? deckT("实测历史暂不可用，请稍后同步确认。")
     : card.legacyHistoryAvailable ? deckT("旧检查保留在历史记录中，尚不能对应到当前模型和范围。")
       : diagnosticButton ? deckT("点击「检查接口」后显示本池服务器的检查结果。") : deckT("当前模型尚未实测");
-  return `<div class="model-compatibility"><div class="compatibility-head"><div><span class="eyebrow">${deckT("接口检查")}</span><h4>${escapeHtml(card.model || deckT("未指定模型"))}</h4></div>${diagnosticButton}</div><p class="compatibility-source">${advertised} · ${historyLabel}${card.historyScopeVerified === true && card.lastCheckedAt ? historyNote : ''}</p>${checks.length ? `<div class="compatibility-checks">${checks.map(check => { const state = operationStatus(check.status); return `<span class="compatibility-check ${state.tone}" title="${escapeHtml(operationDetail(check.detail))}"><i class="status-dot ${state.tone}"></i>${escapeHtml(check.label)} <b>${state.label}</b></span>`; }).join('')}</div>` : ''}<details class="deck-notes" data-detail-id="checks-${escapeHtml(stack.id)}"><summary>${deckT("最多 3 次检查，会消耗本池用量{0}", controlIcon('chevron-down'))}</summary>${checks.length ? '' : `<p class="compatibility-empty">${noHistory}</p>`}<p>${deckT("先确认目录收录，再用上方模型做低推理强度检查。缺少该模型时跳过，不切换到高价模型。")}</p><p>${deckT("检查仅覆盖本池服务器接口。查看历史记录不会调用模型。")}</p></details></div>`;
+  return `<div class="model-compatibility">
+    <div class="compatibility-head"><div><span class="eyebrow">${deckT("接口检查")}</span><h4>${escapeHtml(card.model || deckT("未指定模型"))}</h4></div>${diagnosticButton}</div>
+    <p class="compatibility-source">${advertised} · ${historyLabel}${card.historyScopeVerified === true && card.lastCheckedAt ? historyNote : ''}</p>
+    ${checks.length ? `<div class="compatibility-checks">${checks.map(check => {
+      const state = operationStatus(check.status);
+      return `<span class="compatibility-check ${state.tone}" title="${escapeHtml(operationDetail(check.detail))}"><i class="status-dot ${state.tone}"></i>${escapeHtml(check.label)} <b>${state.label}</b></span>`;
+    }).join('')}</div>` : ''}
+    <details class="deck-notes" data-detail-id="checks-${escapeHtml(stack.id)}">
+      ${poolDisclosure(deckT("最多 3 次检查，会消耗本池用量"))}
+      ${checks.length ? '' : `<p class="compatibility-empty">${noHistory}</p>`}
+      <p>${deckT("先确认目录收录，再用上方模型做低推理强度检查。缺少该模型时跳过，不切换到高价模型。")}</p>
+      <p>${deckT("检查仅覆盖本池服务器接口。查看历史记录不会调用模型。")}</p>
+    </details>
+  </div>`;
 }
 
 async function triggerDiagnostic(pool) {
@@ -4073,8 +4092,9 @@ function renderHealth(stack) {
   if (!gateway && !upstream && !price && !evidence) return '';
   const cards = [], notes = [];
   function metric(group, label, value, caption, tone = '') {
-    cards.push(`<div class="signal ${group} ${tone}"><span>${escapeHtml(label)}</span>
-      <strong>${escapeHtml(value)}</strong><span>${escapeHtml(caption)}</span></div>`);
+    cards.push(`<div class="signal ${group} ${tone}">
+      <span class="signal-name"><span>${escapeHtml(label)}</span>${caption ? `<span class="signal-context">${escapeHtml(caption)}</span>` : ''}</span>
+      <strong>${escapeHtml(value)}</strong></div>`);
   }
   if (gateway) {
     const count = Number(gateway.sampleSize || 0);
@@ -4083,7 +4103,7 @@ function renderHealth(stack) {
     const interrupted = gateway.cancelled ? deckT("（含 499 中断 {0}）", fmtNumber(gateway.cancelled)) : '';
     const sampled = gateway.available && count > 0;
     metric('http-health', deckT("网关 HTTP 失败率"), sampled ? fmtPercent(100 * (client + server) / count) : '—',
-      sampled ? deckT("最近 {0} 次 · {1} 次失败", fmtNumber(count), fmtNumber(client + server))
+      sampled ? deckT("近 {0} 次请求", fmtNumber(count))
         : gateway.available ? deckT("暂无请求样本") : deckT("暂时无法读取"), sampled && server ? 'bad' : '');
     notes.push(`<div><b>${deckT("网关请求")}</b><p>${deckT("{0}\n      按最近最多 100 次 API POST 的最终状态统计，无法识别返回 200 后的流式中断。", sampled ? '4xx ' + fmtNumber(client) + interrupted + ' · 5xx ' + fmtNumber(server) + deckT('。') : '')}</p></div>`);
   }
@@ -4124,7 +4144,7 @@ function renderHealth(stack) {
     <h3>${deckT("运行概况")}</h3>
     ${cards.length ? `<div class="signal-grid">${cards.join('')}</div>` : ''}
     <details data-detail-id="health-${escapeHtml(stack.id)}" class="deck-notes">
-      <summary>${deckT("查看运行明细")}${evidence?.summary ? ' · ' + evidence.summary : ''}${controlIcon('chevron-down')}</summary>
+      ${poolDisclosure(deckT("查看运行明细"), escapeHtml(evidence?.summary || ''))}
       <div class="signal-details">${notes.join('')}</div>
     </details>
   </section>`;
@@ -4451,18 +4471,18 @@ const poolNotices = (() => {
   const limits = ['amount','remaining','concurrency'];
   const fields = [
     ['Page', deckT("本池公开页"), [
-      ['page', deckT("允许匿名访问"), deckT("关闭会同时取消成员限额公开。重新开放时需单独确认这些限额。")],
-      ['status', deckT("号池状态"), deckT("仅反映模型服务和 Codex 可用性。")],
+      ['page', deckT("允许匿名访问")],
+      ['status', deckT("号池状态")],
     ]],
     ['Details', deckT("账号概况"), [
-      ['counts', deckT("账号数量"), deckT("含周额度样本数及已公开套餐的账号数。")],
-      ['plans', deckT("套餐类型"), deckT("可独立隐藏数量和额度。")],
+      ['counts', deckT("账号数量")],
+      ['plans', deckT("套餐类型")],
     ]],
     ['Usage', deckT("用量与排行"), [
       ['summary', deckT("用量汇总")], ['models', deckT("按模型统计")],
-      ['ranking', deckT("用量排行榜"), deckT("关闭后隐藏所有成员排行，同时取消成员限额公开。")],
-      ['money', deckT("统计金额"), deckT("只影响历史花费。隐藏时，排行按请求次数排序。")],
-      ['aliases', deckT("显示成员简称"), deckT("关闭后在排行榜中使用临时编号。")],
+      ['ranking', deckT("用量排行榜")],
+      ['money', deckT("统计金额"), deckT("隐藏金额时按请求次数排名。")],
+      ['aliases', deckT("显示成员简称")],
     ]],
     ['Limit', deckT("排行榜中的成员限额"), [
       ['amount', deckT("预算上限与周期")], ['remaining', deckT("剩余预算")],
@@ -4566,7 +4586,7 @@ const poolNotices = (() => {
       return window.confirm(deckT("允许任何人访问 {0} 的公开页？\n{1}\n也可以先取消，调整下方选项后再开放。", name.textContent, summary));
     }
     if ((key === 'page' || key === 'ranking') && enabled) {
-      return window.confirm(deckT("关闭“{0}”并取消本池所有成员限额的公开显示？", label));
+      return window.confirm(deckT("关闭“{0}”并取消本池所有成员限额的公开显示？重新开放时需要单独设置限额展示。", label));
     }
     if (!enabled && (limits.includes(key) || key === 'aliases')) {
       const warning = deckT("在 {0} 的公开排行榜上显示“{1}”？任何访客均可查看。", name.textContent, label);
@@ -4605,7 +4625,7 @@ const poolNotices = (() => {
     const published = pageLinks.has(shownPool);
     const labels = settings().filter(visibleSetting)
       .map(item => item.label || (item === weekly ? deckT("公开精确周额度") : deckT("Codex 额外重置预告")));
-    state.textContent = unavailable ? deckT("暂时无法读取部分设置，请刷新后重试。")
+    state.textContent = unavailable ? ''
       : !hasPage(shownPool) ? deckT("站点未为本池提供公开页。")
       : published ? deckT("公开页已开放，任何访客都可以查看。")
       : deckT("公开页尚未开放。先选择展示项目，核对预览后再允许匿名访问。");
@@ -4702,7 +4722,7 @@ const poolNotices = (() => {
     const uncertain = settings().find(item => item.uncertain);
     feedback.textContent = uncertain ? (uncertain.current
       ? deckT("上次提交结果未知，当前显示最新设置。") : deckT("未确认设置结果，请刷新后核对。"))
-      : unavailable ? deckT("暂时无法读取部分设置，请刷新后重试。") : deckT("更改自动保存，适用于本池。");
+      : unavailable ? deckT("暂时无法读取部分设置，请刷新后重试。") : deckT("更改自动保存。");
     deckResetNotice.update(notice.current?.enabled ? data.codexReset : null, read.started);
   }
   async function toggle(item) {

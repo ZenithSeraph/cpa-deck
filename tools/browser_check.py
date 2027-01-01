@@ -181,6 +181,42 @@ def inspect_navigation(page, width):
     fits(page)
 
 
+def check_pool_rows(page):
+    issues = page.evaluate("""() => {
+      const box = el => el.getBoundingClientRect();
+      const visible = selector => [...document.querySelectorAll(selector)].filter(el => box(el).width);
+      const errors = [];
+      const rows = visible('summary.pool-fold');
+      for (const selector of ['.quota-source', '.quota-account-details', '.pool-health > details']) {
+        if (!rows.some(row => row.parentElement.matches(selector))) errors.push(selector);
+      }
+      for (const row of rows) {
+        const name = row.querySelector('.fold-content > span');
+        const icon = row.querySelector(':scope > [data-icon=chevron-down]');
+        const r = box(row), i = box(icon), style = getComputedStyle(name);
+        if (r.height < 47 || row.scrollWidth > row.clientWidth + 1 ||
+            style.fontSize !== '16px' || style.fontWeight !== '500' ||
+            Math.abs(box(name).left - r.left) > 1 || Math.abs(i.right - r.right) > 1 ||
+            Math.abs(i.top + i.height / 2 - r.top - r.height / 2) > 1 ||
+            box(row.querySelector('.fold-content')).right > i.left - 8) {
+          errors.push([row.parentElement.className, style.fontSize, style.fontWeight,
+                       r.height, i.right - r.right]);
+        }
+      }
+      const metrics = visible('.pool-health .signal');
+      if (!metrics.length) errors.push('no metrics');
+      for (const metric of metrics) {
+        const name = metric.querySelector('.signal-name'), value = metric.querySelector('strong');
+        if ([name, value].some(el => getComputedStyle(el).fontSize !== '16px') ||
+            Math.abs(box(value).right - box(metric).right) > 1 ||
+            Math.abs(box(name).left - box(metric).left) > 1 ||
+            box(name).right > box(value).left - 8) errors.push(metric.className);
+      }
+      return errors;
+    }""")
+    assert not issues, (page.viewport_size, issues)
+
+
 def inspect_account_filters(page):
     details = page.locator(".quota-account-details:visible").first
     rows = details.locator(".quota-account-row")
@@ -1328,6 +1364,7 @@ def inspect_demo(browser, save):
             page.goto(address + "/admin/")
             health = page.locator(".pool-health:visible").first
             check_price_summary(health, page, english=False)
+            check_pool_rows(page)
             if width in (320, 1440):
                 check_reset_notice(page)
             expect(page.locator("#opsLoginHelp")).to_have_attribute("hidden", "")
@@ -1557,6 +1594,7 @@ def inspect_language(browser, save):
             health = page.locator(".pool-health:visible").first
             expect(page.locator("html")).to_have_attribute("lang", "en-US")
             check_price_summary(health, page, english=True)
+            check_pool_rows(page)
             if width == 390:
                 check_reset_notice(page, english=True)
             bars = page.locator(".quota-bars:visible").first
@@ -8084,7 +8122,21 @@ def inspect_notice_and_controls(browser):
                   const items = [...el.querySelectorAll(selector)];
                   const box = id => el.querySelector('#poolDisplay' + id).getBoundingClientRect();
                   const title = box('Name'), visit = box('Visit'), state = box('State');
+                  const rows = [...el.querySelectorAll('.notice-switch')].filter(row => row.clientWidth);
+                  const aligned = rows.length > 0 && rows.every(row => {
+                    const text = row.querySelector('strong'), track = row.querySelector('i');
+                    const label = text.getBoundingClientRect(), control = track.getBoundingClientRect();
+                    const line = parseFloat(getComputedStyle(text).lineHeight);
+                    const bounds = row.getBoundingClientRect();
+                    return getComputedStyle(text).fontSize === '16px' && bounds.height >= 47 &&
+                      Math.abs(label.top + line / 2 - control.top - control.height / 2) <= 1 &&
+                      Math.abs(control.right - bounds.right) <= 1 && label.right <= control.left - 10 &&
+                      Math.abs(bounds.left - rows[0].getBoundingClientRect().left) <= 1 &&
+                      Math.abs(control.right - rows[0].getBoundingClientRect().right) <= 1;
+                  });
+                  const repeated = el.querySelector('[data-public-field]:not([data-public-field=money]) small');
                   return title.right <= visit.left + 1 &&
+                    aligned && !repeated &&
                     Math.max(title.bottom, visit.bottom) <= state.top + 1 &&
                     items.every(item => item.scrollWidth <= item.clientWidth + 1);
                 }"""), (lang, width)

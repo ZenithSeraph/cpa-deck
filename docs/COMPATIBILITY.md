@@ -8,7 +8,7 @@
 
 ## 支持范围
 
-| 组件 | 0.15.2 接入条件 |
+| 组件 | 0.15.3 接入条件 |
 | --- | --- |
 | Deck | Python 3.11–3.14，systemd，独立模式单进程、SQLite 格式 1。托管模式依赖 [主机布局和额外组件](MANAGED.md)。服务端仅支持 Linux |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/docs/management-api-v8.md) | 内置管理接口使用 v8。写入客户端 Key 要求强 ETag、`If-Match` 和写后回读。Billing 限制、同步 Key、账号测试和托管价格任务需要 CPA 自 8.1.29 起提供的插件专属路由和运行代次校验。调度写入另需正式版 CPA 8.1.31 或更新的兼容 8.x |
@@ -70,7 +70,7 @@ python3 tools/export_ui.py --output ./exported \
 
 ## 接口约定
 
-应用版本与两套界面协议分别维护。0.15.2 管理界面和公开页均使用 `3.0.0-portal`。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/publication.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
+应用版本与两套界面协议分别维护。0.15.3 管理界面和公开页均使用 `3.0.0-portal`。以 [路由](../cpa_deck/http.py)、[服务](../cpa_deck/service.py)、[公开投影](../cpa_deck/publication.py) 和 [只读示例](../cpa_deck/demo.py) 为可执行参考。
 
 **Fast 兼容性**　0.12.0 新增 `fast`，在 CPA 8.1.38 上核对过 `PUT /v8/management/config/requests/payload/filter` 的强版本条件、冲突保护和写后读回。前端根据后端返回的能力和本池授权显示操作。
 
@@ -103,7 +103,7 @@ python3 tools/export_ui.py --output ./exported \
 
 `portal-native-scope.js` 仅供已有受保护代理集成，处理浏览器路径与存储前缀。脚本中的会话标记是公开常量，不能作为认证依据。代理必须自己验证 Access、实际身份、池权限和上游目标，并在服务端处理凭据。独立后端不提供该代理，不会用此标记登录。
 
-**0.15.2 调度与排序。** 先读 `routeView`，沿用本次行序。切到加权模式需为 `routeMode` 提供重新填写的完整 `weights` 数组，先通过 `routePrepare` 逐项确认有变化的权重。选中优先填满即可预排。具有 `routePriority` 的操作者用 `routeMode` 切换至 `fill-first` 后，服务端复核凭据行、顺序和配置，成功时返回 `changed` 和新的 `version`。仅收到新版本才能经另一次确认继续。优先填满时 `routeOrder` 接受 `priorities` 数组。每步只修改一行并返回新版本。冲突或结果不明时重新读取，禁止自动重投。
+**0.15.3 调度与排序。** 先读 `routeView`，沿用本次行序。切到加权模式需为 `routeMode` 提供重新填写的完整 `weights` 数组，先通过 `routePrepare` 逐项确认有变化的权重。选中优先填满即可预排。具有 `routePriority` 的操作者用 `routeMode` 切换至 `fill-first` 后，服务端复核凭据行、顺序和配置，成功时返回 `changed` 和新的 `version`。仅收到新版本才能经另一次确认继续。优先填满时 `routeOrder` 接受 `priorities` 数组。每步只修改一行并返回新版本。冲突或结果不明时重新读取，禁止自动重投。
 
 0.15.0 起，池管理员从 `GET /ops-access` 的 `poolPermissions` 按当前池内部标识读取权限。顶层 `permissions` 仅为本人各生效池的权限交集。切池时须重新选取本池权限，不能用并集。只有总管理员能通过 `GET /ops-api/admins` 读取 `profiles`、`basicPermissions`、`permissionOptions` 和实际分配。见[授权说明](ACCESS.md#4-分配和验收池权限)。
 

@@ -93,21 +93,23 @@
       <div class="display-intro">
         <h2 id="poolDisplayName" dir="auto"></h2>
         <a id="poolDisplayVisit" class="btn btn-ghost" target="_blank" rel="noopener noreferrer" hidden>打开公开页 <span aria-hidden="true">↗</span></a>
-        <p id="poolDisplayState"></p>
-        <p id="poolNoticeStatus" role="status"></p>
+        <div class="display-state">
+          <p id="poolDisplayState"></p>
+          <p id="poolNoticeStatus" role="status"></p>
+        </div>
       </div>
       <div class="display-layout">
         <div class="display-options">
           <section id="poolPageGroup" hidden></section>
           <div id="poolWeeklySetting" hidden>
             <button type="button" id="poolWeeklyToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolWeeklyTitle" aria-describedby="poolWeeklyHint" disabled>
-              <span><strong id="poolWeeklyTitle">公开精确周额度</strong><small id="poolWeeklyHint">显示本池预计剩余百分比。仅有一个账号时，可能反映该账号的实际额度。</small></span>
+              <span><strong id="poolWeeklyTitle">公开精确周额度</strong><small id="poolWeeklyHint">单账号池可能暴露该账号的剩余额度。</small></span>
               <i aria-hidden="true"></i>
             </button>
           </div>
           <div id="poolNoticeSetting" hidden>
             <button type="button" id="poolNoticeToggle" class="notice-switch" role="switch" aria-checked="false" aria-labelledby="poolNoticeTitle" aria-describedby="poolNoticeHint" disabled>
-              <span><strong id="poolNoticeTitle">Codex 额外重置预告</strong><small id="poolNoticeHint">同步控制本池管理端和已开放的公开页。</small></span>
+              <span><strong id="poolNoticeTitle">Codex 额外重置预告</strong><small id="poolNoticeHint">管理端和公开页同步生效。</small></span>
               <i aria-hidden="true"></i>
             </button>
           </div>

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.3
+
+- Read pool status, quota and service checks in consistent rows. Longer status text wraps without moving the disclosure arrows. Request counts and time ranges stay beside the metrics when space allows.
+- Scan public page settings by group. Keep privacy warnings next to the relevant controls and explain the effect on member limits when closing a page or disabling rankings.
+- Reload open admin tabs after upgrading. Saved preferences, permissions and routing stay in place. From 0.14.0 or earlier, [review the access migration first](docs/UPGRADE_EN.md#steps-for-this-upgrade).
+
 ## 0.15.2
 
 - See the pool’s estimated weekly quota and service health side by side on wide screens. Check cache coverage, plan counts and scheduling times in quota details. Account rows keep reset times next to the corresponding quota window.
