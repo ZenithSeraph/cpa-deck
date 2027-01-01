@@ -81,16 +81,16 @@
   grid-template-columns: 18px minmax(0,1.1fr) repeat(var(--member-columns),minmax(0,1fr)) 32px;
   min-height: 76px; padding-block: 15px;
 }
-#peerMembers .member-person-identity strong { font-size: 15px; line-height: 1.45; }
-#peerMembers .member-person-identity > .member-person-note { display: block; font-size: 13px; line-height: 1.5; }
+#peerMembers .member-person-identity strong { font-size: 16px; line-height: 1.45; }
+#peerMembers .member-person-identity > .member-person-note { display: block; font-size: 14px; line-height: 1.5; }
 #peerMembers .member-head-actions { display: flex; justify-content: end; }
 #peerMembers .member-stat {
-  display: grid; gap: 3px; min-width: 0; font-size: 14px; line-height: 1.45;
+  display: grid; gap: 3px; min-width: 0; font-size: 15px; line-height: 1.45;
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
 }
 #peerMembers .member-stat small, #peerMembers .member-key-pool-head > span,
 #peerMembers .member-key-row > [data-field-label]::before, #peerMembers .member-key-budget :is(span,em) {
-  font-size: 13px; color: var(--muted); font-style: normal; font-weight: 400;
+  font-size: 14px; color: var(--muted); font-style: normal; font-weight: 400;
 }
 #peerMembers .member-mask > span, #peerMembers .member-key-value > code { font: 13px/1.6 ui-monospace,monospace; white-space: normal; }
 #peerMembers .member-inventory { min-width: 0; }
@@ -104,7 +104,7 @@
 #peerMembers .member-key-column-head {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%);
 }
-#peerMembers .member-key-row { display: grid; min-width: 0; font-size: 14px; line-height: 1.5; }
+#peerMembers .member-key-row { display: grid; min-width: 0; font-size: 15px; line-height: 1.5; }
 #peerMembers .member-key-row + .member-key-row { margin-top: 24px; }
 #peerMembers .member-key-row > [data-field-label] {
   display: grid; align-items: baseline; gap: 4px 16px; grid-template-columns: minmax(72px,30%) minmax(0,1fr);
@@ -154,6 +154,11 @@
   #peerMembers .member-person[open] .member-inspector { padding: 16px 0; }
   #peerMembers .member-person[open] .member-inspector > header > strong { display: none; }
   #peerMembers .member-person[open] .member-inspector > header { justify-content: end; }
+}
+@media (max-width: 420px) {
+  #peerMembers .member-key-row > [data-field-label] { grid-template-columns: minmax(0,1fr); gap: 6px; }
+  #peerMembers .member-key-row > [data-field-label] > * { grid-column: 1; }
+  #peerMembers .member-key-controls .btn { min-height: 44px; }
 }
 @media (prefers-reduced-motion: no-preference) {
   #peerMembers .member-person[open] .member-inspector { animation: inspector-in .15s ease-out; }

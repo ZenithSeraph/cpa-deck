@@ -185,8 +185,31 @@ def inspect_account_filters(page):
     details = page.locator(".quota-account-details:visible").first
     rows = details.locator(".quota-account-row")
     expect(page.locator(".quota-account-row")).to_have_count(0)
+    source = page.locator(".quota-source:visible").first
+    expect(source.locator(".quota-facts")).to_be_hidden()
+    source.locator("summary").click()
+    expect(source.locator(".quota-facts")).to_be_visible()
+    assert source.evaluate("""el => {
+      const facts = el.querySelector('.quota-facts');
+      const fields = [...facts.children].map(item => item.getBoundingClientRect());
+      return fields.length > 0 && fields.every((r,i) => !i || r.top >= fields[i-1].bottom - 1)
+        && facts.scrollWidth <= facts.clientWidth + 1;
+    }""")
+    source.locator("summary").click()
+    assert details.evaluate("""el => {
+      const quota = el.parentElement.querySelector('.quota-summary').getBoundingClientRect();
+      const health = el.parentElement.querySelector('.pool-health').getBoundingClientRect();
+      const accounts = el.getBoundingClientRect();
+      return innerWidth >= 1200
+        ? health.left >= quota.right && accounts.top >= health.bottom - 1 &&
+          accounts.width > quota.width
+        : accounts.top >= quota.bottom - 1 && health.top >= accounts.bottom - 1;
+    }""")
     details.locator("summary").click()
     expect(rows).to_have_count(12)
+    assert rows.evaluate_all("""rows => rows.every(row =>
+      row.scrollWidth <= row.clientWidth + 1 && row.querySelector('.quota-account-main strong')
+    )""")
     expect(details.locator(".quota-account-credit")).to_have_count(0)
     query = details.locator("input[type=search]")
     picker = details.locator("[data-quota-state]")
@@ -1895,10 +1918,16 @@ def check_admin_nav_spacing(page):
         expect(guide).to_be_visible()
         assert nav.evaluate("""nav => {
           const gap = parseFloat(getComputedStyle(nav).rowGap);
-          const rows = [...nav.querySelectorAll('a[data-global-view], a[data-workspace-view="guide"]')]
-            .filter(item => item.getClientRects().length).map(item => item.getBoundingClientRect());
-          return rows.length >= 3 && rows.slice(1).every((row, i) =>
-            Math.abs(row.left - rows[i].left) < 1 && Math.abs(row.top - rows[i].bottom - gap) < 1);
+          const aligned = selector => {
+            const rows = [...nav.querySelectorAll(selector)]
+              .filter(item => item.getClientRects().length).map(item => item.getBoundingClientRect());
+            return rows.length >= 2 && rows.slice(1).every((row, i) =>
+              Math.abs(row.left - rows[i].left) < 1 && Math.abs(row.top - rows[i].bottom - gap) < 1);
+          };
+          const views = [...nav.querySelectorAll('[data-workspace-view]')].map(a => a.hash);
+          return aligned(':scope > :is(a,button):not([data-global-view],#workspaceBack)') &&
+            aligned(':scope > a[data-global-view]') && new Set(views).size === views.length &&
+            nav.querySelectorAll('button#upstreamShortcut[aria-haspopup="dialog"]').length === 1;
         }""")
         check_menu_controls(page)
     page.set_viewport_size(original)
@@ -6103,15 +6132,37 @@ def inspect_pool_tools(browser):
             choose("cancel")
             expect(strategy).to_have_value("round-robin")
             expect(weights).to_have_count(0)
+            # Sorting is available before applying fill-first. Saving the mode
+            # must never implicitly authorize a write to an upstream.
+            strategy.select_option("fill-first")
+            opened("route-down")
+            rows = modal.locator(".route-order li")
+            choose("route-down")
+            expect(rows.nth(1)).to_have_attribute("data-order-index", "0")
+            choose("mode-review")
+            opened("confirm")
+            choose("cancel")
+            assert api.routing["strategy"] == "round-robin"
+            expect(rows.nth(1)).to_have_attribute("data-order-index", "0")
+            choose("mode-review")
+            choose("confirm")
+            expect(modal.locator(".tool-review")).to_contain_text(
+                "Fill first is active." if lang == "en" else "已切换为优先填满"
+            )
+            assert api.routing["strategy"] == "fill-first"
+            assert [item["priority"] for item in api.files] == [1, 1]
+            choose("cancel")
+            expect(strategy).to_have_value("fill-first")
             close()
             del api.files[0]["weight"]
-            api.routing["strategy"] = "fill-first"
             open_upstream(page, "routeView")
             expect(strategy).to_have_value("fill-first")
-            choose("route-sort")
-            opened("route-down")
+            expect(control("route-sort")).to_have_count(0)
+            for width in (1280, 768, 390, 320):
+                page.set_viewport_size(dict(width=width, height=780))
+                opened("route-down")
+                assert rows.first.evaluate("row=>row.scrollWidth <= row.clientWidth+1")
             expect(control("order-review")).to_be_disabled()
-            rows = modal.locator(".route-order li")
             expect(rows.first).to_have_attribute("data-order-index", "0")
             choose("route-down")
             expect(rows.nth(1)).to_have_attribute("data-order-index", "0")
@@ -6122,6 +6173,7 @@ def inspect_pool_tools(browser):
             opened("confirm")
             choose("cancel")
             expect(rows.nth(1)).to_have_attribute("data-order-index", "0")
+            rows.first.evaluate("row => row.scrollIntoView({block:'center'})")
             grip = rows.nth(1).locator(".route-grip")
             grip.drag_to(rows.first.locator(".route-grip"), target_position={"x": 8, "y": 4})
             expect(rows.first).to_have_attribute("data-order-index", "0")
@@ -7837,7 +7889,28 @@ def inspect_pool_profiles(browser):
                 expect(page.locator(".tool-tabs [data-pool-tool=routeView]")).to_have_count(0)
                 expect(switch).to_have_count(0)
             else:
-                open_upstream(page, "protection")
+                if level == "lead":
+                    open_upstream(page, "accounts")
+                    page.evaluate("""() => {
+                      const real = requestPoolTool;
+                      requestPoolTool = (...args) => {
+                        if (args[2] !== 'fast') return real(...args);
+                        requestPoolTool = real;
+                        return new Promise(resolve => {
+                          window.finishFast = () => resolve(real(...args));
+                        });
+                      };
+                    }""")
+                    page.locator(".tool-tabs [data-pool-tool=protection]").click()
+                    page.wait_for_function("() => !!window.finishFast")
+                    expect(page.locator(".pool-tool")).to_have_attribute("aria-busy", "true")
+                    expect(page.locator(".account-protection")).to_be_hidden()
+                    expect(switch).to_be_hidden()
+                    page.evaluate("finishFast()")
+                    expect(page.locator(".account-protection")).to_be_visible()
+                    expect(page.locator(".fast-switch")).to_be_visible()
+                else:
+                    open_upstream(page, "protection")
                 before = level == "lead"
                 expect(switch).to_have_attribute("aria-checked", str(before).lower())
                 if not owner:

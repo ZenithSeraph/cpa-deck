@@ -220,6 +220,38 @@ class RoutingTests(TestCase):
         self.send("routeOrder", 403, version=self.send()["version"], priorities=[3, 2, 1])
         self.assertFalse(self.writes())
 
+    def test_fill_first_draft_binds_the_next_confirmation_to_unchanged_rows(self):
+        before = self.send()
+        saved = self.step("routeMode", before["version"], ("PATCH", api.CONFIG), mode="fill-first")
+        self.assertEqual(saved["mode"], "fill-first")
+        self.assertEqual(
+            [r["priority"] for r in saved["routes"]], [r["priority"] for r in before["routes"]]
+        )
+        self.send("routeOrder", 409, version=before["version"], priorities=[3, 2, 1])
+        self.native.files.reverse()
+        self.send("routeOrder", 409, version=saved["version"], priorities=[3, 2, 1])
+        self.assertEqual(self.writes(), [("PATCH", api.CONFIG)])
+
+    def test_fill_first_mode_alone_does_not_grant_priority_edits(self):
+        edit(self.site, "advanced", "Set", permissions=["routeView", "routeMode"])
+        self.change("routeMode", mode="fill-first")
+        self.send("routeOrder", 403, version=self.send()["version"], priorities=[3, 2, 1])
+        self.assertEqual(self.writes(), [("PATCH", api.CONFIG)])
+
+    def test_fill_first_draft_cannot_continue_across_a_reordered_directory(self):
+        version = self.send()["version"]
+
+        def reorder_after_write():
+            if self.native.native[-1][0] == "PATCH":
+                self.native.after_read = None
+                self.native.files.reverse()
+
+        self.native.after_read = reorder_after_write
+        result = self.send("routeMode", 502, version=version, mode="fill-first")
+        self.assertEqual(result, {"reason": "unconfirmed"})
+        self.assertEqual(self.native.routing["strategy"], "fill-first")
+        self.assertEqual(self.writes(), [("PATCH", api.CONFIG)])
+
     def test_default_fields_affinity_and_strict_rules(self):
         self.native.routing.clear()
         state = self.send()
@@ -277,7 +309,7 @@ class RoutingTests(TestCase):
         self.send("routeMode", 403, version=self.send()["version"], mode="round-robin")
         self.assertEqual(self.native.generation, 1)
         edit(self.site, "lead", "Set")
-        self.change("routeMode", mode="fill-first")
+        self.step("routeMode", self.send()["version"], ("PATCH", api.CONFIG), mode="fill-first")
         self.assertEqual(self.native.generation, 2)
 
     def test_last_upstream_confirmation_is_bound_to_the_action_and_snapshot(self):

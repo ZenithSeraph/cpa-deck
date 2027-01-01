@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.2
+
+- See the pool’s estimated weekly quota and service health side by side on wide screens. Check cache coverage, plan counts and scheduling times in quota details. Account rows keep reset times next to the corresponding quota window.
+- Find pool and site actions in separate sidebar groups. Improve text sizes, spacing and narrow layouts across the console and public page. Load Credit protection and Fast settings together, subject to each operator’s permissions.
+- Choose **Fill first** to preview a new order with drag handles or arrow buttons. Confirm the mode separately. Deck verifies the updated configuration and upstream list before offering the first priority change. Each confirmed change takes effect immediately in CPA. Canceling leaves saved changes in place.
+- Reload open admin tabs after upgrading. Existing pool assignments, public settings and routing remain in place. From 0.14.0 or earlier, [review the access migration first](docs/UPGRADE_EN.md#steps-for-this-upgrade).
+
 ## 0.15.1
 
 - Switch pools in the sidebar. The overview focuses on the current pool, its quota and service health. Open **Manage upstreams** for accounts, provider keys, request routing and protection. The dialog opens while its contents load.

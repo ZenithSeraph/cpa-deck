@@ -8,7 +8,7 @@ New hosts can use [guided setup](GUIDE_EN.md). Existing hosts should review the 
 
 ## Supported integrations
 
-| Component | Requirements for 0.15.1 |
+| Component | Requirements for 0.15.2 |
 | --- | --- |
 | Deck | Python 3.11–3.14, systemd, one service process. Standalone state schema 1. Managed mode requires the [host layout](MANAGED_EN.md). Server support is limited to Linux. |
 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.43/docs/management-api-v8.md) | Deck uses the built-in v8 management API. Client key writes require a strong ETag, `If-Match` and readback. Billing limits, key synchronization, account tests and managed pricing tasks require scoped plugin routes and runtime generation checks, available since CPA 8.1.29. Editing routing requires a stable CPA 8.x release from 8.1.31 onward. |
@@ -70,7 +70,7 @@ Deploy both complete directories together. Retain the previous pair. Protect adm
 
 ## API contract
 
-The application and its two UI protocols are versioned independently. In 0.15.1 the admin and public pages both use `3.0.0-portal`. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/publication.py) and [synthetic fixtures](../cpa_deck/demo.py).
+The application and its two UI protocols are versioned independently. In 0.15.2 the admin and public pages both use `3.0.0-portal`. See [routing](../cpa_deck/http.py), [service](../cpa_deck/service.py), [public projection](../cpa_deck/publication.py) and [synthetic fixtures](../cpa_deck/demo.py).
 
 **Fast compatibility** Version 0.12.0 added the `fast` grant. Tests with CPA 8.1.38 covered strong version checks, conflicts and readback for `PUT /v8/management/config/requests/payload/filter`. The UI checks the capabilities returned by the server and the pool assignment.
 
@@ -103,7 +103,7 @@ Standalone reports `capabilities.standalone=true` and pool-level `links`, `billi
 
 `portal-native-scope.js` scopes browser paths and storage for a protected proxy. Its public marker has no authentication value. The proxy must check Access, identity, grants and the upstream target, and handle secrets on the server.
 
-**Routing in 0.15.1.** Read the current `routeView` and keep its row order. To enter weighted mode, supply a fresh `weights` array with `routeMode`. Use `routePrepare` to confirm each changed weight before switching. In fill-first mode, `routeOrder` takes a `priorities` array. Each edit updates one row and returns a new version. Reload after a conflict or uncertain result. Never replay a write automatically.
+**Routing in 0.15.2.** Read the current `routeView` and keep its row order. To enter weighted mode, supply a fresh `weights` array with `routeMode`. Use `routePrepare` to confirm each changed weight before switching. Selecting fill-first allows a local order preview. When an operator with `routePriority` uses `routeMode` to enter `fill-first`, the server verifies the credentials, row order and configuration before returning `changed` and a new `version`. Only continue with that version and explicit confirmation. In fill-first mode, `routeOrder` takes a `priorities` array. Each edit updates one row and returns a new version. Reload after a conflict or uncertain result. Never replay a write automatically.
 
 From 0.15.0, pool admins read their current grants from `poolPermissions` in `GET /ops-access`, keyed by internal pool slug. Top-level `permissions` contains only the grants shared by all of their active pools. Select the correct entry on every pool change. Only the owner can retrieve `profiles`, `basicPermissions`, `permissionOptions` and assignments with `GET /ops-api/admins`. See [access instructions](ACCESS_EN.md#4-assign-and-check-a-pool).
 

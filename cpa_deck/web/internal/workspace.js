@@ -18,16 +18,18 @@ let adminBundle;
 function prepareAdmins() {
   if (scopedAdmin || !httpsAccess || managementAccessBlocked) return;
   if (!adminBundle) {
-    if (!document.getElementById('adminStyle')) {
-      const style = document.createElement('link');
-      style.id = 'adminStyle';
-      style.rel = 'stylesheet';
-      style.href = deckPages.admin + 'admins.css?v=0.3.0';
-      document.head.append(style);
-    }
-    adminBundle = import(deckPages.admin + 'admins.js?v=0.3.0').catch(() => {
-      adminBundle = null;
+    const style = document.createElement('link');
+    style.id = 'adminStyle';
+    style.rel = 'stylesheet';
+    style.href = deckPages.admin + 'admins.css?v=0.3.0';
+    const ready = new Promise((resolve, reject) => {
+      style.onload = resolve;
+      style.onerror = reject;
     });
+    document.head.append(style);
+    adminBundle = Promise.all([import(deckPages.admin + 'admins.js?v=0.3.0'), ready])
+      .then(([module]) => module)
+      .catch(() => { style.remove(); adminBundle = null; });
   }
   return adminBundle;
 }
@@ -465,19 +467,20 @@ function workspaceFromHash() {
   if (hash.startsWith('pool-')) window.workspaceNavigate('pools',hash.slice(5),false);
   else window.workspaceNavigate(hash,null,false);
 }
+document.getElementById('upstreamShortcut')?.addEventListener('click', event => {
+  if (event.currentTarget.hidden || modalMutationPending || managementAccessBlocked) return;
+  if (workspaceView !== 'pools') window.workspaceNavigate('pools');
+  else setMenu(false);
+  if (menuToggle.offsetWidth) menuToggle.focus({preventScroll:true});
+  void openPoolTool(workspacePool, 'manage');
+});
 document.addEventListener('click', event => {
   const link = event.target.closest('.shell a[href^="#"]');
   if (link && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
     const hash = link.hash.slice(1);
     if (!Object.hasOwn(workspaceNames,hash) && !Object.hasOwn(legacyViews,hash) && !hash.startsWith('pool-')) return;
     event.preventDefault();
-    if (link.id === 'upstreamShortcut') {
-      if (link.hidden) return;
-      if (workspaceView !== 'pools') window.workspaceNavigate('pools');
-      else setMenu(false);
-      if (menuToggle.offsetWidth) menuToggle.focus({preventScroll:true});
-      void openPoolTool(workspacePool, 'manage');
-    } else if (hash.startsWith('pool-')) window.workspaceNavigate('pools',hash.slice(5));
+    if (hash.startsWith('pool-')) window.workspaceNavigate('pools',hash.slice(5));
     else window.workspaceNavigate(hash);
   }
 });

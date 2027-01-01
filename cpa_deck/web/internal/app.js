@@ -1404,9 +1404,9 @@ async function openPoolTool(pool, tool, key) {
   }
   const guard = tool === 'protection' && showQuotaGuard(stack);
   const fast = tool === 'protection' && canSetFast(pool);
-  const protection = guard || fast ? `<div class="account-protection">${guard ? renderQuotaGuard(stack) : ''}${fast
-    ? `<span data-fast-slot aria-live="polite" class="guard-state">${deckT("正在读取…")}</span>` : ''}${guard ? guardNotice(stack) : ''}
-    ${guard ? `<p class="tool-hint">${deckT("Credit 保护仅适用于 Codex。额度恢复后，系统会自动启用之前自动暂停的账号。")}</p>` : ''}</div>` : '';
+  const protection = guard || fast ? `<div class="account-protection" hidden>
+    ${guard ? '<section data-credit-slot></section>' : ''}
+    ${fast ? '<section data-fast-slot class="guard-state"></section>' : ''}</div>` : '';
   const title = tool === 'key' ? deckT("查看完整 Key") : deckT("上游管理");
   const navigation = tool === 'key' ? '' : `<div class="tool-tabs" role="group" aria-label="${escapeHtml(title)}">` +
     tabs.map(([name,label,short]) => `<button type="button" class="btn btn-sm btn-ghost" data-pool-tool="${name}"
@@ -1415,6 +1415,18 @@ async function openPoolTool(pool, tool, key) {
   openModal(title, poolDefinitions[slug].name, `${navigation}${protection}${accountAction}<div class="pool-tool" aria-busy="true"><p role="status">${deckT("正在读取…")}</p></div>`, pool);
   const root = els.modalBody.querySelector('.pool-tool');
   const active = () => root.isConnected && current();
+  const showProtection = () => {
+    if (!active()) return;
+    const panel = els.modalBody.querySelector('.account-protection');
+    const credit = panel?.querySelector('[data-credit-slot]');
+    const latest = poolById(pool);
+    if (credit) {
+      credit.hidden = !latest || !showQuotaGuard(latest);
+      credit.innerHTML = credit.hidden ? '' : `${renderQuotaGuard(latest)}${guardNotice(latest)}
+        <p class="tool-hint">${deckT("Credit 保护仅适用于 Codex。额度恢复后，系统会自动启用之前自动暂停的账号。")}</p>`;
+    }
+    if (panel) panel.hidden = false;
+  };
   // Sign-in by itself grants no directory access. This view needs neither a read nor a bundle.
   if (tool === 'accounts' && !canListAccounts(pool)) {
     root.removeAttribute('aria-busy');
@@ -1443,7 +1455,7 @@ async function openPoolTool(pool, tool, key) {
     const firstRead = mayReadPoolDirectory(pool,tool)
       ? requestPoolTool(slug,pool,tool,{}).catch(()=>null) : null;
     const module = await poolToolBundle;
-    if (active()) module.show({root, active, slug, pool, tool, key, firstRead,
+    if (active()) module.show({root, active, slug, pool, tool, key, firstRead, showProtection,
       fastSlot:fast && els.modalBody.querySelector('[data-fast-slot]')});
   } catch {
     if (active()) {
@@ -1896,8 +1908,7 @@ function visibleQuotaAccounts(stack, quota) {
   return mayReset(stack) ? rows : rows.filter(row => !row.nativeOnly);
 }
 
-function renderQuotaAccounts(stack, quota) {
-  const accounts = visibleQuotaAccounts(stack, quota);
+function renderQuotaAccounts(stack, quota, accounts = visibleQuotaAccounts(stack, quota), availability = '') {
   const notice = mayReset(stack) && quota.resetUnavailable
     ? `<p class="quota-status-line">${deckT("暂时无法读取 CPA 账号。")}</p>` : '';
   if (!accounts.length) return notice;
@@ -1914,8 +1925,9 @@ function renderQuotaAccounts(stack, quota) {
     <select data-quota-range hidden aria-label="${deckT("显示账号范围")}"></select>
     <output aria-live="polite"></output>
   </div>`;
+  const summary = availability || escapeHtml(deckT("{0} 个账号", fmtNumber(accounts.length)));
   return `<details class="quota-account-details" data-quota-pool="${escapeHtml(stack.id)}" data-detail-id="quota-${escapeHtml(stack.id)}">
-    <summary>${deckT("账号额度详情 · {0} 个账号{1}", fmtNumber(accounts.length), controlIcon('chevron-down'))}</summary>
+    <summary><span>${deckT("账号额度详情")}</span><span>${summary}</span>${controlIcon('chevron-down')}</summary>
     ${notice}${filters}<div class="quota-account-list"></div>
   </details>`;
 }
@@ -1929,22 +1941,23 @@ function quotaAccountState(account) {
 function quotaAccountRows(stack, accounts) {
   const showCredits = mayReset(stack);
   return accounts.map(account => {
-    const note = account.autoPaused ? ' ' + deckT("· 额度耗尽，已自动暂停") :
-      account.capacityStatus === 'stale' ? ' · ' + deckT("缓存已过期") :
-      account.capacityStatus === 'limited' ? ' · ' + deckT("受限") :
-      account.capacityStatus === 'unknown' ? ' · ' + deckT("额度未知") : '';
-    if (account.nativeOnly) return `<div class="quota-account-row native-only">
-      <div class="quota-account-main"><strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
-        <span>${escapeHtml(account.planLabel || '')}${note}</span>
-      </div>${resetControl(stack,account)}</div>`;
+    const note = account.autoPaused ? deckT("额度耗尽，已自动暂停") :
+      account.capacityStatus === 'stale' ? deckT("缓存已过期") :
+      account.capacityStatus === 'limited' ? deckT("受限") :
+      account.capacityStatus === 'unknown' ? deckT("额度未知") : '';
+    const plan = account.planLabel || (account.nativeOnly ? '' : account.plan || deckT("类型未知"));
+    const cached = account.refreshedAt ? deckT("缓存于 {0}", fmtShortTs(account.refreshedAt))
+      : account.cached ? deckT("缓存时间未知") : deckT("无缓存");
+    const main = `<div class="quota-account-main">
+      <strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
+      ${plan ? `<span>${escapeHtml(plan)}</span>` : ''}
+      ${note ? `<span class="quota-exception">${escapeHtml(note)}</span>` : ''}
+      ${account.nativeOnly ? '' : `<span class="quota-account-cache">${escapeHtml(cached)}</span>`}
+    </div>`;
+    if (account.nativeOnly) return `<div class="quota-account-row native-only">${main}${resetControl(stack,account)}</div>`;
     const visible = [account.primary, account.secondary].filter(item => showQuotaWindow(item, account));
-    const cacheText = account.refreshedAt ? fmtShortTs(account.refreshedAt) : (account.cached ? '--' : deckT("无缓存"));
     return `<div class="quota-account-row">
-      <div class="quota-account-main">
-        <strong>${escapeHtml(account.label || deckT("Codex 账号"))}</strong>
-        <span>${deckT("套餐 {0}{1}", escapeHtml(account.planLabel || account.plan || deckT("类型未知")), note)}</span>
-        <span class="quota-account-cache">${account.refreshedAt ? deckT("缓存于 {0}", escapeHtml(cacheText)) : escapeHtml(cacheText)}</span>
-      </div>
+      ${main}
       <div class="quota-account-windows">${(visible.length ? visible : [null]).map(item => `<div class="quota-account-window">
         <span>${escapeHtml(item?.label || deckT("额度窗口"))}</span>
         ${quotaWindowText(item, account)}
@@ -2170,7 +2183,7 @@ function renderQuotaSummary(stack) {
     const accounts = reset ? renderQuotaAccounts(stack, info) ||
       (info.cacheChecked === false ? '' : `<p class="quota-status-line">${deckT("暂无可用的 Codex OAuth 账号。")}</p>`) : '';
     return `<div class="quota-summary"><div class="quota-summary-head"><strong>${keeper ? deckT("Codex OAuth 额度") : 'Codex OAuth'}</strong></div>
-      ${notice}${accounts}</div>`;
+      ${notice}</div>${accounts}`;
   }
   if (deckOptions.standalone && deckPool(stack.id)?.keeper === false) return '';
   if (stack.emptyPool && !stack.quotaSummary?.accounts?.length) {
@@ -2188,67 +2201,76 @@ function renderQuotaSummary(stack) {
   const refresh = quota.refresh || {};
   const freshness = quota.freshness || {};
   const title = windows.length ? deckT("Codex 周额度") : deckT("Codex OAuth 额度");
-  const plans = (quota.plans || []).map(item => deckT("{0} {1}个", item.label || item.plan || deckT("未知套餐"), fmtNumber(item.count))).join(' · ');
+  const plans = (quota.plans || []).map(item => `${item.label || item.plan || deckT("未知套餐")} × ${fmtNumber(item.count)}`);
   const freshnessLabel = freshness.label || (refresh.refreshing ? deckT("刷新中") : deckT("状态未知"));
-  const updated = freshness.updatedAt ? `${fmtShortTs(freshness.updatedAt)} (${fmtAge(freshness.ageSec)})` : deckT("未读取");
-  const nextRefresh = refresh.nextRefreshAt ? fmtShortTs(refresh.nextRefreshAt) : deckT("未提供");
+  const refreshing = refresh.refreshing || pendingQuotaRefresh.has(String(stack.id));
+  const coverage = Number.isInteger(quota.cachedAccounts) && Number.isInteger(quota.codexAccounts)
+    ? `${fmtNumber(quota.cachedAccounts)} / ${fmtNumber(quota.codexAccounts)}` : deckT("未确认");
+  const incomplete = quota.sourceAvailable === false || freshness.ok === false ||
+    (quota.codexAccounts > 0 && quota.cachedAccounts < quota.codexAccounts);
+  const cacheStatus = quota.sourceAvailable === false ? deckT("来源不可读") : freshnessLabel;
+  const stamp = incomplete ? cacheStatus : refreshing ? deckT("刷新中")
+    : freshness.updatedAt && freshness.ageSec != null ? deckT("最早缓存 {0}", fmtAge(freshness.ageSec)) : cacheStatus;
   const lastResult = refresh.lastError === 'quota-guard-failed' ? deckT("自动暂停或恢复未完成，请核对账号状态。")
-    : refresh.lastError && !freshness.ok ? deckT("刷新失败：{0}", refresh.lastError) : '';
-  const facts = [
-    [deckT("套餐"), plans || deckT("未提供")],
-    [deckT("监测账号"), quota.sourceAvailable === false ? deckT("来源不可读") :
-      Number.isInteger(quota.codexAccounts) ? deckT("{0} 个 Codex", fmtNumber(quota.codexAccounts)) : deckT("未确认")],
-    [deckT("缓存覆盖"), Number.isInteger(quota.cachedAccounts) && Number.isInteger(quota.codexAccounts)
-      ? `${fmtNumber(quota.cachedAccounts)} / ${fmtNumber(quota.codexAccounts)}` : deckT("未确认")],
-    [deckT("缓存状态"), freshnessLabel], [deckT("缓存最早更新"), updated],
-  ];
+    : refresh.lastError && !freshness.ok ? deckT("刷新失败：{0}", refresh.lastError)
+    : refresh.lastError && !refreshing ? deckT("上次额度检查未完成") : '';
+  const facts = [[deckT("缓存覆盖"), [coverage, cacheStatus]]];
+  if (freshness.updatedAt) facts.push([deckT("缓存最早更新"), [fmtShortTs(freshness.updatedAt)]]);
   if (deckOptions.managed && deckFeature('quota_refresh')) {
-    facts.push([deckT("最近额度检查"), quotaCheckLabel(refresh)], [deckT("下次调度"), nextRefresh]);
+    facts.push([deckT("最近额度检查"), [quotaCheckLabel(refresh)]]);
+    if (refresh.nextRefreshAt) facts.push([deckT("下次调度"), [fmtShortTs(refresh.nextRefreshAt)]]);
   }
-  facts.push([deckT("统计范围"), deckT("各套餐内的 Codex OAuth 账号，不含 API Key 供应商")]);
+  if (plans.length) facts.push([deckT("套餐"), plans]);
   const quotaTitle = deckOptions.standalone ? deckT("由本池 Usage Keeper 查询启用中的 Codex 账号。提交后请核对缓存更新时间。") : [
     deckT("仅统计 Codex OAuth 账号额度；API Key 供应商不计入此处。数据来自 Usage Keeper quota cache。"),
     deckT("自动刷新间隔：{0} 分钟。下次调度时间由 CPA Deck 根据刷新任务状态计算。", Math.round((refresh.intervalSec || 900) / 60)),
     deckT("缓存更新时间来自 Usage Keeper 中各账号 quota cache 的最早更新时间，所以它和“调度预计”不是同一个时间口径。"),
     deckT("刷新范围包括启用和因额度耗尽自动暂停的 Codex 账号，手动停用的账号除外。"),
   ].join('\n');
-  const refreshing = refresh.refreshing || pendingQuotaRefresh.has(String(stack.id));
   const canRefresh = quotaRefreshable(quota) && !refreshing;
   const disabled = canRefresh ? '' : 'disabled';
   const buttonText = refreshing ? deckT("刷新中") : deckT("刷新额度");
-  const statusClass = freshness.ok ? 'ok' : 'warn';
   const capacity = quota.capacity || {};
-  const accountDetails = renderQuotaAccounts(stack, quota);
-  let summary = deckT("缓存详情");
+  let availability = '';
+  const issues = [];
   if (capacity.available) {
-    summary = deckT("预计可用 {0} / {1} 个账号", fmtNumber(capacity.readyAccounts), fmtNumber(capacity.totalAccounts));
-    facts.push([deckT("受限"), fmtNumber(capacity.limitedAccounts)], [deckT("过期"), fmtNumber(capacity.staleAccounts)],
-      [deckT("未知"), fmtNumber(capacity.unknownAccounts)]);
-    if (capacity.nextResetAt) facts.push([deckT("受限窗口最早自然重置"), fmtShortTs(capacity.nextResetAt)]);
+    const text = deckT("预计可用 {0} / {1} 个账号", fmtNumber(capacity.readyAccounts), fmtNumber(capacity.totalAccounts));
+    availability = `<span class="quota-capacity ${!capacity.readyAccounts || incomplete ? 'warn' : 'ok'}">${escapeHtml(text)}</span>`;
+    for (const [label, count] of [[deckT("受限"), capacity.limitedAccounts],
+      [deckT("过期"), capacity.staleAccounts], [deckT("未知"), capacity.unknownAccounts]]) {
+      if (count > 0) issues.push(`${label} ${fmtNumber(count)}`);
+    }
+    if (capacity.nextResetAt) facts.unshift([deckT("受限窗口最早自然重置"), [fmtShortTs(capacity.nextResetAt)]]);
   }
-  if (freshness.ok === false || (quota.codexAccounts > 0 && quota.cachedAccounts < quota.codexAccounts)) {
-    summary = (capacity.available ? summary + ' · ' : '') + deckT("缓存 {0} · {1}", facts[2][1], freshnessLabel);
-  } else if (refreshing) summary += ` ${deckT("· 刷新中")}`;
+  const accounts = visibleQuotaAccounts(stack, quota);
+  // Native reset-only entries can make this list different from the sampled accounts.
+  const sameScope = accounts.length > 0 && accounts.length === capacity.totalAccounts &&
+    !accounts.some(account => account.nativeOnly);
+  const accountDetails = renderQuotaAccounts(stack, quota, accounts, sameScope ? availability : '');
   const header = `<div class="quota-summary-head">
     <div class="quota-title-block">
       <div class="quota-heading"><strong>${title}</strong></div>
     </div>
     <div class="quota-tools"><button ${!mayRefreshQuota(stack.id) ? "hidden" : ""} class="btn btn-ghost btn-sm quota-refresh-btn" type="button" data-quota-refresh="${escapeHtml(stack.id)}" ${disabled} aria-busy="${refreshing}" title="${escapeHtml(quotaTitle)}">${controlContent('refresh-cw', buttonText)}</button></div>
   </div>`;
+  const scope = quota.weeklyEstimate?.available
+    ? deckT("周额度按套餐折算，仅统计 Codex OAuth 账号。") : deckT("各套餐内的 Codex OAuth 账号，不含 API Key 供应商");
   const source = `<details class="deck-notes quota-source" data-detail-id="source-${escapeHtml(stack.id)}">
-    <summary><span class="quota-capacity ${(capacity.available && !capacity.readyAccounts) || freshness.ok === false ? 'warn' : 'ok'}">${escapeHtml(summary)}</span>${controlIcon('chevron-down')}</summary>
+    <summary><span>${deckT("额度数据")}</span><span class="${incomplete ? 'quota-exception' : ''}">${escapeHtml(stamp)}</span>${controlIcon('chevron-down')}</summary>
     <dl class="quota-facts">${facts.map(([label,value]) =>
-    `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl></details>`;
+    `<div><dt>${escapeHtml(label)}</dt><dd>${value.map(v => `<span>${escapeHtml(v)}</span>`).join('')}</dd></div>`).join('')}</dl>
+    <p>${scope}</p></details>`;
   const content = windows.length
-    ? `<div class="quota-bars">${deckWeeklyBar(quota.weeklyEstimate)}${quota.weeklyEstimate?.available ? `<small>${deckT("按套餐相对额度折算，仅供参考。")}</small>` : ''}</div>`
+    ? `<div class="quota-bars">${deckWeeklyBar(quota.weeklyEstimate)}</div>`
     : `<p>${quota.sourceAvailable === false ? deckT("账号来源暂不可读，不能据此判断为空池。") : quota.codexAccounts > 0 ? deckT("暂无 Codex 额度缓存，可刷新后查看。") : deckT("添加账号后，同步即可查看额度。")}</p>`;
   return `<div class="quota-summary ${windows.length ? 'has-plans' : 'empty-quota'}">
     ${header}
     ${content}
-    ${lastResult ? `<p class="quota-status-line ${statusClass}">${escapeHtml(lastResult)}</p>` : ''}
-    ${accountDetails}
+    ${issues.length ? `<p class="quota-status-line warn">${escapeHtml(issues.join(' · '))}</p>` : ''}
+    ${lastResult ? `<p class="quota-status-line warn">${escapeHtml(lastResult)}</p>` : ''}
+    ${sameScope ? '' : availability}
     ${source}
-  </div>`;
+  </div>${accountDetails}`;
 }
 
 // Use only links from this pool's snapshot. Each window accounts for the

@@ -75,6 +75,19 @@ button, select {
 .weekly-quota:has(> :is(#poolStatusRow,#poolComposition):not([hidden])) #weeklyQuota {
   margin-top:16px; padding-top:16px; border-top:1px solid var(--line);
 }
+@media (min-width: 860px) {
+  .weekly-quota:has(> #poolStatusRow:not([hidden])):has(> #weeklyQuota:not([hidden])) {
+    display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1.7fr);
+    column-gap:24px; align-items:start;
+  }
+  .weekly-quota:has(> #poolStatusRow:not([hidden])) #weeklyQuota {
+    grid-area:1 / 2 / 3 / 3; min-width:0; margin-top:0; padding:0 0 0 24px;
+    border-top:0; border-inline-start:1px solid var(--line);
+  }
+  .weekly-quota:has(> #weeklyQuota:not([hidden])) #poolStatusRow {
+    flex-direction:column; align-items:flex-start; gap:10px;
+  }
+}
 .weekly-heading { align-items: baseline; margin-bottom: 18px; }
 .weekly-group-heading { align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
 .weekly-group h3 { font-size: 20px; line-height: 1.4; font-weight: 550; }
@@ -101,7 +114,8 @@ button, select {
 .usage-model-filter select:disabled { cursor: default; opacity: .65; }
 .notice { margin-top: 14px; }
 .notice.error::before { content: "⚠︎ "; }
-.usage-overview { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 24px; }
+.usage-overview { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; margin-top: 24px; }
+.usage-overview > article:only-child { grid-column: 1/-1; }
 .usage-overview article + article { padding-inline-start: 24px; border-inline-start: 1px solid var(--line); }
 .usage-overview strong { display: block; margin-top: 4px; font-size: 28px; line-height: 1.3; font-weight: 600; overflow-wrap: anywhere; }
 .money-note { margin-top: 10px; text-wrap: pretty; }
@@ -189,8 +203,8 @@ progress::-moz-progress-bar { background: var(--text); }
 .usage-table-head h2 { font-size:18px; }
 .usage-table-body { font-variant-numeric:tabular-nums; }
 @media (max-width:600px) {
-  .usage-table :is(th,td) { font-size:14px; }
-  .usage-table thead th,.weekly-coverage,.usage-share,.usage-table-head > span { font-size:13px; }
+  .usage-table :is(th,td) { font-size:15px; }
+  .usage-table thead th,.usage-share { font-size:14px; }
   .weekly-heading { flex-wrap:wrap; }
   .weekly-note,.money-note { line-height:1.65; }
 }
@@ -207,7 +221,7 @@ progress::-moz-progress-bar { background: var(--text); }
 .update-status[data-state="ready"] #publicSyncState { color:var(--accent); }
 .usage-table tbody tr:hover { background:rgba(255,255,255,.035); }
 @media(max-width:600px) {
-  .usage-controls .usage-periods button { min-height:40px; }
+  .usage-controls .usage-periods button { min-height:44px; }
   .weekly-coverage,.usage-table-head > span { font-size:14px; }
   .weekly-group-heading strong { font-size:22px; }
 }
@@ -231,7 +245,7 @@ progress::-moz-progress-bar { background: var(--text); }
 :lang(en) .weekly-heading { flex-wrap: wrap; row-gap: 4px; }
 .page-heading { overflow-wrap: anywhere; }
 #loadError { margin-bottom:16px; }
-.member-figures { display:block; color:var(--muted); font-size:13px; font-weight:400; margin-top:4px; }
+.member-figures { display:block; color:var(--muted); font-size:14px; font-weight:400; margin-top:4px; }
 @media (min-width: 641px) {
   .usage-table.no-share th:first-child { width:48%; }
   .usage-table.no-share th:nth-child(2), .usage-table.no-share th:nth-child(3) { width:26%; }

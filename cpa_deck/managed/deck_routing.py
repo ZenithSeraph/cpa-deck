@@ -313,16 +313,22 @@ def _save_policy(access, state, data):
     current, tag = _save(access, state, api.CONFIG, "PATCH", {"routing": changes})
     expected = {**state.persisted, **changes}
     check(native._same_setting(expected, current.get("routing")), 502, "unconfirmed")
-    if changes.get("strategy") == WEIGHTED:
+    # A fill-first draft may outlive the strategy change. Only hand the
+    # browser a new revision if the same editable rows are still in place.
+    ordering = changes.get("strategy") == "fill-first" and "routePriority" in access.allowed
+    if changes.get("strategy") == WEIGHTED or ordering:
         # A config ETag cannot attest to credentials stored outside of config.
         # Reuse the read-back config and check the actual list once more.
         try:
             after = Snapshot(access, (current, tag))
+            check(after.mode == changes["strategy"] and after.version != state.version)
             check(after.exclusions == state.exclusions)
             check(native._same_setting(current.get("api-keys"), state.doc.get("api-keys")))
             _verify_rows(state, after)
         except Exception:
             raise api.Refused(502, "unconfirmed") from None
+        if ordering:
+            return {"changed": True, "version": after.version}
     return {"changed": True}
 
 

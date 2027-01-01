@@ -15,12 +15,12 @@
 .admin-filter { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 0 0 12px; }
 .admin-filter input, .admin-filter select { width: min(100%, 24rem); min-width: 0; padding: 9px 12px; color: var(--text); background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; }
 .admin-filter select { width:auto; max-width:100%; cursor:pointer; }
-#admin-matches { font-size: 13px; color: var(--muted); }
+#admin-matches { font-size: 14px; color: var(--muted); }
 #admin-matches:empty { display: none; }
 .admin-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; gap: 14px; padding: 18px 20px; }
 .admin-row + .admin-row { border-top: 1px solid var(--line); }
 .admin-row strong, .admin-row small, .admin-row .admin-access { overflow-wrap: anywhere; }
-.admin-row small { display: block; font-size: 13px; color: var(--muted); margin-top: 3px; }
+.admin-row small { display: block; font-size: 14px; color: var(--muted); margin-top: 3px; }
 .admin-row .admin-actions { justify-content: flex-end; }
 .admin-access > span { display: block; font-weight: 550; }
 .admin-access > small + span { margin-top: 8px; }
@@ -31,7 +31,7 @@
 :is(#admin-dialog,#registry-dialog,#maintenance-dialog)::backdrop { background: rgb(0 0 0 / .62); }
 :is(#admin-form,#registry-form) { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; overflow-wrap: anywhere; }
 :is(#admin-form,#registry-form) h2, :is(#admin-form,#registry-form) p { margin: 0; }
-:is(#admin-form,#registry-form) label { display: grid; gap: 6px; font-size: 13px; min-width: 0; }
+:is(#admin-form,#registry-form) label { display: grid; gap: 6px; font-size: 14px; min-width: 0; }
 :is(#admin-form,#registry-form) input:not([type="checkbox"]), :is(#admin-form,#registry-form) select { width: 100%; box-sizing: border-box; padding: 8px; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; }
 .admin-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
 :is(#admin-form,#registry-form) :is(input,select) { min-width:0; }
@@ -50,10 +50,10 @@
   #admin-form .admin-grid { margin-top: 0; }
 }
 #admin-dialog { scroll-padding-block: 16px 88px; }
-#permission-tally { flex: 1 1 90px; min-width: 0; margin-right: auto; font-size: 12px; color: var(--muted); }
+#permission-tally { flex: 1 1 90px; min-width: 0; margin-right: auto; font-size: 14px; color: var(--muted); }
 #permission-tally strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
 #permission-tally span { font-variant-numeric: tabular-nums; }
-#permission-delta { padding: 8px 0 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+#permission-delta { padding: 8px 0 0; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
 #permission-delta summary { font-weight: 600; cursor: pointer; }
 #admin-form #permission-delta p { margin-top: 4px; color: var(--muted); }
 @media (max-width: 510px) {
@@ -67,19 +67,19 @@
 #permission-title { grid-area: 1 / 1; }
 #permission-list {
   grid-area: 1 / 2; display: flex; align-items: center; justify-content: end; flex-wrap: wrap;
-  min-height: 36px; gap: 0 10px; margin-left: 10px; font-size: 13px; color: var(--muted);
+  min-height: 36px; gap: 0 10px; margin-left: 10px; font-size: 14px; color: var(--muted);
 }
 #permission-list span:empty { display: none; }
-#permission-restore { min-height: 36px; padding: 4px 0; border: 0; background: transparent; text-decoration: underline; text-underline-offset: 3px; font-size: 13px; }
+#permission-restore { min-height: 42px; padding: 4px 0; border: 0; background: transparent; text-decoration: underline; text-underline-offset: 3px; font-size: 14px; }
 #permission-presets {
   grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3,minmax(0,1fr));
   gap: 3px; padding: 3px; margin: 4px 0 7px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
 }
 #permission-presets:empty { display: none; }
-#permission-presets .btn { min-height: 38px; padding: 6px; font-size: 13px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); white-space: normal; }
+#permission-presets .btn { min-height: 42px; padding: 6px; font-size: 14px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); white-space: normal; }
 #permission-presets .btn:hover { background: var(--panel); color: var(--text); }
 #permission-presets .btn[aria-pressed="true"] { color: var(--bg); background: var(--text); }
-.permission-help { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.permission-help { color: var(--muted); font-size: 14px; line-height: 1.5; }
 #admin-form #permission-note { margin-top: 8px; }
 #permission-picker { margin-top: 10px; }
 .permission-tools { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: stretch; gap: 6px; }
@@ -111,7 +111,7 @@
 .batch-people, .batch-choices { min-width:0; overscroll-behavior:contain; overflow-y: auto; max-height: min(46vh, 420px); padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; scrollbar-width: thin; }
 .batch-people label + label, .batch-choice + .batch-choice, .batch-review article + article { border-top: 1px solid var(--line); }
 #admin-form .batch-people label { display: flex; align-items: center; gap: 10px; cursor: pointer; padding: 10px 0; }
-.batch-editor small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
+.batch-editor small { display: block; margin-top: 2px; color: var(--muted); font-size: 14px; }
 .batch-search { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 8px; }
 #admin-form .batch-search input { grid-column: 1/-1; min-width: 0; }
 #admin-form .batch-search .granted-filter { min-width: 0; cursor: pointer; }
@@ -120,24 +120,24 @@
 .batch-people label span { min-width:0; overflow-wrap:anywhere; }
 .batch-methods, .batch-roles { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
 .batch-roles { grid-template-columns: repeat(3,minmax(0,1fr)); }
-.permission-group { display: block; padding: 9px 0 5px; color: var(--muted); font-size: 12px; }
+.permission-group { display: block; padding: 13px 0 7px; font-weight: 600; color: var(--muted); font-size: 14px; }
 .batch-choice { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 12px; align-items: center; padding-block: 7px; font-size: 14px; }
 .batch-access { font-variant-numeric: tabular-nums; }
 .batch-options { display: grid; grid-template-columns: repeat(3,1fr); gap: 2px; padding: 2px; border-radius: 8px; background: var(--bg); }
 #admin-form .batch-options label { position: relative; cursor: pointer; }
-.batch-options span { display: grid; place-items: center; min-height: 34px; padding: 0 9px; color: var(--muted); border-radius: 6px; font-size: 13px; }
+.batch-options span { display: grid; place-items: center; min-height: 42px; padding: 0 9px; color: var(--muted); border-radius: 6px; font-size: 14px; }
 #admin-form .batch-options input { position: absolute; inset: 0; width: 100%; padding: 0; height: 100%; min-height: 0; opacity: 0; margin: 0; cursor: pointer; }
 .batch-options input:checked + span { background: var(--panel); box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--text); font-weight: 600; }
 .batch-options input[value=add]:checked + span, .batch-editor .btn[aria-pressed=true] { color: var(--bg); background: var(--text); }
 .batch-options input[value=remove]:checked + span { color: var(--error); box-shadow: inset 0 0 0 1px currentColor; }
 .batch-options input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -2px; }
-.batch-editor .btn { font-size: 13px; padding: 7px 11px; min-height: 36px; white-space: normal; }
+.batch-editor .btn { font-size: 14px; padding: 7px 11px; min-height: 42px; white-space: normal; }
 .batch-search button { flex: none; }
 .batch-review article { font-size: 14px; padding-block: 7px; }
 #admin-form .batch-review article p { margin-top: 5px; }
 .batch-review button { justify-self: start; }
 #admin-form .batch-filter { min-width: 0; font-size: 14px; }
-#admin-form .batch-warnings { padding: 9px 12px; border-inline-start: 3px solid var(--line-strong); background: var(--bg); font-size: 13px; }
+#admin-form .batch-warnings { padding: 9px 12px; border-inline-start: 3px solid var(--line-strong); background: var(--bg); font-size: 14px; }
 .batch-review .batch-plan { font-weight: 600; }
 .batch-review details { margin-top: 4px; }
 .batch-review summary { cursor: pointer; padding-block: 5px; text-decoration: underline; text-underline-offset: 3px; }
@@ -158,7 +158,7 @@
 #permission-options .permission-results .btn:focus-visible { outline-offset: -2px; }
 @media (max-width: 510px) {
   #permission-presets .btn { padding: 6px 2px; min-height: 44px; }
-  #permission-list { font-size: 12px; }
+  #permission-list { font-size: 14px; }
   #permission-restore { min-height: 44px; }
   #permission-picker input[type="search"] { font-size: 16px; }
 }
@@ -194,7 +194,7 @@
   #admin-form .admin-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); margin-top: 0; }
   .admin-list { grid-template-columns: minmax(0,1.65fr) minmax(0,1fr); column-gap: 12px; }
   .admin-row { gap: 10px 12px; padding: 16px 12px; align-items: start; }
-  .admin-access { font-size: 13px; text-align: right; }
+  .admin-access { font-size: 14px; text-align: right; }
   .admin-row .admin-actions:empty { display: none; }
   .admin-row .admin-actions { grid-column: 1/-1; margin-top: 4px; justify-content: flex-start; }
   .admin-actions .btn { min-height: 40px; padding-inline: 10px; }
@@ -203,7 +203,7 @@
 }
 
 
-.registry-note, #slug-help { line-height: 1.6; color: var(--muted); font-size: 13px; }
+.registry-note, #slug-help { line-height: 1.6; color: var(--muted); font-size: 14px; }
 .registry-note { margin: 14px 0 0; }
 #registry-fields { min-width: 0; display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; border: 0; margin: 0; padding: 0; }
 #registry-fields label:last-child { margin-top: 6px; }
@@ -249,7 +249,7 @@
 #maintenance-records li { display:grid; gap:4px; padding:14px 0; border-top:1px solid var(--line); }
 #maintenance-records strong { font-weight:550; color:var(--text); }
 .record-filters { display:grid; gap:12px; margin:20px 0; grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr)); }
-.record-filters label, .restore-picker label { display:grid; gap:6px; font-size:13px; color:var(--muted); }
+.record-filters label, .restore-picker label { display:grid; gap:6px; font-size:14px; color:var(--muted); }
 .record-filters select, .restore-picker select, .deck-schedule-mode {
   color:var(--text); background:var(--bg); border:1px solid var(--line-strong); border-radius:8px;
   font:inherit; font-size:14px; padding:6px 10px; min-height:40px; min-width:0; width:100%; text-overflow:ellipsis;
@@ -308,7 +308,7 @@
 .price-caption strong { color:var(--text); font-weight:600; }
 .price-members { font-variant-numeric:tabular-nums; }
 .price-verification { display:flex; justify-content:space-between; flex-wrap:wrap; gap:3px 16px; }
-.price-verification span:last-child:not(:only-child), .price-caption span { font-size:13px; }
+.price-verification span:last-child:not(:only-child), .price-caption span { font-size:14px; }
 .maintenance-members.price-members li { grid-template-columns:minmax(110px,1fr) minmax(80px,.55fr) minmax(0,2.45fr); }
 .maintenance-members.price-members li > span:nth-child(2) { color:var(--text); }
 .maintenance-members { list-style:none; margin:0; padding:0; }
@@ -333,7 +333,7 @@
 #maintenance-dialog.editing-time h2 { margin-bottom:4px; outline:none; }
 #maintenance-dialog.editing-time #maintenance-target { margin:0; font-size:14px; }
 #maintenance-dialog.editing-time .admin-actions { margin-top:12px; }
-#maintenance-dialog.editing-time p.clock-hint { font-size:13px; margin:9px 0 0; }
+#maintenance-dialog.editing-time p.clock-hint { font-size:14px; margin:9px 0 0; }
 #maintenance-dialog.editing-time .clock-error { color:var(--error); }
 #maintenance-editor .clock-zone, #maintenance-editor .clock-row, .clock-bound {
   display:flex; align-items:center; justify-content:space-between; gap:10px; min-width:0;
@@ -426,7 +426,7 @@
 @media (max-width:600px) {
   #maintenance-nav { margin-bottom:12px; justify-content:flex-end; }
   .maintenance-choices { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); width:100%; }
-  #maintenance-nav .btn { font-size:13px; padding-inline:5px; white-space:normal; text-wrap:balance; height:100%; }
+  #maintenance-nav .btn { font-size:14px; padding-inline:5px; white-space:normal; text-wrap:balance; height:100%; min-height:44px; }
 }
 @media(prefers-reduced-motion:no-preference) {
   .maintenance-toggle::after { transition:transform .16s var(--ease); }
