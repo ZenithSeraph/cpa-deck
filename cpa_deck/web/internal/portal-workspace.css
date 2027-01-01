@@ -503,7 +503,7 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
 .pool-fold .fold-status { font-size:15px; font-weight:400; color:var(--muted); }
 .portal-console summary.pool-fold > .control-icon { flex:none; width:16px; height:16px; margin:0; }
 .portal-console .quota-account-details { border-top:1px solid var(--line); margin:0; padding-top:0; }
-.portal-console .quota-summary { padding-block:16px 0; min-width:0; }
+.portal-console .quota-summary { padding-bottom:0; min-width:0; }
 .portal-console .quota-summary p { font-size:15px; }
 .portal-console .quota-summary .quota-source p { padding-bottom:10px; }
 .portal-console .empty-quota { padding-bottom:12px; }
@@ -568,8 +568,13 @@ body.access-pending dialog:not(#opsSessionRenewal) { visibility: hidden !importa
   }
   .portal-console [data-pool-content="pools"]:has(> .quota-summary) > .pool-health {
     grid-area:1/2; min-width:0; border-top:0; border-inline-start:1px solid var(--line);
-    padding:0 0 0 var(--pool-gap); margin:22px 0 16px;
+    padding:0 0 0 var(--pool-gap); margin:10px 0 16px;
   }
+  .portal-console [data-pool-content="pools"]:has(> .pool-health) .quota-summary-head,
+  .portal-console [data-pool-content="pools"]:has(> .quota-summary) > .pool-health > h3 {
+    min-height:44px; align-items:center;
+  }
+  .pool-health > h3 { display:flex; }
   .portal-console [data-pool-content="pools"] > :is(.quota-account-details,.quota-status-line,.deck-usage) { grid-column:1/-1; }
 }
 @media(max-width:540px) {

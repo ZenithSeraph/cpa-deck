@@ -382,10 +382,11 @@ function workspaceApplyView() {
     for (const node of els.stackList.querySelectorAll('[data-pool-content]')) node.hidden = node.dataset.poolContent !== workspaceView;
     if (workspaceView === 'usage') showUsagePanel(workspacePool);
     else {
-      for (const details of els.stackList.querySelectorAll('.stack-row:not([hidden]) [data-quota-pool][open]')) updateQuotaAccounts(details);
       for (const node of operationsView.querySelectorAll('[data-operations-pool]')) node.hidden = node.dataset.operationsPool !== workspacePool;
     }
   }
+  // Inactive disclosures keep their filters, never their rendered account rows.
+  for (const details of els.stackList.querySelectorAll('[data-quota-pool][open]')) updateQuotaAccounts(details);
   refreshPoolLinks();
   syncUpstreamView();
   if (workspaceView === 'guide') renderGuide();

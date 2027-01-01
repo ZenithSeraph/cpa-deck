@@ -258,6 +258,13 @@ def check_pool_rows(page):
         const heading = panel.previousElementSibling;
         if (heading && parseFloat(getComputedStyle(heading).borderBottomWidth) &&
             parseFloat(getComputedStyle(panel).borderTopWidth)) errors.push('double divider');
+        const quota = panel.querySelector('.quota-summary-head strong');
+        const health = panel.querySelector('.pool-health > h3');
+        if (innerWidth >= 1200 && quota && health) {
+          const center = node => box(node).top + box(node).height / 2;
+          if (Math.abs(center(quota) - center(health)) > 1)
+            errors.push(['column headings',center(quota),center(health)]);
+        }
       }
       const rows = visible('summary.pool-fold');
       for (const selector of ['.quota-source', '.quota-account-details', '.pool-health > details']) {
@@ -427,6 +434,12 @@ def inspect_account_filters(page):
     expect(query).to_have_value("")
     expect(picker).to_have_value("")
     page.evaluate("""() => workspaceNavigate('pools',lastPayload.cliproxyStacks[0].id,false)""")
+    expect(query).to_have_value("demo")
+    expect(picker).to_have_value("unknown")
+    expect(rows).to_have_count(1)
+    page.evaluate("workspaceNavigate('guide', null, false)")
+    expect(page.locator(".quota-account-row")).to_have_count(0)
+    page.evaluate("workspaceNavigate('pools', null, false)")
     expect(query).to_have_value("demo")
     expect(picker).to_have_value("unknown")
     expect(rows).to_have_count(1)
@@ -5349,6 +5362,7 @@ def check_upstream_return(page, test, api):
     assert sum(row["note"] == "Example update" for row in api.files) == 1
     page.evaluate("() => loadPromise")
     expect(panel.locator(".tool-result")).to_be_visible()
+    expect(panel.locator(".tool-result [role=status]")).to_have_text("Changes saved and verified.")
 
 
 def inspect_pool_entry(browser):
