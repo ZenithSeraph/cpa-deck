@@ -101,6 +101,30 @@ def check_usage_controls(page):
     assert len(sizes) >= 2 and max(sizes) - min(sizes) <= 1, (page.viewport_size, sizes)
 
 
+def check_directory_edges(page):
+    rows = page.locator(".admin-list:visible .admin-row:visible")
+    assert rows.evaluate_all("""rows => rows.length > 0 && rows.every(row => {
+      const frame = row.parentElement.getBoundingClientRect();
+      const box = row.getBoundingClientRect();
+      return box.left >= frame.left + 12 && box.right <= frame.right - 12 &&
+        row.scrollWidth <= row.clientWidth + 1;
+    })"""), page.viewport_size
+    if page.locator(".admin-help").is_visible() and page.locator(".admin-filter").is_visible():
+        assert page.evaluate("""() => {
+          const top = document.querySelector('.admin-filter').getBoundingClientRect().top;
+          return top >= document.querySelector('.admin-help').getBoundingClientRect().bottom + 10;
+        }""")
+
+
+def check_maintenance_controls(page):
+    check_button_row(page, ".maintenance-main > .admin-actions")
+    if page.viewport_size["width"] >= 1200:
+        heights = page.locator(".maintenance-main .btn:visible").evaluate_all(
+            "buttons => buttons.map(b => b.getBoundingClientRect().height)"
+        )
+        assert len(heights) >= 4 and max(heights) - min(heights) <= 1, heights
+
+
 def check_token_columns(page):
     """The third column is a value, not a full-width share meter, without money."""
     original = page.viewport_size
@@ -1607,6 +1631,8 @@ def inspect_demo(browser, save):
                 page.goto(address + "/admin/#" + path)
                 page.locator(ready + ":visible").first.wait_for()
                 fits(page)
+                if path != "members":
+                    check_directory_edges(page)
                 layout_sample(page, path)
                 if path == "members":
                     summary = page.locator(".member-person summary").first
@@ -1635,7 +1661,7 @@ def inspect_demo(browser, save):
             page.goto(address + "/admin/#maintenance")
             expect(page.locator(".maintenance-row")).to_have_count(5)
             check_button_row(page, ".maintenance-choices")
-            check_button_row(page, ".maintenance-main > .admin-actions")
+            check_maintenance_controls(page)
             layout_sample(page, "updates")
             maintenance_tab(page, "schedule")
             expect(page.locator(".maintenance-summary")).to_contain_text("全部启用池")
@@ -1652,6 +1678,7 @@ def inspect_demo(browser, save):
             expect(deck_switch).to_have_value("enable_check")
             maintenance_tab(page, "backup")
             expect(page.locator(".maintenance-row")).to_have_count(4)
+            check_maintenance_controls(page)
             layout_sample(page, "backup")
             fits(page)
             maintenance_tab(page, "updates")
@@ -1841,6 +1868,8 @@ def inspect_language(browser, save):
             ]:
                 page.goto(address + "/admin/#" + view)
                 page.locator(selector + ":visible").first.wait_for()
+                if view != "members":
+                    check_directory_edges(page)
                 layout_sample(page, view)
                 if view == "members":
                     page.locator(".member-person summary").first.click()
@@ -1862,7 +1891,7 @@ def inspect_language(browser, save):
             page.goto(address + "/admin/?lang=en#maintenance")
             expect(page.locator(".maintenance-row")).to_have_count(5)
             check_button_row(page, ".maintenance-choices")
-            check_button_row(page, ".maintenance-main > .admin-actions")
+            check_maintenance_controls(page)
             layout_sample(page, "updates")
             english_ui(page)
             maintenance_tab(page, "schedule")
@@ -4740,6 +4769,8 @@ def inspect_personal_permissions(browser, save=False):
             page.set_viewport_size({"width": 1366, "height": 768})
             fits(page)
             assert editor.evaluate("el=>el.scrollHeight<=el.clientHeight+1")
+            fields = editor.locator("#admin-fields")
+            assert fields.evaluate("el=>el.scrollHeight<=el.clientHeight+1")
             check_button_row(page, "#permission-presets")
             layout_sample(page, "permissions")
             expect(editor.locator("#permission-options")).to_contain_text(
@@ -4767,9 +4798,7 @@ def inspect_personal_permissions(browser, save=False):
             expect(editor.locator("#permission-restore")).to_be_hidden()
             if save:
                 page.set_viewport_size({"width": 1200, "height": 1250})
-                page.locator("#admin-dialog").evaluate(
-                    "node => { document.activeElement.blur(); node.scrollTop = 0; }"
-                )
+                fields.evaluate("node => { document.activeElement.blur(); node.scrollTop = 0; }")
                 name = "pool-admin-en.png" if english else "pool-admin.png"
                 page.locator("#admin-dialog").screenshot(
                     path=ROOT / "docs/images" / name, animations="disabled"
@@ -4954,12 +4983,20 @@ def inspect_personal_permissions(browser, save=False):
                 expect(note).to_contain_text(risk[0 if english else 1])
             for width in (320, 390, 520, 1100):
                 page.set_viewport_size({"width": width, "height": 740})
+                # Let the native resize event and the corresponding layout finish.
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => r(true)))")
+                layout_sample(page, "permissions-focus")
                 fits(page)
                 expect(page.locator("#save-admin")).to_be_in_viewport()
                 expect(actions.last).to_be_focused()
                 expect(actions.last).to_be_in_viewport()
                 assert actions.last.evaluate("""button => button.getBoundingClientRect().bottom <=
                   document.querySelector('#admin-form > .admin-actions').getBoundingClientRect().top + 1""")
+                assert fields.evaluate("""el => {
+                  const footer = document.querySelector('#admin-form > .admin-actions');
+                  return el.getBoundingClientRect().bottom <= footer.getBoundingClientRect().top + 1
+                    && el.scrollWidth <= el.clientWidth + 1;
+                }"""), width
                 assert editor.evaluate("el=>el.scrollWidth <= el.clientWidth + 1")
             editor.locator("[data-grant=accountEdit]").click()
             expect(editor.locator("#permission-list")).to_contain_text(
@@ -9077,44 +9114,61 @@ def main():
             channel=args.channel,
             args=["--disable-gpu", "--renderer-process-limit=2", "--disable-background-networking"],
         )
+        failures = []
+
+        def run(check, *params, **options):
+            # During layout review, finish the other independent synthetic journeys.
+            # Keep every failure and fail the job even if later checks succeed.
+            try:
+                check(browser, *params, **options)
+            except Exception as exc:
+                if args.only or args.screenshots or not os.getenv("DECK_LAYOUT_REVIEW"):
+                    raise
+                exc.add_note(check.__name__)
+                failures.append(exc)
+                for context in browser.contexts:
+                    context.close()
+
         try:
             if args.only in (None, "demo"):
-                inspect_demo(browser, args.screenshots)
+                run(inspect_demo, args.screenshots)
             if args.only in (None, "writes"):
-                exercise(browser, save=args.screenshots)
-                inspect_notice_and_controls(browser)
-                inspect_issuance(browser)
-                inspect_pool_profiles(browser)
-                inspect_new_admin(browser, managed=False)
+                run(exercise, save=args.screenshots)
+                run(inspect_notice_and_controls)
+                run(inspect_issuance)
+                run(inspect_pool_profiles)
+                run(inspect_new_admin, managed=False)
             if args.only in (None, "existing"):
-                inspect_member_directory(browser)
-                inspect_sign_in_recovery(browser)
-                inspect_edit_conflicts(browser)
-                inspect_roster_recovery(browser)
-                inspect_native_revisions(browser)
-                inspect_personal_permissions(browser, args.screenshots)
-                inspect_limit_confirmation(browser)
-                inspect_budget_recovery(browser)
-                inspect_limits_on_return(browser)
-                inspect_directory_recovery(browser)
-                inspect_pending_access(browser)
-                inspect_lost_replies(browser)
-                inspect_existing(browser)
+                run(inspect_member_directory)
+                run(inspect_sign_in_recovery)
+                run(inspect_edit_conflicts)
+                run(inspect_roster_recovery)
+                run(inspect_native_revisions)
+                run(inspect_personal_permissions, args.screenshots)
+                run(inspect_limit_confirmation)
+                run(inspect_budget_recovery)
+                run(inspect_limits_on_return)
+                run(inspect_directory_recovery)
+                run(inspect_pending_access)
+                run(inspect_lost_replies)
+                run(inspect_existing)
             if args.only in (None, "language"):
-                inspect_language(browser, args.screenshots)
-                inspect_managed_language(browser, args.screenshots)
-                inspect_first_run(browser, args.screenshots)
-                exercise(browser, english=True, save=args.screenshots)
+                run(inspect_language, args.screenshots)
+                run(inspect_managed_language, args.screenshots)
+                run(inspect_first_run, args.screenshots)
+                run(exercise, english=True, save=args.screenshots)
             if args.only in (None, "delegated"):
                 from tests.pool_portal import managed_site
 
                 with managed_site():
-                    inspect_pool_entry(browser)
-                    inspect_new_admin(browser, managed=True)
-                    inspect_pool_rights(browser)
-                    inspect_pool_return(browser)
-                    inspect_managed_logins(browser)
-                    inspect_pool_tools(browser)
+                    run(inspect_pool_entry)
+                    run(inspect_new_admin, managed=True)
+                    run(inspect_pool_rights)
+                    run(inspect_pool_return)
+                    run(inspect_managed_logins)
+                    run(inspect_pool_tools)
+            if failures:
+                raise ExceptionGroup("Browser checks failed", failures)
         finally:
             browser.close()
 

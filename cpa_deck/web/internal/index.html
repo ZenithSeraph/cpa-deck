@@ -215,28 +215,30 @@
     <section id="admin-list" class="admin-list" aria-label="管理员名单"></section>
   <dialog id="admin-dialog" aria-labelledby="editor-title">
     <form id="admin-form">
-      <h2 id="editor-title">新增池管理员</h2>
-      <label>登录邮箱<input type="email" name="email" maxlength="254" placeholder="name@example.com" autocomplete="off" required></label>
-      <div class="admin-grid" id="identity-fields">
-        <label>简称<input name="alias" maxlength="48" autocomplete="off" required></label>
-        <label>姓名<input name="fullname" maxlength="128" autocomplete="off" required></label>
-      </div>
-      <fieldset id="pool-options"><legend>可管理的池</legend><div id="pool-list"></div></fieldset>
-      <section id="permission-options" aria-labelledby="permission-title" hidden>
-        <div class="permission-head">
-          <strong id="permission-title">操作权限</strong>
-          <div id="permission-presets" role="group" aria-labelledby="permission-title"></div>
+      <div id="admin-fields">
+        <h2 id="editor-title">新增池管理员</h2>
+        <label>登录邮箱<input type="email" name="email" maxlength="254" placeholder="name@example.com" autocomplete="off" required></label>
+        <div class="admin-grid" id="identity-fields">
+          <label>简称<input name="alias" maxlength="48" autocomplete="off" required></label>
+          <label>姓名<input name="fullname" maxlength="128" autocomplete="off" required></label>
         </div>
-        <p class="permission-help"></p>
-        <div id="permission-list" aria-live="polite"></div>
-        <div id="permission-picker" hidden></div>
-        <p id="permission-note" class="permission-help" role="status"></p>
-        <details id="permission-delta" hidden>
-          <summary></summary>
-          <div></div>
-        </details>
-      </section>
-      <p class="admin-message" id="form-message" role="status" aria-live="polite"></p>
+        <fieldset id="pool-options"><legend>可管理的池</legend><div id="pool-list"></div></fieldset>
+        <section id="permission-options" aria-labelledby="permission-title" hidden>
+          <div class="permission-head">
+            <strong id="permission-title">操作权限</strong>
+            <div id="permission-presets" role="group" aria-labelledby="permission-title"></div>
+          </div>
+          <p class="permission-help"></p>
+          <div id="permission-list" aria-live="polite"></div>
+          <div id="permission-picker" hidden></div>
+          <p id="permission-note" class="permission-help" role="status"></p>
+          <details id="permission-delta" hidden>
+            <summary></summary>
+            <div></div>
+          </details>
+        </section>
+        <p class="admin-message" id="form-message" role="status" aria-live="polite"></p>
+      </div>
       <div class="admin-actions">
         <div id="permission-tally" hidden>
           <strong></strong>

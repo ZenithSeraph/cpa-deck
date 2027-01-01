@@ -2,6 +2,7 @@ const endpoint = '/ops-api/admins';
 const list = document.querySelector('#admin-list');
 const editor = document.querySelector('#admin-dialog');
 const form = document.querySelector('#admin-form');
+const editorFields = document.getElementById('admin-fields') || editor;
 const field = form.elements;
 const add = document.querySelector('#add-admin');
 const save = document.querySelector('#save-admin');
@@ -476,6 +477,7 @@ function editPermissions(account) {
 function message(target, text = '', error = false) {
   target.dataset.error = String(error);
   target.textContent = text;
+  if (target === formMessage && error && editor.open) target.scrollIntoView({block:'nearest'});
 }
 
 async function request(data, url = endpoint) {
@@ -805,7 +807,7 @@ function openBatch() {
     rosterView.hidden = false;
     permissionsView.hidden = review.hidden = true;
     update();
-    editor.scrollTop = 0;
+    editorFields.scrollTop = 0;
     (selectedOnly ? showSelected : search.hidden ? recipients[0].box : query).focus();
   }
   function choosePermissions() {
@@ -831,7 +833,7 @@ function openBatch() {
     rosterView.hidden = review.hidden = true;
     review.replaceChildren();
     update();
-    editor.scrollTop = 0;
+    editorFields.scrollTop = 0;
     methods.querySelector('[aria-pressed=true]').focus();
   }
   function filterPeople() {
@@ -968,7 +970,7 @@ function openBatch() {
             sameGrants(now.pools, account.pools) && sameGrants(retainedPools(now), retainedPools(account));
         }));
     };
-    editor.scrollTop = 0;
+    editorFields.scrollTop = 0;
     review.focus({preventScroll: true});
   }
   batchStep = choosePermissions;
@@ -1132,7 +1134,7 @@ function openEditor(account = null) {
   message(formMessage);
   editor.showModal();
   window.addEventListener('resize', keepFocusVisible);
-  editor.scrollTop = 0;
+  editorFields.scrollTop = 0;
   (account ? field.fullname : field.email).focus();
 }
 
@@ -1214,7 +1216,7 @@ add.addEventListener('click', () => openEditor());
 closeEditor.addEventListener('click', () => editor.close());
 function keepFocusVisible() {
   const target = document.activeElement;
-  if (editor.open && editor.contains(target)) target.scrollIntoView({block: 'nearest'});
+  if (editor.open && editorFields.contains(target)) target.scrollIntoView({block:'nearest'});
 }
 
 editor.addEventListener('close', () => {
