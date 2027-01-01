@@ -49,6 +49,21 @@
   #admin-form > :not(label, .admin-grid) { grid-column: 1 / -1; }
   #admin-form .admin-grid { margin-top: 0; }
 }
+/* Use the extra width on laptops to keep the permission list and footer
+   together. A long pool list can still wrap and grow the row. */
+@media (min-width: 960px) and (max-height: 960px) {
+  #admin-dialog:has(#admin-form:not(.batch-mode) > #permission-options:not([hidden])) {
+    width: min(920px, calc(100% - 40px));
+  }
+  #admin-form:not(.batch-mode):has(> #permission-options:not([hidden])) {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr) minmax(0, 5fr);
+    align-items: start;
+  }
+  #admin-form:not(.batch-mode):has(> #permission-options:not([hidden])) > #pool-options {
+    grid-column: 3;
+    align-self: stretch;
+  }
+}
 #admin-dialog { scroll-padding-block: 16px 88px; }
 #permission-tally { flex: 1 1 90px; min-width: 0; margin-right: auto; font-size: 14px; color: var(--muted); }
 #permission-tally strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
