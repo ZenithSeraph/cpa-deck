@@ -279,7 +279,7 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
       trigger.focus({preventScroll:true});
     if (error) {
       if (write) {
-        if (action === 'routeOrder' || action === 'routePrepare')
+        if (action === 'routeOrder' || action === 'routePrepare' || action === 'routeLevel')
           return outcome(error + ' ' + deckT("已停止。已保存的设置会保留，请返回列表核对。"));
         return outcome(error, correctable ? draft : null);
       }
@@ -447,10 +447,18 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
       return section;
     };
     const note = deckT("设置作用于本池 CPA。已有会话可能继续沿用原账号，配置重载也可能影响绑定。");
-    const levels = new Set(routes.filter(r=>!r.disabled).map(r=>r.priority));
-    if (mode !== weighted && !edit('routeWeight')) delete modes[weighted];
-    const policy = choice('strategy',deckT("分配方式"),modes,mode);
+    const movable = row => !row.disabled && !row.protected && !row.groupPriority;
+    const positions = routes.map((_,i)=>i);
+    const level = positions.filter(i=>movable(routes[i]) && routes[i].priority !== 0);
+    const fixed = state.skipped || routes.some(row=>!movable(row));
+    const canLevel = edit('routePriority') && edit('routeMode');
     const impact = next => state.exclusions && (next === weighted) !== (mode === weighted);
+    const canSwitch = next => edit('routeMode') && (!impact(next) || edit('routeExclude')) &&
+      (next !== weighted || edit('routeWeight')) && (next === 'fill-first' || !level.length || canLevel);
+    for (const name of Object.keys(modes)) {
+      if (name !== mode && !canSwitch(name)) delete modes[name];
+    }
+    const policy = choice('strategy',deckT("分配方式"),modes,mode);
     const explanation = hint('');
     const draft = el('div',{class:'route-weights'});
     let fields = [], orderDraft = null;
@@ -459,226 +467,178 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
       if (row.protected) parts.push(deckT("已自动暂停"));
       else if (row.disabled) parts.push(deckT("已停用"));
       else if (row.blocked) parts.push(deckT("暂不可用"));
-      if (mode === weighted && row.weight <= 0) parts.push(deckT("已按权重排除"));
-      if (row.groupPriority) parts.push(deckT("全组共用优先级"));
+      if (policy.value === mode && mode === weighted && row.weight <= 0) parts.push(deckT("已按权重排除"));
+      if (row.groupPriority) parts.push(deckT("组内共用顺序"));
       return parts.join(' · ');
     };
-    function weightFields() {
-      draft.append(hint(deckT("请重新填写各项权重。比例只在同模型、同优先级的可用上游之间生效。")));
-      if (edit('routeExclude')) draft.append(hint(deckT("设为 0 可排除这条上游，改回正数可恢复。")));
-      if (state.skipped) draft.append(hint(deckT("部分自定义配置仅可在 CPA 核对。")));
-      fields = routes.map(row => {
-        const field = row.protected ? null : input('new-weight',{type:'number',inputmode:'numeric',
-          placeholder:deckT("权重"),min:edit('routeExclude') ? 0 : 1,max:1000000,step:1,required:''});
-        const name = el('span',{},row.name,el('small',{},flags(row)+' · '+deckT("优先级")+' '+row.priority));
-        draft.append(el(field ? 'label' : 'div',{class:'route-weight'},name,
-          field || el('span',{},deckT("权重")+' '+row.weight)));
-        return field;
-      });
-    }
-    // CPA saves credentials separately from the routing strategy. A click
-    // authorizes one native change, never the next row or the strategy switch.
-    function reviewPlan(field, values, savedModeVersion=null) {
-      const order = field === 'priority';
-      if (JSON.stringify(values).length > 65000) return outcome(reasons.unsupported);
-      const changed = routes.map((row,i)=>i).filter(i=>values[i] !== routes[i][field]);
-      const caption = order ? deckT("优先级") : deckT("权重");
-      const proposal = order ? {priorities:values} : {weights:values};
-      function next(index, revision) {
-        if (index === changed.length) {
-          if (order) {
+    const byOrder = (a,b) => routes[b].priority-routes[a].priority;
+    const order = positions.filter(i=>movable(routes[i])).sort(byOrder);
+    const orderNames = indices => indices.map((i,k)=>(k+1)+' · '+routes[i].name);
+    const weightLabel = (i,n) => routes[i].name+' · '+deckT("权重")+' '+n;
+    const levelHint = deckT("将清除可调整上游的主备顺序，使其同级参与分配。");
+    const fixedHint = deckT("部分上游保留原顺序，可能影响分配。");
+    // One review authorizes exactly one credential write. Each step is bound
+    // to the checked snapshot returned by its predecessor, never a cached one.
+    function reviewPlan(next, values=null, savedModeVersion=null) {
+      const sorting = next === 'fill-first';
+      const weights = next === weighted && next !== mode;
+      const proposal = sorting ? {priorities:values} : weights ? {weights:values} : {};
+      if (JSON.stringify(proposal).length > 65000) return outcome(reasons.unsupported);
+      const steps = [];
+      if (sorting || weights) {
+        const field = sorting ? 'priority' : 'weight';
+        for (const i of positions) if (values[i] !== routes[i][field])
+          steps.push({i,action:sorting ? 'routeOrder' : 'routePrepare'});
+      }
+      if (!sorting) for (const i of level) steps.push({i,action:'routeLevel'});
+      function step(index, revision) {
+        if (index === steps.length) {
+          if (sorting || next === mode) {
             outcome(deckT("已保存并核对当前状态。"));
             void load(true);
             return;
           }
-          const summary = el('div',{class:'tool-form'},hint(note),hint(explanation.textContent));
-          if (routes.length) summary.append(modelList(routes.map((r,i)=>r.name+' · '+caption+' '+values[i]),null,true));
-          if (values.some(n=>n <= 0)) summary.append(hint(deckT("权重为 0 的上游将不参与分配。")));
-          change('routeMode',{version:revision,mode:weighted,...proposal},modes[mode]+' → '+modes[weighted],
+          const summary = el('div',{class:'tool-form'},hint(note));
+          if (fixed) summary.append(hint(fixedHint));
+          if (weights && routes.length) summary.append(modelList(values.map((n,i)=>weightLabel(i,n)),null,true));
+          if (weights && values.some(n=>n <= 0)) summary.append(hint(deckT("权重为 0 的上游将不参与分配。")));
+          if (impact(next) && !weights) summary.append(hint(deckT("切换后，之前被权重排除的上游可重新参与。")));
+          change('routeMode',{version:revision,mode:next,...proposal},modes[mode]+' → '+modes[next],
             summary,false,index ? inventory : null);
           return;
         }
-        const i = changed[index], row = routes[i];
-        const description = deckT("第 {0} / {1} 项",index+1,changed.length);
+        const {i,action} = steps[index], row = routes[i];
+        const leveling = action === 'routeLevel';
+        const description = deckT("第 {0} / {1} 项",index+1,steps.length);
         const summary = el('div',{class:'tool-form'},el('strong',{},row.name),
-          line(caption,`${row[field]} → ${values[i]}`),
+          leveling ? hint(levelHint) : sorting ? hint(deckT("按列表顺序安排上游。"))
+            : line(deckT("权重"),row.weight+' → '+values[i]),
           savedModeVersion ? hint(deckT("已切换为优先填满。取消后仍保留已保存的设置。")) : null,
-          hint(order ? deckT("每次只保存一项，立即生效。优先级会沿用到其他模式，停止后保留已保存项。")
-            : deckT("每次只保存一项。全部核对后再切换模式，停止后保留已保存的权重。")));
-        if (!order && !values[i]) summary.append(hint(deckT("此上游将不再参与按权重分配。")));
-        if (!index && changed.length > 1) summary.append(modelList(changed.map(j=>
-          `${routes[j].name} · ${routes[j][field]} → ${values[j]}`),null,true));
+          hint(deckT("每次确认只保存一项，立即生效。中途停止会保留已保存项。")));
+        if (!sorting && next !== mode) summary.append(hint(deckT("最后再确认切换分配方式。")));
+        if (!leveling && weights && !values[i]) summary.append(hint(deckT("此上游将不再参与按权重分配。")));
+        if (!index && sorting) summary.append(modelList(orderNames(orderDraft),null,true));
+        if (!index && !sorting) {
+          if (weights) summary.append(modelList(values.map((n,j)=>weightLabel(j,n)),null,true));
+          if (level.length) summary.append(el('strong',{},deckT("取消主备顺序")),modelList(level.map(j=>routes[j].name),null,true));
+        }
         review(description,summary,deckT("保存此项"),()=>{
           if (document.hidden || modalMutationPending) return;
-          void send(order ? 'routeOrder' : 'routePrepare',{version:revision,...proposal},result=>{
+          const data = leveling ? {mode:next,index:i} : proposal;
+          void send(action,{version:revision,...data},result=>{
             if (result.changed !== true || !/^[a-f0-9]{64}$/.test(result.version) || result.version === revision)
               return outcome(reasons.unconfirmed);
-            next(index+1,result.version);
+            step(index+1,result.version);
           },true);
         },false,index || savedModeVersion ? inventory : null);
       }
-      next(0,savedModeVersion || version);
+      step(0,savedModeVersion || version);
     }
     const changeMode = control('mode-review',deckT("核对修改"),()=>{
       const next = policy.value;
-      if (!edit('routeMode') || !modes[next] || next === mode || (impact(next) && !edit('routeExclude'))) return;
+      if (!modes[next] || !canSwitch(next)) return;
+      if (next === mode) {
+        if (next !== 'fill-first' && level.length) reviewPlan(next);
+        return;
+      }
       if (next === weighted) {
         if (fields.length !== routes.length || fields.some(field=>field && !field.reportValidity())) return;
-        return reviewPlan('weight',fields.map((field,i)=>field ? field.valueAsNumber : routes[i].weight));
+        return reviewPlan(next,fields.map((field,i)=>field ? field.valueAsNumber : routes[i].weight));
       }
-      const detail = el('div',{class:'tool-form'},hint(note),hint(explanation.textContent));
+      if (next === 'round-robin') return reviewPlan(next);
+      const detail = el('div',{class:'tool-form'},hint(note));
       if (impact(next)) {
+        detail.append(hint(deckT("切换后，之前被权重排除的上游可重新参与。")));
         const affected = routes.filter(row=>row.weight <= 0);
         if (affected.length) detail.append(modelList(affected.map(row=>row.name),null,true));
       }
-      if (next === 'fill-first' && orderDraft) {
+      if (orderDraft) {
         const values = orderedPriorities(routes,orderDraft);
-        if (JSON.stringify(values).length > 65000) return outcome(reasons.unsupported);
-        detail.append(hint(deckT("先切换分配方式，顺序需另行确认。切换后会立即按原优先级分配。")),
-          modelList(orderDraft.map(i=>`${routes[i].name} · ${routes[i].priority} → ${values[i]}`),null,true));
+        if (JSON.stringify({priorities:values}).length > 65000) return outcome(reasons.unsupported);
+        detail.append(hint(deckT("先切换分配方式，再逐项确认顺序。")),modelList(orderNames(orderDraft),null,true));
         return review(modes[mode]+' → '+modes[next],detail,deckT("确认切换模式"),()=>{
           if (document.hidden || modalMutationPending || !edit('routePriority')) return;
           void send('routeMode',{version,mode:next},result=>{
             void load(true);
-            // Older servers cannot attest that the same routes survived a reload.
             if (result.changed !== true || !/^[a-f0-9]{64}$/.test(result.version) || result.version === version)
               return outcome(deckT("请重新读取分配方式和上游列表。尚未提交顺序。"));
-            reviewPlan('priority',values,result.version);
+            reviewPlan(next,values,result.version);
           },true);
         });
       }
       change('routeMode',{version,mode:next},modes[mode]+' → '+modes[next],detail);
     },'btn-primary');
     const modeSection = part(deckT("分配方式"),deckT("本池所有服务 · 新请求"),
-      edit('routeMode') ? policy : el('strong',{},modes[mode] || deckT("未知")));
-    modeSection.append(explanation,draft);
-    if (edit('routeMode')) modeSection.append(line(changeMode));
-    policy.onchange = () => {
-      const next = policy.value, notices = [];
-      fields = [];
-      orderDraft = null;
-      draft.replaceChildren();
-      group.hidden = session.hidden = edit('routeMode') && !!modes[next] && next !== mode;
-      if (!state.writable) notices.push(reasons.unsupported);
-      if (next === weighted && mode === weighted) notices.push(deckT("同模型、同优先级的候选按相对权重分配。权重为零的上游不参与。"));
-      if (next === 'fill-first') notices.push(deckT("先用优先级最高的可用上游。同级顺序由 CPA 决定。"));
-      if (next === 'round-robin') notices.push(deckT("在符合条件的同级上游间轮流分配。"));
-      if (next !== 'fill-first' && levels.size > 1) notices.push(deckT("当前有多个优先级，低优先级上游可能收不到新请求。"));
-      if (impact(next)) notices.push(!edit('routeExclude') ? reasons.exclusion : next === weighted
-        ? deckT("切换后，非正权重会排除上游，包括原生面板的自定义项。")
-        : deckT("切换后，之前被权重排除的上游可重新参与。"));
-      explanation.textContent = notices.join(' ');
-      changeMode.disabled = !modes[next] || next === mode || (impact(next) && !edit('routeExclude'));
-      changeMode.hidden = next === mode;
-      if (next === weighted && !changeMode.disabled) weightFields();
-      if (next === 'fill-first' && (next === mode || !changeMode.disabled)) orderFields();
-      trackDraft();
-    };
-    function editNumber(row, field) {
-      const priority = field === 'priority';
-      const title = priority ? deckT("优先级") : deckT("权重");
-      const current = row[field];
-      const number = input(field,{type:'number',value:current,step:1,required:'',
-        min:priority ? -9999 : edit('routeExclude') ? 0 : 1,max:priority ? 9999 : 1000000});
-      const help = priority ? deckT("数值越大通常越优先。设为相同数值后才会在同一级分配。")
-        : deckT("正数代表相对权重。已有会话、模型条件和冷却可能改变实际比例。");
-      const trigger = document.activeElement;
-      const save = control('route-review',deckT("核对修改"),()=>{
-        if (!number.reportValidity()) return;
-        const value = number.valueAsNumber;
-        if (value === current) { feedback.textContent = deckT("没有更改。"); return; }
-        const summary = el('div',{class:'tool-form'},line(title,`${current} → ${value}`),hint(note));
-        if (!priority && (value <= 0 || current <= 0)) {
-          if (!edit('routeExclude')) return;
-          summary.append(hint(value <= 0 ? deckT("此上游将不再参与按权重分配。") : deckT("此上游将恢复参与按权重分配。")));
-        }
-        change(priority ? 'routePriority' : 'routeWeight',{version,ref:row.ref,[field]:value},row.name,summary);
-      },'btn-primary');
-      render(el('div',{class:'tool-form'},el('strong',{},row.name),label(title,number),hint(help),
-        !priority && edit('routeExclude') ? hint(deckT("设为 0 可排除这条上游，改回正数可恢复。")) : null,
-        line(back(()=>render(pane,trigger)),save)));
+      edit('routeMode') && Object.keys(modes).length > 1 ? policy : el('strong',{},modes[mode] || deckT("未知")));
+    modeSection.append(explanation,draft,line(changeMode));
+    function weightInput(row, switching) {
+      const attrs = {type:'number',inputmode:'numeric',placeholder:deckT("权重"),
+        'aria-label':row.name+' · '+deckT("权重"),min:edit('routeExclude') ? 0 : 1,max:1000000,step:1,required:''};
+      if (!switching) attrs.value = row.weight;
+      return input(switching ? 'new-weight' : 'weight',attrs);
+    }
+    function weightFields() {
+      fields = routes.map(row => {
+        const field = row.protected ? null : weightInput(row,true);
+        draft.append(el(field ? 'label' : 'div',{class:'route-weight'},
+          el('span',{},row.name,el('small',{},flags(row))),field || el('span',{},deckT("权重")+' '+row.weight)));
+        return field;
+      });
     }
     function rowView(row) {
       const controls = [];
-      function field(key, title, enabled) {
-        const text = title + ' ' + row[key];
-        controls.push(enabled && !row.protected ? control('route-'+key,text,()=>editNumber(row,key)) : el('span',{},text));
+      if (mode === weighted && policy.value === mode) {
+        const text = deckT("权重")+' '+row.weight;
+        if (edit('routeWeight') && !row.protected && (row.weight > 0 || edit('routeExclude'))) {
+          const number = weightInput(row,false);
+          const save = control('route-review',deckT("核对修改"),()=>{
+            if (!number.reportValidity()) return;
+            const value = number.valueAsNumber;
+            if (value === row.weight) return;
+            const summary = el('div',{class:'tool-form'},line(deckT("权重"),row.weight+' → '+value),hint(note));
+            if (value <= 0 || row.weight <= 0) {
+              if (!edit('routeExclude')) return;
+              summary.append(hint(value <= 0 ? deckT("此上游将不再参与按权重分配。") : deckT("此上游将恢复参与按权重分配。")));
+            }
+            change('routeWeight',{version,ref:row.ref,weight:value},row.name,summary);
+          },'btn-primary');
+          const cancel = control('weight-reset',deckT("取消"),()=>{
+            number.value=row.weight;
+            number.oninput();
+            number.focus();
+          });
+          const actions = line(cancel,save);
+          actions.hidden = true;
+          number.oninput = () => {
+            const dirty = number.valueAsNumber !== row.weight;
+            actions.hidden = !dirty;
+            draft.querySelectorAll('input,button[data-tool-action=more-routes]').forEach(node=>{
+              if (node !== number) node.disabled = dirty;
+            });
+            weightDirty = dirty;
+            trackDraft();
+          };
+          controls.push(el('div',{class:'route-edit'},label(deckT("权重"),number),actions));
+        } else controls.push(el('span',{},text));
       }
-      field('priority',deckT("优先级"),edit('routePriority') && !row.groupPriority && mode !== 'fill-first');
-      if (mode === weighted) field('weight',deckT("权重"),edit('routeWeight') && (row.weight > 0 || edit('routeExclude')));
       return detail(row.name,flags(row),controls);
     }
-    const display = mode === 'fill-first' ? routes.slice().sort((a,b)=>b.priority-a.priority) : routes;
-    const filterable = routes.length > 5;
-    function orderFields() {
-      const pending = mode !== 'fill-first';
-      const movable = routes.map((row,i)=>i).filter(i=>{
-        const row = routes[i];
-        return !row.disabled && !row.protected && !row.groupPriority;
-      }).sort((i,j)=>routes[j].priority-routes[i].priority);
-      const fixed = movable.length < routes.length || state.skipped;
-      if (!routes.length) {
-        if (pending) draft.append(hint(deckT("暂无可显示的记录。")));
-        return;
-      }
-      if (fixed) draft.append(hint(deckT("已停用、受保护、共用优先级及自定义项保持原值，实际分配时可能穿插其中。")));
-      if (!edit('routePriority') || movable.length < 2 || movable.length > 19999) {
-        if (movable.length < 2) draft.append(hint(deckT("至少需要两个可单独排序的上游。")));
-        else if (movable.length > 19999) draft.append(hint(reasons.unsupported));
-        else if (pending) draft.append(hint(deckT("当前只能切换分配方式，顺序沿用已有优先级。")));
-        if (pending) draft.append(modelList(routes.map(row=>row.name+' · '+flags(row)+' · '+deckT("优先级")+' '+row.priority),null,true));
-        return;
-      }
-      // The order editor has no model search or paging. Only omit a
-      // duplicate list when every route is already visible and movable.
-      group.hidden = pending || (!fixed && !filterable);
-      draft.append(el('strong',{},deckT("优先填满顺序")),
-        hint(deckT("拖动左侧手柄或用箭头排序。保存时按从上到下的顺序设置不同的优先级。")));
-      if (pending) draft.append(hint(deckT("先切换分配方式，顺序需另行确认。切换后会立即按原优先级分配。")));
-      const mount = () => {
-        const save = control('order-review',deckT("核对顺序"),()=>{
-          if (orderDraft && !pending) reviewPlan('priority',orderedPriorities(routes,orderDraft));
-        },'btn-primary');
-        const items = movable.map(i=>({name:routes[i].name,
-          summary:flags(routes[i])+' · '+deckT("优先级")+' '+routes[i].priority}));
-        draft.append(sortableRoutes(items,indices=>{
-          orderDraft = indices.every((n,i)=>n === i) ? null : indices.map(n=>movable[n]);
-          save.disabled = !orderDraft;
-          trackDraft();
-        }));
-        if (!pending) draft.append(line(save));
-      };
-      // Do not materialize thousands of drag targets on first paint.
-      if (movable.length <= 100) mount();
-      else {
-        const expand = control('route-sort',deckT("调整顺序"),()=>{
-          expand.remove();
-          mount();
-          draft.querySelector('.route-order button:enabled')?.focus();
-        });
-        draft.append(expand);
-      }
-    }
-    const list = el('div',{class:'route-list',hidden:''});
-    const toggle = control('route-list',deckT("查看分配"),()=>{
-      list.hidden = !list.hidden;
-      toggle.setAttribute('aria-expanded',String(!list.hidden));
-      toggle.textContent = list.hidden ? deckT("查看分配") : deckT("收起");
-      if (list.hidden || list.childElementCount) return;
+    function directory(indices) {
+      const list = el('div',{class:'route-list'});
       const filter = input('route-filter',{type:'search',placeholder:deckT("筛选上游、供应商或已配置模型"),'aria-label':deckT("筛选上游、供应商或已配置模型")});
       const records = el('div',{}), count = el('small',{role:'status'});
       const sources = state.catalogs?.map(ids=>ids.join(' ').toLowerCase()) || [];
-      const searchable = display.map(r=>[r.name,r.provider].join(' ').toLowerCase());
+      const searchable = indices.map(i=>[routes[i].name,routes[i].provider].join(' ').toLowerCase());
       function draw() {
         const needle = filter.value.trim().toLowerCase();
         const match = sources.map(names=>names.includes(needle));
-        const found = needle ? display.filter((r,i)=>searchable[i].includes(needle) || match[r.catalog]) : display;
+        const found = needle ? indices.filter((i,k)=>searchable[k].includes(needle) || match[routes[i].catalog]) : indices;
         let shown = 0;
         records.replaceChildren();
         const more = control('more-routes',deckT("显示更多"),()=>append(true));
         function append(focus=false) {
           more.remove();
-          const page = found.slice(shown,shown+pageSize).map(rowView);
+          const page = found.slice(shown,shown+pageSize).map(i=>rowView(routes[i]));
           records.append(...page);
           shown += page.length;
           count.textContent = deckT("已显示 {0} / {1} 项",shown,found.length);
@@ -688,15 +648,92 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
         append();
       }
       filter.oninput = draw;
-      if (filterable) list.append(filter);
-      list.append(count,records,hint(deckT("显示已配置的上游。筛选仅影响此列表，不测试实时可用性。")));
+      if (indices.length > 5) list.append(filter,count);
+      list.append(records);
       draw();
-    });
-    toggle.setAttribute('aria-expanded','false');
-    const group = part(deckT("上游分配"),routes.length ? deckT("{0} 项 · {1} 个启用中的优先级",routes.length,levels.size)
-      : deckT("暂无可显示的记录。"),routes.length && toggle);
-    if (state.skipped) group.append(hint(deckT("部分自定义配置仅可在 CPA 核对。")));
-    group.append(list);
+      return list;
+    }
+    function orderFields(pending) {
+      if (!edit('routePriority') || order.length < 2 || order.length > 19999) {
+        if (order.length < 2) draft.append(hint(deckT("至少需要两个可单独排序的上游。")));
+        else if (order.length > 19999) draft.append(hint(reasons.unsupported));
+        draft.append(directory(positions.slice().sort(byOrder)));
+        return;
+      }
+      const fixedRows = positions.filter(i=>!movable(routes[i]));
+      const tied = order.some((i,k)=>k && routes[i].priority === routes[order[k-1]].priority);
+      let list;
+      function browse() {
+        orderDraft = null;
+        const sort = control('route-sort',deckT("调整顺序"),()=>{
+          mount();
+          draft.querySelector('.route-order button:enabled')?.focus();
+        });
+        list ||= directory(positions.slice().sort(byOrder));
+        draft.replaceChildren(sort,list);
+        trackDraft();
+      }
+      function mount() {
+        const save = control('order-review',deckT("核对顺序"),()=>{
+          if (orderDraft && !pending) reviewPlan('fill-first',orderedPriorities(routes,orderDraft));
+        },'btn-primary');
+        const reset = control('order-reset',deckT("撤销排序"),()=>{
+          mount();
+          draft.querySelector('.route-order button:enabled')?.focus();
+        });
+        const find = control('route-browse',deckT("筛选上游"),()=>{
+          browse();
+          list.querySelector('input')?.focus();
+        });
+        const items = order.map(i=>({name:routes[i].name,summary:flags(routes[i])}));
+        const sorted = sortableRoutes(items,indices=>{
+          const untouched = indices.every((n,i)=>n === i);
+          orderDraft = untouched && !(pending && tied) ? null : indices.map(n=>order[n]);
+          save.disabled = !orderDraft;
+          reset.hidden = untouched;
+          find.hidden = !untouched || positions.length <= 5;
+          trackDraft();
+        });
+        draft.replaceChildren(hint(deckT("拖动或用箭头排序，靠前的可用上游优先。")),line(find,reset),sorted);
+        if (!pending) draft.append(line(save));
+        if (fixedRows.length) draft.append(el('strong',{},deckT("保留原顺序")),directory(fixedRows));
+      }
+      // Search never filters a live order. Keep only one copy on screen.
+      if (order.length <= 100) mount();
+      else browse();
+    }
+    let weightDirty = false;
+    policy.onchange = () => {
+      const next = policy.value || mode, pending = next !== mode, notices = [];
+      fields = [];
+      orderDraft = null;
+      draft.replaceChildren();
+      session.hidden = pending;
+      const normalize = !pending && level.length && next !== 'fill-first' && canSwitch(next);
+      changeMode.hidden = !pending && !normalize;
+      changeMode.textContent = normalize ? deckT("取消主备顺序") : deckT("核对修改");
+      if (!state.writable) notices.push(reasons.unsupported);
+      if (next === weighted) {
+        notices.push(pending ? deckT("请重新填写各项权重。同一模型的可用上游按权重比例分配。")
+          : deckT("同一模型的可用上游按权重比例分配。"));
+        if (edit('routeExclude')) notices.push(deckT("设为 0 可排除这条上游，改回正数可恢复。"));
+      }
+      if (next === 'round-robin') notices.push(deckT("同一模型的可用上游轮流接收新请求。"));
+      if (next && next !== 'fill-first' && level.length) notices.push(pending ? levelHint :
+        deckT("仍有上游按主备顺序分配，可能无法均分或按比例分配。"));
+      if (fixed) notices.push(fixedHint);
+      if (next && impact(next)) notices.push(next === weighted
+        ? deckT("切换后，非正权重会排除上游，包括原生面板的自定义项。")
+        : deckT("切换后，之前被权重排除的上游可重新参与。"));
+      explanation.textContent = notices.join(' ');
+      if (next === 'round-robin' || normalize) explanation.after(changeMode.parentNode);
+      else draft.after(changeMode.parentNode);
+      if (!routes.length) draft.append(hint(deckT("暂无可显示的记录。")));
+      else if (next === weighted && pending) weightFields();
+      else if (next === 'fill-first') orderFields(pending);
+      else draft.append(directory(positions));
+      trackDraft();
+    };
     const allowed = edit('routeAffinity') && !state.strict && typeof affinity.enabled === 'boolean';
     const affinityTitle = deckT("同一会话尽量同号");
     const on = deckT("已开启"), off = deckT("已关闭");
@@ -766,7 +803,11 @@ export function show({root, active, slug, pool, tool, key, fastSlot, firstRead, 
     }),control('session-review',deckT("核对修改"),reviewSession,'btn-primary'));
     function trackDraft() {
       const sessionDirty = allowed && !sessionActions.hidden;
-      const dirty = sessionDirty || !changeMode.hidden || !!orderDraft;
+      const switching = edit('routeMode') && !!policy.value && policy.value !== mode;
+      const dirty = sessionDirty || weightDirty || switching || !!orderDraft;
+      policy.disabled = changeMode.disabled = sessionDirty || weightDirty;
+      draft.inert = sessionDirty;
+      session.inert = weightDirty || !!orderDraft;
       pane.toggleAttribute('data-draft',dirty);
       if (pane.isConnected) {
         host.toggleAttribute('data-editing',dirty);

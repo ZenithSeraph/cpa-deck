@@ -6,7 +6,7 @@
 
 Share one pool with friends or give each research team its own CPA instance. The owner assigns pools and picks a starting role for each admin. Adjust individual actions or review a batch before saving. Members use individual API keys and keep calling CPA through your gateway, even when Deck restarts.
 
-**New in 0.15.4** · Manage upstreams on a dedicated page. Site owners can switch pools from the mobile header. Public page settings show which options depend on each other, and the console defers work on hidden views. **Coming from 0.14.0 or earlier?** [Review the change to pool admin permissions](docs/UPGRADE_EN.md#steps-for-this-upgrade).
+**New in 0.15.5** · Clear the existing order for round robin, enter weights for weighted routing or drag upstreams into fill-first order. Review scheduled checks and installation with separate switches. **Coming from 0.14.0 or earlier?** [Review the change to pool admin permissions](docs/UPGRADE_EN.md#steps-for-this-upgrade).
 
 **Upgrading from before 0.14.0?** [Check pool assignments](docs/UPGRADE_EN.md) first. All current admins, including those previously read-only, can add provider keys, connect upstream accounts and refresh quotas in assigned active pools where enabled.
 

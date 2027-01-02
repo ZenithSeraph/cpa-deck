@@ -239,7 +239,7 @@ function renderGuide() {
       if (providers && deckAllows('providerModels')) upstream.push(deckT("编辑供应商的可用模型时，请先核对变更会影响的下游请求。"));
       if (deckAllows('test') || deckAllows('testSaved')) upstream.push(deckT("短测会实际调用选定的模型，可能收费。"));
     }
-    if (mayOpenPoolTool(pool.id, 'routeView')) upstream.push(deckT("在「请求调度」查看本池 CPA 的分配方式、优先级和会话保持设置。"));
+    if (mayOpenPoolTool(pool.id, 'routeView')) upstream.push(deckT("在「请求调度」查看本池 CPA 的分配方式和会话保持设置。"));
     if (showQuotaGuard(pool)) upstream.push(deckT("在「保护与转发」查看 Codex 额度保护。手动停用的账号不会自动恢复。"));
     if (canSetFast(pool.id)) upstream.push(deckT("在「保护与转发」切换「允许 Fast」。确认前查看计费说明。"));
     if (upstream.length) step(deckT("接入上游账号"), upstream);

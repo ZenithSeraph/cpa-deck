@@ -265,7 +265,7 @@
 #maintenance-records strong { font-weight:550; color:var(--text); }
 .record-filters { display:grid; gap:12px; margin:20px 0; grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr)); }
 .record-filters label, .restore-picker label { display:grid; align-content:end; gap:6px; min-width:0; font-size:var(--note-text); color:var(--muted); }
-.record-filters select, .restore-picker select, .deck-schedule-mode {
+.record-filters select, .restore-picker select {
   color:var(--text); background:var(--bg); border:1px solid var(--line-strong); border-radius:8px;
   font:400 var(--field-text)/22px var(--font); padding:6px 10px; min-height:var(--control-height); min-width:0; width:100%; text-overflow:ellipsis;
 }
@@ -296,11 +296,13 @@
 #maintenance-list[data-view="updates"]:has([data-maintenance="upgrade"]) { --action-width:calc(3 * var(--action-size) + 2 * var(--tool-gap)); }
 .maintenance-plan { display:contents; }
 .maintenance-when,.maintenance-name,.maintenance-time,.maintenance-summary { display:grid; gap:2px; min-width:0; }
-.maintenance-mode { min-width:0; display:grid; gap:8px; align-items:center; grid-template-columns:repeat(2,minmax(0,1fr)); }
-.maintenance-mode :is(.deck-schedule-mode,span:only-child) { grid-column:1/-1; }
-.deck-schedule-mode { max-width:204px; }
+.maintenance-mode { min-width:0; display:grid; gap:0 20px; align-items:center; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.maintenance-mode > span:only-child { grid-column:1/-1; }
 .maintenance-when-label { display:none; }
-.maintenance-mode .maintenance-switch { min-width:0; text-align:start; gap:8px; line-height:20px; }
+.maintenance-mode .maintenance-switch {
+  width:100%; min-width:0; justify-content:space-between; gap:8px;
+  text-align:start; font-size:var(--control-text); line-height:20px;
+}
 .maintenance-switch i { flex:none; }
 .maintenance-switch:disabled { cursor:default; color:var(--muted); opacity:1; }
 .maintenance-switch:disabled i { opacity:.48; }
@@ -422,9 +424,7 @@
   #maintenance-list[data-view="schedule"] .maintenance-name { grid-area:name; }
   #maintenance-list[data-view="schedule"] .maintenance-time { grid-area:last; display:grid; }
   #maintenance-list[data-view="schedule"] .maintenance-main > .admin-actions { grid-area:actions; justify-self:end; width:min(100%,104px); }
-  .maintenance-mode { grid-area:mode; gap:0 14px; }
-  .maintenance-mode .maintenance-switch { flex-direction:row-reverse; justify-content:space-between; }
-  .deck-schedule-mode { max-width:none; }
+  .maintenance-mode { grid-area:mode; }
   .maintenance-when { grid-area:when; display:flex; align-items:center; flex-wrap:wrap; gap:2px 8px; }
   .maintenance-when-label { display:inline; }
   .maintenance-bar, .maintenance-row { padding-block:14px; }

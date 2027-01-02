@@ -110,33 +110,101 @@ const deckLocale = (() => {
   // Capture static markup once, before any account or model data has been rendered.
   const staticLabels = [];
   const languageControl = document.querySelector('[data-deck-language]');
-  const themeControl = document.querySelector('[data-deck-theme]');
+  const themeControl = document.querySelector('select[data-deck-theme]');
   if (themeControl) {
     const key = 'cpa-deck-theme';
     const preferred = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const fallback = themeControl.closest('label');
+    const icon = fallback.querySelector('svg');
+    const picker = document.createElement('span');
+    picker.className = 'theme-choice';
+    picker.dataset.customLabel = '';
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.dataset.deckTheme = '';
+    trigger.setAttribute('aria-haspopup','menu');
+    trigger.setAttribute('aria-controls','appearanceMenu');
+    trigger.setAttribute('aria-expanded','false');
+    const title = document.createElement('span');
+    trigger.append(icon,title);
+    const menu = document.createElement('span');
+    menu.id = 'appearanceMenu';
+    menu.hidden = true;
+    menu.setAttribute('role','menu');
+    const options = Array.from(themeControl.options, option => {
+      const entry = document.createElement('button');
+      entry.type = 'button';
+      entry.tabIndex = -1;
+      entry.value = option.value;
+      entry.dataset.choice = option.value;
+      entry.setAttribute('role','menuitemradio');
+      entry.append(icon.cloneNode(true),document.createTextNode(''));
+      entry.onclick = () => {
+        select(entry.value);
+        try { localStorage.setItem(key,entry.value); } catch { /* Current tab only. */ }
+        close(true);
+      };
+      menu.append(entry);
+      return entry;
+    });
+    picker.append(trigger,menu);
+    fallback.replaceWith(picker);
+    let choice;
     function select(value) {
-      const choice = ['light','dark'].includes(value) ? value : 'system';
-      themeControl.value = choice;
+      choice = ['light','dark'].includes(value) ? value : 'system';
       document.documentElement.dataset.theme = choice === 'system'
         ? (preferred?.matches ? 'dark' : 'light') : choice;
-      themeControl.closest('label').dataset.choice = choice;
-      themeControl.title = text('外观') + ' · ' + text(themeControl.selectedOptions[0].dataset.label);
+      title.textContent = text('外观');
+      trigger.dataset.choice = choice;
+      menu.setAttribute('aria-label',title.textContent);
+      options.forEach((entry,index) => {
+        const name = text(themeControl.options[index].textContent);
+        entry.lastChild.data = name;
+        entry.setAttribute('aria-checked',String(entry.value === choice));
+        if (entry.value === choice) {
+          trigger.title = title.textContent + ' · ' + name;
+          trigger.setAttribute('aria-label',trigger.title);
+        }
+      });
     }
-    for (const option of themeControl.options) option.dataset.label = option.textContent;
+    function close(restore) {
+      if (menu.hidden) return;
+      menu.hidden = true;
+      trigger.setAttribute('aria-expanded','false');
+      if (restore) trigger.focus({preventScroll:true});
+    }
+    function open() {
+      menu.hidden = false;
+      trigger.setAttribute('aria-expanded','true');
+      options.find(entry => entry.value === choice).focus({preventScroll:true});
+    }
+    trigger.onclick = () => menu.hidden ? open() : close(true);
+    picker.onkeydown = event => {
+      const index = options.indexOf(event.target);
+      const delta = {ArrowDown:1,ArrowUp:-1}[event.key];
+      if (delta) {
+        if (menu.hidden) open();
+        else options[(index + delta + options.length) % options.length].focus();
+      } else if (event.key === 'Escape' && !menu.hidden) close(true);
+      else if (event.key === 'Home' && index >= 0) options[0].focus();
+      else if (event.key === 'End' && index >= 0) options[options.length-1].focus();
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const dismiss = event => { if (!menu.hidden && !picker.contains(event.target)) close(false); };
+    document.addEventListener('pointerdown',dismiss);
+    document.addEventListener('focusin',dismiss);
     let initial;
     try { initial = localStorage.getItem(key); } catch { /* Use the system setting. */ }
     select(initial);
-    themeControl.addEventListener('change', () => {
-      select(themeControl.value);
-      try { localStorage.setItem(key, themeControl.value); } catch { /* Current tab only. */ }
-    });
     preferred?.addEventListener?.('change', () => {
-      if (themeControl.value === 'system') select('system');
+      if (choice === 'system') select('system');
     });
     window.addEventListener('storage', event => {
       if (event.key === key || event.key === null) select(event.newValue);
     });
-    staticLabels.push(() => select(themeControl.value));
+    staticLabels.push(() => select(choice));
   }
   const tree = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let node = tree.nextNode(); node; node = tree.nextNode()) {

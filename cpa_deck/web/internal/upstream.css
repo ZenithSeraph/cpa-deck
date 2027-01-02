@@ -51,7 +51,7 @@
 .route-section > .tool-record { padding-top:0; padding-bottom:8px; border:0; }
 .route-section .tool-line select { flex:1 1 135px; width:auto; max-width:100%; }
 .route-section > .tool-line { margin-top:10px; }
-.route-section > .tool-line:has(> [hidden]:only-child),.route-section > .route-weights:empty { display:none; }
+.route-section .tool-line:has(> [hidden]):not(:has(> :not([hidden]))),.route-section > .route-weights:empty { display:none; }
 .route-weights { margin-block:14px 0; }
 .route-weights > strong { display:block; margin:14px 0 4px; font-size:16px; }
 .route-weights > .tool-line { padding-top:12px; }
@@ -78,6 +78,12 @@
 .route-order .moving .route-grip { cursor:grabbing; color:var(--text); }
 .route-list:not([hidden]) { display:grid; gap:8px; margin-top:8px; }
 .route-list .tool-line { font-variant-numeric:tabular-nums; }
+.route-edit { display:grid; gap:8px; justify-items:end; }
+.route-edit label { display:flex; gap:10px; align-items:center; }
+.route-edit input[name="weight"] { width:7.5rem; text-align:end; }
+.route-edit .tool-line[hidden] { display:none; }
+.route-list .tool-record > :only-child { grid-column:1/-1; }
+.route-weights .route-order li:last-child,.route-weights .route-weight:last-child { border-bottom:0; }
 .session-settings > .tool-record { grid-template-columns:minmax(0,1fr) auto; align-items:center; }
 .session-settings > .tool-line > p { margin-inline-end:auto; }
 .session-settings > .tool-line > .btn-primary { margin-inline-start:0; }
@@ -164,9 +170,8 @@ summary.provider-heading::after {
   .tool-results .tool-record > .tool-line { gap:6px; }
   .tool-results .tool-record > .tool-line .btn { padding-inline:3px; }
   :lang(en) .tool-results .tool-record > .tool-line { grid-auto-flow:row; grid-template-columns:repeat(auto-fit,minmax(min(100%,5rem),1fr)); }
-  .route-list .tool-record .tool-line { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .route-list .tool-record .tool-line > span { text-align:center; }
-  .route-list .tool-record .tool-line > :only-child { grid-column:1/-1; }
+  .route-edit { width:100%; }
+  .route-edit label { width:100%; justify-content:space-between; }
 }
 @media (max-width:560px) {
   .provider-heading { column-gap:8px; row-gap:4px; padding-block:12px; }

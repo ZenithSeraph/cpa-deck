@@ -45,7 +45,7 @@ _ACTIONS = {
     "routeView": ("routeView", ()),
     "routeMode": ("routeMode", ("version", "mode")),
     "routeAffinity": ("routeAffinity", ("version", "changes")),
-    "routePriority": ("routePriority", ("version", "ref", "priority")),
+    "routeLevel": ("routePriority", ("version", "mode", "index")),
     "routeWeight": ("routeWeight", ("version", "ref", "weight")),
     "routePrepare": ("routeWeight", ("version", "weights")),
     "routeOrder": ("routePriority", ("version", "priorities")),
@@ -62,7 +62,7 @@ WRITES = frozenset(
         "fastSet",
         "routeMode",
         "routeAffinity",
-        "routePriority",
+        "routeLevel",
         "routeWeight",
         "routePrepare",
         "routeOrder",
@@ -550,6 +550,10 @@ def validate(data, cfg, grants):
         "denied",
     )
     expected = {"pool", "action", *fields}
+    if action == "routeLevel":
+        check("routeMode" in grants, 403, "denied")
+        if data.get("mode") == "weighted-round-robin":
+            check("routeWeight" in grants, 403, "denied")
     if action == "routeMode" and data.get("mode") == "weighted-round-robin":
         expected.add("weights")
     if "weights" in expected:

@@ -137,7 +137,7 @@ On standalone sites, replace a generated placeholder with the member's name befo
 | [Provider keys](MANAGED_EN.md#provider-keys) | — | Replace | Reveal, delete, edit models for clients |
 | [Upstream accounts](MANAGED_EN.md#upstream-sign-in) | — | Edit notes, disable | Re-enable, delete, [manage Fast](MAINTENANCE_EN.md#allow-fast) |
 | Quotas | Check available resets | Redeem a reset, enable credit protection | Disable protection, resume automatically paused accounts now |
-| Routing | — | View settings, change strategy, adjust priority, change positive weights, set session affinity | Exclude or restore upstreams, interrupt the last upstream |
+| Routing | — | View settings, change strategy, reorder upstreams, change positive weights, set session affinity | Exclude or restore upstreams, interrupt the last upstream |
 | Members and keys | Issue client keys | Revoke client keys, remove members with no active keys | Reveal existing client keys, link an unassigned key to a member |
 | Budgets and concurrency | — | Set bounded budgets, set concurrency caps, apply bulk changes, set issuance defaults | Change the budget cycle, remove a budget cap, remove a concurrency cap |
 | Pool settings and checks | — | View API check results | Run API checks, edit pool details, enable or disable the public page |
@@ -149,7 +149,7 @@ Daily admins cannot receive the seven routing grants. Only pool leads can receiv
 
 - Adding a new provider includes choosing initial models. Appending or replacing a key keeps the group’s model settings. Replacement alone keeps the old value hidden. For custom configurations the owner can open the provider list in CPA.
 - Enabling and disabling **Auto-pause & resume** require separate grants. When disabling protection, wait for quota recovery or obtain both the account re-enable and immediate recovery grants. Protected accounts cannot be deleted directly. A manual reset can use a credit and leaves the account disabled until separately cleared for use.
-- Interrupting the last upstream also requires the corresponding disable, delete or exclusion grant. CPA applies the routing settings for the current pool. Editing a note leaves priority intact.
+- Interrupting the last upstream also requires the corresponding disable, delete or exclusion grant. CPA applies the routing settings for the current pool. Clearing an existing order requires both strategy and ordering permissions. Editing a note preserves the order.
 - Rotation and reissuance after revocation require both issue and revoke permissions. Rotation replaces the old key in one CPA configuration write. Existing connections may continue. Billing cannot transfer current spending and in-flight requests to another key. Deck stops replacement if it finds a prior plan or concurrency limit, or cannot verify the records. If you suspect a leak, revoke the key separately. The last key in a pool is protected.
 - Spending over 24 or 72 hours follows the ledger. Budget permission controls access to the budget cap, spending this cycle and remaining allowance. Concurrency permission controls access to that cap. Public display settings are separate.
 - Open **Members & keys → Bulk limits** and select up to 50 members in this pool. Each must have exactly one linked key. Adjust amounts or concurrency within your permissions. Removing a cap requires the corresponding extra permission. Check selections outside the current filter, individual changes and skipped items before confirming.

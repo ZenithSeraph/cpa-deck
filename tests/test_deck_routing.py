@@ -49,6 +49,10 @@ class RoutingTests(TestCase):
         self.assertEqual(reply, {"changed": True, "version": state["version"]})
         return state
 
+    def neutral(self):
+        for item in self.native.files:
+            item["priority"] = 0
+
     def test_multiple_accounts_and_providers_keep_their_native_settings(self):
         state = self.send()
         self.assertEqual(state["mode"], "round-robin")
@@ -68,15 +72,27 @@ class RoutingTests(TestCase):
         self.assertEqual(len(self.native.native), 2)
         self.modify("routeWeight", 0, 400, weight=5)
         self.modify("routePriority", 0, 400, priority=True)
-        self.modify("routePriority", 0, priority=-2)
-        self.assertEqual(self.native.files[0]["priority"], -2)
-        self.assertEqual(self.native.files[1]["priority"], 1)
+        self.modify("routePriority", 0, 400, priority=-2)
+        self.assertFalse(self.writes())
+        self.native.groups[self.native.family][0]["priority"] = 5
+        version = self.send()["version"]
+        mode = "weighted-round-robin"
+        patch = ("PATCH", cpa_api.CREDENTIALS + "/fields")
+        put = ("PUT", api.CONFIG + "/api-keys/" + self.native.family)
+        self.send("routeLevel", 409, version=version, mode=mode, index=1)
+        self.send("routeLevel", 400, version=version, mode=mode, index=False)
+        self.send("routeLevel", 400, version=version, mode="fill-first", index=0)
+        for index, target in enumerate([patch, patch, put]):
+            self.send("routeMode", 409, version=version, mode=mode, weights=[1, 1, 1])
+            saved = self.step("routeLevel", version, target, mode=mode, index=index)
+            self.send("routeLevel", 409, version=version, mode=mode, index=index)
+            self.assertEqual(saved["mode"], "round-robin")
+            self.assertEqual(saved["routes"][index]["priority"], 0)
+            version = saved["version"]
         self.send("routeMode", 409, version=state["version"], mode="fill-first")
-        self.change("routeMode", mode="weighted-round-robin", weights=[1, 1, 1])
+        self.change("routeMode", mode=mode, weights=[1, 1, 1])
         original = deepcopy(self.native.groups)
-        self.modify("routePriority", 2, priority=5)
         self.modify("routeWeight", 2, weight=7)
-        original[self.native.family][0]["priority"] = 5
         original[self.native.family][0]["keys"][0]["weight"] = 7
         self.assertEqual(self.native.groups, original)
         self.modify("routeWeight", 1, weight=4)
@@ -84,7 +100,76 @@ class RoutingTests(TestCase):
         self.assertEqual(self.native.generation, 3)
         self.assertFalse(self.native.probes)
 
+    def test_distribution_clears_only_movable_rows_and_never_resets_weights(self):
+        self.native.routing["strategy"] = "fill-first"
+        self.native.files[0].update(priority=-3, weight=9)
+        self.native.files[1]["disabled"] = True
+        group = self.native.groups[self.native.family][0]
+        group["keys"].append({"api-key": "fixture-extra"})
+        group["priority"] = 4
+        original = deepcopy(self.native.groups)
+        version = self.send()["version"]
+        self.send("routeMode", 409, version=version, mode="round-robin")
+        self.assertFalse(self.writes())
+        patch = ("PATCH", cpa_api.CREDENTIALS + "/fields")
+        saved = self.step("routeLevel", version, patch, mode="round-robin", index=0)
+        self.assertEqual([row["priority"] for row in saved["routes"]], [0, 1, 4, 4])
+        self.assertEqual(self.native.files[0]["weight"], 9)
+        self.change("routeMode", mode="round-robin")
+        self.assertEqual(self.native.groups, original)
+        self.assertEqual(self.writes(), [patch, ("PATCH", api.CONFIG)])
+
+    def test_normalizing_the_current_strategy_rejects_a_reordered_readback(self):
+        command = dict(version=self.send()["version"], mode="round-robin", index=0)
+
+        def reorder():
+            if self.native.native[-1][0] == "PATCH":
+                self.native.after_read = None
+                self.native.files.reverse()
+
+        self.native.after_read = reorder
+        self.assertEqual(self.send("routeLevel", 502, **command), {"reason": "unconfirmed"})
+        self.send("routeLevel", 409, **command)
+        self.assertEqual(self.writes(), [("PATCH", cpa_api.CREDENTIALS + "/fields")])
+        self.assertEqual([row["priority"] for row in self.native.files], [1, 0])
+
+    def test_omitted_default_only_applies_to_the_requested_provider(self):
+        self.neutral()
+        self.native.groups[self.native.family][0]["priority"] = 5
+
+        def omit_default():
+            if self.native.native[-1][0] == "PUT":
+                self.native.after_read = None
+                self.native.groups[self.native.family][0].pop("priority")
+
+        self.native.after_read = omit_default
+        put = ("PUT", api.CONFIG + "/api-keys/" + self.native.family)
+        state = self.step("routeLevel", self.send()["version"], put, mode="round-robin", index=2)
+        self.assertEqual(state["routes"][2]["priority"], 0)
+        self.native.groups[self.native.family][0]["priority"] = 4
+
+        def change_sibling():
+            if self.native.native[-1][0] == "PUT":
+                omit_default()
+                self.native.groups[self.native.family][1]["name"] = "Changed"
+
+        self.native.after_read = change_sibling
+        self.send("routeLevel", 502, version=self.send()["version"], mode="round-robin", index=2)
+        self.assertEqual(self.writes(), [put, put])
+
+    def test_leveling_requires_current_pool_strategy_and_order_permissions(self):
+        for missing in ("routePriority", "routeView", "routeMode", "routeWeight"):
+            rights = ["routePriority", "routeView", "routeMode", "routeWeight"]
+            rights.remove(missing)
+            edit(self.site, "advanced", "Set", permissions=rights)
+            version = self.send()["version"] if "routeView" in rights else "1" * 64
+            self.send("routeLevel", 403, version=version, mode="weighted-round-robin", index=0)
+            if missing == "routePriority":
+                self.send("routePrepare", 403, version=version, weights=[2, 1, 1])
+        self.assertFalse(self.writes())
+
     def test_weight_preparation_requires_one_confirmation_per_write_and_an_explicit_switch(self):
+        self.neutral()
         plan = dict(weights=[3, 2, 7])
         mode = dict(mode="weighted-round-robin", **plan)
         old = deepcopy(self.native.routing)
@@ -159,7 +244,7 @@ class RoutingTests(TestCase):
             self.send("routeOrder", 400, version=version, priorities=invalid)
         for locked in ([2, 0, 0, 0], [2, 1, 0, 1]):
             self.send("routeOrder", 403, version=version, priorities=locked)
-        self.modify("routePriority", 1, 403, priority=2)
+        self.modify("routePriority", 1, 400, priority=2)
         self.assertFalse(self.writes())
         untouched = deepcopy(self.native.files[1])
         before = deepcopy(self.native.groups)
@@ -191,6 +276,7 @@ class RoutingTests(TestCase):
         self.assertEqual(self.native.routing["strategy"], "round-robin")
 
     def test_entering_weighted_rechecks_credentials_after_the_config_write(self):
+        self.neutral()
         version = self.send()["version"]
 
         def exclude_after_write():
@@ -309,10 +395,11 @@ class RoutingTests(TestCase):
         self.native.routing["strategy"] = "round-robin"
         self.native.groups[self.native.family][0]["keys"].append({"api-key": "fixture-extra"})
         self.assertTrue(self.send()["routes"][2]["groupPriority"])
-        self.modify("routePriority", 2, 403, priority=5)
+        self.modify("routePriority", 2, 400, priority=5)
         self.assertEqual(self.native.generation, 0)
 
     def test_exclusion_and_restoration_require_separate_authority(self):
+        self.neutral()
         self.change("routeMode", mode="weighted-round-robin", weights=[1, 1, 1])
         self.modify("routeWeight", 0, 403, weight=0)
         self.native.files[0]["weight"] = 0
@@ -395,6 +482,7 @@ class RoutingTests(TestCase):
         for command in (
             dict(action="routeMode", mode="fill-first"),
             dict(action="routePrepare", weights=[3, 1]),
+            dict(action="routeLevel", mode="round-robin", index=0),
             dict(action="routeOrder", priorities=[1, 2]),
         ):
             with self.assertRaises(api.Refused) as caught:

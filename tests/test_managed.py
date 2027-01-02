@@ -4321,6 +4321,17 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(self.deck_command(dict(change, weights=[1, 1, 4]))[0], 409)
             change["weights"] = [1, 1, 1]
             self.assertEqual(self.deck_command(change, slug="ocean")[0], 403)
+            self.assertEqual(self.deck_command(change)[0], 409)
+            for index in range(2):
+                reset = dict(change, action="routeLevel", index=index)
+                reset.pop("weights")
+                self.assertEqual(self.deck_command(reset, slug="ocean")[0], 403)
+                self.assertEqual(self.deck_command(reset, user="owner")[0], 409)
+                status, saved = self.deck_command(reset)
+                self.assertEqual(status, 200)
+                self.assertEqual(tools.files[index]["priority"], 0)
+                change["version"] = saved["result"]["version"]
+                self.assertEqual(self.deck_command(reset)[0], 409)
             self.assertFalse(tools.generation)
             self.assertEqual(self.deck_command(change)[0], 200)
             old["strategy"] = change["mode"]
@@ -4386,6 +4397,7 @@ class AccessTests(unittest.TestCase):
                 "single", "advanced", "routeView", "routeWeight", "routeMode", "routeExclude"
             )
             tools.groups.clear()
+            tools.files[0]["priority"] = 0
             paused = tools.files[1]
             paused["disabled"] = True
             view = dict(action="routeView")
@@ -4427,6 +4439,7 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(tools.routing["strategy"], "weighted-round-robin")
             self.assertEqual([m for m, _ in tools.native if m != "GET"], ["PATCH", "PATCH"])
             self.assertIn(paused["auth_index"], guard.pauses(tools.target))
+            self.assertEqual(paused["priority"], 1)
 
     def test_deck_weight_preparation_never_continues_after_an_unconfirmed_write(self):
         from tests.pool_tools import PoolTools

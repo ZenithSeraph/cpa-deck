@@ -209,17 +209,41 @@ def screenshot(page, name, save):
 def check_theme(page):
     picker = page.locator("[data-deck-theme]")
     root = page.locator("html")
+    menu = page.locator("#appearanceMenu")
+
+    def select(scheme):
+        picker.click()
+        expect(menu).to_be_visible()
+        expect(menu.locator('[role="menuitemradio"]')).to_have_count(3)
+        assert menu.evaluate("""node => {
+            const rect = node.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+        }""")
+        option = menu.locator(f'[value="{scheme}"]')
+        option.click()
+        expect(option).to_have_attribute("aria-checked", "true")
+        expect(menu).to_be_hidden()
+        expect(picker).to_be_focused()
+
     page.emulate_media(color_scheme="dark")
-    picker.select_option("system", force=True)
+    select("system")
     expect(root).to_have_attribute("data-theme", "dark")
     page.emulate_media(color_scheme="light")
     expect(root).to_have_attribute("data-theme", "light")
-    picker.select_option("dark", force=True)
+    picker.press("Enter")
+    expect(menu.locator('[value="system"]')).to_be_focused()
+    page.keyboard.press("End")
+    expect(menu.locator('[value="dark"]')).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(picker).to_be_focused()
+    expect(root).to_have_attribute("data-theme", "light")
+    select("dark")
     expect(root).to_have_attribute("data-theme", "dark")
     page.emulate_media(color_scheme="dark")
-    picker.select_option("light", force=True)
+    select("light")
     expect(root).to_have_attribute("data-theme", "light")
-    picker.select_option("system", force=True)
+    select("system")
     expect(root).to_have_attribute("data-theme", "dark")
 
 
@@ -1673,11 +1697,13 @@ def inspect_demo(browser, save):
                 page.locator('[data-target="keeper-all"] .maintenance-toggle').click()
                 fits(page)
             screenshot(page, "maintenance", save)
-            deck_switch = page.locator(".deck-schedule-mode")
-            deck_switch.select_option("enable_daily")
+            deck_switch = page.locator('[data-deck-policy="install"]')
+            expect(page.locator('[data-deck-policy="check"]')).to_be_checked()
+            expect(deck_switch).not_to_be_checked()
+            deck_switch.click()
             expect(page.locator("#maintenance-impact")).to_contain_text("不会执行操作")
             page.locator("#maintenance-confirm").click()
-            expect(deck_switch).to_have_value("enable_check")
+            expect(deck_switch).not_to_be_checked()
             maintenance_tab(page, "backup")
             expect(page.locator(".maintenance-row")).to_have_count(4)
             check_maintenance_controls(page)
@@ -2199,12 +2225,15 @@ def check_admin_nav_spacing(page):
 def check_menu_controls(page):
     assert page.locator("#workspaceLinks").evaluate("""links => {
       const theme = document.querySelector('.top-actions .theme-choice');
-      const field = theme.querySelector('select');
+      const field = theme.querySelector('button[data-deck-theme]');
       const tools = [...theme.parentElement.children].map(el => el.getBoundingClientRect());
       const linksShown = [...links.querySelectorAll('.workspace-account a:not([hidden])')];
-      return !links.contains(theme) && field.offsetWidth > 0 && field.options.length === 3 &&
+      return !links.contains(theme) && field.offsetWidth > 0 &&
+        theme.querySelectorAll('[role="menuitemradio"]').length === 3 &&
         tools.length === 3 && tools.every(r => Math.abs(r.height - tools[0].height) < 1 &&
-          Math.abs(r.width - tools[0].width) < 1 && Math.abs(r.top - tools[0].top) < 1) &&
+          Math.abs(r.top - tools[0].top) < 1) &&
+        tools.slice(innerWidth >= 1120 ? 1 : 0).every(r => Math.abs(r.width - tools[1].width) < 1) &&
+        tools[0].right <= tools[1].left && tools[1].right <= tools[2].left &&
         linksShown.length > 0 && linksShown.every(a => a.clientHeight === linksShown[0].clientHeight) &&
         theme.scrollWidth <= theme.clientWidth + 1 &&
         links.scrollWidth <= links.clientWidth + 1;
@@ -3374,13 +3403,18 @@ def inspect_managed_language(browser, save=False):
         expect(clocks).to_have_text(["03:30", "04:00:05", "04:30", "04:55"])
         expect(clocks.first).to_have_attribute("aria-label", "Daily at 03:30 UTC")
         deck = page.locator('[data-target="deck-all"]')
-        deck_switch = deck.locator(".deck-schedule-mode")
+        deck_switch = deck.locator('[data-deck-policy="check"]')
+        install = deck.locator('[data-deck-policy="install"]')
         expect(deck_switch).to_be_visible()
-        expect(deck_switch).to_have_value("disable_daily")
+        expect(deck_switch).not_to_be_checked()
+        expect(install).not_to_be_checked()
+        expect(install).to_be_disabled()
         automatic_issue = "busy"
         page.locator("#refreshBtn").click()
         expect(deck).to_contain_text("Automatic installation is still enabled")
-        expect(deck_switch).to_have_value("enable_daily")
+        expect(deck_switch).to_be_checked()
+        expect(install).to_be_checked()
+        expect(install).to_be_disabled()
         deck.locator(".maintenance-toggle").click()
         expect(deck.locator(".maintenance-info")).to_contain_text(
             "Previous successful scheduled run"
@@ -3392,7 +3426,8 @@ def inspect_managed_language(browser, save=False):
         expect(deck.locator(".maintenance-info")).to_contain_text("Started at")
         expect(deck.locator(".maintenance-info")).not_to_contain_text("8s")
         expect(deck).not_to_contain_text("Automatic installation is still enabled")
-        expect(deck_switch).to_have_value("")
+        expect(deck_switch).to_have_count(0)
+        expect(install).to_have_count(0)
         expect(deck.locator(".maintenance-info")).to_contain_text(
             "Previous successful scheduled run"
         )
@@ -3400,10 +3435,11 @@ def inspect_managed_language(browser, save=False):
         automatic_issue = ""
         page.locator("#refreshBtn").click()
         expect(deck).not_to_contain_text("Previous successful scheduled run")
-        deck_switch.select_option("enable_daily")
+        deck_switch.click()
         expect(page.locator("#maintenance-impact")).to_contain_text("05:00 UTC")
         page.locator("#maintenance-cancel").click()
-        expect(deck_switch).to_have_value("disable_daily")
+        expect(deck_switch).not_to_be_checked()
+        expect(install).to_be_disabled()
         assert not deck_updates
         expect(page.locator(".maintenance-more:visible")).to_have_count(0)
         expect(
@@ -3601,7 +3637,8 @@ def inspect_managed_language(browser, save=False):
         maintenance_tab(page, "schedule")
         expect(deck.locator(".maintenance-issue")).to_have_count(0)
         expect(deck.locator(".maintenance-plan")).to_contain_text("Manual")
-        expect(deck_switch).to_have_value("disable_daily")
+        expect(deck_switch).not_to_be_checked()
+        expect(install).to_be_disabled()
         expect(deck.locator(".maintenance-more")).not_to_contain_text("Next run")
         expect(deck_switch).to_be_disabled()
         deck.locator(".maintenance-adjust").click()
@@ -3648,8 +3685,10 @@ def inspect_managed_language(browser, save=False):
         expect(prices.locator(".maintenance-time")).to_contain_text("01:00")
         expect(prices.locator(".maintenance-info")).to_contain_text("01:00")
         maintenance_tab(page, "schedule")
-        expect(deck_switch).to_have_value("enable_check")
-        deck_switch.select_option("disable_daily")
+        expect(deck_switch).to_be_checked()
+        expect(install).not_to_be_checked()
+        expect(install).to_be_enabled()
+        deck_switch.click()
         expect(page.locator("#maintenance-title")).to_have_text("Switch to manual · CPA Deck")
         page.locator("#maintenance-cancel").click()
         panel = page.locator('[data-target="cpa-all"]')
@@ -3719,6 +3758,16 @@ def inspect_managed_language(browser, save=False):
             fits(page)
             maintenance_tab(page, "schedule")
             fits(page)
+            assert page.locator(".maintenance-mode").evaluate_all("""modes => {
+              const switches = modes.flatMap(mode => [...mode.querySelectorAll('[role=switch]')]);
+              const rect = node => node.getBoundingClientRect();
+              return switches.length >= 5 && switches.every(button => {
+                const dot = rect(button.querySelector('i'));
+                return Math.abs(rect(button).right - dot.right) < 1 &&
+                  Math.abs(dot.height - rect(switches[0].querySelector('i')).height) < 1 &&
+                  button.scrollWidth <= button.clientWidth + 1;
+              });
+            }"""), width
             if page.locator("#maintenance-list").evaluate("el=>el.clientWidth") > 690:
                 for selector in (".maintenance-mode", ".maintenance-when"):
                     starts = page.locator(".maintenance-main " + selector).evaluate_all(
@@ -6534,14 +6583,15 @@ def inspect_pool_tools(browser):
             )
             choose("back")
             expect(session).not_to_be_checked()
-            choose("route-list")
-            opened("route-priority")
-            expect(control("route-priority")).to_have_count(7)
-            expect(control("route-weight")).to_have_count(0)
+            records = modal.locator(".route-list .tool-record")
+            expect(records).to_have_count(7)
+            expect(control("route-priority")).to_have_count(0)
+            expect(modal.locator("[name=priority], [name=weight]")).to_have_count(0)
             expect(control("route-sort")).to_have_count(0)
+            expect(modal).not_to_contain_text("Priority" if lang == "en" else "优先级")
             for width in (320, 768, 1280):
                 page.set_viewport_size(dict(width=width, height=780))
-                opened("route-priority")
+                opened("mode-review")
             if lang == "en":
                 english_ui(page)
             weights = modal.locator("[name=new-weight]")
@@ -6567,14 +6617,50 @@ def inspect_pool_tools(browser):
             assert api.routing["strategy"] == "round-robin"
             weights.first.fill("2")
             choose("mode-review")
-            expect(modal.locator(".tool-review > strong")).not_to_contain_text("→")
-            choose("confirm")
-            expect(modal.locator(".tool-review > strong")).to_contain_text("→")
+            step = modal.locator(".tool-review > strong")
+            for index in (1, 2, 3):
+                expected = f"Item {index} of 3" if lang == "en" else f"第 {index} / 3 项"
+                expect(step).to_have_text(expected)
+                expect(modal).not_to_contain_text("Priority" if lang == "en" else "优先级")
+                assert api.routing["strategy"] == "round-robin"
+                tiers = [0, 1] if index == 3 else [1, 1]
+                assert [file["priority"] for file in api.files] == tiers
+                choose("confirm")
+            expect(step).to_contain_text("→")
             assert api.files[0]["weight"] == 2
+            assert [file["priority"] for file in api.files] == [0, 0]
             assert api.routing["strategy"] == "round-robin"
             choose("cancel")
             expect(strategy).to_have_value("round-robin")
             expect(weights).to_have_count(0)
+            strategy.select_option("weighted-round-robin")
+            expect(weights.first).to_have_value("")
+            for i, field in enumerate(weights.all()):
+                field.fill("1" if i else "2")
+            choose("mode-review")
+            expect(step).to_contain_text("→")
+            choose("confirm")
+            opened_result()
+            choose("back")
+            current = records.locator("[name=weight]")
+            expect(current).to_have_count(7)
+            expect(current.first).to_have_value("2")
+            expect(control("route-review").first).to_be_hidden()
+            current.first.fill("7")
+            expect(current.nth(1)).to_be_disabled()
+            expect(strategy).to_be_disabled()
+            opened("route-review")
+            choose("weight-reset")
+            expect(current.first).to_have_value("2")
+            expect(current.nth(1)).to_be_enabled()
+            strategy.select_option("round-robin")
+            expect(current).to_have_count(0)
+            choose("mode-review")
+            choose("confirm")
+            opened_result()
+            choose("back")
+            expect(strategy).to_have_value("round-robin")
+            assert api.files[0]["weight"] == 2
             # Sorting is available before applying fill-first. Saving the mode
             # must never implicitly authorize a write to an upstream.
             strategy.select_option("fill-first")
@@ -6593,7 +6679,7 @@ def inspect_pool_tools(browser):
                 "Fill first is active." if lang == "en" else "已切换为优先填满"
             )
             assert api.routing["strategy"] == "fill-first"
-            assert [item["priority"] for item in api.files] == [1, 1]
+            assert [item["priority"] for item in api.files] == [0, 0]
             choose("cancel")
             expect(strategy).to_have_value("fill-first")
             close()
@@ -6628,7 +6714,7 @@ def inspect_pool_tools(browser):
             grip.drag_to(rows.first.locator(".route-grip"), target_position={"x": 8, "y": 4})
             expect(rows.first).to_have_attribute("data-order-index", "0")
             expect(control("order-review")).to_be_disabled()
-            assert [item["priority"] for item in api.files] == [1, 1]
+            assert [item["priority"] for item in api.files] == [0, 0]
             close()
             # A fully sortable pool still needs model search and paging,
             # even before the operator mounts a large order editor.
@@ -6646,8 +6732,6 @@ def inspect_pool_tools(browser):
             open_upstream(page, "routeView")
             opened("route-sort")
             expect(rows).to_have_count(0)
-            choose("route-list")
-            records = modal.locator(".route-list .tool-record")
             expect(records).to_have_count(40)
             choose("more-routes")
             expect(records).to_have_count(80)
@@ -6659,10 +6743,15 @@ def inspect_pool_tools(browser):
             expect(records.first).to_contain_text("Example North")
             choose("route-sort")
             expect(rows).to_have_count(101 + len(api.groups[api.family]))
-            expect(query).to_have_value(api.model)
+            expect(query).to_have_count(0)
             expect(control("order-review")).to_be_disabled()
+            choose("route-browse")
+            expect(query).to_have_value(api.model)
+            expect(rows).to_have_count(0)
             close()
             api.files, api.groups = files, groups
+            for file in api.files:
+                file["priority"] = 1
             api.routing["strategy"] = "round-robin"
             page.set_viewport_size(dict(width=1280, height=780))
             open_upstream(page, "providers")

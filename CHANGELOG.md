@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.5
+
+- Use a single upstream list for each routing mode. Review clearing the existing order for round robin, enter fresh weights for weighted routing, or drag rows into fill-first order. Arrow buttons are available for touch and keyboard users.
+- CPA still routes requests. Round robin and weighted routing put independently movable entries on the same tier. Disabled, protected and group-controlled entries keep their order, which may affect distribution.
+- Confirm each write separately. Cancelling stops further writes and keeps confirmed changes. Upgrading Deck leaves routing, schedules, permissions and public settings unchanged.
+- Use **Daily check** and **Auto-install** to control Deck updates. Turn off installation to keep notifications or turn off both for manual updates.
+- Choose system, light or dark appearance from a shared menu. The updated Deck mark appears in the console, pool selector and public page.
+- Reload open tabs after upgrading. From 0.14.0 or earlier, [review the access migration first](docs/UPGRADE_EN.md#steps-for-this-upgrade).
+
 ## 0.15.4
 
 - Open **Manage upstreams** as a workspace page. Select session affinity to review duration, subagent behavior and failover together before saving to CPA. Disabling affinity retains the saved options.

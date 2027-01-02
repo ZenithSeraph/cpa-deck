@@ -292,6 +292,19 @@ def _save(access, state, path, method, body):
     return current, tag
 
 
+def _orderable(row):
+    return not (row["disabled"] or row.get("protected") or row.get("groupPriority"))
+
+
+def _levels(state):
+    """Reset only the rows that may independently participate in ordering."""
+    return [
+        (ref, "priority", 0)
+        for ref, row in state.rows.items()
+        if row["priority"] and _orderable(row)
+    ]
+
+
 def _save_policy(access, state, data):
     if data["action"] == "routeAffinity":
         changes = _affinity_patch(state.settings, data["changes"])
@@ -301,6 +314,8 @@ def _save_policy(access, state, data):
         if mode == WEIGHTED:
             # No activation under stale or partially prepared native weights.
             check(not _plan(access, state, data), 409, "changed")
+        if mode != "fill-first":
+            check(not _levels(state), 409, "changed")
         if (mode == WEIGHTED) != (state.mode == WEIGHTED) and state.exclusions:
             check("routeExclude" in access.allowed, 403, "exclusion")
             if mode == WEIGHTED:
@@ -315,10 +330,10 @@ def _save_policy(access, state, data):
     current, tag = _save(access, state, api.CONFIG, "PATCH", {"routing": changes})
     expected = {**state.persisted, **changes}
     check(native._same_setting(expected, current.get("routing")), 502, "unconfirmed")
-    # A fill-first draft may outlive the strategy change. Only hand the
-    # browser a new revision if the same editable rows are still in place.
+    # Check the effective tier on both distribution modes. A fill-first
+    # draft also needs a fresh revision for its separate ordering step.
     ordering = changes.get("strategy") == "fill-first" and "routePriority" in access.allowed
-    if changes.get("strategy") == WEIGHTED or ordering:
+    if changes.get("strategy") in ("round-robin", WEIGHTED) or ordering:
         # A config ETag cannot attest to credentials stored outside of config.
         # Reuse the read-back config and check the actual list once more.
         try:
@@ -350,6 +365,13 @@ def _save_provider(access, state, ref, field, value):
     native._check_provider_bindings(state.doc["api-keys"], {family: rows})
     current, tag = _save(access, state, api.CONFIG + "/api-keys/" + family, "PUT", rows)
     saved = current.get("api-keys", {}).get(family) or []
+    # CPA may omit a zero on serialization. Only the targeted field can
+    # disappear, and only when that still resolves to zero (no inheritance).
+    if field == "priority" and value == 0 and len(saved) == len(rows):
+        target = group if family == providers._GROUP else group["keys"][j]
+        actual = saved[i] if family == providers._GROUP else saved[i]["keys"][j]
+        if field not in actual and (family == providers._GROUP or not group.get(field)):
+            target.pop(field)
     check(
         native._same_setting(providers._comparable(rows), providers._comparable(saved))
         and native._same_setting(current.get("routing", {}), state.persisted),
@@ -363,31 +385,32 @@ def _save_value(access, state, data):
     ref = data["ref"]
     row = state.rows.get(ref)
     check(row, 409, "changed")
-    field = "priority" if data["action"] == "routePriority" else "weight"
-    value = data[field]
-    check(type(value) is int and value != row[field])
+    value = data["weight"]
+    check(type(value) is int and value != row["weight"])
     check(not row.get("protected"), 403, "protected")
-    if field == "priority":
-        check(state.mode != "fill-first" or not row["disabled"], 403, "shared")
-        check(-9999 <= value <= 9999)
+    check(state.mode == WEIGHTED and 0 <= value <= 1_000_000)
+    if value == 0 or row["weight"] <= 0:
+        check("routeExclude" in access.allowed, 403, "exclusion")
+    if value == 0:
+        preview = state.confirm(access, data, ref)
+        if preview:
+            return preview
     else:
-        check(state.mode == WEIGHTED and 0 <= value <= 1_000_000)
-        if value == 0 or row[field] <= 0:
-            check("routeExclude" in access.allowed, 403, "exclusion")
-        if value == 0:
-            preview = state.confirm(access, data, ref)
-            if preview:
-                return preview
-        else:
-            check("ticket" not in data)
+        check("ticket" not in data)
     if ref in state.accounts:
         return api._change_account(access, state.accounts[ref], data)
-    _save_provider(access, state, ref, field, value)
+    _save_provider(access, state, ref, "weight", value)
     return {"changed": True}
 
 
 def _plan(access, state, data):
     """Validate the whole proposal before dispatching even the first change."""
+    if data["action"] == "routeLevel":
+        mode = data["mode"]
+        check(mode in ("round-robin", WEIGHTED))
+        if (mode == WEIGHTED) != (state.mode == WEIGHTED) and state.exclusions:
+            check("routeExclude" in access.allowed, 403, "exclusion")
+        return _levels(state)
     order = data["action"] == "routeOrder"
     field = "priority" if order else "weight"
     values = data["priorities" if order else "weights"]
@@ -395,10 +418,12 @@ def _plan(access, state, data):
     check(state.mode == "fill-first" if order else state.mode != WEIGHTED, 409, "changed")
     if not order and state.exclusions:
         check("routeExclude" in access.allowed, 403, "exclusion")
+    if data["action"] == "routePrepare" and _levels(state):
+        check("routePriority" in access.allowed, 403, "denied")
     changes = []
     for row, value in zip(state.rows.values(), values):
         check(type(value) is int)
-        if row.get("protected") or (order and (row.get("groupPriority") or row["disabled"])):
+        if row.get("protected") or (order and not _orderable(row)):
             check(row[field] == value, 403, "protected" if row.get("protected") else "shared")
             continue
         if order:
@@ -440,6 +465,10 @@ def _step(access, state, data):
     changes = _plan(access, state, data)
     check(changes)
     ref, field, value = changes[0]
+    if data["action"] == "routeLevel":
+        index = data["index"]
+        check(type(index) is int and 0 <= index < len(state.rows))
+        check(list(state.rows)[index] == ref, 409, "changed")
     tag = state.tag
     if ref in state.accounts:
         action = "routePriority" if field == "priority" else "routeWeight"
@@ -470,7 +499,7 @@ def perform(access, data):
             return state.project()
         check(state.version == data["version"], 409, "changed")
         check(state.writable, 409, "unsupported")
-        if data["action"] in ("routePrepare", "routeOrder"):
+        if data["action"] in ("routePrepare", "routeOrder", "routeLevel"):
             return _step(access, state, data)
         if data["action"] in ("routeMode", "routeAffinity"):
             return _save_policy(access, state, data)

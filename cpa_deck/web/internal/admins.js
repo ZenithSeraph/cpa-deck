@@ -43,7 +43,7 @@ function permissionGroups() {
     [deckT("上游调度"), {
       routeView: [deckT("查看调度配置"), deckT("查看本池 CPA 的调度策略和原生可用选项。")],
       routeMode: [deckT("更改调度策略"), deckT("选择 CPA 支持的账号分配方式。")],
-      routePriority: [deckT("调整优先级"), deckT("调整上游优先级，数值越大通常越优先。")],
+      routePriority: [deckT("调整上游顺序"), deckT("排列优先填满顺序，或在切换分配方式时取消主备顺序。")],
       routeWeight: [deckT("调整分配权重"), deckT("按权重分配时，调整同级上游的相对正权重。")],
       routeAffinity: [deckT("设置会话亲和"), deckT("按 CPA 原生规则尽量让同一会话使用同一账号。")],
       routeExclude: [deckT("排除或恢复上游"), deckT("允许用权重或分配方式排除上游或恢复分配。")],
@@ -1792,33 +1792,39 @@ function roundText(summary, clock) {
   return parts.join(' · ');
 }
 // Keep the current state visible. Only a confirmed preview may change it.
-function deckMode(item) {
-  const select=label('','select','deck-schedule-mode');
-  select.setAttribute('aria-label',deckT("自动操作")+' · CPA Deck');
-  const uncertain=['review','timer_mismatch','schedule_unavailable','unavailable'].includes(item.reason);
-  const disabled=['unbound','disabled'].includes(item.reason);
-  const mode=uncertain || disabled ? '' : item.daily?.checkOnly ? 'enable_check' :
-    item.daily?.updates ? 'enable_daily' : 'disable_daily';
-  if (!mode) {
-    const unknown=new Option(disabled ? deckT("未开启") : deckT("待核对"),'');
-    unknown.disabled=true;
-    select.append(unknown);
+function taskSwitch(item,title,enabled,action,supported) {
+  const control = button(title, () => previewMaintenance(item,action));
+  control.className = 'maintenance-switch';
+  control.setAttribute('role','switch');
+  control.setAttribute('aria-label',title+' · '+targetTitle(item));
+  control.setAttribute('aria-checked',String(!!enabled));
+  control.disabled = !supported || (!deckOptions.demo && !item.expected);
+  if (!control.disabled) control.dataset.maintenance = action;
+  control.append(label('','i'));
+  return control;
+}
+function deckControls(item,mode) {
+  const allowed = action => item.actions.includes(action);
+  const disabled = ['unbound','disabled'].includes(item.reason);
+  if (disabled || !item.daily || ['review','timer_mismatch','schedule_unavailable','unavailable'].includes(item.reason)) {
+    mode.append(label(disabled ? deckT("未开启") : deckT("待核对")));
+    if (allowed('disable_daily')) mode.append(taskButton(item,'disable_daily'));
+    return;
   }
-  let editable=false;
-  for (const [action,title] of [['disable_daily',deckT("仅手动")],['enable_check',deckT("每日只检查")],['enable_daily',deckT("自动更新")]]) {
-    const option=new Option(title,action);
-    option.disabled=mode!==action && !item.actions.includes(action);
-    editable ||= mode!==action && !option.disabled;
-    select.append(option);
+  // Each switch previews one of the same three server policies.
+  const install = !!item.daily.updates && !item.daily.checkOnly;
+  const check = install || !!item.daily.checkOnly;
+  const dailyAction = check ? 'disable_daily' : 'enable_check';
+  const installAction = install ? 'enable_check' : 'enable_daily';
+  const daily = taskSwitch(item,deckT("每日检查"),check,dailyAction,allowed(dailyAction));
+  const upgrade = taskSwitch(item,deckT("自动安装"),install,installAction,check && allowed(installAction));
+  daily.dataset.deckPolicy = 'check';
+  upgrade.dataset.deckPolicy = 'install';
+  if (!check) {
+    upgrade.title = deckT("请先开启每日检查");
+    upgrade.setAttribute('aria-description',upgrade.title);
   }
-  select.value=mode;
-  select.disabled=!editable || (!deckOptions.demo && !item.expected);
-  select.onchange=()=>{
-    const action=select.value;
-    select.value=mode;
-    if (action!==mode && item.actions.includes(action)) void previewMaintenance(item,action);
-  };
-  return select;
+  mode.append(daily,upgrade);
 }
 function automaticControl(item) {
   const {daily,component:id} = item;
@@ -1829,15 +1835,7 @@ function automaticControl(item) {
   const target = price ? item : {...item,expected:enabled ? daily?.revoke : daily?.expected};
   const supported = price ? item.actions.includes(action) :
     !!daily && !daily.updatesMixed && (enabled || (item.automatic && item.healthy && item.actions.includes('check')));
-  const control = button(title, () => previewMaintenance(target,action));
-  control.className = 'maintenance-switch';
-  control.setAttribute('role','switch');
-  control.setAttribute('aria-label',title+' · '+targetTitle(item));
-  control.setAttribute('aria-checked',String(!!enabled));
-  control.disabled = !supported || (!deckOptions.demo && !target.expected);
-  if (!control.disabled) control.dataset.maintenance = action;
-  control.prepend(label('','i'));
-  return control;
+  return taskSwitch(target,title,enabled,action,supported);
 }
 function showSchedule(item, clock) {
   const {component:id} = item;
@@ -1852,7 +1850,7 @@ function showSchedule(item, clock) {
   const zone = clock?.times?.[id] ? clock.timezone : daily?.timezone;
   const blockers = daily?.blockers || [item.reason];
   const needsTime = deck && blockers.some(x=>['clock_conflict','clock_window','window'].includes(x));
-  if (deck) mode.append(deckMode(item));
+  if (deck) deckControls(item,mode);
   else if (price && item.external) mode.append(label(deckT("由服务器管理")));
   else if (!price && daily?.updatesMixed) mode.append(label(deckT("部分号池已开启")));
   else mode.append(automaticControl(item));
@@ -1860,15 +1858,8 @@ function showSchedule(item, clock) {
     const enabled=!!daily?.backups;
     const action=enabled ? 'disable_backup' : 'enable_backup';
     const target={...item,expected:enabled ? daily?.revoke : daily?.expected};
-    const control=button(deckT("每日备份"),()=>previewMaintenance(target,action));
-    control.className='maintenance-switch';
-    control.setAttribute('role','switch');
-    control.setAttribute('aria-checked',String(enabled));
-    control.setAttribute('aria-label',deckT("每日备份")+' · '+targetTitle(item));
-    control.disabled=(!deckOptions.demo && !target.expected) || (!enabled && (!item.healthy || !item.actions.includes('backup')));
-    control.dataset.maintenance=action;
-    control.prepend(label('','i'));
-    mode.append(control);
+    const supported=enabled || (item.healthy && item.actions.includes('backup'));
+    mode.append(taskSwitch(target,deckT("每日备份"),enabled,action,supported));
   }
   if (time && active) {
     const full = scheduleTime({at:time,timezone:zone});
@@ -1885,7 +1876,7 @@ function showSchedule(item, clock) {
       when.append(adjust);
     } else if (blockers.includes('window_unsupported')) when.append(label(deckT("安装器需更新")));
     else if (item.actions.includes('enable_manual')) when.append(taskButton(item,'enable_manual'));
-    else if (!active) when.append(label('—'));
+    if (!active && mode.querySelector('[data-deck-policy]')) when.prepend(label(deckT("仅手动")));
   } else if (price) {
     if (!active) when.append(label(item.external ? deckT("外部调度") : item.bound && !item.reason ? deckT("仅手动") : deckT("待核对")));
   } else {
@@ -2641,7 +2632,8 @@ function impactText(action,item) {
   if (action==='enable_prices') return deckT("每天 {0} 刷新全部启用池的参考价。",shortClock(item.at)+' '+displayZone(item.timezone));
   if (action==='schedule') return deckT("只改下方列出的时间。已关闭的任务保持关闭。");
   if (action==='enable_manual') return deckT("允许总管理员手动检查和安装 Deck 稳定版。不启用自动更新。");
-  if (action==='enable_check') return deckT("每天检查 Deck 稳定版。发现新版本后等待你确认安装。");
+  if (self && action==='disable_daily') return deckT("每日检查和自动安装将一起关闭，之后只能手动更新。");
+  if (action==='enable_check') return deckT("每天检查 Deck 稳定版，发现新版本后等待手动安装。");
   if (action==='enable_daily') return self ? deckT("每天检查 Deck 稳定版，有更高的兼容版本时备份并安装。仅重启 Deck。")
     : deckT("每日检查，有更高的兼容版本时先验证恢复点，再切换程序。");
   if (action==='enable_backup') return deckT("每日验证组件备份。状态相同且未过期时复用恢复点。");

@@ -22,8 +22,8 @@ def entry_hint():
 
 # One local vector for the portal, setup, picker, public page and browser tab.
 _MARK = (
-    '<path fill-rule="evenodd" d="M9 2h10a11 11 0 0 1 0 22H9zM14 7v12h5a6 6 0 1 0 0-12z"/>'
-    '<path d="M2 8h4v19h15v3H5a3 3 0 0 1-3-3z"/>'
+    '<path d="M3 3h12C23.6 3 29 8.2 29 16S23.6 29 15 29H3V13h7v10h5'
+    'c4.5 0 7.2-2.8 7.2-7S19.5 9 15 9H3Z"/>'
 )
 MARK = f'<svg class="deck-mark" width="24" height="24" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false">{_MARK}</svg>'
 FAVICON = "data:image/svg+xml," + quote(

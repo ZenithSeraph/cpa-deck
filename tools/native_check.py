@@ -112,6 +112,7 @@ def consume(endpoint, key):
 def configuration(ep, upstream):
     provider = {
         "name": "deck-loopback",
+        "priority": 3,
         "base-url": f"http://{HOST}:{upstream}/v1",
         "keys": [{"api-key": secrets.token_hex(24)}],
         "models": [{"name": MODEL, "alias": MODEL}],
@@ -368,7 +369,7 @@ def _exercise_budget(endpoint, other, pool, peer, call, profile):
     assert _balances(other) == peer_before
 
 
-def _exercise_session_affinity(call, pool):
+def _exercise_routing(call, pool):
     path = "/ops-pool-api/spruce/upstream"
 
     def submit(action, **options):
@@ -378,6 +379,22 @@ def _exercise_session_affinity(call, pool):
 
     original = submit("routeView")
     assert original["writable"] and original["affinity"]["enabled"] is False
+    assert original["mode"] == "round-robin"
+    (upstream,) = original["routes"]
+    assert upstream["priority"] == 3 and upstream["weight"] == 1
+    mode = "weighted-round-robin"
+    prepared = submit("routePrepare", version=original["version"], weights=[4])
+    leveled = submit("routeLevel", version=prepared["version"], mode=mode, index=0)
+    checked = submit("routeView")
+    assert leveled["version"] == checked["version"] and checked["mode"] == "round-robin"
+    (updated,) = checked["routes"]
+    assert updated["priority"] == 0 and updated["weight"] == 4
+    assert submit("routeMode", version=leveled["version"], mode=mode, weights=[4])["changed"]
+    weighted = submit("routeView")
+    assert weighted["mode"] == mode
+    assert submit("routeMode", version=weighted["version"], mode="round-robin")["changed"]
+    original = submit("routeView")
+    assert original["mode"] == "round-robin" and original["routes"][0]["weight"] == 4
     draft = dict(enabled=True, ttl="30m", subagents=False, rebind="quota")
     assert submit("routeAffinity", version=original["version"], changes=draft)["changed"]
     after = submit("routeView")
@@ -412,7 +429,7 @@ def exercise_standalone(endpoint, other):
 
     with support.running(site):
         _exercise_budget(endpoint, other, site.a.number, site.b.number, call, profile)
-        _exercise_session_affinity(call, site.a.number)
+        _exercise_routing(call, site.a.number)
         print("Verified session affinity and options in one conditional CPA update", flush=True)
 
 
@@ -471,7 +488,14 @@ def run(folder):
         a = stack.enter_context(server(folder, temp / "one", stub.server_port))
         b = stack.enter_context(server(folder, temp / "two", stub.server_port))
         print("Verified two pinned Billing plugins and CPA route preconditions", flush=True)
-        exercise_standalone(a, b)
+        # Only this isolated test process recognizes our local model as a
+        # supported provider. The actual CPA config and writes stay on loopback.
+        from cpa_deck.managed import deck_providers
+
+        local = ("openai-compatibility", f"http://{HOST}:{stub.server_port}/v1", "Loopback")
+        with patch.dict(deck_providers._ROUTES, loopback=local):
+            exercise_standalone(a, b)
+        print("Verified equal tiers and weighted routing with the loopback provider", flush=True)
         exercise_managed(b, a)
         print("Verified standalone and managed budgets against loopback CPA", flush=True)
 
